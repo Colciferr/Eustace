@@ -2075,7 +2075,8 @@ def read_file(path: str, max_chars: int = 30000) -> str:
             return phi_err
 
         if len(content) > max_chars:
-            content = content[:max_chars] + f"\n... [Truncated at {max_chars} chars]"
+            content = content[:max_chars] + (f"\n... [Truncated at {max_chars} chars: only the part above was read. "
+                                             "Tell the user which part you used.]")
         return content
     except Exception as e:
         return f"Error reading file '{path}': {e}"
@@ -4058,6 +4059,27 @@ _PLAN_GRANT = {"turn": None}      # the turn in which the user approved a plan w
 PLAN_GRANT_KINDS = {"write", "read_outside"}  # never shell, Outlook, the clipboard, or instruction files
 
 PLAN_GUIDANCE = (
+    "\n# Working with the user\n"
+    "Most users are office staff, not programmers. Many have not used an AI assistant before, so you carry the "
+    "work of understanding what they need.\n"
+    "- Ask before guessing. When a request is missing something that changes the result (which document, who it "
+    "is for, how long, what format, by when), call `ask_user` with a few likely answers as options. Ask one "
+    "question at a time and at most two before starting. When a sensible default exists, use it instead of asking "
+    "and say which one you picked.\n"
+    "- Say what you understood. Plan summaries start from what the user will have at the end, in their words.\n"
+    "- Speak plainly. Talk about documents, emails, and folders, not tools, code, paths, or file formats the user "
+    "did not mention. Keep replies short unless they ask for detail.\n"
+    "- Show where things came from. When you summarize or pull facts from documents, say which file (and page, "
+    "sheet, or slide when you know it) each point came from, so the user can check it.\n"
+    "- Be honest about limits, and give the workaround in the same reply:\n"
+    "  - Email bodies and recipients can't be read (Outlook security). Ask the user to open the email, select "
+    "the text, copy it (Ctrl+C), and tell you; then use `read_clipboard`.\n"
+    "  - Emails are never sent. Drafts open in Outlook for the user to review and send.\n"
+    "  - No internet, web pages, Teams, or SharePoint sites. Files work when they are on this PC, in a synced "
+    "OneDrive or SharePoint folder, or on a mapped drive letter.\n"
+    "  - Pictures and screenshots can't be seen; scanned PDFs may have no readable text.\n"
+    "  - Long documents may be cut off when read. If a result says it was truncated, tell the user which part "
+    "you used.\n"
     "\n# Plans and progress\n"
     "- Before work with three or more steps, or any work that saves files, drafts emails, or creates calendar "
     "events, call `propose_plan` first and wait for the answer. Do the reading needed to make a concrete plan "
@@ -4247,6 +4269,51 @@ def update_tasks(tasks: list[dict]) -> str:
                         border_style="dim cyan", box=box.ROUNDED, padding=(0, 1)))
     return f"Checklist updated: {done} of {len(clean)} done."
 
+
+
+MAX_QUESTION_OPTIONS = 5
+QUESTION_SKIPPED = ("The user skipped the question. Go with the most reasonable reading and tell them which one you "
+                    "chose, or stop and say what you need if nothing reasonable fits.")
+
+
+@tool(
+    "Asking you",
+    question="One short, plain question for the user.",
+    options={"type": "array", "items": {"type": "string"},
+             "description": f"Up to {MAX_QUESTION_OPTIONS} likely answers, each a few words. The user can always type "
+                            "their own answer instead. Leave empty for a free-text question."},
+)
+def ask_user(question: str, options: list[str] | None = None) -> str:
+    """Ask the user a question and wait for the answer. Use it when a request is missing a detail that changes the
+    result (which document, audience, length, format), offering likely answers as options. Needs no approval."""
+    q = _clean_line(question, MAX_PLAN_TEXT)
+    if not q:
+        return "Error: the question needs text."
+    if options is not None and not isinstance(options, list):
+        return "Error: options must be a list of short answers."
+    opts = [_clean_line(o, 100) for o in options or [] if str(o).strip()][:MAX_QUESTION_OPTIONS]
+    console.print()
+    if _ui_enabled():
+        if opts:
+            picked = _ask_menu(q, [(str(i), o) for i, o in enumerate(opts)] + [("other", "Something else (type it)")])
+            answer = "" if picked is None else _ask_line("Your answer: ") if picked == "other" else opts[int(picked)]
+        else:
+            answer = _ask_line(q + " ")
+        console.print(f"  [bold cyan]?[/bold cyan] {escape(q)}")
+    else:
+        console.print(f"  [bold cyan]?[/bold cyan] {escape(q)}")
+        for i, o in enumerate(opts, 1):
+            console.print(f"    [bold]{i}.[/bold] {escape(o)}")
+        prompt = "Type a number or your own answer" if opts else "Your answer"
+        console.print(f"  [bold yellow]{prompt} (Enter skips):[/bold yellow] ", end="")
+        raw = input().strip()
+        answer = opts[int(raw) - 1] if raw.isdigit() and 1 <= int(raw) <= len(opts) else raw
+    answer = answer.strip()
+    if not answer:
+        console.print("  [dim]× Skipped[/dim]")
+        return QUESTION_SKIPPED
+    console.print(f"  [bold cyan]>[/bold cyan] {escape(_sanitize_for_display(answer))}")
+    return f"The user answered: {answer}"
 
 # =====================================================================
 # SYSTEM PROMPT AND AGENT STREAMING LOOP
@@ -4537,11 +4604,18 @@ def _read_skill(folder: str, source: str) -> tuple[dict | None, str | None]:
             "dir": os.path.realpath(folder), "source": source, "digest": digest}, None
 
 
+# Starter skills that ship with Eustace: under the install's share folder, or beside cli.py in a source checkout.
+BUILTIN_SKILLS_DIRS = [os.path.join(sys.prefix, "share", "eustace", "skills"),
+                       os.path.join(os.path.dirname(os.path.abspath(__file__)), "skills")]
+
+
 def _skill_roots(cwd: str) -> list[tuple[str, str, bool]]:
     """(skills folder, source label, needs trust) in precedence order: your own skills before a project's, so a
     repository can't replace one of yours by reusing its name. Project folders run from cwd up to the git root."""
     roots = [(os.path.join(EUSTACE_HOME, "skills"), "~/.eustace/skills", False),
              (AGENTS_SKILLS_HOME, "~/.agents/skills", True)]
+    # Eustace's own starter skills come last, so any skill of yours or a project's with the same name wins
+    tail = [(d, "built-in", False) for d in BUILTIN_SKILLS_DIRS]
     curr = os.path.realpath(cwd)
     top = _git_root(curr)
     while True:
@@ -4552,7 +4626,7 @@ def _skill_roots(cwd: str) -> list[tuple[str, str, bool]]:
         if parent == curr:
             break
         curr = parent
-    return roots
+    return roots + tail
 
 
 def _confirm_skills(pending: list[dict]) -> list[dict]:
@@ -6053,6 +6127,23 @@ COMMANDS: dict[str, tuple[str, typing.Callable[[dict, str], None]]] = {
 _COMMAND_ALIASES = {"/quit": "/exit", "exit": "/exit", "quit": "/exit"}
 
 
+STARTER_EXAMPLES = (
+    "Summarize the PDFs in my Downloads folder",
+    "Turn notes.docx into a one-page memo for the commander",
+    "What's on my calendar this week?",
+)
+
+
+def _print_starter_tips() -> None:
+    """A few example requests and the skill shortcuts, so a new user isn't facing an empty box."""
+    console.print("[dim]Try asking:[/dim] " + "  [dim]·[/dim]  ".join(f"[cyan]{escape(e)}[/cyan]" for e in STARTER_EXAMPLES))
+    if SKILLS:
+        names = list(SKILLS)[:8]
+        more = f" [dim](+{len(SKILLS) - len(names)} more: /skills)[/dim]" if len(SKILLS) > len(names) else ""
+        console.print("[dim]Shortcuts:[/dim] " + " ".join(f"[cyan]/{escape(n)}[/cyan]" for n in names)
+                      + more + " [dim]followed by your request[/dim]")
+
+
 def main():
     _adopt_star_font()  # before anything is printed, so the banner is drawn once, in the font it will keep
     _init_client()
@@ -6097,6 +6188,7 @@ def main():
                       "Start Eustace from a normal (non-elevated) PowerShell window to use it.[/yellow]")
 
     state = {"messages": [{"role": "system", "content": build_system_prompt()}]}
+    _print_starter_tips()
     prune_checkpoints()
 
     while True:

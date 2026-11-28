@@ -618,5 +618,31 @@
         ]
       }
     }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ask_user",
+      "description": "Ask the user a question and wait for the answer. Use it when a request is missing a detail that changes the result (which document, audience, length, format), offering likely answers as options. Needs no approval.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "question": {
+            "type": "string",
+            "description": "One short, plain question for the user."
+          },
+          "options": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Up to 5 likely answers, each a few words. The user can always type their own answer instead. Leave empty for a free-text question."
+          }
+        },
+        "required": [
+          "question"
+        ]
+      }
+    }
   }
 ]
