@@ -63,32 +63,45 @@ powershell -ExecutionPolicy Bypass -File .\setup.ps1
 
 ---
 
+## Using the Screen
+Eustace opens in a full-screen view. `eustace --classic` starts the older scrolling layout.
+
+* **Scrolling:** the mouse wheel moves the conversation three lines at a time. **Ctrl+Up/Down** moves one line, **PgUp/PgDn** a page, and **Ctrl+Home/End** jumps to the oldest or newest line. While Eustace is working, plain Up/Down and Home/End do the same.
+* **Choosing:** when Eustace asks a question, use Up/Down and Enter, or click a choice once to highlight it and again to confirm it.
+* **Copying text:** `/copy` puts Eustace's last reply on the clipboard, and `/copy all` the whole conversation. With the mouse on, the classic Windows console can't select text by dragging while Eustace is open; in Windows Terminal, hold **Shift** while dragging.
+* **Turning the mouse off:** add `"mouse": false` to `~/.eustace/config.json`. Dragging to select works again, and the wheel and clicks stop.
+* `/help` lists every command and key.
+
+## What Eustace Can Do
+* **Files and folders:** read, search, create, and edit files in the folder you start it in.
+* **Office documents:** read and write Word, Excel, and PowerPoint files, and read PDFs.
+* **Outlook:** list mail folders, read calendars, open drafts for you to send, and set up categories and mail rules. It can't read email bodies or send email.
+* **PowerShell:** run commands for you, asking first.
+* **Clipboard and web:** read or fill the clipboard, and search the web for public information.
+
 ## Agent Skills
 Eustace supports [Agent Skills](https://agentskills.io): folders of instructions it loads only when a task needs them. Each skill is a folder with a `SKILL.md` file. That file starts with a `name` (lowercase letters, digits, and hyphens, matching the folder name) and a `description` of when to use it.
 
 * **Where to put skills:**
   * `~/.eustace/skills/<name>/` loads without asking.
   * `~/.agents/skills/<name>/` and `.agents/skills/<name>/` (in the folder you start Eustace in, or any folder above it up to the repo root) ask once before loading.
-  * If a project skill has the same name as one of yours, yours wins.
-* **Trust:** at startup, untrusted skills are listed together. Type `a` for all, numbers like `1,3` for some, or press Enter for none. Your approval covers that exact version of every file in the skill's folder. If any file changes, Eustace asks again.
-* **Using skills:** only each skill's name and description go into Eustace's instructions. When a request matches one, Eustace loads the full skill itself. You can also run one directly with `/<name> [request]`. `/skills` lists what's loaded.
-* **Still asks in every mode:** writing anything under a `.agents` folder, and any shell command that touches one. That includes running a skill's scripts.
 
 ## Approvals, Auto Mode & Undo
 By default, Eustace asks before it writes a file, runs a command, or reads outside the folder you started it in.
 
-* **Auto mode:** press **Shift+Tab** in the input box, type `/auto`, or start with `eustace --auto`. The status line shows `⏵⏵ AUTO`. File reads (anywhere), file writes, and PowerShell commands then run without asking. Auto mode is off each time Eustace starts.
+* **Auto mode:** press **Shift+Tab** in the input box, type `/auto`, or start with `eustace --auto`. The top bar shows `>> AUTO`. File reads (anywhere), file writes, and PowerShell commands then run without asking. Auto mode is off each time Eustace starts.
 * **Still asks in auto mode:**
   * Shell commands on the deny-list: deleting, registry, accounts, downloads, scheduled tasks and services, remoting, security settings, encoded or dynamically built commands, other interpreters, script files, `git push`/`reset --hard`/`clean`, and any script Eustace itself wrote this session. The prompt says which pattern matched. Add your own patterns (regular expressions) under `"shell_deny"` in `~/.eustace/config.json`; the built-in list can't be shortened.
   * Writes to `AGENT.md`, `system_prompt.md`, `.git`, `.github`, and `.eustace` (these change Eustace's instructions or run automatically).
-  * Outlook actions, the clipboard, opening files, and dev-mode data.
+  * Outlook actions (including every category and rule change), the clipboard, opening files, web searches, and dev-mode data.
 * **Never allowed in any mode:** system folders, secrets and credential files, PHI.
 * **Running as Administrator:** if Eustace runs elevated, the banner and status line show a red `⚠ ADMIN` warning, auto mode is unavailable (`--auto`, Shift+Tab, and `/auto` are refused with a reason), and every approval prompt says the action gets admin rights. Approvals and allow rules still work. Start Eustace from a normal PowerShell window to use auto mode.
-* **Undo:** `/undo` restores every file Eustace's file tools changed in the most recent turn that wrote anything (and deletes files that turn created), after one confirmation. Run it again to step back further. Changes made by shell commands aren't covered. Checkpoints are kept for 7 days, up to 200 MB.
+* **Undo:** `/undo` restores every file Eustace's file tools changed in the most recent request that wrote anything (and deletes files that request created), after one confirmation. When more than one request changed files, it lists them so you can pick how far back to go. Changes made by shell commands or in Outlook aren't covered. Checkpoints are kept for 7 days, up to 200 MB.
 
 ## Customization & Updating
 * **Custom Persona:** You can edit `~/.eustace/system_prompt.md` at any time to customize Eustace's instructions or tone.
-* **Updating:** Pull or download the latest files from GitHub and re-run `powershell -ExecutionPolicy Bypass -File .\setup.ps1`.
+* **Updating:** Run `eustace --update`. If that is blocked on your PC, pull or download the latest files from GitHub and re-run `powershell -ExecutionPolicy Bypass -File .\setup.ps1`.
+* **Uninstalling:** Run `eustace --uninstall`. Your `.eustace` folder (API key, config, saved sessions) is kept.
 
 ## AI Disclaimer
 Codebase built with Claude Fable 5.1/2 and Gemini 4 Argon. Hardening and security audits mostly done by [Cloudflare](https://github.com/cloudflare/security-audit-skill).

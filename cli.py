@@ -41,7 +41,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-VERSION = "2.0.3"
+VERSION = "2.1.0"
 
 # When output is redirected to a file or pipe, Windows uses the ANSI code page, which cannot encode the symbols
 # printed here; degrade to "?" instead of crashing mid-turn.
@@ -1464,6 +1464,10 @@ class CLIApprovalHandler:
             body.append("Eustace wants to open ")
             body.append(name, style="bold")
             body.append(f" in {where}, in the program Windows uses for it.")
+        elif kind == "outlook_setup":
+            head = "Change your Outlook setup?"
+            body.append("Eustace wants to: ")
+            body.append(_visible_controls(action_title), style="bold")
         else:
             head = "Allow this?"
             body.append(action_title)
@@ -1541,9 +1545,11 @@ APPROVAL_HANDLER = CLIApprovalHandler()
 # tools before and after this and are never affected by it.
 # ---------------------------------------------------------------------
 
-ALWAYS_ASK_KINDS = {"read_outside", "shell", "dev_data", "write_instructions", "web_search"}  # never covered by per-turn "approve all"
-NEVER_AUTOMATIC_KINDS = {"write_instructions", "dev_data", "outlook", "clipboard_read", "clipboard_write", "open_file",
-                         "web_search"}  # a search sends words outside: the user sees every query, in every mode
+# never covered by per-turn "approve all". outlook_setup (categories, rules) changes the mailbox itself and stays
+# in force after Eustace closes, so each change is shown and asked for by itself.
+ALWAYS_ASK_KINDS = {"read_outside", "shell", "dev_data", "write_instructions", "web_search", "outlook_setup"}
+NEVER_AUTOMATIC_KINDS = {"write_instructions", "dev_data", "outlook", "outlook_setup", "clipboard_read", "clipboard_write",
+                         "open_file", "web_search"}  # a search sends words outside: the user sees every query, in every mode
 AUTO_KINDS = {"read_outside", "write", "shell"}  # what auto mode approves, and what allow rules may cover
 
 def _process_is_elevated() -> bool:
@@ -2751,6 +2757,33 @@ def read_clipboard(max_chars: int = 30000) -> str:
     return text if text.strip() else "(Clipboard contains only whitespace)"
 
 
+def _set_clipboard_text(text: str) -> str | None:
+    """Puts text on the Windows clipboard. None when it worked, otherwise what went wrong."""
+    data = text.encode("utf-16-le") + b"\x00\x00"
+    h_mem = _kernel32.GlobalAlloc(_GMEM_MOVEABLE, len(data))
+    if not h_mem:
+        return "GlobalAlloc failed for clipboard."
+    ptr = _kernel32.GlobalLock(h_mem)
+    if not ptr:
+        _kernel32.GlobalFree(h_mem)
+        return "GlobalLock failed for clipboard."
+    try:
+        ctypes.memmove(ptr, data, len(data))
+    finally:
+        _kernel32.GlobalUnlock(h_mem)
+    if not _user32.OpenClipboard(None):
+        _kernel32.GlobalFree(h_mem)
+        return "Could not open Windows clipboard (another program may be using it)."
+    try:
+        _user32.EmptyClipboard()
+        if not _user32.SetClipboardData(_CF_UNICODETEXT, h_mem):
+            _kernel32.GlobalFree(h_mem)
+            return "SetClipboardData failed."
+    finally:
+        _user32.CloseClipboard()
+    return None
+
+
 @tool("Copying to clipboard", text="The text to place onto the Windows clipboard.")
 def write_clipboard(text: str) -> str:
     """Copy text directly onto the user's Windows clipboard so they can immediately Ctrl+V paste it into
@@ -2763,30 +2796,9 @@ def write_clipboard(text: str) -> str:
             "[cyan]" + escape(_visible_controls(_head_lines(text, 40))) + "[/cyan]",
         ):
             return "Operation aborted: User did NOT approve writing to the clipboard."
-        data = text.encode("utf-16-le") + b"\x00\x00"
-        h_mem = _kernel32.GlobalAlloc(_GMEM_MOVEABLE, len(data))
-        if not h_mem:
-            return "Error: GlobalAlloc failed for clipboard."
-        ptr = _kernel32.GlobalLock(h_mem)
-        if not ptr:
-            _kernel32.GlobalFree(h_mem)
-            return "Error: GlobalLock failed for clipboard."
-        try:
-            ctypes.memmove(ptr, data, len(data))
-        finally:
-            _kernel32.GlobalUnlock(h_mem)
-
-        if not _user32.OpenClipboard(None):
-            _kernel32.GlobalFree(h_mem)
-            return "Error: Could not open Windows clipboard."
-        try:
-            _user32.EmptyClipboard()
-            if not _user32.SetClipboardData(_CF_UNICODETEXT, h_mem):
-                _kernel32.GlobalFree(h_mem)
-                return "Error: SetClipboardData failed."
-        finally:
-            _user32.CloseClipboard()
-
+        failure = _set_clipboard_text(text)
+        if failure:
+            return f"Error: {failure}"
         console.print(f"  [bold green]✓ Copied {len(text)} chars to clipboard[/bold green]")
         return f"Success: Copied {len(text)} characters to the Windows clipboard."
     except Exception as e:
@@ -3842,20 +3854,28 @@ def _safe_prop(item, prop: str, default=""):
     max_items="Maximum number of emails to return (default 25, max 100).",
     unread_only="If true, only return unread emails (default false).",
     subject_filter="Optional case-insensitive substring to filter email subjects.",
+    folder="Optional mail folder to list instead of the Inbox: 'Sent Items', 'Deleted Items', 'Drafts', a path such as 'Inbox/Projects/ACAS', or the name of a folder.",
 )
 def list_inbox(
     max_items: int = 25,
     unread_only: bool = False,
     subject_filter: str = "",
+    folder: str = "",
 ) -> str:
-    """List recent emails in the user's Classic Outlook Inbox (returns Subject, ReceivedTime, Unread status,
-    Categories, and EntryID). Supports filtering by unread status or subject keywords."""
+    """List recent emails in the user's Classic Outlook Inbox, or in another mail folder (returns Subject,
+    ReceivedTime, Unread status, Categories, and EntryID). Supports filtering by unread status or subject keywords."""
+    where = "Inbox"
     try:
-        gate = _dev_mode_gate("inbox subject lines")
+        gate = _dev_mode_gate("inbox subject lines" if not str(folder or "").strip() else "email subject lines")
         if gate:
             return gate
         _, ns = _get_outlook_ns()
-        inbox = ns.GetDefaultFolder(6)  # olFolderInbox = 6
+        try:
+            inbox = _mail_folder(ns, str(folder or ""))
+        except LookupError as e:
+            return f"Error listing Outlook mail: {e}"
+        if str(folder or "").strip():
+            where = _folder_label(inbox)
         items = inbox.Items
         items.Sort("[ReceivedTime]", True)
 
@@ -3891,17 +3911,17 @@ def list_inbox(
             item = items.GetNext()
 
         if not rows:
-            return "No matching emails found in Outlook Inbox."
+            return f"No matching emails found in Outlook {where}."
 
         header = (
-            f"Outlook Inbox ({len(rows)} shown, scanned {scanned} recent items):\n"
+            f"Outlook {where} ({len(rows)} shown, scanned {scanned} recent items):\n"
             "Note: DoW Outlook STIG blocks programmatic reading of email bodies/senders via COM. "
             "To read an email's body, either call `open_email(entry_id)` so the user can Ctrl+A/Ctrl+C it and then call `read_clipboard()`, "
             "or ask the user to copy the email text to the clipboard.\n\n"
         )
         return header + "\n".join(rows)
     except Exception as e:
-        return f"Error listing Outlook Inbox: {e}"
+        return f"Error listing Outlook {where}: {e}"
 
 
 _OL_FOLDER_CALENDAR = 9   # OlDefaultFolders.olFolderCalendar
@@ -4317,6 +4337,531 @@ def create_draft_email(subject: str, body: str, to_hint: str = "") -> str:
         return f"Error creating Outlook draft: {e}"
 
 
+# ---------------------------------------------------------------------
+# MAIL FOLDERS, CATEGORIES AND RULES. Folder names, the Master Category List and the rules collection are not on
+# the Object Model Guard's protected list. Rule conditions that hold people (From, SentTo) and actions that send
+# mail (Forward, Redirect) are: Eustace never reads who is in them and never creates them.
+# ---------------------------------------------------------------------
+
+_OL_FOLDER_INBOX = 6
+_OL_MAIL_FOLDERS = {"inbox": 6, "sent items": 5, "sent": 5, "deleted items": 3, "deleted": 3, "trash": 3,
+                    "drafts": 16, "outbox": 4, "junk email": 23, "junk": 23}   # OlDefaultFolders
+_MAX_FOLDER_DEPTH = 4
+_MAX_FOLDERS_SEARCHED = 500   # a name looked for across the mailbox stops here, so a huge mailbox cannot stall a call
+_OL_RULE_RECEIVE = 0          # OlRuleType.olRuleReceive
+_OL_CATEGORY_COLORS = {       # OlCategoryColor
+    "red": 1, "orange": 2, "peach": 3, "yellow": 4, "green": 5, "teal": 6, "olive": 7, "blue": 8, "purple": 9,
+    "maroon": 10, "steel": 11, "dark steel": 12, "gray": 13, "dark gray": 14, "black": 15, "dark red": 16,
+    "dark orange": 17, "dark peach": 18, "dark yellow": 19, "dark green": 20, "dark teal": 21, "dark olive": 22,
+    "dark blue": 23, "dark purple": 24, "dark maroon": 25,
+}
+_MAX_NEW_CATEGORIES = 25
+_MAX_RULE_WORDS = 20
+_MAX_RULE_WORD_CHARS = 100
+OUTLOOK_SETUP_NOTE = ("[dim]This is saved in your mailbox, not in a file, so /undo cannot put it back. "
+                      "You can change it in Outlook at any time.[/dim]")
+
+
+def _folder_label(folder) -> str:
+    """A mail folder the way a person would say it: "Inbox/Projects/ACAS" (the mailbox name is left off)."""
+    parts = [p for p in str(_safe_prop(folder, "FolderPath", "")).split("\\") if p]
+    return "/".join(parts[1:]) or str(_safe_prop(folder, "Name", "")).strip() or "(unnamed folder)"
+
+
+def _subfolder(parent, name: str):
+    wanted = name.casefold()
+    try:
+        subfolders = parent.Folders
+    except Exception:
+        return None
+    return next((f for f in _com_items(subfolders) if str(_safe_prop(f, "Name", "")).strip().casefold() == wanted), None)
+
+
+def _subfolder_names(parent) -> list[str]:
+    try:
+        return [str(_safe_prop(f, "Name", "")).strip() for f in _com_items(parent.Folders)]
+    except Exception:
+        return []
+
+
+def _folder_parts(wanted: str) -> list[str]:
+    return [p.strip() for p in re.split(r"[\\/]+", wanted or "") if p.strip()]
+
+
+def _mail_folder(ns, wanted: str):
+    """The mail folder a name refers to, in the user's own mailbox: a well-known name ("Sent Items"), a path
+    ("Inbox/Projects/ACAS"), or the name of one folder anywhere in the mailbox ("ACAS"). No name means the Inbox.
+    Raises LookupError, saying what does exist, when nothing or more than one folder fits."""
+    inbox = ns.GetDefaultFolder(_OL_FOLDER_INBOX)
+    parts = _folder_parts(wanted)
+    if not parts:
+        return inbox
+    try:
+        root = inbox.Parent
+    except Exception:
+        root = None
+    if root is not None and len(parts) > 1 and parts[0].casefold() == str(_safe_prop(root, "Name", "")).strip().casefold():
+        parts = parts[1:]   # a path that starts with the mailbox's own name
+    first, rest = parts[0], parts[1:]
+    if first.casefold() in _OL_MAIL_FOLDERS:
+        current = ns.GetDefaultFolder(_OL_MAIL_FOLDERS[first.casefold()])
+    else:
+        current = (_subfolder(root, first) if root is not None else None) or _subfolder(inbox, first)
+        if current is None and not rest and root is not None:
+            found, searched, level = [], 0, [root]
+            for _ in range(_MAX_FOLDER_DEPTH):
+                below = []
+                for parent in level:
+                    try:
+                        subfolders = list(_com_items(parent.Folders))
+                    except Exception:
+                        continue
+                    for sub in subfolders:
+                        searched += 1
+                        if searched > _MAX_FOLDERS_SEARCHED:
+                            break
+                        if str(_safe_prop(sub, "Name", "")).strip().casefold() == first.casefold():
+                            found.append(sub)
+                        below.append(sub)
+                level = below
+            if len(found) > 1:
+                raise LookupError(f"more than one folder is named '{first}': "
+                                  + ", ".join(_folder_label(f) for f in found[:10]) + ". Give the full path.")
+            current = found[0] if found else None
+        if current is None:
+            top = ", ".join(n for n in (_subfolder_names(root) if root is not None else []) if n) or "(none found)"
+            inside = ", ".join("Inbox/" + n for n in _subfolder_names(inbox) if n)
+            raise LookupError(f"no mail folder is named '{first}'. Folders in this mailbox: {top}"
+                              + (f". Inside the Inbox: {inside}" if inside else "") + ".")
+    for name in rest:
+        nxt = _subfolder(current, name)
+        if nxt is None:
+            there = ", ".join(n for n in _subfolder_names(current) if n) or "(no folders)"
+            raise LookupError(f"'{_folder_label(current)}' has no folder named '{name}'. Folders there: {there}.")
+        current = nxt
+    return current
+
+
+def _strings(value) -> list[str]:
+    """A COM string array (or one string, or nothing) as a list of non-empty strings."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        value = [value]
+    try:
+        return [str(v).strip() for v in value if str(v).strip()]
+    except TypeError:
+        return []
+
+
+def _word_list(raw, what: str) -> tuple[list[str], str | None]:
+    """The words or phrases of one rule condition, cleaned: (words, error)."""
+    if raw is None or raw == "":
+        return [], None
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple)) or not all(isinstance(w, str) for w in raw):
+        return [], f"Error: {what} must be a list of words or phrases."
+    words: list[str] = []
+    for word in (_sanitize_for_display(w).strip() for w in raw):
+        if word and word.casefold() not in (w.casefold() for w in words):
+            words.append(word)
+    if len(words) > _MAX_RULE_WORDS:
+        return [], f"Error: {what} takes at most {_MAX_RULE_WORDS} words or phrases."
+    if any(len(w) > _MAX_RULE_WORD_CHARS for w in words):
+        return [], f"Error: each entry of {what} must be {_MAX_RULE_WORD_CHARS} characters or fewer."
+    return words, None
+
+
+def _category_color(raw) -> tuple[int | None, str, str | None]:
+    """(OlCategoryColor or None for Outlook's own pick, the color's name, error) for a color given in words."""
+    name = " ".join(str(raw or "").replace("-", " ").replace("_", " ").casefold().replace("grey", "gray").split())
+    if not name or name in ("none", "default", "any"):
+        return None, "", None
+    for known, number in _OL_CATEGORY_COLORS.items():
+        if name == known or name.replace(" ", "") == known.replace(" ", ""):
+            return number, known, None
+    return None, "", f"Error: '{raw}' is not a category color. Colors: {', '.join(_OL_CATEGORY_COLORS)}."
+
+
+def _master_categories(ns) -> list[tuple[str, str]]:
+    """(name, color name) for every category in the user's Master Category List."""
+    by_number = {number: name for name, number in _OL_CATEGORY_COLORS.items()}
+    return [(str(_safe_prop(c, "Name", "")).strip(), by_number.get(_safe_prop(c, "Color", None), "no color"))
+            for c in _com_items(ns.Categories) if str(_safe_prop(c, "Name", "")).strip()]
+
+
+_CATEGORIES_SCHEMA = {
+    "type": "array",
+    "description": "For action 'add': the categories to create, each {\"name\": ..., \"color\": ...}. Color is optional.",
+    "items": {"type": "object", "properties": {
+        "name": {"type": "string", "description": "The category's name, as it will show in Outlook."},
+        "color": {"type": "string", "description": "One of: " + ", ".join(_OL_CATEGORY_COLORS) + ". Leave out to let Outlook pick."},
+    }, "required": ["name"]},
+}
+
+
+@tool(
+    "Checking Outlook categories",
+    action="'list' (default) shows the categories that exist; 'add' creates new ones.",
+    categories=_CATEGORIES_SCHEMA,
+)
+def manage_outlook_categories(action: str = "list", categories: list[dict] | None = None) -> str:
+    """List the color categories (tags) in the user's Classic Outlook, or add new ones to the list. Adding a
+    category does not tag any email: a rule from `manage_outlook_rules` does that for arriving mail. List first
+    so you use the names that already exist."""
+    try:
+        action = str(action or "list").strip().lower()
+        if action not in ("list", "add"):
+            return "Error: action must be 'list' or 'add'."
+        if action == "list":
+            gate = _dev_mode_gate("Outlook category names")
+            if gate:
+                return gate
+            _, ns = _get_outlook_ns()
+            existing = _master_categories(ns)
+            if not existing:
+                return "Outlook has no categories yet."
+            return f"Outlook categories ({len(existing)}):\n" + "\n".join(f"- {name} ({color})" for name, color in existing)
+
+        if not isinstance(categories, list) or not categories:
+            return "Error: 'add' needs categories: a list of {\"name\": ..., \"color\": ...}."
+        if len(categories) > _MAX_NEW_CATEGORIES:
+            return f"Error: add at most {_MAX_NEW_CATEGORIES} categories in one call."
+        wanted: list[tuple[str, int | None, str]] = []
+        for entry in categories:
+            if isinstance(entry, str):
+                entry = {"name": entry}
+            if not isinstance(entry, dict):
+                return "Error: each category must be {\"name\": ..., \"color\": ...}."
+            name = " ".join(_sanitize_for_display(str(entry.get("name") or "")).split())
+            if not name:
+                return "Error: every category needs a name."
+            if len(name) > 100 or "," in name or ";" in name:
+                return f"Error: '{name[:40]}' cannot be a category name (100 characters at most, no commas or semicolons)."
+            number, color, err = _category_color(entry.get("color"))
+            if err:
+                return err
+            if name.casefold() not in (w[0].casefold() for w in wanted):
+                wanted.append((name, number, color))
+        phi_err = _check_phi_guardrail("Outlook categories", "\n".join(w[0] for w in wanted))
+        if phi_err:
+            return phi_err
+
+        _, ns = _get_outlook_ns()
+        have = {name.casefold() for name, _ in _master_categories(ns)}
+        new = [w for w in wanted if w[0].casefold() not in have]
+        skipped = [w[0] for w in wanted if w[0].casefold() in have]
+        if not new:
+            return "Nothing to add: " + ", ".join(skipped) + " already exist" + ("s." if len(skipped) == 1 else ".")
+        lines = "\n".join(f"  {escape(name)}" + (f" [dim]({color})[/dim]" if color else "") for name, _, color in new)
+        plural = "y" if len(new) == 1 else "ies"
+        if not _permission("outlook_setup", f"Add {len(new)} Outlook categor{plural}", f"{lines}\n{OUTLOOK_SETUP_NOTE}"):
+            return "Operation aborted: User did NOT approve adding the Outlook categories."
+        added, failed = [], []
+        for name, number, _ in new:
+            try:
+                ns.Categories.Add(name, number) if number is not None else ns.Categories.Add(name)
+                added.append(name)
+            except Exception as e:
+                failed.append(f"{name} ({e})")
+        if added:
+            console.print(f"  [bold green]✓ Added to Outlook's categories: {escape(', '.join(added))}[/bold green]")
+        parts = ([f"Success: added {len(added)} Outlook categor{'y' if len(added) == 1 else 'ies'}: {', '.join(added)}."] if added else []) \
+            + ([f"Already existed, left as they are: {', '.join(skipped)}."] if skipped else []) \
+            + ([f"Error: Outlook refused: {'; '.join(failed)}."] if failed else [])
+        return " ".join(parts)
+    except Exception as e:
+        return f"Error with Outlook categories: {e}"
+
+
+# (member of RuleConditions, how to say it, what it holds). People conditions are named but never opened.
+_RULE_CONDITIONS = (
+    ("ToMe", "your name is in the To box", ""), ("CC", "your name is in the Cc box", ""),
+    ("ToOrCc", "your name is in the To or Cc box", ""), ("OnlyToMe", "it is sent only to you", ""),
+    ("NotTo", "your name is not in the To box", ""),
+    ("Subject", "the subject contains", "Text"), ("Body", "the body contains", "Text"),
+    ("BodyOrSubject", "the subject or body contains", "Text"), ("MessageHeader", "the message header contains", "Text"),
+    ("SenderAddress", "the sender's address contains", "Address"),
+    ("RecipientAddress", "a recipient's address contains", "Address"),
+    ("Category", "it has the category", "Categories"), ("AnyCategory", "it has any category", ""),
+    ("HasAttachment", "it has an attachment", ""), ("MeetingInviteOrUpdate", "it is a meeting invitation or update", ""),
+    ("Importance", "it has a set importance", ""), ("Account", "it came through a set account", ""),
+    ("FormName", "it uses a set form", ""), ("SenderInAddressList", "the sender is in a set address list", ""),
+    ("From", "it is from set people (Outlook does not let Eustace read who)", ""),
+    ("SentTo", "it is sent to set people (Outlook does not let Eustace read who)", ""),
+    ("FromAnyRSSFeed", "it is from any RSS feed", ""), ("FromRssFeed", "it is from a set RSS feed", ""),
+    ("OnLocalMachine", "on this computer only", ""), ("OnOtherMachine", "on another computer only", ""),
+)
+_RULE_ACTIONS = (
+    ("AssignToCategory", "tag it", "Categories"), ("ClearCategories", "clear its categories", ""),
+    ("MoveToFolder", "move it to", "Folder"), ("CopyToFolder", "copy it to", "Folder"),
+    ("Delete", "delete it", ""), ("DeletePermanently", "delete it permanently", ""),
+    ("MarkAsTask", "flag it for follow-up", ""),
+    ("Forward", "FORWARD it (Outlook does not let Eustace read to whom)", ""),
+    ("ForwardAsAttachment", "FORWARD it as an attachment (Outlook does not let Eustace read to whom)", ""),
+    ("Redirect", "REDIRECT it (Outlook does not let Eustace read to whom)", ""),
+    ("CC", "Cc it to set people", ""),
+    ("DesktopAlert", "show a desktop alert", ""), ("NewItemAlert", "show a new-item alert", ""),
+    ("PlaySound", "play a sound", ""), ("NotifyDelivery", "ask for a delivery receipt", ""),
+    ("NotifyRead", "ask for a read receipt", ""), ("Stop", "stop processing more rules", ""),
+)
+
+
+def _rule_parts(collection, known) -> list[str]:
+    """The switched-on conditions (or actions) of one rule, in words. Members that hold people are never opened."""
+    said, recognized = [], 0
+    for member, words, holds in known:
+        try:
+            part = getattr(collection, member)
+        except Exception:
+            continue
+        if part is None or not _safe_prop(part, "Enabled", False):
+            continue
+        recognized += 1
+        if holds == "Folder":
+            try:
+                words += " " + _folder_label(part.Folder)
+            except Exception:
+                words += " a folder"
+        elif holds:
+            values = _strings(_safe_prop(part, holds, None))
+            if values:
+                words += " " + " or ".join(f"'{v}'" for v in values)
+        said.append(words)
+    other = sum(1 for part in _com_items(collection) if _safe_prop(part, "Enabled", False)) - recognized
+    if other > 0:
+        said.append(f"{other} more that Eustace cannot describe")
+    return said
+
+
+def _outlook_rules(ns):
+    try:
+        return ns.DefaultStore.GetRules()
+    except Exception as e:
+        raise RuntimeError(f"Outlook could not open the rules of this mailbox ({e}). Rules need the mailbox to be "
+                           "connected; check that Outlook shows it is online and try again.")
+
+
+def _rule_does(rule) -> str:
+    """What one rule looks for and does, a line each."""
+    rows = []
+    for label, member, known in (("When", "Conditions", _RULE_CONDITIONS), ("Then", "Actions", _RULE_ACTIONS),
+                                 ("Except when", "Exceptions", _RULE_CONDITIONS)):
+        try:
+            parts = _rule_parts(getattr(rule, member), known)
+        except Exception:
+            parts = []
+        if parts or label != "Except when":
+            rows.append(f"{label}: " + ("; ".join(parts) if parts else "(nothing Eustace can read)"))
+    return "\n".join(rows)
+
+
+def _describe_rules(rules) -> str:
+    rows = []
+    for i, rule in enumerate(_com_items(rules), 1):
+        name = str(_safe_prop(rule, "Name", "")).strip() or "(unnamed rule)"
+        marks = "" if _safe_prop(rule, "Enabled", False) else " [OFF]"
+        if _safe_prop(rule, "RuleType", _OL_RULE_RECEIVE) != _OL_RULE_RECEIVE:
+            marks += " [runs on mail you send]"
+        if _safe_prop(rule, "IsLocalRule", False):
+            marks += " [runs only while Outlook is open on this PC]"
+        rows.append(f"{i}. {name}{marks}\n   " + _rule_does(rule).replace("\n", "\n   "))
+    return "\n".join(rows)
+
+
+def _find_rule(rules, name: str):
+    """(rule, error) for the one rule with this name (capital letters do not matter)."""
+    every = list(_com_items(rules))
+    matches = [r for r in every if str(_safe_prop(r, "Name", "")).strip().casefold() == name.casefold()]
+    if len(matches) == 1:
+        return matches[0], None
+    names = ", ".join(f"'{str(_safe_prop(r, 'Name', '')).strip()}'" for r in every) or "(there are no rules)"
+    if not matches:
+        return None, f"Error: no Outlook rule is named '{name}'. Rules: {names}."
+    return None, f"Error: {len(matches)} Outlook rules are named '{name}'. Rename one in Outlook first."
+
+
+@tool(
+    "Checking Outlook rules",
+    action="'list' (default), 'create', 'enable', 'disable', or 'remove'.",
+    name="The rule's name. Needed for every action except 'list'.",
+    to_me="create: only mail with the user's name in the To box.",
+    cc_me="create: only mail with the user's name in the Cc box.",
+    subject_contains="create: words or phrases; the rule fits when the subject contains any one of them.",
+    body_or_subject_contains="create: words or phrases; fits when the subject or the body contains any one of them.",
+    sender_address_contains="create: text found in the sender's email address, such as 'noreply@' or a domain name; fits on any one.",
+    assign_categories="create: names of existing categories to tag the mail with (see `manage_outlook_categories`).",
+    move_to_folder="create: a mail folder to move the mail to, such as 'Inbox/Alerts'. A last part that does not exist yet is created.",
+    stop_processing="create: if true, no later rule runs on mail this rule handled.",
+)
+def manage_outlook_rules(
+    action: str = "list",
+    name: str = "",
+    to_me: bool = False,
+    cc_me: bool = False,
+    subject_contains: list[str] | None = None,
+    body_or_subject_contains: list[str] | None = None,
+    sender_address_contains: list[str] | None = None,
+    assign_categories: list[str] | None = None,
+    move_to_folder: str = "",
+    stop_processing: bool = False,
+) -> str:
+    """List the user's Classic Outlook mail rules, create a rule for arriving mail, switch a rule on or off, or
+    remove one. A new rule needs at least one condition (when several are given, all must fit) and can tag the mail
+    with categories, move it to a folder, or both. Always list first so a rule is not made twice. Rules that
+    forward, redirect, or delete mail, and rules about specific people, cannot be made here."""
+    try:
+        action = str(action or "list").strip().lower()
+        if action not in ("list", "create", "enable", "disable", "remove"):
+            return "Error: action must be 'list', 'create', 'enable', 'disable', or 'remove'."
+        if action == "list":
+            gate = _dev_mode_gate("Outlook rule names and keywords")
+            if gate:
+                return gate
+            _, ns = _get_outlook_ns()
+            listing = _describe_rules(_outlook_rules(ns))
+            return ("Outlook rules, in the order they run:\n" + listing) if listing else "This mailbox has no Outlook rules."
+
+        name = " ".join(_sanitize_for_display(str(name or "")).split())
+        if not name:
+            return f"Error: '{action}' needs the rule's name."
+
+        if action != "create":
+            _, ns = _get_outlook_ns()
+            rules = _outlook_rules(ns)
+            rule, err = _find_rule(rules, name)
+            if err:
+                return err
+            real_name = str(_safe_prop(rule, "Name", name)).strip()
+            if action == "remove":
+                title, done = f"Remove the Outlook rule '{real_name}'", "removed"
+            else:
+                if bool(_safe_prop(rule, "Enabled", False)) == (action == "enable"):
+                    return f"The Outlook rule '{real_name}' is already {'on' if action == 'enable' else 'off'}."
+                title, done = f"Switch {'on' if action == 'enable' else 'off'} the Outlook rule '{real_name}'", \
+                    "switched on" if action == "enable" else "switched off"
+            detail = "[cyan]" + escape(_visible_controls(_rule_does(rule))) + "[/cyan]\n" + OUTLOOK_SETUP_NOTE
+            if not _permission("outlook_setup", title, detail):
+                return f"Operation aborted: User did NOT approve changing the Outlook rule '{real_name}'."
+            if action == "remove":
+                rules.Remove(real_name)
+            else:
+                rule.Enabled = action == "enable"
+            rules.Save()
+            console.print(f"  [bold green]✓ Outlook rule {done}: {escape(real_name)}[/bold green]")
+            return f"Success: the Outlook rule '{real_name}' was {done}."
+
+        # -- create
+        if len(name) > 100:
+            return "Error: a rule's name must be 100 characters or fewer."
+        conditions: list[tuple[str, str, list[str]]] = []   # (member of RuleConditions, the array it holds, words)
+        for member, holds, raw, what in (("Subject", "Text", subject_contains, "subject_contains"),
+                                         ("BodyOrSubject", "Text", body_or_subject_contains, "body_or_subject_contains"),
+                                         ("SenderAddress", "Address", sender_address_contains, "sender_address_contains")):
+            words, err = _word_list(raw, what)
+            if err:
+                return err
+            if words:
+                conditions.append((member, holds, words))
+        flags = [m for m, on in (("ToMe", to_me), ("CC", cc_me)) if on is True]
+        if not conditions and not flags:
+            return ("Error: a rule needs at least one condition (to_me, cc_me, subject_contains, body_or_subject_contains, "
+                    "or sender_address_contains). A rule with none would act on every email.")
+        tags, err = _word_list(assign_categories, "assign_categories")
+        if err:
+            return err
+        move_to_folder = str(move_to_folder or "").strip()
+        if not tags and not move_to_folder:
+            return "Error: a rule needs something to do: assign_categories, move_to_folder, or both."
+        phi_err = _check_phi_guardrail("Outlook rule", "\n".join([name] + [w for _, _, ws in conditions for w in ws]))
+        if phi_err:
+            return phi_err
+
+        _, ns = _get_outlook_ns()
+        rules = _outlook_rules(ns)
+        if any(str(_safe_prop(r, "Name", "")).strip().casefold() == name.casefold() for r in _com_items(rules)):
+            return f"Error: an Outlook rule named '{name}' already exists. List the rules, then pick another name or remove the old one."
+        if tags:
+            known = {n.casefold(): n for n, _ in _master_categories(ns)}
+            missing = [t for t in tags if t.casefold() not in known]
+            if missing:
+                return (f"Error: Outlook has no category named {', '.join(repr(m) for m in missing)}. "
+                        "Add it with manage_outlook_categories first, or use one that exists: "
+                        + (", ".join(known.values()) or "(none yet)") + ".")
+            tags = [known[t.casefold()] for t in tags]
+        folder, new_folder = None, None   # new_folder: (the folder it goes in, its name)
+        if move_to_folder:
+            try:
+                folder = _mail_folder(ns, move_to_folder)
+            except LookupError as missing_folder:
+                parts = _folder_parts(move_to_folder)
+                try:
+                    parent = _mail_folder(ns, "/".join(parts[:-1])) if len(parts) > 1 else ns.GetDefaultFolder(_OL_FOLDER_INBOX)
+                except LookupError:
+                    return f"Error: {missing_folder}"
+                if len(parts) == 1 and "more than one" in str(missing_folder):
+                    return f"Error: {missing_folder}"
+                new_folder = (parent, parts[-1])
+        folder_label = _folder_label(folder) if folder is not None else \
+            f"{_folder_label(new_folder[0])}/{new_folder[1]}" if new_folder else ""
+
+        said = {"ToMe": "your name is in the To box", "CC": "your name is in the Cc box", "Subject": "the subject contains",
+                "BodyOrSubject": "the subject or body contains", "SenderAddress": "the sender's address contains"}
+        when = [said[m] for m in flags] + [f"{said[m]} " + " or ".join(f"'{w}'" for w in ws) for m, _, ws in conditions]
+        then = ([f"tag it {', '.join(tags)}"] if tags else []) + ([f"move it to {folder_label}"] if folder_label else []) \
+            + (["stop processing more rules"] if stop_processing is True else [])
+        summary = f"When an email arrives and {' and '.join(when)}: {', then '.join(then)}."
+        detail = "[cyan]" + escape(_visible_controls(summary)) + "[/cyan]"
+        if new_folder:
+            detail += f"\n[yellow]The folder '{escape(new_folder[1])}' does not exist yet. It will be made inside {escape(_folder_label(new_folder[0]))}.[/yellow]"
+        if not _permission("outlook_setup", f"Create the Outlook rule '{name}'", f"{detail}\n{OUTLOOK_SETUP_NOTE}"):
+            return f"Operation aborted: User did NOT approve creating the Outlook rule '{name}'."
+
+        made_folder = ""
+        if new_folder:
+            try:
+                folder = new_folder[0].Folders.Add(new_folder[1])
+                made_folder = f" The folder '{folder_label}' was made."
+            except Exception as e:
+                return f"Error: Outlook could not make the folder '{folder_label}' ({e}). No rule was created."
+        try:
+            rule = rules.Create(name, _OL_RULE_RECEIVE)
+            for member in flags:
+                getattr(rule.Conditions, member).Enabled = True
+            for member, holds, words in conditions:
+                condition = getattr(rule.Conditions, member)
+                setattr(condition, holds, words)
+                condition.Enabled = True
+            if tags:
+                rule.Actions.AssignToCategory.Categories = tags
+                rule.Actions.AssignToCategory.Enabled = True
+            if folder is not None:
+                rule.Actions.MoveToFolder.Folder = folder
+                rule.Actions.MoveToFolder.Enabled = True
+            if stop_processing is True:
+                rule.Actions.Stop.Enabled = True
+            rule.Enabled = True
+            rules.Save()
+        except Exception as e:
+            try:
+                rules.Remove(name)   # the unsaved rule, so a later save in this session cannot bring it along
+            except Exception:
+                pass
+            return (f"Error: Outlook did not accept the rule '{name}' ({e}). No rule was saved.{made_folder} "
+                    "If this keeps happening, tell the user the rule can be made by hand in Outlook: Home > Rules > "
+                    f"Manage Rules & Alerts. What it should do: {summary}")
+        saved = any(str(_safe_prop(r, "Name", "")).strip().casefold() == name.casefold() for r in _com_items(_outlook_rules(ns)))
+        if not saved:
+            return (f"Error: Outlook reported no problem, but the rule '{name}' is not in the mailbox's rules.{made_folder} "
+                    "Ask the user to check Home > Rules > Manage Rules & Alerts.")
+        console.print(f"  [bold green]✓ Outlook rule created: {escape(name)}[/bold green]")
+        return (f"Success: the Outlook rule '{name}' is saved and switched on. {summary}{made_folder} "
+                "It runs on mail that arrives from now on; mail already in the Inbox is not touched.")
+    except Exception as e:
+        return f"Error with Outlook rules: {e}"
+
+
 # =====================================================================
 # SKILLS
 # =====================================================================
@@ -4724,6 +5269,9 @@ QUESTION_SKIPPED = ("The user skipped the question. Go with the most reasonable 
                     "chose, or stop and say what you need if nothing reasonable fits.")
 
 
+_ROUND = {"named": False}   # whether Eustace's name is already on screen for the model's current reply
+
+
 @tool(
     "Asking you",
     question="One short, plain question for the user.",
@@ -4741,6 +5289,10 @@ def ask_user(question: str, options: list[str] | None = None) -> str:
         return "Error: options must be a list of short answers."
     opts = [_clean_line(o, 100) for o in options or [] if str(o).strip()][:MAX_QUESTION_OPTIONS]
     console.print()
+    if not _ROUND["named"]:
+        # The model asked without saying anything first, so nothing on screen says who is asking
+        console.print(Text("  Eustace", style=f"bold {_accent()}"))
+        _ROUND["named"] = True
     if _ui_enabled():
         if opts:
             picked = _ask_menu(q, [(str(i), o) for i, o in enumerate(opts)] + [("other", "Something else (type it)")])
@@ -5176,6 +5728,10 @@ def _skills_prompt_section(skills: dict[str, dict]) -> str:
 # --- ESC detection: peek the console input buffer without consuming typed-ahead text ---
 _kernel32.GetStdHandle.restype = wintypes.HANDLE
 _kernel32.GetStdHandle.argtypes = [wintypes.DWORD]
+_kernel32.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+_kernel32.GetConsoleMode.restype = wintypes.BOOL
+_kernel32.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+_kernel32.SetConsoleMode.restype = wintypes.BOOL
 _kernel32.GetNumberOfConsoleInputEvents.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
 _kernel32.FlushConsoleInputBuffer.argtypes = [wintypes.HANDLE]
 
@@ -5684,6 +6240,7 @@ def run_agent_turn(messages: list[dict], request: str | None = None):
                 messages.append({"role": "assistant", "content": note})
                 break
 
+            _ROUND["named"] = bool(full_reply)   # a reply's text carries Eustace's name; a bare question adds it
             if full_reply and SCREEN is not None:
                 # The full-screen view names the speaker instead of boxing the reply
                 console.print()
@@ -6474,6 +7031,17 @@ def _soften_style(style: str) -> str:
     return " ".join(parts)
 
 
+WHEEL_LINES = 3   # lines one notch of the mouse wheel moves the conversation
+
+
+def mouse_wanted() -> bool:
+    """config.json "mouse": false turns the mouse off in the full-screen view. With it on, the wheel scrolls and a
+    click picks a choice, but the classic console no longer selects text by dragging (Windows Terminal still does
+    with Shift held); /copy puts the last reply on the clipboard either way."""
+    value = _read_config().get("mouse", True)
+    return not (value is False or value == 0 or str(value).strip().lower() in ("false", "off", "no"))
+
+
 def _fullscreen_wanted() -> bool:
     """The full-screen view is the default on a real console. --classic, EUSTACE_CLASSIC=1 or "ui": "classic" in
     config.json keeps the previous scrolling layout, and so does anything that rules out the input box."""
@@ -6725,6 +7293,7 @@ class _Screen:
         self.side = True            # Ctrl+B hides or shows the side panel
         self.started = False        # set by the first message sent
         self.scroll = 0             # lines scrolled up from the newest
+        self._rows_seen: tuple[int, bool, int] | None = None   # (rows, details, width) at the last draw
         self.status: str | None = None
         self.frame = 0
         self.preview = ""
@@ -6880,13 +7449,37 @@ class _Screen:
         def _(event):
             self.side = not self.side
 
+        # -- scrolling the conversation. Up/Down and Home/End belong to the input box and the choices, so they
+        # scroll only while Eustace works; with Ctrl held they scroll in every mode.
+        page = lambda: max(self._height() - 2, 1)
+
         @kb.add("pageup")
         def _(event):
-            self.scroll += max(self._height() - 2, 1)
+            self.scroll_by(page())
 
         @kb.add("pagedown")
         def _(event):
-            self.scroll = max(self.scroll - max(self._height() - 2, 1), 0)
+            self.scroll_by(-page())
+
+        @kb.add("c-up")
+        @kb.add("up", filter=in_busy)
+        def _(event):
+            self.scroll_by(1)
+
+        @kb.add("c-down")
+        @kb.add("down", filter=in_busy)
+        def _(event):
+            self.scroll_by(-1)
+
+        @kb.add("c-home")
+        @kb.add("home", filter=in_busy)
+        def _(event):
+            self.scroll_by(MAX_TRANSCRIPT_LINES * 4)   # clamped to the oldest line when drawn
+
+        @kb.add("c-end")
+        @kb.add("end", filter=in_busy)
+        def _(event):
+            self.scroll = 0
 
         def prefix(lineno, wrap_count):
             return [("class:prompt", "> ")] if lineno == 0 and wrap_count == 0 else [("", "  ")]
@@ -6902,7 +7495,22 @@ class _Screen:
                 self._last_row = 0
                 return [("class:bad", f" (the conversation could not be drawn: {type(e).__name__}) ")]
 
-        self.body = layout.Window(controls.FormattedTextControl(
+        MouseEventType = _need("prompt_toolkit.mouse_events", UI_FEATURE).MouseEventType
+        self.mouse = mouse_wanted()
+
+        class Scrolling(controls.FormattedTextControl):
+            """The wheel moves the conversation, over the conversation and over the side panel alike (the
+            window's own scrolling would fight the cursor that keeps the newest line in view)."""
+            def mouse_handler(control, mouse_event):
+                if mouse_event.event_type == MouseEventType.SCROLL_UP:
+                    self.scroll_by(WHEEL_LINES)
+                    return None
+                if mouse_event.event_type == MouseEventType.SCROLL_DOWN:
+                    self.scroll_by(-WHEEL_LINES)
+                    return None
+                return super().mouse_handler(mouse_event)
+
+        self.body = layout.Window(Scrolling(
             body_text, focusable=True, show_cursor=False, get_cursor_position=lambda: Point(0, self._last_row)),
             wrap_lines=False)
         soft_panel = "class:panel" if get_theme() == "soft" else ""
@@ -6930,7 +7538,7 @@ class _Screen:
                     return [("class:bad", f" (this part could not be drawn: {type(e).__name__}) ")]
             return draw
 
-        text = lambda fn, **kw: layout.Window(controls.FormattedTextControl(guarded(fn)), dont_extend_height=True, **kw)
+        text = lambda fn, **kw: layout.Window(Scrolling(guarded(fn)), dont_extend_height=True, **kw)
         when = layout.ConditionalContainer
         side_on = filters.Condition(self.side_shown)
         soft = get_theme() == "soft"
@@ -6951,14 +7559,14 @@ class _Screen:
                     when(rounded(self.line), filter=in_line),
                 ]),
                 when(layout.Window(width=1, char=" " if soft else "│", style="class:bar.rule"), filter=side_on),
-                when(layout.Window(controls.FormattedTextControl(guarded(self._side_text)), width=SIDE_PANEL_WIDTH, style=panel),
+                when(layout.Window(Scrolling(guarded(self._side_text)), width=SIDE_PANEL_WIDTH, style=panel),
                      filter=side_on),
             ]),
             text(self._hint_text, height=1),
         ], style="class:screen" if soft else "")
         style = _need("prompt_toolkit.styles", UI_FEATURE).Style.from_dict(_FS_STYLE)
         self.app = pt.Application(layout=layout.Layout(root, focused_element=self.body), key_bindings=kb, style=style,
-                                  full_screen=True, mouse_support=False, input=_UI_IO["input"], output=_UI_IO["output"])
+                                  full_screen=True, mouse_support=self.mouse, input=_UI_IO["input"], output=_UI_IO["output"])
         self.app.ttimeoutlen = 0.05
 
     # ---- what each part of the screen shows ---------------------------------------------------------
@@ -7005,6 +7613,12 @@ class _Screen:
                     raw = raw[width - 6:]
                 tail.append(raw)
             rows = rows + [[]] + [[("class:preview", "  " + t)] for t in tail[-max(height // 2, 3):]]
+        # Scrolled back, the lines being read stay put while new ones arrive below them. A redraw at another
+        # width or with details switched has different rows, so it keeps the distance from the newest instead.
+        seen = (len(rows), self.details, width)
+        if self.scroll and self._rows_seen and self._rows_seen[1:] == seen[1:] and seen[0] > self._rows_seen[0]:
+            self.scroll += seen[0] - self._rows_seen[0]
+        self._rows_seen = seen
         self.scroll = max(min(self.scroll, len(rows) - height), 0)
         end = len(rows) - self.scroll
         # A few rows more than fit: the window may be taller than it was when its height was last measured.
@@ -7017,6 +7631,12 @@ class _Screen:
             out.extend(row)
             out.append(("", "\n"))
         return out[:-1]
+
+    def scroll_by(self, lines: int) -> None:
+        """Moves the conversation: positive goes back toward older lines, negative toward the newest. Going past
+        either end stops there (the far end is clamped when the conversation is drawn)."""
+        self.scroll = max(self.scroll + lines, 0)
+        self.invalidate()
 
     def side_shown(self) -> bool:
         """The side panel needs a wide window. It stays off the start screen and appears with the first request."""
@@ -7118,9 +7738,25 @@ class _Screen:
         for i, (_, label) in enumerate(req.get("options", [])):
             style = "class:pick.current" if i == req.get("index") else ""
             lead = f" {'❯' if style else ' '} {i + 1}. "
+            click = self._menu_click(i)
             for n, row in enumerate(_wrap_cells(label, room - cell_len(lead) - 1)):
-                parts.append((style, f"{lead if n == 0 else ' ' * cell_len(lead)}{row} \n"))
-        return parts[:-1] + [(parts[-1][0], parts[-1][1].rstrip("\n"))]
+                parts.append((style, f"{lead if n == 0 else ' ' * cell_len(lead)}{row} \n", click))
+        return parts[:-1] + [(parts[-1][0], parts[-1][1].rstrip("\n"), *parts[-1][2:])]
+
+    def _menu_click(self, i: int):
+        """A click on a choice highlights it; a click on the highlighted one confirms it, like Enter. One stray
+        click never chooses, the same as a stray Enter with nothing highlighted."""
+        mouse_up = _need("prompt_toolkit.mouse_events", UI_FEATURE).MouseEventType.MOUSE_UP
+
+        def handler(mouse_event):
+            if mouse_event.event_type != mouse_up or self.mode != "menu":
+                return NotImplemented
+            if self._request.get("index") == i:
+                self._ui_finish(self._request["options"][i][0])
+            else:
+                self._request["index"] = i
+            return None
+        return handler
 
     def _hint_text(self):
         """The bottom row: the keys that matter right now on the left, the running version at the far right."""
@@ -7134,8 +7770,10 @@ class _Screen:
 
     def _hint_keys(self, room: int):
 
-        def keys(*pairs):
-            out, used = [("", " ")], 1
+        def keys(*pairs, lead=None):
+            style, text = lead or ("", " ")
+            out = [(style, text if cell_len(text) <= room else set_cell_size(text, max(room, 0)))]
+            used = cell_len(out[0][1])
             for key, what in pairs:   # in order of importance: a narrow window loses the last ones
                 used += cell_len(key) + cell_len(what) + 4
                 if used > room:
@@ -7145,20 +7783,22 @@ class _Screen:
         if self._flash:
             return [("class:flash", " " + self._flash)]
         details = ("Ctrl+O", "hide details" if self.details else "details")
+        scroll_key = "Wheel/PgUp" if self.mouse else "PgUp"
         if self.mode == "input":
             parts = keys(("Enter", "send"), ("/", "shortcuts"), ("Ctrl+V", "paste"), details,
                          ("Shift+Tab", "auto mode off" if PERMISSION_MODE == "auto" else "auto mode"),
-                         ("PgUp", "scroll back"), ("Ctrl+B", "side panel"), ("@", "name a file"))
+                         (scroll_key, "scroll back"), ("Ctrl+B", "side panel"), ("@", "name a file"))
         elif self.mode == "menu":
             parts = keys(("Up/Down", "choose"), ("Enter", "confirm"), ("Esc", "cancel"),
                          *([("V", "see every change")] if self._request.get("allow_view") else []), details)
         elif self.mode == "line":
             parts = keys(("Enter", "confirm"), ("Esc", "cancel"), ("Ctrl+V", "paste"))
         else:
-            parts = keys(("Esc", "stop"), details, ("PgUp", "scroll back"))
+            parts = keys(("Esc", "stop"), details, (scroll_key, "scroll back"))
         if self.scroll:
-            return [("class:flash", " Scrolled back. "), ("class:key", "PgDn"), ("class:hint", " returns to the newest   "),
-                    ("class:key", "PgUp"), ("class:hint", " goes further back")]
+            return keys(("Ctrl+End", "newest"), ("PgDn", "down a page"),
+                        ("Up/Down" if self.mode == "busy" else "Ctrl+Up/Down", "a line"),
+                        lead=("class:flash", " Scrolled back. "))
         return parts
 
     # ---- called from the worker thread --------------------------------------------------------------
@@ -7259,16 +7899,45 @@ class _Screen:
         thread.join(timeout=5)
 
 
+_ENABLE_QUICK_EDIT_MODE, _ENABLE_EXTENDED_FLAGS = 0x0040, 0x0080
+
+
+def _console_input_mode() -> int | None:
+    """The console's input mode, or None when there is no console to ask (a pipe, a test)."""
+    try:
+        mode = wintypes.DWORD()
+        if _kernel32.GetConsoleMode(_kernel32.GetStdHandle(_STD_INPUT_HANDLE), ctypes.byref(mode)):
+            return int(mode.value)
+    except Exception:
+        pass
+    return None
+
+
+def _set_console_input_mode(mode: int) -> None:
+    try:
+        _kernel32.SetConsoleMode(_kernel32.GetStdHandle(_STD_INPUT_HANDLE), wintypes.DWORD(mode))
+    except Exception:
+        pass
+
+
 def _run_fullscreen(session) -> None:
     """Runs session() inside the full-screen view, then puts the classic console back."""
     global console, SCREEN
     classic = console
     screen = _Screen()
     SCREEN, console = screen, screen.console
+    # The classic console keeps mouse drags for selecting text (Quick Edit) and never passes the wheel on while
+    # it does. With the mouse on, Quick Edit is off while the view runs and the window gets exactly its old
+    # mode back afterward, so selecting works again at the prompt Eustace returns to.
+    saved_mode = _console_input_mode() if screen.mouse else None
+    if saved_mode is not None:
+        _set_console_input_mode((saved_mode | _ENABLE_EXTENDED_FLAGS) & ~_ENABLE_QUICK_EDIT_MODE)
     try:
         screen.run(session)
     finally:
         SCREEN, console = None, classic
+        if saved_mode is not None:
+            _set_console_input_mode(saved_mode)
     if screen.error is not None and not isinstance(screen.error, (SystemExit, _Quit, EOFError)):
         raise screen.error
 
@@ -7321,9 +7990,43 @@ def _cmd_help(state: dict, arg: str) -> None:
     console.print(
         "  [dim]Enter sends · Alt+Enter or a trailing \\ adds a line · ↑↓ history · @ completes a file path\n"
         "  Shift+Tab switches auto mode · ESC or Ctrl+C stops a reply · EUSTACE_PLAIN=1 switches back to the plain prompt\n"
-        "  Ctrl+O shows or hides details · Ctrl+B shows or hides the side panel · PgUp/PgDn scroll · eustace --classic starts the layout from before 2.0\n"
-        "  /undo puts back files Eustace changed in the last 7 days, newest first; changes made by shell commands are not covered[/dim]"
+        "  Ctrl+O shows or hides details · Ctrl+B shows or hides the side panel · mouse wheel, PgUp/PgDn or Ctrl+Up/Down scroll · eustace --classic starts the layout from before 2.0\n"
+        "  /undo puts back files Eustace changed in the last 7 days, newest first; changes made by shell commands are not covered\n"
+        "  To copy text: /copy (last reply) or /copy all. Hold Shift while dragging to select in Windows Terminal;\n"
+        "  \"mouse\": false in .eustace\\config.json gives drag-selecting back to the classic console and turns off the wheel[/dim]"
     )
+
+
+def _message_text(message: dict) -> str:
+    content = message.get("content")
+    if isinstance(content, list):   # parts: keep the text ones
+        content = "\n".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text")
+    return content if isinstance(content, str) else ""
+
+
+def _cmd_copy(state: dict, arg: str) -> None:
+    """/copy puts Eustace's last reply on the clipboard; /copy all, everything shown in the conversation."""
+    if arg.strip().lower() == "all":
+        # panels are padded to the window's width with spaces; none of that belongs on the clipboard
+        text = "\n".join(row.rstrip() for row in SCREEN.transcript.plain_text().split("\n")) if SCREEN is not None else "\n\n".join(
+            _message_text(m) for m in state["messages"] if m.get("role") in ("user", "assistant") and _message_text(m).strip())
+        what = "the conversation"
+    elif arg.strip():
+        console.print("[yellow]Use /copy for the last reply, or /copy all for the whole conversation.[/yellow]")
+        return
+    else:
+        text = next((_message_text(m) for m in reversed(state["messages"])
+                     if m.get("role") == "assistant" and _message_text(m).strip()), "")
+        what = "the last reply"
+    text = text.strip()
+    if not text:
+        console.print("[dim]There is nothing to copy yet.[/dim]")
+        return
+    failure = _set_clipboard_text(text)
+    if failure:
+        console.print(f"[red]Could not copy {what}: {escape(failure)}[/red]")
+    else:
+        console.print(f"[green]✓ Copied {what} ({len(text):,} characters). Ctrl+V pastes it.[/green]")
 
 
 def _cmd_status(state: dict, arg: str) -> None:
@@ -7550,6 +8253,7 @@ COMMANDS: dict[str, tuple[str, typing.Callable[[dict, str], None]]] = {
     "/key": ("Check whether the API key works right now", _cmd_key),
     "/open": ("Open a file Eustace just saved: /open [number]", _cmd_open),
     "/show": ("Show a file Eustace just saved in its folder: /show [number]", _cmd_show),
+    "/copy": ("Copy the last reply to the clipboard: /copy [all]", _cmd_copy),
     "/permissions": ("List allow rules: /permissions [remove N]", _cmd_permissions),
     "/skills": ("List the skills loaded for this folder", _cmd_skills),
     "/exit": ("Quit Eustace", _cmd_exit),

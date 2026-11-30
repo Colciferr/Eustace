@@ -953,7 +953,7 @@ class PolishTests(unittest.TestCase):
         cli._clipboard_text_raw, cli.list_saved_sessions = self.saved
 
     def rows(self, parts):
-        return "".join(t for _, t in parts).split("\n")
+        return "".join(t for _, t, *_ in parts).split("\n")   # a choice also carries its click handler
 
     def test_a_long_question_wraps_beside_the_side_panel_and_loses_nothing(self):
         from prompt_toolkit.data_structures import Size
@@ -1266,3 +1266,221 @@ def cli_detail(screen, markup):
         screen.console.print(markup)
     finally:
         screen.transcript.tag = None
+
+
+WHEEL_UP, WHEEL_DOWN = "\x1b[<64;5;5M", "\x1b[<65;5;5M"   # SGR mouse reports: one notch, over the conversation
+CTRL_UP, CTRL_DOWN, CTRL_HOME, CTRL_END = "\x1b[1;5A", "\x1b[1;5B", "\x1b[1;5H", "\x1b[1;5F"
+UP, HOME, END = "\x1b[A", "\x1b[H", "\x1b[F"
+
+
+def body(screen) -> str:
+    return "".join(t for _, t, *_ in screen._body_text())
+
+
+def hint(screen) -> str:
+    return "".join(t for _, t, *_ in screen._hint_text())
+
+
+class ScrollingTests(unittest.TestCase):
+    """The conversation scrolls with the mouse wheel and by the line, not only a page at a time with PgUp/PgDn."""
+
+    def setUp(self):
+        self.saved = cli._set_clipboard_text
+
+    def tearDown(self):
+        cli._set_clipboard_text = self.saved
+
+    def test_the_wheel_scrolls_over_the_conversation_and_stops_at_the_newest(self):
+        def session():
+            for n in range(200):
+                cli.console.print(f"line {n}")
+            cli._read_user_input([])
+
+        def script(pipe, screen):
+            mode(screen, "input")
+            time.sleep(0.2)
+            self.assertTrue(screen.app.mouse_support())
+            pipe.send_text(WHEEL_UP)
+            wait_for(lambda: screen.scroll == cli.WHEEL_LINES)
+            pipe.send_text(WHEEL_UP)
+            wait_for(lambda: screen.scroll == 2 * cli.WHEEL_LINES)
+            self.assertTrue(body(screen).rstrip().endswith(f"line {199 - 2 * cli.WHEEL_LINES}"))
+            self.assertIn("Scrolled back", hint(screen))
+            pipe.send_text(WHEEL_DOWN * 5)                     # past the newest stops there
+            wait_for(lambda: screen.scroll == 0)
+            self.assertTrue(body(screen).rstrip().endswith("line 199"))
+            pipe.send_text("x" + ENTER)
+
+        with sandbox():
+            fullscreen(session, script)
+
+    def test_ctrl_arrows_scroll_a_line_while_typing_and_ctrl_home_end_jump(self):
+        def session():
+            for n in range(200):
+                cli.console.print(f"line {n}")
+            cli._read_user_input([])
+
+        def script(pipe, screen):
+            mode(screen, "input")
+            pipe.send_text("draft")
+            pipe.send_text(CTRL_UP + CTRL_UP)
+            wait_for(lambda: screen.scroll == 2)
+            pipe.send_text(CTRL_DOWN)
+            wait_for(lambda: screen.scroll == 1)
+            pipe.send_text(CTRL_HOME)
+            wait_for(lambda: "line 0\n" in body(screen))
+            pipe.send_text(CTRL_END)
+            wait_for(lambda: screen.scroll == 0)
+            self.assertEqual(screen.input_buf.text, "draft")   # scrolling never touches what is being typed
+            pipe.send_text(ENTER)
+
+        with sandbox():
+            fullscreen(session, script)
+
+    def test_while_eustace_works_plain_arrows_home_and_end_scroll(self):
+        go_on = threading.Event()
+
+        def session():
+            for n in range(200):
+                cli.console.print(f"line {n}")
+            go_on.wait(10)
+
+        def script(pipe, screen):
+            wait_for(lambda: "line 199" in body(screen))
+            self.assertEqual(screen.mode, "busy")
+            pipe.send_text(UP)
+            wait_for(lambda: screen.scroll == 1)
+            self.assertIn("Up/Down", hint(screen))
+            pipe.send_text(HOME)
+            wait_for(lambda: "line 0\n" in body(screen))
+            pipe.send_text(END)
+            wait_for(lambda: screen.scroll == 0)
+            go_on.set()
+
+        with sandbox():
+            fullscreen(session, script)
+
+    def test_scrolled_back_the_lines_being_read_stay_put_while_new_ones_arrive(self):
+        from prompt_toolkit.data_structures import Size
+        with sandbox(), bare_screen() as screen:
+            screen._size = lambda: Size(rows=40, columns=100)
+            for n in range(100):
+                screen.console.print(f"line {n}")
+            screen._body_text()
+            screen.scroll_by(20)
+            before = body(screen)
+            for n in range(100, 130):
+                screen.console.print(f"line {n}")
+            self.assertEqual(body(screen), before)
+            self.assertNotIn("line 129", before)
+            screen.scroll = 0                                  # at the newest, new lines come into view
+            self.assertTrue(body(screen).rstrip().endswith("line 129"))
+            screen.console.print("line 130")
+            self.assertTrue(body(screen).rstrip().endswith("line 130"))
+
+    def test_a_click_highlights_a_choice_and_a_second_click_confirms_it(self):
+        from prompt_toolkit.mouse_events import MouseEvent, MouseEventType, MouseButton
+        from prompt_toolkit.data_structures import Point
+        click = lambda kind=MouseEventType.MOUSE_UP: MouseEvent(Point(0, 0), kind, MouseButton.LEFT, frozenset())
+        with sandbox(), bare_screen() as screen:
+            chosen = []
+            screen._ui_finish = chosen.append
+            screen.mode = "menu"
+            screen._request = {"question": "Go ahead?", "options": [("yes", "Yes"), ("no", "No")], "index": None}
+            handlers = {t.strip(): h for _, t, *h in screen._menu_text() if h}
+            self.assertEqual(set(handlers), {"1. Yes", "2. No"})
+            handlers["2. No"][0](click(MouseEventType.MOUSE_DOWN))   # only a release counts
+            self.assertIsNone(screen._request["index"])
+            handlers["2. No"][0](click())
+            self.assertEqual((screen._request["index"], chosen), (1, []))   # one click never chooses
+            handlers["1. Yes"][0](click())
+            self.assertEqual((screen._request["index"], chosen), (0, []))
+            handlers["1. Yes"][0](click())
+            self.assertEqual(chosen, ["yes"])
+
+    def test_the_mouse_can_be_switched_off_and_the_hints_follow(self):
+        from prompt_toolkit.data_structures import Size
+        with sandbox():
+            with bare_screen() as screen:
+                screen._size = lambda: Size(rows=40, columns=140)
+                screen.mode = "input"
+                self.assertTrue(screen.app.mouse_support())
+                self.assertIn("Wheel/PgUp", hint(screen))
+            with open(cli.CONFIG_PATH, "w") as f:
+                json.dump({"mouse": False}, f)
+            with bare_screen() as screen:
+                screen._size = lambda: Size(rows=40, columns=140)
+                screen.mode = "input"
+                self.assertFalse(screen.app.mouse_support())
+                self.assertNotIn("Wheel", hint(screen))
+                self.assertIn("PgUp", hint(screen))
+
+    def test_the_scrolled_back_row_fits_any_width_and_keeps_the_version(self):
+        from prompt_toolkit.data_structures import Size
+        with sandbox(), bare_screen() as screen:
+            screen.scroll = 5
+            for columns in (140, 70, 30, 14):
+                for name in ("input", "busy", "menu", "line"):
+                    screen._size = lambda c=columns: Size(rows=40, columns=c)
+                    screen.mode, screen._request = name, {"options": []}
+                    row = hint(screen)
+                    self.assertLessEqual(cli.cell_len(row), columns, (columns, name, row))
+                    self.assertTrue(row.startswith(" Scrolled back."[:columns - 1].rstrip()) or columns < 20, row)
+                    if columns >= 70:
+                        self.assertTrue(row.endswith(f"v{cli.VERSION} "), row)
+                        self.assertIn("newest", row)
+
+    def test_copy_puts_the_last_reply_or_the_whole_conversation_on_the_clipboard(self):
+        copied = []
+        cli._set_clipboard_text = lambda t: copied.append(t)
+        messages = [{"role": "user", "content": "Draft it"},
+                    {"role": "assistant", "content": "First draft."},
+                    {"role": "assistant", "content": None, "tool_calls": [{"id": "1"}]},
+                    {"role": "tool", "content": "tool output"},
+                    {"role": "assistant", "content": [{"type": "text", "text": "Final memo."}]}]
+        with sandbox():
+            cli._cmd_copy({"messages": messages}, "")
+            cli._cmd_copy({"messages": messages}, "all")
+            cli._cmd_copy({"messages": []}, "")
+            cli._cmd_copy({"messages": messages}, "everything")
+            cli._set_clipboard_text = lambda t: "Could not open Windows clipboard."
+            cli._cmd_copy({"messages": messages}, "")
+            said = output()
+        self.assertEqual(copied, ["Final memo.", "Draft it\n\nFirst draft.\n\nFinal memo."])
+        self.assertIn("Copied the last reply", said)
+        self.assertIn("nothing to copy", said)
+        self.assertIn("/copy all", said)
+        self.assertIn("Could not copy the last reply", said)
+        self.assertIn("/copy", cli.COMMANDS)
+
+    def test_quick_edit_is_off_while_the_view_runs_and_the_old_mode_comes_back(self):
+        saved = cli._console_input_mode, cli._set_console_input_mode
+        modes = []
+        cli._console_input_mode = lambda: 0x01F7          # Quick Edit (0x40) on, as the classic console ships
+        cli._set_console_input_mode = modes.append
+        try:
+            with sandbox():
+                fullscreen(lambda: None, lambda pipe, screen: None)
+                with open(cli.CONFIG_PATH, "w") as f:
+                    json.dump({"mouse": False}, f)
+                fullscreen(lambda: None, lambda pipe, screen: None)
+        finally:
+            cli._console_input_mode, cli._set_console_input_mode = saved
+        self.assertEqual(modes, [(0x01F7 | 0x80) & ~0x40, 0x01F7])   # and nothing at all with the mouse off
+
+    def test_a_click_in_the_conversation_leaves_typing_in_the_box(self):
+        seen = {}
+
+        def session():
+            cli.console.print("hello")
+            seen["text"] = cli._read_user_input([])
+
+        def script(pipe, screen):
+            mode(screen, "input")
+            pipe.send_text("ab")
+            pipe.send_text("\x1b[<0;5;3M\x1b[<0;5;3m")    # press and release over the conversation
+            pipe.send_text("c" + ENTER)
+
+        with sandbox():
+            fullscreen(session, script)
+        self.assertEqual(seen["text"], "abc")
