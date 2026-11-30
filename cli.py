@@ -41,7 +41,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-VERSION = "2.0.2"
+VERSION = "2.0.3"
 
 # When output is redirected to a file or pipe, Windows uses the ANSI code page, which cannot encode the symbols
 # printed here; degrade to "?" instead of crashing mid-turn.
@@ -6349,6 +6349,11 @@ def _prompt_box(status_left: str, status_right: str) -> str:
         elif not set_permission_mode("default" if PERMISSION_MODE == "auto" else "auto"):
             flash["text"] = ELEVATED_AUTO_REFUSAL  # shown in the status line until the next key
 
+    @kb.add("c-v")
+    def _(event):
+        note = _paste_clipboard(buf)
+        flash["text"] = note
+
     @kb.add("c-c")
     def _(event):
         buf.reset() if buf.text else event.app.exit(exception=KeyboardInterrupt())
@@ -6510,29 +6515,105 @@ def _merge_fragments(fragments) -> list[tuple[str, str]]:
 
 class _Transcript:
     """The conversation as styled lines. Rich prints into it (it is the full-screen console's file); the view
-    shows the newest lines that fit. Lines tagged "detail" appear only while details are switched on."""
+    shows the newest lines that fit. Lines tagged "detail" appear only while details are switched on.
+
+    It is kept as entries, one per print, each with the thing that was printed. When the conversation area
+    changes width (the window is resized, the side panel comes or goes) every entry is drawn again at the new
+    width, so text is never cut off at the edge and never left wrapped for a width the window no longer has."""
 
     def __init__(self):
-        self.lines: list[tuple[str | None, list[tuple[str, str]]]] = []
+        self.entries: list[dict] = []   # {"tag", "rows", "source": (objects, kwargs) or None, "width"}
         self.tag: str | None = None
         self.on_change = lambda: None
         self._pending = ""
-        self._lock = threading.Lock()
+        self._count = 0
+        self._open: dict | None = None  # the print in progress
+        self._lock = threading.RLock()
         self._ansi = _need("prompt_toolkit.formatted_text", UI_FEATURE)
+
+    @property
+    def lines(self) -> list[tuple[str | None, list[tuple[str, str]]]]:
+        with self._lock:
+            return [(e["tag"], row) for e in self.entries for row in e["rows"]]
 
     def _parse(self, line: str) -> list[tuple[str, str]]:
         raw = self._ansi.to_formatted_text(self._ansi.ANSI(line.replace("\r", "")))
         return _merge_fragments((_soften_style(style), text) for style, text, *_ in raw)
 
+    def printing(self, source, width: int):
+        """Wraps one print: the lines written inside it belong to one entry that can be drawn again later.
+        A print that starts or ends in the middle of a line (a prompt waiting for its answer) is kept as drawn."""
+        transcript = self
+
+        class Printing:
+            def __enter__(self):
+                transcript._lock.acquire()
+                self.outer = transcript._open
+                if self.outer is None:   # a print inside a print belongs to the outer one
+                    whole = not transcript._pending and str(source[1].get("end", "\n")).endswith("\n")
+                    transcript._open = {"tag": transcript.tag, "rows": [], "source": source if whole else None, "width": width}
+                    transcript.entries.append(transcript._open)
+
+            def __exit__(self, *exc):
+                transcript._open = self.outer
+                transcript._lock.release()
+        return Printing()
+
     def write(self, text: str) -> int:
         with self._lock:
             *done, self._pending = (self._pending + text).split("\n")
-            for line in done:
-                self.lines.append((self.tag, self._parse(line)))
-            if len(self.lines) > MAX_TRANSCRIPT_LINES:
-                del self.lines[:len(self.lines) - MAX_TRANSCRIPT_LINES]
+            if done:
+                entry = self._open
+                if entry is None or entry["tag"] != self.tag:
+                    last = self.entries[-1] if self.entries else None
+                    entry = last if last and last["source"] is None and last["tag"] == self.tag and last is not self._open else None
+                    if entry is None:
+                        entry = {"tag": self.tag, "rows": [], "source": None, "width": 0}
+                        self.entries.append(entry)
+                entry["rows"].extend(self._parse(line) for line in done)
+                self._count += len(done)
+                self._trim()
         self.on_change()
         return len(text)
+
+    def _trim(self) -> None:
+        over = self._count - MAX_TRANSCRIPT_LINES
+        while over > 0 and self.entries:
+            first = self.entries[0]
+            if len(first["rows"]) <= over and first is not self._open:
+                over -= len(first["rows"])
+                self._count -= len(first["rows"])
+                del self.entries[0]
+            else:
+                cut = min(over, len(first["rows"]))
+                del first["rows"][:cut]
+                self._count -= cut
+                break
+
+    def stale(self, width: int) -> bool:
+        """True if any entry was drawn for a width other than this one."""
+        with self._lock:
+            return any(e["source"] is not None and e["width"] != width for e in self.entries)
+
+    def reflow(self, width: int, render) -> None:
+        """Draws every entry again for width. render((objects, kwargs), width) gives the text Rich prints for it.
+        An entry that fails to draw again keeps the lines it has."""
+        with self._lock:
+            for entry in self.entries:
+                if entry["source"] is None or entry["width"] == width:
+                    continue
+                entry["width"] = width
+                try:
+                    printed = render(entry["source"], width)
+                    lines = printed.split("\n")
+                    if lines and lines[-1] == "":
+                        lines.pop()
+                    rows = [self._parse(line) for line in lines]
+                except Exception:
+                    continue
+                self._count += len(rows) - len(entry["rows"])
+                entry["rows"] = rows
+            self._trim()
 
     def flush(self) -> None:
         pass
@@ -6542,13 +6623,46 @@ class _Transcript:
 
     def visible(self, details: bool) -> list[list[tuple[str, str]]]:
         with self._lock:
-            rows = [f for tag, f in self.lines if details or tag != "detail"]
+            rows = [row for e in self.entries if details or e["tag"] != "detail" for row in e["rows"]]
             if self._pending:   # a question printed without its newline yet
                 rows.append(self._parse(self._pending))
         return rows
 
     def plain_text(self) -> str:
         return "\n".join("".join(t for _, t in row) for row in self.visible(True))
+
+
+def _wrap_cells(value: str, width: int) -> list[str]:
+    """value as rows no wider than width screen cells (wide characters count double); at least one row."""
+    rows = [row.plain.rstrip() for row in Text(value).wrap(console, max(width, 10))]
+    return rows or [""]
+
+
+MAX_PASTE_CHARS = 100_000
+
+
+def _paste_clipboard(buf, one_line: bool = False) -> str:
+    """Ctrl+V: puts the clipboard's text into buf at the cursor. The old console window hands Ctrl+V to the
+    program instead of pasting, so Eustace reads the clipboard itself. Returns a note for the key row ("" if
+    there is nothing to say). Pasted text is only ever text in the box: nothing is sent until Enter."""
+    try:
+        raw = _clipboard_text_raw()
+    except Exception:
+        raw = None
+    if raw is None:
+        return "Could not read the clipboard. Try again, or right-click to paste."
+    pasted = raw.replace("\r\n", "\n").replace("\r", "\n")
+    pasted = "".join(c for c in pasted if c in "\n\t" or (ord(c) >= 32 and ord(c) != 127))
+    if one_line:
+        pasted = " ".join(pasted.split())
+    if not pasted.strip():
+        return "There is no text on the clipboard to paste."
+    note = ""
+    if len(pasted) > MAX_PASTE_CHARS:
+        pasted = pasted[:MAX_PASTE_CHARS]
+        note = f"Pasted the first {MAX_PASTE_CHARS:,} characters. For anything longer, save it as a file and name the file."
+    buf.insert_text(pasted)
+    return note
 
 
 def _suggestion_rows(buf) -> list[tuple[str, str]]:
@@ -6565,6 +6679,18 @@ def _suggestion_rows(buf) -> list[tuple[str, str]]:
         parts.append((style or "class:pick.meta", f"{c.display_meta_text}\n"))
     parts.append(("class:status", "  Up/Down to move · Tab to complete · Enter to choose"))
     return parts
+
+
+_SCREEN_CONSOLE = dict(force_terminal=True, color_system="truecolor", legacy_windows=False, highlight=False)
+RESIZE_SETTLE_SECONDS = 0.2   # a window being dragged to a new size is redrawn once it stops, not at every step
+
+
+def _printed_at(source, width: int) -> str:
+    """What Rich prints for one recorded print at a given width."""
+    objects, kwargs = source
+    sink = io.StringIO()
+    Console(file=sink, width=width, **_SCREEN_CONSOLE).print(*objects, **kwargs)
+    return sink.getvalue()
 
 
 class _Screen:
@@ -6587,8 +6713,13 @@ class _Screen:
             def size(self, value):
                 pass
 
-        self.console = ScreenConsole(file=self.transcript, force_terminal=True, color_system="truecolor",
-                                     legacy_windows=False, highlight=False)
+            def print(self, *objects, **kwargs):
+                with screen.transcript.printing((objects, kwargs), self.width):
+                    super().print(*objects, **kwargs)
+
+        self.console = ScreenConsole(file=self.transcript, **_SCREEN_CONSOLE)
+        self._seen_width: int | None = None
+        self._width_since = 0.0
         self.mode = "busy"          # busy | input | menu | line
         self.details = False
         self.side = True            # Ctrl+B hides or shows the side panel
@@ -6631,6 +6762,7 @@ class _Screen:
                                       history=FileHistory(os.path.join(EUSTACE_HOME, "history")))
         self.line_buf = Buffer(multiline=False)
         buf.on_text_changed += lambda _: setattr(self, "_flash", "")
+        self.line_buf.on_text_changed += lambda _: setattr(self, "_flash", "")
 
         in_input = filters.Condition(lambda: self.mode == "input")
         in_menu = filters.Condition(lambda: self.mode == "menu")
@@ -6717,6 +6849,15 @@ class _Screen:
             if self._request.get("allow_view"):
                 self._ui_finish("view")
 
+        @kb.add("c-v", filter=in_input)
+        def _(event):
+            note = _paste_clipboard(buf)
+            self._flash = note   # after the insert: any change to the box clears the note
+
+        @kb.add("c-v", filter=in_line)
+        def _(event):
+            self._flash = _paste_clipboard(self.line_buf, one_line=True)
+
         # -- one typed line
         @kb.add("enter", filter=in_line)
         def _(event):
@@ -6798,17 +6939,21 @@ class _Screen:
             text(self._bar_text, height=1, style=panel),
             # with its own shade the bar needs no rule under it; on the console's ground the rule separates it
             layout.Window(height=1, char=" " if soft else "─", style="class:bar.rule"),
+            # The side panel runs from the bar down to the key row. Everything the person reads or answers
+            # (the conversation, a question, the input box) shares the column beside it and never runs under it.
             layout.VSplit([
-                self.body,
+                layout.HSplit([
+                    self.body,
+                    when(text(self._status_text, height=1), filter=filters.Condition(lambda: self.status is not None)),
+                    when(rounded(self.editor), filter=in_input),
+                    when(text(lambda: _suggestion_rows(buf)), filter=in_input & has_suggestions),
+                    when(text(self._menu_text), filter=in_menu),
+                    when(rounded(self.line), filter=in_line),
+                ]),
                 when(layout.Window(width=1, char=" " if soft else "│", style="class:bar.rule"), filter=side_on),
                 when(layout.Window(controls.FormattedTextControl(guarded(self._side_text)), width=SIDE_PANEL_WIDTH, style=panel),
                      filter=side_on),
             ]),
-            when(text(self._status_text, height=1), filter=filters.Condition(lambda: self.status is not None)),
-            when(rounded(self.editor), filter=in_input),
-            when(text(lambda: _suggestion_rows(buf)), filter=in_input & has_suggestions),
-            when(text(self._menu_text), filter=in_menu),
-            when(rounded(self.line), filter=in_line),
             text(self._hint_text, height=1),
         ], style="class:screen" if soft else "")
         style = _need("prompt_toolkit.styles", UI_FEATURE).Style.from_dict(_FS_STYLE)
@@ -6834,7 +6979,22 @@ class _Screen:
         info = self.body.render_info
         return info.window_height if info else max(self._size().rows - 7, 3)
 
+    def _reflow_if_resized(self, width: int) -> None:
+        now = time.monotonic()
+        if width != self._seen_width:
+            self._seen_width, self._width_since = width, now
+        if not self.transcript.stale(width):
+            return
+        if now - self._width_since >= RESIZE_SETTLE_SECONDS:
+            self.transcript.reflow(width, _printed_at)
+        else:
+            try:
+                self.app.loop.call_later(RESIZE_SETTLE_SECONDS, self.app.invalidate)
+            except Exception:
+                pass   # not running yet: the next draw does it
+
     def _body_text(self):
+        self._reflow_if_resized(self.body_size()[0])
         width, height = self.body_size()[0] + 1, self._height()
         rows = self.transcript.visible(self.details)
         if self.preview and self.scroll == 0:
@@ -6950,11 +7110,16 @@ class _Screen:
         return [("class:prompt", f"  {mark} "), ("class:working", self.status or "")]
 
     def _menu_text(self):
+        """A question and its choices, wrapped to the conversation's width: a long one takes more rows, it is
+        never cut off and never runs under the side panel."""
         req = self._request
-        parts = [("class:question", " " + req.get("question", "") + "\n")]
+        room = self.body_size()[0] - 1
+        parts = [("class:question", f" {row}\n") for row in _wrap_cells(req.get("question", ""), room)]
         for i, (_, label) in enumerate(req.get("options", [])):
-            current = i == req.get("index")
-            parts.append(("class:pick.current" if current else "", f" {'❯' if current else ' '} {i + 1}. {label} \n"))
+            style = "class:pick.current" if i == req.get("index") else ""
+            lead = f" {'❯' if style else ' '} {i + 1}. "
+            for n, row in enumerate(_wrap_cells(label, room - cell_len(lead) - 1)):
+                parts.append((style, f"{lead if n == 0 else ' ' * cell_len(lead)}{row} \n"))
         return parts[:-1] + [(parts[-1][0], parts[-1][1].rstrip("\n"))]
 
     def _hint_text(self):
@@ -6981,14 +7146,14 @@ class _Screen:
             return [("class:flash", " " + self._flash)]
         details = ("Ctrl+O", "hide details" if self.details else "details")
         if self.mode == "input":
-            parts = keys(("Enter", "send"), ("/", "shortcuts"), details,
+            parts = keys(("Enter", "send"), ("/", "shortcuts"), ("Ctrl+V", "paste"), details,
                          ("Shift+Tab", "auto mode off" if PERMISSION_MODE == "auto" else "auto mode"),
                          ("PgUp", "scroll back"), ("Ctrl+B", "side panel"), ("@", "name a file"))
         elif self.mode == "menu":
             parts = keys(("Up/Down", "choose"), ("Enter", "confirm"), ("Esc", "cancel"),
                          *([("V", "see every change")] if self._request.get("allow_view") else []), details)
         elif self.mode == "line":
-            parts = keys(("Enter", "confirm"), ("Esc", "cancel"))
+            parts = keys(("Enter", "confirm"), ("Esc", "cancel"), ("Ctrl+V", "paste"))
         else:
             parts = keys(("Esc", "stop"), details, ("PgUp", "scroll back"))
         if self.scroll:
@@ -7446,13 +7611,15 @@ def _print_start_screen() -> None:
         console.print("  [dim]SHORTCUTS (type one, then your request)[/dim]")
         width = max(len(n) for n in SKILLS) + 1
         for name, skill in list(SKILLS.items())[:8]:
-            console.print(f"    [cyan]{escape(('/' + name).ljust(width + 1))}[/cyan] [dim]{escape(_clean_line(skill.get('description', ''), max(console.width - width - 8, 30)))}[/dim]")
+            console.print(f"    [cyan]{escape(('/' + name).ljust(width + 1))}[/cyan] [dim]{escape(_clean_line(skill.get('description', ''), 200))}[/dim]",
+                          no_wrap=True, overflow="ellipsis")
     sessions = list_saved_sessions()[:3]
     if sessions:
         console.print()
         console.print("  [dim]RECENT (type /resume and its number to pick one up)[/dim]")
         for n, item in enumerate(sessions, 1):
-            console.print(f"    [cyan]/resume {n}[/cyan]  [dim]{escape(_session_when(item))}[/dim]  {escape(_session_title(item))}")
+            console.print(f"    [cyan]/resume {n}[/cyan]  [dim]{escape(_session_when(item))}[/dim]  {escape(_session_title(item))}",
+                          no_wrap=True, overflow="ellipsis")
     if ELEVATED:
         console.print()
         console.print("  [bold red]Running as Administrator.[/bold red] [red]Everything Eustace runs gets admin rights, "
