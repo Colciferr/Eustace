@@ -622,6 +622,25 @@
   {
     "type": "function",
     "function": {
+      "name": "web_search",
+      "description": "Look something up on the public web and get a short answer with its sources. Use it for current facts, public guidance and anything newer than your training. The user approves each search and sees the query.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "What to look up, as a short question or a few keywords. Public information only: never names, numbers or text taken from the user's files, emails or calendar."
+          }
+        },
+        "required": [
+          "query"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
       "name": "ask_user",
       "description": "Ask the user a question and wait for the answer. Use it when a request is missing a detail that changes the result (which document, audience, length, format), offering likely answers as options. Needs no approval.",
       "parameters": {

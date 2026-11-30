@@ -632,6 +632,13 @@ class PlainCardTests(unittest.TestCase):
             _, _, plain = self.card(ws, {"kind": "outlook", "target": None, "command": None}, "Create a draft email: Budget")
             self.assertIn("Allow this?", plain)
             self.assertIn("Create a draft email: Budget", plain)
+            _, _, plain = self.card(ws, {"kind": "web_search", "target": None, "command": "per diem Tokyo\x1b[2J"}, "Search the web",
+                                    detail="[yellow]Never CUI, PII or PHI[/yellow]")
+            self.assertIn("Search the web?", plain)
+            self.assertIn("per diem Tokyo", plain)
+            self.assertNotIn("\x1b[2J", plain)
+            self.assertIn("leave this PC for a public web search", plain)
+            self.assertIn("Never CUI, PII or PHI", plain)
 
     def test_the_classic_layout_keeps_its_panel(self):
         with sandbox() as (ws, _), typed("y"):
