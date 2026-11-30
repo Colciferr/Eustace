@@ -67,6 +67,25 @@ def fullscreen(session, script):
     return result["screen"].transcript.plain_text(), result["screen"]
 
 
+def bare_screen():
+    """A view that is built but not run, for looking at what its parts would draw."""
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+    import contextlib
+
+    @contextlib.contextmanager
+    def make():
+        saved = dict(cli._UI_IO)
+        with create_pipe_input() as pipe:
+            cli._UI_IO.update(input=pipe, output=DummyOutput())
+            try:
+                yield cli._Screen()
+            finally:
+                cli._UI_IO.clear()
+                cli._UI_IO.update(saved)
+    return make()
+
+
 def mode(screen, name):
     wait_for(lambda: screen.mode == name)
 
@@ -278,8 +297,7 @@ class FullScreenSessionTests(unittest.TestCase):
             self.assertIsNone(cli.SCREEN)
 
     def test_the_transcript_keeps_colors_caps_its_length_and_tags_details(self):
-        with sandbox():
-            screen = cli._Screen()
+        with sandbox(), bare_screen() as screen:
             screen.console.print("[bold red]alert[/bold red] plain")
             styles = [style for style, _ in screen.transcript.lines[-1][1]]
             self.assertTrue(any("bold" in s for s in styles))
@@ -295,8 +313,7 @@ class FullScreenSessionTests(unittest.TestCase):
             self.assertEqual(len(screen.transcript.lines), cli.MAX_TRANSCRIPT_LINES)
 
     def test_a_narrow_window_keeps_the_key_indicator(self):
-        with sandbox():
-            screen = cli._Screen()
+        with sandbox(), bare_screen() as screen:
             cli.API_STATUS.update(state="locked")
             class Size: rows, columns = 30, 40
             screen._size = lambda: Size
@@ -404,6 +421,35 @@ class ApiKeyStatusTests(unittest.TestCase):
             cli._cmd_key({}, "")
             self.assertIn("API key OK", output())
         self.assertIn("/key", cli.COMMANDS)
+
+
+class ModelListTests(unittest.TestCase):
+    def test_the_catalog_models_are_offered_and_the_service_list_is_added(self):
+        ids = [m[0] for m in cli.AVAILABLE_MODELS]
+        if not cli.DEV_MODE:
+            for name in ("hydrogen", "carbon", "neon", "argon"):
+                self.assertIn(f"gemini-4-{name}-withtools", ids)
+
+        class Listing:
+            def with_options(self, **kwargs):
+                return self
+
+            class models:
+                @staticmethod
+                def list():
+                    item = lambda i: type("M", (), {"id": i})()
+                    return type("L", (), {"data": [item("gemini-5-xenon-withtools"), item("text-embedding-9"),
+                                                   item("bad id\x1b[2J"), item("models/gemini-4-argon-withtools")]})()
+
+        with sandbox(client=Listing()):
+            live = [m[0] for m in cli._live_models()]
+            self.assertEqual(live, ["gemini-4-argon-withtools", "gemini-5-xenon-withtools"])
+            with typed(""):
+                cli.select_model_interactive("")
+            self.assertIn("gemini-5-xenon-withtools", output())
+            self.assertEqual(output().count("gemini-4-argon-withtools"), 1)   # not listed twice
+        with sandbox(client=ScriptedClient()):   # a service with no model list: the built-in ones still show
+            self.assertEqual(cli._live_models(), [])
 
 
 class EndpointSettingTests(unittest.TestCase):

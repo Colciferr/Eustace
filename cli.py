@@ -590,6 +590,11 @@ else:
         ("gemini-3.5-flash-lite-withtools", "Fast & light daily driver (Default)"),
         ("gemini-3.8-flash-withtools",      "Balanced speed & stronger reasoning"),
         ("gemini-4-argon-withtools",        "Flagship model for complex analysis & code"),
+        # Added 2026-11-30 from the GenAI.mil catalog. These three IDs follow the pattern of the ones above and
+        # have not been confirmed against the service: /model also lists what the service itself reports.
+        ("gemini-4-hydrogen-withtools",     "Gemini 4 Hydrogen"),
+        ("gemini-4-carbon-withtools",       "Gemini 4 Carbon"),
+        ("gemini-4-neon-withtools",         "Gemini 4 Neon"),
     ]
     DEFAULT_MODEL = "gemini-3.5-flash-lite-withtools"
 
@@ -908,18 +913,21 @@ def start_api_key_check() -> threading.Thread:
 
 
 def _live_models() -> list[tuple[str, str]]:
-    """Dev mode only: chat-capable model IDs discovered on the Gemini endpoint (Google IDs change often)."""
-    if not DEV_MODE or client is None:
+    """Chat model IDs the service itself lists right now, so /model shows new ones without a code change.
+    Empty when the service has no model list, the key is locked, or it does not answer within a few seconds."""
+    if client is None:
         return []
     try:
         found = []
-        for m in client.models.list().data:
+        for m in client.with_options(timeout=API_CHECK_TIMEOUT_SECONDS, max_retries=0).models.list().data:
             mid = str(m.id).removeprefix("models/")
             low = mid.lower()
             if any(x in low for x in ("embedding", "imagen", "veo", "tts", "aqa", "image", "audio", "live", "robotics")):
                 continue
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", mid):
+                continue   # an ID is shown and saved to config; anything unusual from the service is left out
             found.append(mid)
-        return [(mid, "Discovered on Gemini API") for mid in sorted(set(found))]
+        return [(mid, f"Listed by {BACKEND_NAME}") for mid in sorted(set(found))]
     except Exception:
         return []
 
@@ -5626,7 +5634,7 @@ def select_model_interactive(arg: str = "") -> str:
 
     models = list(AVAILABLE_MODELS)
     known = {m[0] for m in models}
-    models += [m for m in _live_models() if m[0] not in known]  # dev mode only
+    models += [m for m in _live_models() if m[0] not in known]  # whatever the service lists beyond the built-in ones
 
     # If the user just typed "/model" without a name, show a pretty table of options
     if not choice:
