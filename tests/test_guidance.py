@@ -109,7 +109,7 @@ class FirstImpressionTests(unittest.TestCase):
         with sandbox():
             prompt = cli.build_system_prompt()
         for phrase in ("Ask before guessing", "`ask_user`", "Speak plainly", "which file",
-                       "Email bodies and recipients can't be read", "Emails are never sent", "No internet",
+                       "Email bodies and recipients can't be read", "Emails are never sent", "No opening web pages", "`web_search`",
                        "Pictures and screenshots can't be seen", "tell the user which part"):
             self.assertIn(phrase, prompt)
 

@@ -109,6 +109,61 @@ def glyph_names() -> list[str]:
     return [f"eustace.star.w{w}.h{h}" for w in STAR_WIDTHS for h in STAR_HEIGHTS]
 
 
+# Box-drawing and block characters (U+2500-U+259F) must meet their neighbours with no gap, or every panel border
+# in the classic Windows console shows as separate dashes and bars. Cascadia draws them to end exactly on the
+# cell's edges (and hints them), which leaves a faint or empty pixel row or column at many sizes once the cell is
+# rounded to whole pixels. Consolas does not have the problem; Windows Terminal hides it by drawing these
+# characters itself. Here every point on a cell edge is pushed BOX_OVERSHOOT units past it, and the glyph's
+# hinting is dropped, so the ink always runs off the cell and is cut at its edge.
+BOX_FIRST, BOX_LAST = 0x2500, 0x259F
+BOX_SKIP = {0x2591, 0x2592, 0x2593}   # shades are dot patterns, not shapes that touch their neighbours
+BOX_OVERSHOOT = 256                   # more than one pixel at any size the console offers (1/8 em)
+BOX_NOTE = "box drawing refitted"
+
+
+def fit_box_glyphs(font) -> int:
+    """Extends the box-drawing and block glyphs past the cell on every side they touch. Safe to run twice.
+    Returns how many glyphs it covers."""
+    from fontTools.ttLib.tables import ttProgram
+
+    glyf, hmtx, os2 = font["glyf"], font["hmtx"], font["OS/2"]
+    cmap = font.getBestCmap()
+    top, bottom = os2.usWinAscent, -os2.usWinDescent
+    count = 0
+    for cp in range(BOX_FIRST, BOX_LAST + 1):
+        name = cmap.get(cp)
+        if name is None or cp in BOX_SKIP:
+            continue
+        glyph = glyf[name]
+        if glyph.isComposite() or glyph.numberOfContours <= 0:
+            continue
+        cell = hmtx[name][0]
+        coords = glyph.coordinates
+        for i, (x, y) in enumerate(coords):
+            x = -BOX_OVERSHOOT if x <= 0 else cell + BOX_OVERSHOOT if x >= cell else x
+            y = top + BOX_OVERSHOOT if y >= top else bottom - BOX_OVERSHOOT if y <= bottom else y
+            coords[i] = (x, y)
+        glyph.program = ttProgram.Program()
+        glyph.program.fromBytecode(b"")
+        glyph.recalcBounds(glyf)
+        hmtx[name] = (cell, glyph.xMin)
+        count += 1
+    return count
+
+
+def refit(path: str) -> int:
+    """Applies fit_box_glyphs to an already built Eustace Mono (the Cascadia file is not needed for this)."""
+    from fontTools.ttLib import TTFont
+
+    font = TTFont(path, recalcTimestamp=False)
+    count = fit_box_glyphs(font)
+    for record in list(font["name"].names):
+        if record.nameID == 5 and BOX_NOTE not in record.toUnicode():
+            font["name"].setName(f"{record.toUnicode()}; {BOX_NOTE}", 5, record.platformID, record.platEncID, record.langID)
+    font.save(path)
+    return count
+
+
 def build(base_path: str, out_path: str) -> None:
     from fontTools.pens.ttGlyphPen import TTGlyphPen
     from fontTools.ttLib import TTFont
@@ -149,6 +204,7 @@ def build(base_path: str, out_path: str) -> None:
                     table.cmap[STAR_BASE + i] = name
             i += 1
     font["OS/2"].ulUnicodeRange2 |= 1 << (60 - 32)   # Private Use Area
+    fit_box_glyphs(font)
     for field, value in zip(("bFamilyType", "bSerifStyle", "bWeight", "bProportion", "bContrast", "bStrokeVariation",
                              "bArmStyle", "bLetterForm", "bMidline", "bXHeight"), PANOSE):
         setattr(font["OS/2"].panose, field, value)
@@ -159,7 +215,7 @@ def build(base_path: str, out_path: str) -> None:
     for name_id, value in (
         (1, STAR_FONT_FAMILY), (2, "Regular"), (4, STAR_FONT_FAMILY), (6, ps_name),
         (3, f"{ps_name};Eustace;derived from {base_family}"),
-        (5, f"{base_version}; Eustace star glyphs U+{STAR_BASE:04X}-U+{STAR_BASE + len(names) - 1:04X}"),
+        (5, f"{base_version}; Eustace star glyphs U+{STAR_BASE:04X}-U+{STAR_BASE + len(names) - 1:04X}; {BOX_NOTE}"),
         (10, f"{base_family} with sixteen pixel-star glyphs added in the Private Use Area for the Eustace CLI. "
              "Not a Microsoft release."),
         (13, "This Font Software is licensed under the SIL Open Font License, Version 1.1."),
@@ -175,9 +231,12 @@ def build(base_path: str, out_path: str) -> None:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        raise SystemExit(__doc__)
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     target = os.path.join(here, "fonts", STAR_FONT_FILE)
+    if sys.argv[1:] == ["--refit"]:   # only redo the box-drawing fix on the font already in the repository
+        print(f"Refitted {refit(target)} box-drawing glyphs in {target}")
+        raise SystemExit(0)
+    if len(sys.argv) != 2:
+        raise SystemExit(__doc__)
     build(sys.argv[1], target)
     print(f"Wrote {target}")
