@@ -204,6 +204,46 @@ class ModelCatalogTests(unittest.TestCase):
             cli._update_config(model="gemini-3.5-flash-lite-withtools")
             self.assertEqual(cli.load_saved_model(), "gemini-3.5-flash-lite-withtools")
 
+    def test_a_chat_only_model_is_swapped_for_its_tool_enabled_twin(self):
+        if cli.DEV_MODE or cli.BACKEND_BASE_URL != cli.DEFAULT_API_URL:
+            self.skipTest("GenAI.mil only")
+        self.assertEqual(cli.tool_enabled_model("gemini-4-neon"), "gemini-4-neon-withtools")
+        self.assertEqual(cli.tool_enabled_model("gemini-4-neon-withtools"), "gemini-4-neon-withtools")
+        self.assertEqual(cli.tool_enabled_model("some-other-model"), "some-other-model")     # no twin known
+        self.assertEqual(cli.tool_enabled_model("x", ["x-withtools"]), "x-withtools")
+        saved = cli.MODEL
+        try:
+            with sandbox():
+                cli.MODEL = "gemini-4-neon"                      # saved earlier by typing the short name
+                cli._check_saved_model()
+                self.assertEqual(cli.MODEL, "gemini-4-neon-withtools")
+                self.assertEqual(cli.load_saved_model(), "gemini-4-neon-withtools")
+                self.assertIn("is chat only. Switched to gemini-4-neon-withtools", " ".join(output().split()))
+            with sandbox():
+                cli.MODEL = "mystery-model"
+                cli._check_saved_model()
+                self.assertEqual(cli.MODEL, "mystery-model")
+                self.assertIn("chat-only model", " ".join(output().split()))
+            with sandbox():
+                cli.MODEL = "gemini-4-carbon-withtools"
+                cli._check_saved_model()
+                self.assertEqual(output().strip(), "")
+            with sandbox(client=ScriptedClient()):
+                self.assertEqual(cli.select_model_interactive("gemini-4-argon"), "gemini-4-argon-withtools")
+                self.assertEqual(cli.select_model_interactive("gemini-9-typed-by-hand"), "gemini-9-typed-by-hand")
+                self.assertIn("chat-only model", " ".join(output().split()))
+        finally:
+            cli.MODEL = saved
+
+    def test_other_services_are_left_alone(self):
+        saved = (cli.BACKEND_BASE_URL,)
+        try:
+            cli.BACKEND_BASE_URL = "https://example.mil/v1"
+            self.assertEqual(cli.tool_enabled_model("gemini-4-neon"), "gemini-4-neon")
+            self.assertFalse(cli.is_chat_only("llama-local"))
+        finally:
+            cli.BACKEND_BASE_URL, = saved
+
     def test_the_service_list_drops_embeddings_and_the_copies_without_tools(self):
         ids = ["gemini-3.1-flash-lite-withtools", "gemini-3.5-flash-lite-withtools", "gemini-3.8-flash", "gemini-3.8-flash-withtools",
                "gemini-4-hydrogen", "gemini-4-hydrogen-withtools", "gemini-4-carbon", "gemini-4-carbon-withtools", "gemini-4-neon",

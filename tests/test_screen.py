@@ -255,7 +255,7 @@ class FullScreenSessionTests(unittest.TestCase):
             wait_for(lambda: screen.input_buf.text == "")
             pipe.send_text(SHIFT_TAB)
             wait_for(lambda: cli.PERMISSION_MODE == "auto")
-            self.assertIn("Not asking before changes", "".join(t for _, t in screen._bar_text()))
+            self.assertIn("AUTO", "".join(t for _, t in screen._bar_text()))
             pipe.send_text(CTRL_C)
             wait_for(lambda: seen.get("interrupted"))
             mode(screen, "input")
@@ -511,7 +511,14 @@ class SidePanelTests(unittest.TestCase):
             screen._size = lambda: Wide
             cli.set_tasks([])
             cli._ACTIVITY.update(using=[], changed=[])
-            self.assertFalse(screen.side_shown())                      # nothing to show yet
+            self.assertFalse(screen.side_shown())                      # not on the start screen
+            screen.started = True                                      # the first request was sent
+            self.assertTrue(screen.side_shown())
+            empty = self.side(screen)
+            self.assertIn("once you", empty)
+            self.assertIn("Documents Eustace reads", empty)
+            self.assertTrue(all(cli.cell_len(line) <= cli.SIDE_PANEL_WIDTH for line in empty.splitlines()))
+            screen.started = False
             cli.set_tasks([{"text": "Read the three reports", "status": "done"},
                            {"text": "Write a summary that is long enough to need a second line here", "status": "in_progress"}])
             cli._ACTIVITY.update(using=["C:\\Users\\me\\Downloads\\Kadena trip report.pdf", "notes.docx"],
@@ -706,6 +713,132 @@ class StartScreenTests(unittest.TestCase):
         self.assertEqual(cli._friendly_folder(home), "your home folder")
         outside = os.path.join(os.path.dirname(home) or os.sep, "shared-drive-x")
         self.assertEqual(cli._friendly_folder(outside), outside)
+
+
+
+class RegressionsFromTheFirstRealRunTests(unittest.TestCase):
+    def test_an_empty_reply_is_asked_again_and_then_said_out_loud(self):
+        client = ScriptedClient([], [], [text("Hi.")], [text("   ")], [])
+        with sandbox(client=client):
+            messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "hello"}]
+            cli.run_agent_turn(messages)                       # two empty replies in a row
+            shown = output()
+            self.assertIn("got no reply from the AI service. Try again.", shown)
+            self.assertEqual(len(client.requests), 2)          # asked again once, not forever
+            self.assertEqual(messages[-1]["role"], "assistant")
+            self.assertIn("No reply came back", messages[-1]["content"])
+            messages.append({"role": "user", "content": "hello"})
+            cli.run_agent_turn(messages)                       # a normal reply
+            self.assertIn("Hi.", output())
+            messages.append({"role": "user", "content": "hello"})
+            before = len(output())
+            cli.run_agent_turn(messages)                       # one empty reply, and the script then runs out
+            self.assertIn("Try again", output()[before:])
+
+    def test_one_empty_reply_followed_by_an_answer_is_invisible(self):
+        client = ScriptedClient([], [text("Hello!")])
+        with sandbox(client=client):
+            cli.run_agent_turn([{"role": "system", "content": "s"}, {"role": "user", "content": "hello"}])
+            self.assertIn("Hello!", output())
+            self.assertNotIn("Try again", output())
+
+    def test_the_slash_list_descriptions_have_no_background_of_their_own(self):
+        from prompt_toolkit.styles import Style, merge_styles, default_ui_style
+        style = merge_styles([default_ui_style(), Style.from_dict(cli._FS_STYLE)])
+        meta = style.get_attrs_for_style_str("class:pick.meta")
+        self.assertFalse(meta.bgcolor)                          # "menu.meta" inherited gray from prompt_toolkit's own menus
+        self.assertTrue(meta.color)
+        self.assertTrue(style.get_attrs_for_style_str("class:pick.current").bgcolor)
+        self.assertFalse(any(key.startswith("menu") for key in cli._UI_STYLE))
+
+    def test_the_top_bar_shows_auto_only_in_auto_mode(self):
+        with sandbox(), bare_screen() as screen:
+            class Wide: rows, columns = 36, 124
+            screen._size = lambda: Wide
+            bar = "".join(t for _, t in screen._bar_text())
+            self.assertNotIn("AUTO", bar)
+            self.assertNotIn("before changes", bar)
+            cli.PERMISSION_MODE = "auto"
+            self.assertIn(">> AUTO", "".join(t for _, t in screen._bar_text()))
+            screen.mode = "input"
+            self.assertIn("auto mode off", "".join(t for _, t in screen._hint_text()))
+
+
+
+class ThemeTests(unittest.TestCase):
+    @staticmethod
+    def luminance(hex_color):
+        channels = [int(hex_color[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+        r, g, b = (c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in channels)
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+    def contrast(self, a, b):
+        hi, lo = sorted((self.luminance(a), self.luminance(b)), reverse=True)
+        return (hi + 0.05) / (lo + 0.05)
+
+    def test_every_text_color_is_readable_on_both_grounds_and_none_is_harsh(self):
+        grounds = (cli.THEME["ground"], cli.THEME["panel"])
+        for name, color in cli.THEME.items():
+            if name in ("ground", "panel", "line"):
+                continue
+            for ground in grounds:
+                ratio = self.contrast(color, ground)
+                self.assertGreaterEqual(ratio, 4.5, f"{name} on {ground}: {ratio:.1f}")   # WCAG AA for body text
+                self.assertLessEqual(ratio, 15.5, f"{name} on {ground} is harsher than the theme means to be")
+        self.assertGreaterEqual(self.contrast(cli.THEME["text"], cli.THEME["ground"]), 10)
+        self.assertLess(self.contrast(cli.THEME["ground"], "#000000"), 1.3)           # off-black, not gray
+        self.assertGreater(self.contrast(cli.THEME["panel"], cli.THEME["ground"]), 1.05)
+
+    def test_no_style_depends_on_the_consoles_own_sixteen_colors(self):
+        for key, value in cli._FS_STYLE.items():
+            if key in cli._UI_STYLE and key not in ("frame.border", "prompt", "status", "question", "pick.current", "pick.meta",
+                                                    "current", "auto", "admin", "flash"):
+                continue
+            self.assertNotIn("ansi", value, key)
+
+    def test_rich_colors_and_dim_become_exact_theme_colors(self):
+        soft = cli._soften_style
+        self.assertEqual(soft("ansiyellow bold"), f"{cli.THEME['yellow']} bold")       # PowerShell's "dark yellow" is nearly white
+        self.assertEqual(soft("dim"), cli.THEME["dim"])                               # the console ignores "dim"
+        self.assertEqual(soft("ansigreen dim"), cli.THEME["dim_green"])
+        self.assertEqual(soft("bold"), f"bold {cli.THEME['strong']}")
+        self.assertEqual(soft("ansicyan bg:ansiblack bold"), f"{cli.THEME['cyan']} bg:{cli.THEME['panel']} bold")
+        self.assertEqual(soft("#ffc1c5 bg:#4a1519"), "#ffc1c5 bg:#4a1519")           # exact colors pass through
+        self.assertEqual(soft(""), "")
+        self.assertEqual(soft("italic underline"), "italic underline")
+        with sandbox(), bare_screen() as screen:
+            screen.console.print("[dim]quiet[/dim] [bold yellow]loud[/bold yellow]")
+            styles = " ".join(style for style, _ in screen.transcript.lines[-1][1])
+        self.assertNotIn("ansi", styles)
+        self.assertNotIn("dim", styles)
+
+    def test_the_version_sits_at_the_bottom_right_in_every_mode(self):
+        with sandbox(), bare_screen() as screen:
+            class Wide: rows, columns = 36, 124
+            class Tiny: rows, columns = 36, 14
+            screen._size = lambda: Wide
+            for mode, request in (("input", {}), ("busy", {}), ("line", {}), ("menu", {"options": [], "allow_view": True})):
+                screen.mode, screen._request = mode, request
+                row = "".join(t for _, t in screen._hint_text())
+                self.assertTrue(row.endswith(f"v{cli.VERSION} "), mode)
+                self.assertEqual(cli.cell_len(row), 124, mode)        # flush with the right edge, never wrapping
+            screen.mode, screen.scroll = "input", 5
+            self.assertTrue("".join(t for _, t in screen._hint_text()).endswith(f"v{cli.VERSION} "))
+            screen.scroll, screen._flash = 0, "Auto mode is off while running as Administrator"
+            self.assertTrue("".join(t for _, t in screen._hint_text()).endswith(f"v{cli.VERSION} "))
+            screen._flash = ""
+            screen._size = lambda: Tiny
+            self.assertLessEqual(cli.cell_len("".join(t for _, t in screen._hint_text())), 14)
+
+    def test_the_theme_setting(self):
+        with sandbox():
+            self.assertEqual(cli.get_theme(), "soft")
+            cli._update_config(theme="Console")
+            self.assertEqual(cli.get_theme(), "console")
+            with bare_screen() as screen:                      # builds without painting its own ground
+                self.assertTrue(screen.app is not None)
+            cli._update_config(theme=7)
+            self.assertEqual(cli.get_theme(), "soft")
 
 
 if __name__ == "__main__":

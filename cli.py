@@ -41,7 +41,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-VERSION = "2.0.0"
+VERSION = "2.0.1"
 
 # When output is redirected to a file or pipe, Windows uses the ANSI code page, which cannot encode the symbols
 # printed here; degrade to "?" instead of crashing mid-turn.
@@ -634,6 +634,26 @@ def _update_config(**changes) -> None:
 def load_saved_model() -> str:
     """The user's last selected model, or the backend default."""
     return str(_read_config().get("model") or "").strip() or DEFAULT_MODEL
+
+
+TOOLS_SUFFIX = "-withtools"
+CHAT_ONLY_WARNING = ("is a chat-only model on GenAI.mil: it cannot use Eustace's tools (files, Outlook, search) and "
+                     "does not follow Eustace's instructions, so it answers as a plain chatbot. Type /model and pick "
+                     "one ending in -withtools.")
+
+
+def tool_enabled_model(model_id: str, known: list[str] | None = None) -> str:
+    """GenAI.mil lists most models twice: "gemini-4-neon" is chat only, "gemini-4-neon-withtools" is the one an
+    agent needs. Returns the -withtools twin when model_id is the chat-only one and the twin is known; otherwise
+    model_id unchanged. Other services (dev mode, EUSTACE_API_URL) have no such pairs and are left alone."""
+    if DEV_MODE or BACKEND_BASE_URL != DEFAULT_API_URL or model_id.endswith(TOOLS_SUFFIX):
+        return model_id
+    twin = model_id + TOOLS_SUFFIX
+    return twin if twin in (known if known is not None else [m[0] for m in AVAILABLE_MODELS]) else model_id
+
+
+def is_chat_only(model_id: str) -> bool:
+    return not DEV_MODE and BACKEND_BASE_URL == DEFAULT_API_URL and not model_id.endswith(TOOLS_SUFFIX)
 
 
 def short_model_label(model_name: str) -> str:
@@ -5575,6 +5595,7 @@ def run_agent_turn(messages: list[dict], request: str | None = None):
     _PLAN_GRANT["turn"] = None
     _ACTIVITY.update(using=[], changed=[])
 
+    empty_replies = 0
     try:
         for round_no in range(MAX_TOOL_ROUNDS + 1):
             if round_no == MAX_TOOL_ROUNDS:
@@ -5585,7 +5606,8 @@ def run_agent_turn(messages: list[dict], request: str | None = None):
                 break
             check_user_abort()
             progress = task_progress()
-            _show_status_line(f"Thinking...{' ' + progress if progress else ''} (press ESC or Ctrl+C to stop)")
+            again = "No reply yet, asking again... " if empty_replies else "Thinking..."
+            _show_status_line(f"{again}{' ' + progress if progress else ''} (press ESC or Ctrl+C to stop)")
 
             stream = _StreamWorker(
                 model=MODEL,
@@ -5599,6 +5621,7 @@ def run_agent_turn(messages: list[dict], request: str | None = None):
             tool_calls_buffer = {}
             live = None
             first_chunk = True
+            finish_reason = ""
 
             try:
                 for chunk in stream:
@@ -5610,6 +5633,7 @@ def run_agent_turn(messages: list[dict], request: str | None = None):
 
                     if not chunk.choices:
                         continue
+                    finish_reason = str(getattr(chunk.choices[0], "finish_reason", None) or finish_reason)
                     delta = chunk.choices[0].delta
                     if delta is None:
                         continue
@@ -5644,6 +5668,21 @@ def run_agent_turn(messages: list[dict], request: str | None = None):
                 stream.cancel()
                 if first_chunk:
                     _clear_status_line()
+
+            if not full_reply.strip() and not tool_calls_buffer:
+                # The model sent nothing at all (Gemini does this for a blocked or malformed answer). Saying nothing
+                # back looks like Eustace ignored the user, so try once more and then say what happened.
+                reason = _clean_line(finish_reason or "none given", 60)
+                if empty_replies == 0:
+                    empty_replies += 1
+                    _detail(f"  [dim]The model sent an empty reply (reason: {escape(reason)}); asking again.[/dim]")
+                    continue
+                note = (f"(No reply came back from the AI service, twice in a row. Reason it gave: {reason}.)")
+                console.print(f"\n  [bold yellow]Eustace got no reply from the AI service. Try again.[/bold yellow]\n"
+                              "  [dim]It asked twice and both answers came back empty, which is usually a brief network or "
+                              f"service hiccup. If it keeps happening, pick another model with /model. (Reason given: {escape(reason)})[/dim]")
+                messages.append({"role": "assistant", "content": note})
+                break
 
             if full_reply and SCREEN is not None:
                 # The full-screen view names the speaker instead of boxing the reply
@@ -5970,8 +6009,14 @@ def select_model_interactive(arg: str = "") -> str:
 
     def _switch(new_id: str, note: str = "") -> str:
         global MODEL
+        wanted, new_id = new_id, tool_enabled_model(new_id, [m[0] for m in models])
+        if new_id != wanted:
+            note = ""   # the chat-only name was typed; its tool-enabled twin is a model Eustace knows
+            console.print(f"  [dim]{escape(wanted)} is chat only; using its tool-enabled version.[/dim]")
         MODEL = new_id
         _update_config(model=MODEL)
+        if is_chat_only(MODEL):
+            console.print(f"  [bold yellow]{escape(MODEL)} {escape(CHAT_ONLY_WARNING)}[/bold yellow]")
         label = "✓ Switched to custom model ID:" if note == "custom" else "✓ Switched model to:"
         console.print(f"  [bold {'yellow' if note == 'custom' else 'green'}]{label}[/bold {'yellow' if note == 'custom' else 'green'}] [bold cyan]{escape(MODEL)}[/bold cyan]")
         return MODEL
@@ -6006,7 +6051,9 @@ _UI_IO: dict = {"input": None, "output": None}  # tests substitute a pipe input 
 _DEL_STYLE, _ADD_STYLE = "#ffc1c5 on #4a1519", "#b9f0c0 on #12361a"
 _UI_STYLE = {
     "frame.border": "#6a6a6a", "prompt": "bold ansicyan", "status": "#8f8f8f",
-    "menu.current": "bg:#1f3a3a #ffffff", "menu.meta": "#8f8f8f", "question": "bold", "current": "ansicyan",
+    # Not "menu.*": prompt_toolkit styles its own "menu" class white on gray, and these would inherit that
+    # background (the descriptions in the / list were gray on gray).
+    "pick.current": "bg:#1f3a3a #ffffff", "pick.meta": "#a8a8a8", "question": "bold", "current": "ansicyan",
     "auto": "bold ansiyellow", "admin": "bg:ansired #0c0c0c bold", "flash": "ansiyellow",
 }
 ADMIN_BADGE = " ! ADMIN "
@@ -6357,12 +6404,66 @@ MAX_TRANSCRIPT_LINES = 5000
 SIDE_PANEL_WIDTH = 32
 SIDE_PANEL_MIN_COLUMNS = 100
 CLASSIC_UI = "--classic" in _ARGS
+# The full-screen view's own colors: an off-black ground with off-white text, so nothing is at full contrast,
+# and a second, slightly lighter shade for the bar, the side panel and the input box. Every color is given as
+# an exact value. The console's own sixteen are not used, because Windows PowerShell's shortcut redefines two of
+# them (its "dark yellow" is nearly white and its "dark magenta" is navy), and the console ignores "dim".
+# Each text color keeps a contrast of at least 4.5:1 on both grounds (tests check this).
+THEME = {
+    "ground": "#161618", "panel": "#1f1f23", "line": "#3a3a41",
+    "text": "#d2d2d6", "strong": "#ebebee", "dim": "#93939b",
+    "blue": "#74b4e4", "cyan": "#6fc2cf", "green": "#84c98e", "yellow": "#dcc472", "red": "#e88484", "magenta": "#c9a0dc",
+    "dim_cyan": "#6da1ab", "dim_green": "#7aab82", "dim_yellow": "#b3a369", "dim_red": "#c97f7f",
+}
+_ANSI_SOFT = {   # what Rich's named colors become in the conversation
+    "ansiblack": THEME["panel"], "ansired": THEME["red"], "ansigreen": THEME["green"], "ansiyellow": THEME["yellow"],
+    "ansiblue": THEME["blue"], "ansimagenta": THEME["magenta"], "ansicyan": THEME["cyan"], "ansigray": THEME["text"],
+    "ansibrightblack": THEME["dim"], "ansibrightred": THEME["red"], "ansibrightgreen": THEME["green"],
+    "ansibrightyellow": THEME["yellow"], "ansibrightblue": THEME["blue"], "ansibrightmagenta": THEME["magenta"],
+    "ansibrightcyan": THEME["cyan"], "ansiwhite": THEME["strong"],
+}
+_DIM_SOFT = {THEME["cyan"]: THEME["dim_cyan"], THEME["green"]: THEME["dim_green"], THEME["yellow"]: THEME["dim_yellow"],
+             THEME["red"]: THEME["dim_red"]}
 _FS_STYLE = {
     **_UI_STYLE,
-    "bar": "#8f8f8f", "bar.name": "bold #f2f2f2", "bar.title": "#b0b0b0", "bar.rule": "#303030",
-    "ok": "ansigreen", "warn": "ansiyellow", "bad": "bold ansired", "key": "#cccccc", "hint": "#8f8f8f",
-    "preview": "#8f8f8f", "working": "ansicyan",
+    "screen": f"bg:{THEME['ground']} {THEME['text']}", "panel": f"bg:{THEME['panel']}",
+    "frame.border": THEME["line"], "prompt": f"bold {THEME['blue']}", "status": THEME["dim"], "question": f"bold {THEME['strong']}",
+    "pick.current": f"bg:#27414f {THEME['strong']}", "pick.meta": THEME["dim"], "current": THEME["blue"],
+    "auto": f"bold {THEME['yellow']}", "admin": f"bg:{THEME['red']} {THEME['ground']} bold", "flash": THEME["yellow"],
+    "bar": THEME["dim"], "bar.name": f"bold {THEME['strong']}", "bar.title": THEME["text"], "bar.rule": THEME["line"],
+    "ok": THEME["green"], "warn": THEME["yellow"], "bad": f"bold {THEME['red']}", "key": THEME["text"], "hint": THEME["dim"],
+    "preview": THEME["dim"], "working": THEME["cyan"],
 }
+
+
+def get_theme() -> str:
+    """config.json "theme": "soft" (default: Eustace paints the off-black ground itself) or "console" (keep the
+    window's own background and text color; the softened accent colors still apply)."""
+    value = _read_config().get("theme", "soft")
+    return "console" if isinstance(value, str) and value.strip().lower() == "console" else "soft"
+
+
+def _soften_style(style: str) -> str:
+    """A style Rich produced, with the console's named colors and "dim" replaced by the theme's exact colors."""
+    parts, dim, fg_at = [], False, None
+    for token in style.split():
+        if token == "dim":
+            dim = True
+        elif token.startswith("bg:"):
+            parts.append("bg:" + _ANSI_SOFT.get(token[3:], token[3:]))
+        elif token in _ANSI_SOFT or token.startswith("#"):
+            fg_at = len(parts)
+            parts.append(_ANSI_SOFT.get(token, token))
+        else:
+            parts.append(token)
+    if dim:
+        if fg_at is None:
+            parts.append(THEME["dim"])
+        else:
+            parts[fg_at] = _DIM_SOFT.get(parts[fg_at], parts[fg_at])
+    elif fg_at is None and "bold" in parts:
+        parts.append(THEME["strong"])   # emphasis is a step brighter than body text, not pure white
+    return " ".join(parts)
 
 
 def _fullscreen_wanted() -> bool:
@@ -6417,7 +6518,8 @@ class _Transcript:
         self._ansi = _need("prompt_toolkit.formatted_text", UI_FEATURE)
 
     def _parse(self, line: str) -> list[tuple[str, str]]:
-        return _merge_fragments(self._ansi.to_formatted_text(self._ansi.ANSI(line.replace("\r", ""))))
+        raw = self._ansi.to_formatted_text(self._ansi.ANSI(line.replace("\r", "")))
+        return _merge_fragments((_soften_style(style), text) for style, text, *_ in raw)
 
     def write(self, text: str) -> int:
         with self._lock:
@@ -6455,9 +6557,9 @@ def _suggestion_rows(buf) -> list[tuple[str, str]]:
     width = max((cell_len(c.text) for c in items), default=0)
     parts = []
     for i, c in enumerate(items[first:first + 8], start=first):
-        style = "class:menu.current" if i == current else ""
+        style = "class:pick.current" if i == current else ""
         parts.append((style, f"  {set_cell_size(c.text, width)}  "))
-        parts.append((style or "class:menu.meta", f"{c.display_meta_text}\n"))
+        parts.append((style or "class:pick.meta", f"{c.display_meta_text}\n"))
     parts.append(("class:status", "  Up/Down to move · Tab to complete · Enter to choose"))
     return parts
 
@@ -6487,6 +6589,7 @@ class _Screen:
         self.mode = "busy"          # busy | input | menu | line
         self.details = False
         self.side = True            # Ctrl+B hides or shows the side panel
+        self.started = False        # set by the first message sent
         self.scroll = 0             # lines scrolled up from the newest
         self.status: str | None = None
         self.frame = 0
@@ -6546,6 +6649,7 @@ class _Screen:
                 text = buf.text
                 buf.reset()
                 self.scroll = 0
+                self.started = self.started or not text.lstrip().startswith("/")
                 self._ui_finish(text)
 
         @kb.add("escape", "enter", filter=in_input)
@@ -6650,14 +6754,16 @@ class _Screen:
         self.body = layout.Window(controls.FormattedTextControl(
             self._body_text, focusable=True, show_cursor=False, get_cursor_position=lambda: Point(0, self._last_row)),
             wrap_lines=False)
+        soft_panel = "class:panel" if get_theme() == "soft" else ""
         self.editor = layout.Window(controls.BufferControl(buffer=buf), get_line_prefix=prefix, wrap_lines=True,
-                                    height=layout.Dimension(min=1, max=8), dont_extend_height=True)
+                                    height=layout.Dimension(min=1, max=8), dont_extend_height=True, style=soft_panel)
         self.line = layout.Window(controls.BufferControl(buffer=self.line_buf), get_line_prefix=line_prefix,
-                                  wrap_lines=True, height=layout.Dimension(min=1, max=3), dont_extend_height=True)
+                                  wrap_lines=True, height=layout.Dimension(min=1, max=3), dont_extend_height=True,
+                                  style=soft_panel)
         def rounded(inside):
             """A box with the same rounded corners as the panels in the conversation (prompt_toolkit's own Frame
             has square ones)."""
-            edge = lambda char, **kw: layout.Window(char=char, style="class:frame.border", **kw)
+            edge = lambda char, **kw: layout.Window(char=char, style="class:frame.border " + panel, **kw)
             return layout.HSplit([
                 layout.VSplit([edge("╭", width=1, height=1), edge("─", height=1), edge("╮", width=1, height=1)]),
                 layout.VSplit([edge("│", width=1), inside, edge("│", width=1)]),
@@ -6667,13 +6773,17 @@ class _Screen:
         text = lambda fn, **kw: layout.Window(controls.FormattedTextControl(fn), dont_extend_height=True, **kw)
         when = layout.ConditionalContainer
         side_on = filters.Condition(self.side_shown)
+        soft = get_theme() == "soft"
+        panel = "class:panel" if soft else ""
         root = layout.HSplit([
-            text(self._bar_text, height=1),
-            layout.Window(height=1, char="─", style="class:bar.rule"),
+            text(self._bar_text, height=1, style=panel),
+            # with its own shade the bar needs no rule under it; on the console's ground the rule separates it
+            layout.Window(height=1, char=" " if soft else "─", style="class:bar.rule"),
             layout.VSplit([
                 self.body,
-                when(layout.Window(width=1, char="│", style="class:bar.rule"), filter=side_on),
-                when(layout.Window(controls.FormattedTextControl(self._side_text), width=SIDE_PANEL_WIDTH), filter=side_on),
+                when(layout.Window(width=1, char=" " if soft else "│", style="class:bar.rule"), filter=side_on),
+                when(layout.Window(controls.FormattedTextControl(self._side_text), width=SIDE_PANEL_WIDTH, style=panel),
+                     filter=side_on),
             ]),
             when(text(self._status_text, height=1), filter=filters.Condition(lambda: self.status is not None)),
             when(rounded(self.editor), filter=in_input),
@@ -6681,7 +6791,7 @@ class _Screen:
             when(text(self._menu_text), filter=in_menu),
             when(rounded(self.line), filter=in_line),
             text(self._hint_text, height=1),
-        ])
+        ], style="class:screen" if soft else "")
         style = _need("prompt_toolkit.styles", UI_FEATURE).Style.from_dict(_FS_STYLE)
         self.app = pt.Application(layout=layout.Layout(root, focused_element=self.body), key_bindings=kb, style=style,
                                   full_screen=True, mouse_support=False, input=_UI_IO["input"], output=_UI_IO["output"])
@@ -6730,9 +6840,9 @@ class _Screen:
         return out[:-1]
 
     def side_shown(self) -> bool:
-        """The side panel needs a wide window and something to show."""
+        """The side panel needs a wide window. It stays off the start screen and appears with the first request."""
         return self.side and self._size().columns >= SIDE_PANEL_MIN_COLUMNS and \
-            bool(_TASKS or _ACTIVITY["using"] or _ACTIVITY["changed"])
+            bool(self.started or _TASKS or _ACTIVITY["using"] or _ACTIVITY["changed"])
 
     def _side_text(self):
         room = SIDE_PANEL_WIDTH - 2
@@ -6768,6 +6878,12 @@ class _Screen:
                 out.append(("" if t["status"] == "in_progress" else "class:hint", fit(lines[0]) + "\n"))
                 for extra in lines[1:]:
                     out.append(("" if t["status"] == "in_progress" else "class:hint", "   " + fit(extra) + "\n"))
+        else:
+            section("PROGRESS")
+            out.append(("class:hint", " Steps show here once you\n approve a plan.\n"))
+        if not _ACTIVITY["using"] and not _ACTIVITY["changed"]:
+            section("FILES")
+            out.append(("class:hint", " Documents Eustace reads\n and files it changes show\n here.\n"))
         if _ACTIVITY["using"]:
             section("USING")
             names = [os.path.basename(str(u).rstrip("\\/")) or str(u) for u in _ACTIVITY["using"]]
@@ -6789,12 +6905,9 @@ class _Screen:
         state = API_STATUS["state"]
         api_style = {"ok": "class:ok", "locked": "class:bad", "unreachable": "class:warn"}.get(state, "class:bar")
         api = ("○ " if state in ("checking", "unknown") else "● ") + API_STATUS_LABELS[state]
-        if PERMISSION_MODE == "auto":
-            mode = ("class:warn", "● Not asking before changes")
-        else:
-            mode = ("class:ok", "● Asks before changes")
-        right = [("class:bar", f"Working in {os.path.basename(os.getcwd()) or os.getcwd()} · "), mode,
-                 ("class:bar", " · "), (api_style, api), ("", " ")]
+        right = [("class:bar", f"Working in {os.path.basename(os.getcwd()) or os.getcwd()} · "), (api_style, api), ("", " ")]
+        if PERMISSION_MODE == "auto":   # the same badge the classic status line shows; nothing in the default mode
+            right[1:1] = [("class:auto", AUTO_BADGE.strip()), ("class:bar", " · ")]
         if ELEVATED:
             right.insert(0, ("class:admin", ADMIN_BADGE))
             right.insert(1, ("", " "))
@@ -6817,11 +6930,20 @@ class _Screen:
         parts = [("class:question", " " + req.get("question", "") + "\n")]
         for i, (_, label) in enumerate(req.get("options", [])):
             current = i == req.get("index")
-            parts.append(("class:menu.current" if current else "", f" {'❯' if current else ' '} {i + 1}. {label} \n"))
+            parts.append(("class:pick.current" if current else "", f" {'❯' if current else ' '} {i + 1}. {label} \n"))
         return parts[:-1] + [(parts[-1][0], parts[-1][1].rstrip("\n"))]
 
     def _hint_text(self):
-        room = self._size().columns - 1
+        """The bottom row: the keys that matter right now on the left, the running version at the far right."""
+        columns = self._size().columns
+        version = f"v{VERSION} "
+        left = self._hint_keys(columns - 1 - cell_len(version) - 1)
+        gap = columns - sum(cell_len(t) for _, t in left) - cell_len(version)
+        if gap < 1:   # a very narrow window keeps the keys and drops the version
+            return left
+        return left + [("", " " * gap), ("class:hint", version)]
+
+    def _hint_keys(self, room: int):
 
         def keys(*pairs):
             out, used = [("", " ")], 1
@@ -6836,8 +6958,8 @@ class _Screen:
         details = ("Ctrl+O", "hide details" if self.details else "details")
         if self.mode == "input":
             parts = keys(("Enter", "send"), ("/", "shortcuts"), details,
-                         ("Shift+Tab", "ask before changes" if PERMISSION_MODE == "auto" else "stop asking before changes"),
-                         ("PgUp", "scroll back"), ("@", "name a file"))
+                         ("Shift+Tab", "auto mode off" if PERMISSION_MODE == "auto" else "auto mode"),
+                         ("PgUp", "scroll back"), ("Ctrl+B", "side panel"), ("@", "name a file"))
         elif self.mode == "menu":
             parts = keys(("Up/Down", "choose"), ("Enter", "confirm"), ("Esc", "cancel"),
                          *([("V", "see every change")] if self._request.get("allow_view") else []), details)
@@ -7354,6 +7476,20 @@ def _print_banner() -> None:
     )
 
 
+def _check_saved_model() -> None:
+    """A chat-only model saved earlier (by typing its short name into /model) makes Eustace answer as a plain
+    chatbot with no tools. Move to its tool-enabled twin when there is one; otherwise say so plainly."""
+    global MODEL
+    better = tool_enabled_model(MODEL)
+    if better != MODEL:
+        console.print(f"  [yellow]Your saved model, {escape(MODEL)}, is chat only. Switched to {escape(better)} so "
+                      "Eustace can use its tools.[/yellow]")
+        MODEL = better
+        _update_config(model=MODEL)
+    elif is_chat_only(MODEL):
+        console.print(f"  [bold yellow]{escape(MODEL)} {escape(CHAT_ONLY_WARNING)}[/bold yellow]")
+
+
 def _session() -> None:
     """One sitting: the opening screen, then requests until the user leaves. Runs on the worker thread in the
     full-screen view and on the main thread in the classic layout."""
@@ -7366,6 +7502,7 @@ def _session() -> None:
         _print_start_screen()
     if API_URL_WARNING:
         console.print(f"[yellow]{escape(API_URL_WARNING)}[/yellow]")
+    _check_saved_model()
     if ELEVATED and START_IN_AUTO_MODE:
         console.print("[yellow]--auto was ignored: auto mode isn't available while Eustace runs as Administrator.\n"
                       "Start Eustace from a normal (non-elevated) PowerShell window to use it.[/yellow]")
