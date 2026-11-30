@@ -938,3 +938,331 @@ class SecondLookTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+CTRL_V = "\x16"
+
+
+class PolishTests(unittest.TestCase):
+    """From the first afternoon on a real desk: a long question ran under the side panel, and Ctrl+V did nothing."""
+
+    def setUp(self):
+        self.saved = cli._clipboard_text_raw, cli.list_saved_sessions
+
+    def tearDown(self):
+        cli._clipboard_text_raw, cli.list_saved_sessions = self.saved
+
+    def rows(self, parts):
+        return "".join(t for _, t in parts).split("\n")
+
+    def test_a_long_question_wraps_beside_the_side_panel_and_loses_nothing(self):
+        from prompt_toolkit.data_structures import Size
+        question = "Got it. " + "Does your office have a Word template for it, or should we use the standard layout? " * 3
+        options = [("a", "Yes, I'll point you to the template"), ("b", "No, " + "use the standard Tongue and Quill layout " * 4)]
+        with sandbox(), bare_screen() as screen:
+            screen.started = True
+            for columns, panel in ((140, True), (80, False), (30, False)):
+                screen._size = lambda c=columns: Size(rows=40, columns=c)
+                screen._request = {"question": question, "options": options, "index": 1}
+                self.assertEqual(screen.side_shown(), panel)
+                room = columns - (cli.SIDE_PANEL_WIDTH + 1 if panel else 0)
+                rows = self.rows(screen._menu_text())
+                self.assertTrue(all(cli.cell_len(r) <= room for r in rows), (columns, rows))
+                said = " ".join(" ".join(rows).split())
+                self.assertIn(" ".join(question.split()), said)
+                self.assertIn("use the standard Tongue and Quill layout " * 3, said)
+                self.assertEqual(sum("❯" in r for r in rows), 1)   # the mark sits on the choice's first row only
+
+    def test_the_side_panel_stands_beside_the_question_and_the_input_box(self):
+        from prompt_toolkit.layout.containers import VSplit, HSplit
+        with sandbox(), bare_screen() as screen:
+            root = screen.app.layout.container
+            columns = [c for c in root.children if isinstance(c, VSplit)]
+            self.assertEqual(len(columns), 1)
+            left = columns[0].children[0]
+            self.assertIsInstance(left, HSplit)
+            inside = list(cli_walk(left))
+            self.assertIn(screen.body, inside)
+            self.assertIn(screen.editor, inside)
+            self.assertIn(screen.line, inside)
+            self.assertNotIn(screen.editor, [w for c in root.children if c is not columns[0] for w in cli_walk(c)])
+
+    def test_ctrl_v_pastes_the_clipboard_into_the_box_without_sending(self):
+        sent = []
+        client = ScriptedClient([text("Read it.")])
+
+        def script(pipe, screen):
+            mode(screen, "input")
+            pipe.send_text("Summarize: ")
+            pipe.send_text(CTRL_V)
+            wait_for(lambda: "line two" in screen.input_buf.text)
+            sent.append(screen.input_buf.text)
+            self.assertEqual(client.requests, [])       # pasting is not sending
+            pipe.send_text(ENTER)
+            wait_for(lambda: "Read it." in screen.transcript.plain_text())
+            mode(screen, "input")
+            pipe.send_text("/exit" + ENTER)
+
+        with sandbox(client=client):
+            cli._clipboard_text_raw = lambda: "line one\r\nline two\x1b[31m\x00\ttabbed"
+            fullscreen(cli._session, script)
+        self.assertEqual(sent, ["Summarize: line one\nline two[31m\ttabbed"])
+        self.assertIn("line two[31m", json.dumps(client.requests[0]["messages"]))
+
+    def test_paste_says_why_when_there_is_nothing_to_paste_and_caps_a_huge_one(self):
+        from prompt_toolkit.buffer import Buffer
+        with sandbox():
+            buf = Buffer(multiline=True)
+            for clip, word in ((None, "Could not read"), ("", "no text"), (" \r\n ", "no text")):
+                cli._clipboard_text_raw = lambda c=clip: c
+                self.assertIn(word, cli._paste_clipboard(buf))
+                self.assertEqual(buf.text, "")
+            def broken():
+                raise OSError("clipboard busy")
+            cli._clipboard_text_raw = broken
+            self.assertIn("Could not read", cli._paste_clipboard(buf))
+            cli._clipboard_text_raw = lambda: "x" * (cli.MAX_PASTE_CHARS + 5)
+            self.assertIn("first 100,000", cli._paste_clipboard(buf))
+            self.assertEqual(len(buf.text), cli.MAX_PASTE_CHARS)
+            line = Buffer(multiline=False)
+            cli._clipboard_text_raw = lambda: "C:\\Users\\cole\\a file.docx\r\n"
+            self.assertEqual(cli._paste_clipboard(line, one_line=True), "")
+            self.assertEqual(line.text, "C:\\Users\\cole\\a file.docx")
+
+    def test_ctrl_v_in_a_typed_answer_stays_on_one_line(self):
+        answers = []
+
+        def session():
+            answers.append(cli._ask_line("Folder: "))
+
+        def script(pipe, screen):
+            mode(screen, "line")
+            pipe.send_text(CTRL_V)
+            wait_for(lambda: screen.line_buf.text)
+            pipe.send_text(ENTER)
+
+        with sandbox():
+            cli._clipboard_text_raw = lambda: "C:\\Reports\r\nQ4"
+            fullscreen(session, script)
+        self.assertEqual(answers, ["C:\\Reports Q4"])
+
+    def test_recent_work_never_wraps_under_its_own_row(self):
+        with sandbox():
+            cli.list_saved_sessions = lambda: [{"name": "auto_1", "updated_at": "2026-11-30 12:58:00",
+                                                "preview": "Please view the filepath on my clipboard. " * 5}]
+            for width in (60, 96, 140):
+                cli.console.width = width
+                before = len(output())
+                cli._print_start_screen()
+                rows = [r for r in output()[before:].splitlines() if "filepath" in r or "clipboard" in r]
+                self.assertEqual(len(rows), 1, rows)
+                self.assertLessEqual(cli.cell_len(rows[0]), width)
+                self.assertTrue(rows[0].rstrip().endswith("…"))
+
+
+def cli_walk(container):
+    from prompt_toolkit.layout import walk
+    return walk(container)
+
+
+class ReflowTests(unittest.TestCase):
+    """The conversation is drawn again when its width changes, so nothing is cut off by the side panel and
+    nothing stays wrapped for a window size that is gone."""
+
+    LONG = "The quarterly report covers travel, training, and equipment, and it runs long enough to wrap twice. " * 2
+
+    def say(self, screen):
+        from rich.markdown import Markdown
+        from rich.padding import Padding
+        from rich.panel import Panel
+        from rich.table import Table
+        c = screen.console
+        c.print(f"  [bold]{self.LONG}[/bold]")
+        c.print(Padding(Markdown(f"# Heading\n\n{self.LONG}\n\n- one\n- {self.LONG}\n\n```\ncode stays as it is\n```"), (0, 0, 0, 2)))
+        c.print(Panel(self.LONG, title="Save this file?", border_style="yellow"))
+        table = Table("Name", "What it does")
+        table.add_row("/memo", self.LONG)
+        c.print(table)
+        c.print("    [cyan]/briefing[/cyan] [dim]" + self.LONG + "[/dim]", no_wrap=True, overflow="ellipsis")
+        screen.transcript.tag = "detail"
+        c.print("[dim]" + self.LONG + "[/dim]")
+        screen.transcript.tag = None
+        c.print("日本語の長い文章です。" * 12)
+        c.print()
+
+    def sized(self, screen, columns):
+        from prompt_toolkit.data_structures import Size
+        screen._size = lambda: Size(rows=40, columns=columns)
+
+    def settle(self, screen):
+        screen._body_text()
+        screen._width_since = 0
+        screen._body_text()
+
+    def test_a_new_width_gives_exactly_what_printing_at_that_width_gives(self):
+        for first, then in ((150, 90), (90, 150), (150, 40), (60, 61)):
+            with sandbox(), bare_screen() as resized, bare_screen() as direct:
+                resized.side = direct.side = False
+                self.sized(resized, first)
+                self.say(resized)
+                self.sized(resized, then)
+                self.settle(resized)
+                self.sized(direct, then)
+                self.say(direct)
+                self.assertEqual(resized.transcript.lines, direct.transcript.lines, (first, then))
+                self.assertFalse(resized.transcript.stale(resized.body_size()[0]))
+                self.assertEqual(resized.transcript._count, len(resized.transcript.lines))
+                for _, row in resized.transcript.lines:
+                    self.assertLessEqual(cli.cell_len("".join(t for _, t in row)), then - 1)
+
+    def test_the_side_panel_arriving_rewraps_what_was_already_there(self):
+        with sandbox(), bare_screen() as screen:
+            self.sized(screen, 140)
+            self.assertFalse(screen.side_shown())
+            screen.console.print("    " + self.LONG)
+            before = screen.transcript.plain_text()
+            screen.started = True
+            self.assertTrue(screen.side_shown())
+            self.settle(screen)
+            after = screen.transcript.plain_text()
+            self.assertNotEqual(before, after)
+            self.assertEqual(" ".join(after.split()), " ".join(before.split()))   # every word is still there
+            room = 140 - cli.SIDE_PANEL_WIDTH - 1
+            self.assertTrue(all(cli.cell_len(r) < room for r in after.splitlines()))
+
+    def test_a_drag_is_redrawn_once_it_stops(self):
+        with sandbox(), bare_screen() as screen:
+            screen.side = False
+            self.sized(screen, 150)
+            screen.console.print(self.LONG)
+            screen._body_text()
+            drawn = []
+            saved, cli._printed_at = cli._printed_at, lambda source, width: drawn.append(width) or saved(source, width)
+            try:
+                for columns in range(149, 100, -1):   # every step of a drag
+                    self.sized(screen, columns)
+                    screen._body_text()
+                self.assertEqual(drawn, [])
+                screen._width_since -= 2 * cli.RESIZE_SETTLE_SECONDS   # the window has been still for a while
+                screen._body_text()
+                screen._body_text()
+                self.assertEqual(drawn, [100])
+            finally:
+                cli._printed_at = saved
+
+    def test_prompts_mid_line_raw_writes_and_failures_keep_what_they_drew(self):
+        with sandbox(), bare_screen() as screen:
+            screen.side = False
+            self.sized(screen, 120)
+            c = screen.console
+            c.print("[bold yellow]Choice (y/n):[/bold yellow] ", end="")
+            c.print("y")
+            screen.transcript.write("raw line\n")
+            c.print(self.LONG)
+
+            class Fragile:
+                drawn = 0
+                def __rich__(self):
+                    Fragile.drawn += 1
+                    if Fragile.drawn > 1:
+                        raise RuntimeError("only once")
+                    return "fragile but shown"
+            c.print(Fragile())
+            self.sized(screen, 70)
+            self.settle(screen)
+            shown = screen.transcript.plain_text().splitlines()
+            self.assertEqual(shown[0], "Choice (y/n): y")
+            self.assertEqual(shown[1], "raw line")
+            self.assertEqual(shown[-1], "fragile but shown")
+            self.assertGreater(len(shown), 5)   # the long line was wrapped again
+            self.settle(screen)                 # and a failed entry is not tried at every draw
+            self.assertEqual(Fragile.drawn, 2)
+
+    def test_the_cap_drops_the_oldest_and_a_resize_never_brings_it_back(self):
+        with sandbox(), bare_screen() as screen:
+            screen.side = False
+            self.sized(screen, 120)
+            for n in range(cli.MAX_TRANSCRIPT_LINES + 300):
+                screen.console.print(f"line {n} " + "word " * 15)
+            t = screen.transcript
+            self.assertEqual(len(t.lines), cli.MAX_TRANSCRIPT_LINES)
+            self.assertEqual(t._count, cli.MAX_TRANSCRIPT_LINES)
+            self.assertIn("line 300 ", t.plain_text().splitlines()[0])
+            self.sized(screen, 40)
+            self.settle(screen)
+            self.assertEqual(len(t.lines), cli.MAX_TRANSCRIPT_LINES)   # each line now takes several rows
+            self.assertEqual(t._count, cli.MAX_TRANSCRIPT_LINES)
+            self.assertTrue(t.plain_text().splitlines()[-1].strip().endswith("word"))
+            self.assertIn(f"line {cli.MAX_TRANSCRIPT_LINES + 299} ", t.plain_text())
+
+    def test_printing_and_resizing_at_once_lose_nothing(self):
+        with sandbox(), bare_screen() as screen:
+            screen.side = False
+            self.sized(screen, 120)
+            stop = threading.Event()
+            failures = []
+
+            def resize():
+                widths = [60, 150, 90, 120]
+                n = 0
+                while not stop.is_set():
+                    try:
+                        self.sized(screen, widths[n % 4])
+                        screen._width_since = 0
+                        screen._body_text()
+                        screen._width_since = 0
+                        screen._body_text()
+                    except BaseException as e:
+                        failures.append(e)
+                    n += 1
+            thread = threading.Thread(target=resize, daemon=True)
+            thread.start()
+            for n in range(300):
+                screen.console.print(f"[bold]item {n}[/bold] " + "word " * 25)
+                if n % 50 == 0:
+                    cli_detail(screen, f"detail {n}")
+            stop.set()
+            thread.join(5)
+            self.assertEqual(failures, [])
+            self.sized(screen, 100)
+            self.settle(screen)
+            said = " ".join(screen.transcript.plain_text().split())
+            self.assertEqual(said.count("item "), 300)
+            self.assertTrue(all(f"item {n} " in said for n in range(300)))
+            self.assertEqual(sum(tag == "detail" for tag, _ in screen.transcript.lines), 6)
+            self.assertLess(said.index("item 0 "), said.index("detail 0"))
+            self.assertLess(said.index("detail 0"), said.index("item 1 "))
+
+    def test_a_real_sitting_rewraps_while_it_runs(self):
+        from prompt_toolkit.data_structures import Size
+        client = ScriptedClient([text(self.LONG)])
+        seen = {}
+
+        def script(pipe, screen):
+            screen.side = False
+            screen._size = lambda: Size(rows=40, columns=150)
+            mode(screen, "input")
+            pipe.send_text("Tell me about the report" + ENTER)
+            wait_for(lambda: "wrap twice" in screen.transcript.plain_text())
+            mode(screen, "input")
+            wait_for(lambda: not screen.transcript.stale(149))
+            seen["wide"] = [r for r in screen.transcript.plain_text().splitlines() if "quarterly" in r]
+            screen._size = lambda: Size(rows=40, columns=50)
+            screen.invalidate()
+            wait_for(lambda: not screen.transcript.stale(49))
+            seen["narrow"] = screen.transcript.plain_text().splitlines()
+            pipe.send_text("/exit" + ENTER)
+
+        with sandbox(client=client):
+            fullscreen(cli._session, script)
+        self.assertTrue(any(cli.cell_len(r) > 100 for r in seen["wide"]))
+        self.assertTrue(all(cli.cell_len(r) <= 49 for r in seen["narrow"]))
+        self.assertIn("Tell me about the report", "\n".join(seen["narrow"]))
+
+
+def cli_detail(screen, markup):
+    screen.transcript.tag = "detail"
+    try:
+        screen.console.print(markup)
+    finally:
+        screen.transcript.tag = None
