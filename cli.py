@@ -41,7 +41,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-VERSION = "2.0.3"
+VERSION = "2.1.0"
 
 # When output is redirected to a file or pipe, Windows uses the ANSI code page, which cannot encode the symbols
 # printed here; degrade to "?" instead of crashing mid-turn.
@@ -2751,6 +2751,33 @@ def read_clipboard(max_chars: int = 30000) -> str:
     return text if text.strip() else "(Clipboard contains only whitespace)"
 
 
+def _set_clipboard_text(text: str) -> str | None:
+    """Puts text on the Windows clipboard. None when it worked, otherwise what went wrong."""
+    data = text.encode("utf-16-le") + b"\x00\x00"
+    h_mem = _kernel32.GlobalAlloc(_GMEM_MOVEABLE, len(data))
+    if not h_mem:
+        return "GlobalAlloc failed for clipboard."
+    ptr = _kernel32.GlobalLock(h_mem)
+    if not ptr:
+        _kernel32.GlobalFree(h_mem)
+        return "GlobalLock failed for clipboard."
+    try:
+        ctypes.memmove(ptr, data, len(data))
+    finally:
+        _kernel32.GlobalUnlock(h_mem)
+    if not _user32.OpenClipboard(None):
+        _kernel32.GlobalFree(h_mem)
+        return "Could not open Windows clipboard (another program may be using it)."
+    try:
+        _user32.EmptyClipboard()
+        if not _user32.SetClipboardData(_CF_UNICODETEXT, h_mem):
+            _kernel32.GlobalFree(h_mem)
+            return "SetClipboardData failed."
+    finally:
+        _user32.CloseClipboard()
+    return None
+
+
 @tool("Copying to clipboard", text="The text to place onto the Windows clipboard.")
 def write_clipboard(text: str) -> str:
     """Copy text directly onto the user's Windows clipboard so they can immediately Ctrl+V paste it into
@@ -2763,30 +2790,9 @@ def write_clipboard(text: str) -> str:
             "[cyan]" + escape(_visible_controls(_head_lines(text, 40))) + "[/cyan]",
         ):
             return "Operation aborted: User did NOT approve writing to the clipboard."
-        data = text.encode("utf-16-le") + b"\x00\x00"
-        h_mem = _kernel32.GlobalAlloc(_GMEM_MOVEABLE, len(data))
-        if not h_mem:
-            return "Error: GlobalAlloc failed for clipboard."
-        ptr = _kernel32.GlobalLock(h_mem)
-        if not ptr:
-            _kernel32.GlobalFree(h_mem)
-            return "Error: GlobalLock failed for clipboard."
-        try:
-            ctypes.memmove(ptr, data, len(data))
-        finally:
-            _kernel32.GlobalUnlock(h_mem)
-
-        if not _user32.OpenClipboard(None):
-            _kernel32.GlobalFree(h_mem)
-            return "Error: Could not open Windows clipboard."
-        try:
-            _user32.EmptyClipboard()
-            if not _user32.SetClipboardData(_CF_UNICODETEXT, h_mem):
-                _kernel32.GlobalFree(h_mem)
-                return "Error: SetClipboardData failed."
-        finally:
-            _user32.CloseClipboard()
-
+        failure = _set_clipboard_text(text)
+        if failure:
+            return f"Error: {failure}"
         console.print(f"  [bold green]✓ Copied {len(text)} chars to clipboard[/bold green]")
         return f"Success: Copied {len(text)} characters to the Windows clipboard."
     except Exception as e:
@@ -5176,6 +5182,10 @@ def _skills_prompt_section(skills: dict[str, dict]) -> str:
 # --- ESC detection: peek the console input buffer without consuming typed-ahead text ---
 _kernel32.GetStdHandle.restype = wintypes.HANDLE
 _kernel32.GetStdHandle.argtypes = [wintypes.DWORD]
+_kernel32.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+_kernel32.GetConsoleMode.restype = wintypes.BOOL
+_kernel32.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+_kernel32.SetConsoleMode.restype = wintypes.BOOL
 _kernel32.GetNumberOfConsoleInputEvents.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
 _kernel32.FlushConsoleInputBuffer.argtypes = [wintypes.HANDLE]
 
@@ -6474,6 +6484,16 @@ def _soften_style(style: str) -> str:
     return " ".join(parts)
 
 
+WHEEL_LINES = 3   # lines one notch of the mouse wheel moves the conversation
+
+
+def mouse_wanted() -> bool:
+    """config.json "mouse": false turns the mouse off in the full-screen view. With it on, the wheel scrolls and a
+    click picks a choice, but the classic console no longer selects text by dragging (Windows Terminal still does
+    with Shift held); /copy puts the last reply on the clipboard either way."""
+    return _read_config().get("mouse", True) is not False
+
+
 def _fullscreen_wanted() -> bool:
     """The full-screen view is the default on a real console. --classic, EUSTACE_CLASSIC=1 or "ui": "classic" in
     config.json keeps the previous scrolling layout, and so does anything that rules out the input box."""
@@ -6725,6 +6745,7 @@ class _Screen:
         self.side = True            # Ctrl+B hides or shows the side panel
         self.started = False        # set by the first message sent
         self.scroll = 0             # lines scrolled up from the newest
+        self._rows_seen: tuple[int, bool, int] | None = None   # (rows, details, width) at the last draw
         self.status: str | None = None
         self.frame = 0
         self.preview = ""
@@ -6880,13 +6901,37 @@ class _Screen:
         def _(event):
             self.side = not self.side
 
+        # -- scrolling the conversation. Up/Down and Home/End belong to the input box and the choices, so they
+        # scroll only while Eustace works; with Ctrl held they scroll in every mode.
+        page = lambda: max(self._height() - 2, 1)
+
         @kb.add("pageup")
         def _(event):
-            self.scroll += max(self._height() - 2, 1)
+            self.scroll_by(page())
 
         @kb.add("pagedown")
         def _(event):
-            self.scroll = max(self.scroll - max(self._height() - 2, 1), 0)
+            self.scroll_by(-page())
+
+        @kb.add("c-up")
+        @kb.add("up", filter=in_busy)
+        def _(event):
+            self.scroll_by(1)
+
+        @kb.add("c-down")
+        @kb.add("down", filter=in_busy)
+        def _(event):
+            self.scroll_by(-1)
+
+        @kb.add("c-home")
+        @kb.add("home", filter=in_busy)
+        def _(event):
+            self.scroll_by(MAX_TRANSCRIPT_LINES * 4)   # clamped to the oldest line when drawn
+
+        @kb.add("c-end")
+        @kb.add("end", filter=in_busy)
+        def _(event):
+            self.scroll = 0
 
         def prefix(lineno, wrap_count):
             return [("class:prompt", "> ")] if lineno == 0 and wrap_count == 0 else [("", "  ")]
@@ -6902,7 +6947,22 @@ class _Screen:
                 self._last_row = 0
                 return [("class:bad", f" (the conversation could not be drawn: {type(e).__name__}) ")]
 
-        self.body = layout.Window(controls.FormattedTextControl(
+        MouseEventType = _need("prompt_toolkit.mouse_events", UI_FEATURE).MouseEventType
+        self.mouse = mouse_wanted()
+
+        class Scrolling(controls.FormattedTextControl):
+            """The wheel moves the conversation, over the conversation and over the side panel alike (the
+            window's own scrolling would fight the cursor that keeps the newest line in view)."""
+            def mouse_handler(control, mouse_event):
+                if mouse_event.event_type == MouseEventType.SCROLL_UP:
+                    self.scroll_by(WHEEL_LINES)
+                    return None
+                if mouse_event.event_type == MouseEventType.SCROLL_DOWN:
+                    self.scroll_by(-WHEEL_LINES)
+                    return None
+                return super().mouse_handler(mouse_event)
+
+        self.body = layout.Window(Scrolling(
             body_text, focusable=True, show_cursor=False, get_cursor_position=lambda: Point(0, self._last_row)),
             wrap_lines=False)
         soft_panel = "class:panel" if get_theme() == "soft" else ""
@@ -6930,7 +6990,7 @@ class _Screen:
                     return [("class:bad", f" (this part could not be drawn: {type(e).__name__}) ")]
             return draw
 
-        text = lambda fn, **kw: layout.Window(controls.FormattedTextControl(guarded(fn)), dont_extend_height=True, **kw)
+        text = lambda fn, **kw: layout.Window(Scrolling(guarded(fn)), dont_extend_height=True, **kw)
         when = layout.ConditionalContainer
         side_on = filters.Condition(self.side_shown)
         soft = get_theme() == "soft"
@@ -6951,14 +7011,14 @@ class _Screen:
                     when(rounded(self.line), filter=in_line),
                 ]),
                 when(layout.Window(width=1, char=" " if soft else "│", style="class:bar.rule"), filter=side_on),
-                when(layout.Window(controls.FormattedTextControl(guarded(self._side_text)), width=SIDE_PANEL_WIDTH, style=panel),
+                when(layout.Window(Scrolling(guarded(self._side_text)), width=SIDE_PANEL_WIDTH, style=panel),
                      filter=side_on),
             ]),
             text(self._hint_text, height=1),
         ], style="class:screen" if soft else "")
         style = _need("prompt_toolkit.styles", UI_FEATURE).Style.from_dict(_FS_STYLE)
         self.app = pt.Application(layout=layout.Layout(root, focused_element=self.body), key_bindings=kb, style=style,
-                                  full_screen=True, mouse_support=False, input=_UI_IO["input"], output=_UI_IO["output"])
+                                  full_screen=True, mouse_support=self.mouse, input=_UI_IO["input"], output=_UI_IO["output"])
         self.app.ttimeoutlen = 0.05
 
     # ---- what each part of the screen shows ---------------------------------------------------------
@@ -7005,6 +7065,12 @@ class _Screen:
                     raw = raw[width - 6:]
                 tail.append(raw)
             rows = rows + [[]] + [[("class:preview", "  " + t)] for t in tail[-max(height // 2, 3):]]
+        # Scrolled back, the lines being read stay put while new ones arrive below them. A redraw at another
+        # width or with details switched has different rows, so it keeps the distance from the newest instead.
+        seen = (len(rows), self.details, width)
+        if self.scroll and self._rows_seen and self._rows_seen[1:] == seen[1:] and seen[0] > self._rows_seen[0]:
+            self.scroll += seen[0] - self._rows_seen[0]
+        self._rows_seen = seen
         self.scroll = max(min(self.scroll, len(rows) - height), 0)
         end = len(rows) - self.scroll
         # A few rows more than fit: the window may be taller than it was when its height was last measured.
@@ -7017,6 +7083,12 @@ class _Screen:
             out.extend(row)
             out.append(("", "\n"))
         return out[:-1]
+
+    def scroll_by(self, lines: int) -> None:
+        """Moves the conversation: positive goes back toward older lines, negative toward the newest. Going past
+        either end stops there (the far end is clamped when the conversation is drawn)."""
+        self.scroll = max(self.scroll + lines, 0)
+        self.invalidate()
 
     def side_shown(self) -> bool:
         """The side panel needs a wide window. It stays off the start screen and appears with the first request."""
@@ -7118,9 +7190,25 @@ class _Screen:
         for i, (_, label) in enumerate(req.get("options", [])):
             style = "class:pick.current" if i == req.get("index") else ""
             lead = f" {'❯' if style else ' '} {i + 1}. "
+            click = self._menu_click(i)
             for n, row in enumerate(_wrap_cells(label, room - cell_len(lead) - 1)):
-                parts.append((style, f"{lead if n == 0 else ' ' * cell_len(lead)}{row} \n"))
-        return parts[:-1] + [(parts[-1][0], parts[-1][1].rstrip("\n"))]
+                parts.append((style, f"{lead if n == 0 else ' ' * cell_len(lead)}{row} \n", click))
+        return parts[:-1] + [(parts[-1][0], parts[-1][1].rstrip("\n"), *parts[-1][2:])]
+
+    def _menu_click(self, i: int):
+        """A click on a choice highlights it; a click on the highlighted one confirms it, like Enter. One stray
+        click never chooses, the same as a stray Enter with nothing highlighted."""
+        mouse_up = _need("prompt_toolkit.mouse_events", UI_FEATURE).MouseEventType.MOUSE_UP
+
+        def handler(mouse_event):
+            if mouse_event.event_type != mouse_up or self.mode != "menu":
+                return NotImplemented
+            if self._request.get("index") == i:
+                self._ui_finish(self._request["options"][i][0])
+            else:
+                self._request["index"] = i
+            return None
+        return handler
 
     def _hint_text(self):
         """The bottom row: the keys that matter right now on the left, the running version at the far right."""
@@ -7134,8 +7222,10 @@ class _Screen:
 
     def _hint_keys(self, room: int):
 
-        def keys(*pairs):
-            out, used = [("", " ")], 1
+        def keys(*pairs, lead=None):
+            style, text = lead or ("", " ")
+            out = [(style, text if cell_len(text) <= room else set_cell_size(text, max(room, 0)))]
+            used = cell_len(out[0][1])
             for key, what in pairs:   # in order of importance: a narrow window loses the last ones
                 used += cell_len(key) + cell_len(what) + 4
                 if used > room:
@@ -7145,20 +7235,22 @@ class _Screen:
         if self._flash:
             return [("class:flash", " " + self._flash)]
         details = ("Ctrl+O", "hide details" if self.details else "details")
+        scroll_key = "Wheel/PgUp" if self.mouse else "PgUp"
         if self.mode == "input":
             parts = keys(("Enter", "send"), ("/", "shortcuts"), ("Ctrl+V", "paste"), details,
                          ("Shift+Tab", "auto mode off" if PERMISSION_MODE == "auto" else "auto mode"),
-                         ("PgUp", "scroll back"), ("Ctrl+B", "side panel"), ("@", "name a file"))
+                         (scroll_key, "scroll back"), ("Ctrl+B", "side panel"), ("@", "name a file"))
         elif self.mode == "menu":
             parts = keys(("Up/Down", "choose"), ("Enter", "confirm"), ("Esc", "cancel"),
                          *([("V", "see every change")] if self._request.get("allow_view") else []), details)
         elif self.mode == "line":
             parts = keys(("Enter", "confirm"), ("Esc", "cancel"), ("Ctrl+V", "paste"))
         else:
-            parts = keys(("Esc", "stop"), details, ("PgUp", "scroll back"))
+            parts = keys(("Esc", "stop"), details, (scroll_key, "scroll back"))
         if self.scroll:
-            return [("class:flash", " Scrolled back. "), ("class:key", "PgDn"), ("class:hint", " returns to the newest   "),
-                    ("class:key", "PgUp"), ("class:hint", " goes further back")]
+            return keys(("Ctrl+End", "newest"), ("PgDn", "down a page"),
+                        ("Up/Down" if self.mode == "busy" else "Ctrl+Up/Down", "a line"),
+                        lead=("class:flash", " Scrolled back. "))
         return parts
 
     # ---- called from the worker thread --------------------------------------------------------------
@@ -7259,16 +7351,45 @@ class _Screen:
         thread.join(timeout=5)
 
 
+_ENABLE_QUICK_EDIT_MODE, _ENABLE_EXTENDED_FLAGS = 0x0040, 0x0080
+
+
+def _console_input_mode() -> int | None:
+    """The console's input mode, or None when there is no console to ask (a pipe, a test)."""
+    try:
+        mode = wintypes.DWORD()
+        if _kernel32.GetConsoleMode(_kernel32.GetStdHandle(_STD_INPUT_HANDLE), ctypes.byref(mode)):
+            return int(mode.value)
+    except Exception:
+        pass
+    return None
+
+
+def _set_console_input_mode(mode: int) -> None:
+    try:
+        _kernel32.SetConsoleMode(_kernel32.GetStdHandle(_STD_INPUT_HANDLE), wintypes.DWORD(mode))
+    except Exception:
+        pass
+
+
 def _run_fullscreen(session) -> None:
     """Runs session() inside the full-screen view, then puts the classic console back."""
     global console, SCREEN
     classic = console
     screen = _Screen()
     SCREEN, console = screen, screen.console
+    # The classic console keeps mouse drags for selecting text (Quick Edit) and never passes the wheel on while
+    # it does. With the mouse on, Quick Edit is off while the view runs and the window gets exactly its old
+    # mode back afterward, so selecting works again at the prompt Eustace returns to.
+    saved_mode = _console_input_mode() if screen.mouse else None
+    if saved_mode is not None:
+        _set_console_input_mode((saved_mode | _ENABLE_EXTENDED_FLAGS) & ~_ENABLE_QUICK_EDIT_MODE)
     try:
         screen.run(session)
     finally:
         SCREEN, console = None, classic
+        if saved_mode is not None:
+            _set_console_input_mode(saved_mode)
     if screen.error is not None and not isinstance(screen.error, (SystemExit, _Quit, EOFError)):
         raise screen.error
 
@@ -7321,9 +7442,42 @@ def _cmd_help(state: dict, arg: str) -> None:
     console.print(
         "  [dim]Enter sends · Alt+Enter or a trailing \\ adds a line · ↑↓ history · @ completes a file path\n"
         "  Shift+Tab switches auto mode · ESC or Ctrl+C stops a reply · EUSTACE_PLAIN=1 switches back to the plain prompt\n"
-        "  Ctrl+O shows or hides details · Ctrl+B shows or hides the side panel · PgUp/PgDn scroll · eustace --classic starts the layout from before 2.0\n"
-        "  /undo puts back files Eustace changed in the last 7 days, newest first; changes made by shell commands are not covered[/dim]"
+        "  Ctrl+O shows or hides details · Ctrl+B shows or hides the side panel · mouse wheel, PgUp/PgDn or Ctrl+Up/Down scroll · eustace --classic starts the layout from before 2.0\n"
+        "  /undo puts back files Eustace changed in the last 7 days, newest first; changes made by shell commands are not covered\n"
+        "  To copy text: /copy (last reply) or /copy all. Hold Shift while dragging to select in Windows Terminal;\n"
+        "  \"mouse\": false in .eustace\\config.json gives drag-selecting back to the classic console and turns off the wheel[/dim]"
     )
+
+
+def _message_text(message: dict) -> str:
+    content = message.get("content")
+    if isinstance(content, list):   # parts: keep the text ones
+        content = "\n".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text")
+    return content if isinstance(content, str) else ""
+
+
+def _cmd_copy(state: dict, arg: str) -> None:
+    """/copy puts Eustace's last reply on the clipboard; /copy all, everything shown in the conversation."""
+    if arg.strip().lower() == "all":
+        text = SCREEN.transcript.plain_text() if SCREEN is not None else "\n\n".join(
+            _message_text(m) for m in state["messages"] if m.get("role") in ("user", "assistant") and _message_text(m).strip())
+        what = "the conversation"
+    elif arg.strip():
+        console.print("[yellow]Use /copy for the last reply, or /copy all for the whole conversation.[/yellow]")
+        return
+    else:
+        text = next((_message_text(m) for m in reversed(state["messages"])
+                     if m.get("role") == "assistant" and _message_text(m).strip()), "")
+        what = "the last reply"
+    text = text.strip()
+    if not text:
+        console.print("[dim]There is nothing to copy yet.[/dim]")
+        return
+    failure = _set_clipboard_text(text)
+    if failure:
+        console.print(f"[red]Could not copy {what}: {escape(failure)}[/red]")
+    else:
+        console.print(f"[green]✓ Copied {what} ({len(text):,} characters). Ctrl+V pastes it.[/green]")
 
 
 def _cmd_status(state: dict, arg: str) -> None:
@@ -7550,6 +7704,7 @@ COMMANDS: dict[str, tuple[str, typing.Callable[[dict, str], None]]] = {
     "/key": ("Check whether the API key works right now", _cmd_key),
     "/open": ("Open a file Eustace just saved: /open [number]", _cmd_open),
     "/show": ("Show a file Eustace just saved in its folder: /show [number]", _cmd_show),
+    "/copy": ("Copy the last reply to the clipboard: /copy [all]", _cmd_copy),
     "/permissions": ("List allow rules: /permissions [remove N]", _cmd_permissions),
     "/skills": ("List the skills loaded for this folder", _cmd_skills),
     "/exit": ("Quit Eustace", _cmd_exit),
