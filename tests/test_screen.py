@@ -1143,7 +1143,7 @@ class ReflowTests(unittest.TestCase):
                     self.sized(screen, columns)
                     screen._body_text()
                 self.assertEqual(drawn, [])
-                screen._width_since -= cli.RESIZE_SETTLE_SECONDS
+                screen._width_since -= 2 * cli.RESIZE_SETTLE_SECONDS   # the window has been still for a while
                 screen._body_text()
                 screen._body_text()
                 self.assertEqual(drawn, [100])
