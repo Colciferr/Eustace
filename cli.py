@@ -5138,7 +5138,7 @@ def discover_skills(cwd: str) -> dict[str, dict]:
             if not skill:
                 continue
             name = skill["name"]
-            if f"/{name}" in COMMANDS or name in _COMMAND_ALIASES:
+            if f"/{name}" in COMMANDS or f"/{name}" in _COMMAND_ALIASES:
                 console.print(f"  [dim yellow]Skipped skill {escape(name)}: /{escape(name)} is a built-in command.[/dim yellow]")
                 continue
             if name in found or any(p["name"] == name for p in pending):
@@ -7389,7 +7389,8 @@ COMMANDS: dict[str, tuple[str, typing.Callable[[dict, str], None]]] = {
     "/skills": ("List the skills loaded for this folder", _cmd_skills),
     "/exit": ("Quit Eustace", _cmd_exit),
 }
-_COMMAND_ALIASES = {"/quit": "/exit", "exit": "/exit", "quit": "/exit", "cls": "/clear", "clear": "/clear"}
+# Every command starts with a slash. A bare word ("exit", "clear") is always a message for Eustace.
+_COMMAND_ALIASES = {"/quit": "/exit", "/cls": "/clear"}
 
 
 STARTER_EXAMPLES = (
@@ -7542,10 +7543,7 @@ def _session() -> None:
             raw_input = user_input.splitlines()[0]
 
             word, _, arg = user_input.partition(" ")
-            # A bare word such as "exit" or "clear" is a command only when it is the whole message: "clear the
-            # table in notes.docx" and "exit interview questions" are requests.
-            alias_key = word.lower() if word.startswith("/") else user_input.lower()
-            name = _COMMAND_ALIASES.get(alias_key, word.lower())
+            name = _COMMAND_ALIASES.get(word.lower(), word.lower())
             if name in COMMANDS:
                 COMMANDS[name][1](state, arg.strip())
                 continue

@@ -918,22 +918,22 @@ class SecondLookTests(unittest.TestCase):
             cli._ACTIVITY.update(saved[0])
             cli._TURN["request"] = saved[1]
 
-    def test_bare_words_are_commands_only_when_they_are_the_whole_message(self):
+    def test_only_slash_commands_are_commands(self):
         saved_init, saved_model, saved_name = cli._init_client, cli.MODEL, cli.AUTOSAVE_NAME
         cli._init_client = lambda: None
         try:
-            client = ScriptedClient([text("Cleared the table.")], [text("Here are some questions.")])
+            client = ScriptedClient(*[[text(f"reply {n}")] for n in range(6)])
             with sandbox(client=client, approval=RecordingApproval()):
-                with typed("clear the table in notes.docx", "exit interview questions please", "cls", "exit"):
+                with typed("exit", "quit", "cls", "clear", "exit interview questions please", "help", "/cls", "/quit"):
                     cli.main()
                 shown = output()
-            self.assertEqual(len(client.requests), 2)                # both sentences reached the model
-            self.assertIn("Cleared the table.", shown)
-            self.assertIn("Here are some questions.", shown)
-            self.assertIn("Context cleared", shown)                  # "cls" alone
-            self.assertIn("Goodbye", shown)                          # "exit" alone
+            self.assertEqual(len(client.requests), 6)                # every bare word went to the model as a message
+            self.assertIn("reply 5", shown)
+            self.assertIn("Context cleared", shown)                  # /cls
+            self.assertEqual(shown.count("Goodbye"), 1)              # only /quit left
         finally:
             cli._init_client, cli.MODEL, cli.AUTOSAVE_NAME = saved_init, saved_model, saved_name
+        self.assertTrue(all(key.startswith("/") for key in list(cli.COMMANDS) + list(cli._COMMAND_ALIASES)))
 
 
 if __name__ == "__main__":
