@@ -6404,12 +6404,66 @@ MAX_TRANSCRIPT_LINES = 5000
 SIDE_PANEL_WIDTH = 32
 SIDE_PANEL_MIN_COLUMNS = 100
 CLASSIC_UI = "--classic" in _ARGS
+# The full-screen view's own colors: an off-black ground with off-white text, so nothing is at full contrast,
+# and a second, slightly lighter shade for the bar, the side panel and the input box. Every color is given as
+# an exact value. The console's own sixteen are not used, because Windows PowerShell's shortcut redefines two of
+# them (its "dark yellow" is nearly white and its "dark magenta" is navy), and the console ignores "dim".
+# Each text color keeps a contrast of at least 4.5:1 on both grounds (tests check this).
+THEME = {
+    "ground": "#161618", "panel": "#1f1f23", "line": "#3a3a41",
+    "text": "#d2d2d6", "strong": "#ebebee", "dim": "#93939b",
+    "blue": "#74b4e4", "cyan": "#6fc2cf", "green": "#84c98e", "yellow": "#dcc472", "red": "#e88484", "magenta": "#c9a0dc",
+    "dim_cyan": "#6da1ab", "dim_green": "#7aab82", "dim_yellow": "#b3a369", "dim_red": "#c97f7f",
+}
+_ANSI_SOFT = {   # what Rich's named colors become in the conversation
+    "ansiblack": THEME["panel"], "ansired": THEME["red"], "ansigreen": THEME["green"], "ansiyellow": THEME["yellow"],
+    "ansiblue": THEME["blue"], "ansimagenta": THEME["magenta"], "ansicyan": THEME["cyan"], "ansigray": THEME["text"],
+    "ansibrightblack": THEME["dim"], "ansibrightred": THEME["red"], "ansibrightgreen": THEME["green"],
+    "ansibrightyellow": THEME["yellow"], "ansibrightblue": THEME["blue"], "ansibrightmagenta": THEME["magenta"],
+    "ansibrightcyan": THEME["cyan"], "ansiwhite": THEME["strong"],
+}
+_DIM_SOFT = {THEME["cyan"]: THEME["dim_cyan"], THEME["green"]: THEME["dim_green"], THEME["yellow"]: THEME["dim_yellow"],
+             THEME["red"]: THEME["dim_red"]}
 _FS_STYLE = {
     **_UI_STYLE,
-    "bar": "#8f8f8f", "bar.name": "bold #f2f2f2", "bar.title": "#b0b0b0", "bar.rule": "#303030",
-    "ok": "ansigreen", "warn": "ansiyellow", "bad": "bold ansired", "key": "#cccccc", "hint": "#8f8f8f",
-    "preview": "#8f8f8f", "working": "ansicyan",
+    "screen": f"bg:{THEME['ground']} {THEME['text']}", "panel": f"bg:{THEME['panel']}",
+    "frame.border": THEME["line"], "prompt": f"bold {THEME['blue']}", "status": THEME["dim"], "question": f"bold {THEME['strong']}",
+    "pick.current": f"bg:#27414f {THEME['strong']}", "pick.meta": THEME["dim"], "current": THEME["blue"],
+    "auto": f"bold {THEME['yellow']}", "admin": f"bg:{THEME['red']} {THEME['ground']} bold", "flash": THEME["yellow"],
+    "bar": THEME["dim"], "bar.name": f"bold {THEME['strong']}", "bar.title": THEME["text"], "bar.rule": THEME["line"],
+    "ok": THEME["green"], "warn": THEME["yellow"], "bad": f"bold {THEME['red']}", "key": THEME["text"], "hint": THEME["dim"],
+    "preview": THEME["dim"], "working": THEME["cyan"],
 }
+
+
+def get_theme() -> str:
+    """config.json "theme": "soft" (default: Eustace paints the off-black ground itself) or "console" (keep the
+    window's own background and text color; the softened accent colors still apply)."""
+    value = _read_config().get("theme", "soft")
+    return "console" if isinstance(value, str) and value.strip().lower() == "console" else "soft"
+
+
+def _soften_style(style: str) -> str:
+    """A style Rich produced, with the console's named colors and "dim" replaced by the theme's exact colors."""
+    parts, dim, fg_at = [], False, None
+    for token in style.split():
+        if token == "dim":
+            dim = True
+        elif token.startswith("bg:"):
+            parts.append("bg:" + _ANSI_SOFT.get(token[3:], token[3:]))
+        elif token in _ANSI_SOFT or token.startswith("#"):
+            fg_at = len(parts)
+            parts.append(_ANSI_SOFT.get(token, token))
+        else:
+            parts.append(token)
+    if dim:
+        if fg_at is None:
+            parts.append(THEME["dim"])
+        else:
+            parts[fg_at] = _DIM_SOFT.get(parts[fg_at], parts[fg_at])
+    elif fg_at is None and "bold" in parts:
+        parts.append(THEME["strong"])   # emphasis is a step brighter than body text, not pure white
+    return " ".join(parts)
 
 
 def _fullscreen_wanted() -> bool:
@@ -6464,7 +6518,8 @@ class _Transcript:
         self._ansi = _need("prompt_toolkit.formatted_text", UI_FEATURE)
 
     def _parse(self, line: str) -> list[tuple[str, str]]:
-        return _merge_fragments(self._ansi.to_formatted_text(self._ansi.ANSI(line.replace("\r", ""))))
+        raw = self._ansi.to_formatted_text(self._ansi.ANSI(line.replace("\r", "")))
+        return _merge_fragments((_soften_style(style), text) for style, text, *_ in raw)
 
     def write(self, text: str) -> int:
         with self._lock:
@@ -6699,14 +6754,16 @@ class _Screen:
         self.body = layout.Window(controls.FormattedTextControl(
             self._body_text, focusable=True, show_cursor=False, get_cursor_position=lambda: Point(0, self._last_row)),
             wrap_lines=False)
+        soft_panel = "class:panel" if get_theme() == "soft" else ""
         self.editor = layout.Window(controls.BufferControl(buffer=buf), get_line_prefix=prefix, wrap_lines=True,
-                                    height=layout.Dimension(min=1, max=8), dont_extend_height=True)
+                                    height=layout.Dimension(min=1, max=8), dont_extend_height=True, style=soft_panel)
         self.line = layout.Window(controls.BufferControl(buffer=self.line_buf), get_line_prefix=line_prefix,
-                                  wrap_lines=True, height=layout.Dimension(min=1, max=3), dont_extend_height=True)
+                                  wrap_lines=True, height=layout.Dimension(min=1, max=3), dont_extend_height=True,
+                                  style=soft_panel)
         def rounded(inside):
             """A box with the same rounded corners as the panels in the conversation (prompt_toolkit's own Frame
             has square ones)."""
-            edge = lambda char, **kw: layout.Window(char=char, style="class:frame.border", **kw)
+            edge = lambda char, **kw: layout.Window(char=char, style="class:frame.border " + panel, **kw)
             return layout.HSplit([
                 layout.VSplit([edge("╭", width=1, height=1), edge("─", height=1), edge("╮", width=1, height=1)]),
                 layout.VSplit([edge("│", width=1), inside, edge("│", width=1)]),
@@ -6716,13 +6773,17 @@ class _Screen:
         text = lambda fn, **kw: layout.Window(controls.FormattedTextControl(fn), dont_extend_height=True, **kw)
         when = layout.ConditionalContainer
         side_on = filters.Condition(self.side_shown)
+        soft = get_theme() == "soft"
+        panel = "class:panel" if soft else ""
         root = layout.HSplit([
-            text(self._bar_text, height=1),
-            layout.Window(height=1, char="─", style="class:bar.rule"),
+            text(self._bar_text, height=1, style=panel),
+            # with its own shade the bar needs no rule under it; on the console's ground the rule separates it
+            layout.Window(height=1, char=" " if soft else "─", style="class:bar.rule"),
             layout.VSplit([
                 self.body,
-                when(layout.Window(width=1, char="│", style="class:bar.rule"), filter=side_on),
-                when(layout.Window(controls.FormattedTextControl(self._side_text), width=SIDE_PANEL_WIDTH), filter=side_on),
+                when(layout.Window(width=1, char=" " if soft else "│", style="class:bar.rule"), filter=side_on),
+                when(layout.Window(controls.FormattedTextControl(self._side_text), width=SIDE_PANEL_WIDTH, style=panel),
+                     filter=side_on),
             ]),
             when(text(self._status_text, height=1), filter=filters.Condition(lambda: self.status is not None)),
             when(rounded(self.editor), filter=in_input),
@@ -6730,7 +6791,7 @@ class _Screen:
             when(text(self._menu_text), filter=in_menu),
             when(rounded(self.line), filter=in_line),
             text(self._hint_text, height=1),
-        ])
+        ], style="class:screen" if soft else "")
         style = _need("prompt_toolkit.styles", UI_FEATURE).Style.from_dict(_FS_STYLE)
         self.app = pt.Application(layout=layout.Layout(root, focused_element=self.body), key_bindings=kb, style=style,
                                   full_screen=True, mouse_support=False, input=_UI_IO["input"], output=_UI_IO["output"])

@@ -764,5 +764,64 @@ class RegressionsFromTheFirstRealRunTests(unittest.TestCase):
             self.assertIn("auto mode off", "".join(t for _, t in screen._hint_text()))
 
 
+
+class ThemeTests(unittest.TestCase):
+    @staticmethod
+    def luminance(hex_color):
+        channels = [int(hex_color[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+        r, g, b = (c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in channels)
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+    def contrast(self, a, b):
+        hi, lo = sorted((self.luminance(a), self.luminance(b)), reverse=True)
+        return (hi + 0.05) / (lo + 0.05)
+
+    def test_every_text_color_is_readable_on_both_grounds_and_none_is_harsh(self):
+        grounds = (cli.THEME["ground"], cli.THEME["panel"])
+        for name, color in cli.THEME.items():
+            if name in ("ground", "panel", "line"):
+                continue
+            for ground in grounds:
+                ratio = self.contrast(color, ground)
+                self.assertGreaterEqual(ratio, 4.5, f"{name} on {ground}: {ratio:.1f}")   # WCAG AA for body text
+                self.assertLessEqual(ratio, 15.5, f"{name} on {ground} is harsher than the theme means to be")
+        self.assertGreaterEqual(self.contrast(cli.THEME["text"], cli.THEME["ground"]), 10)
+        self.assertLess(self.contrast(cli.THEME["ground"], "#000000"), 1.3)           # off-black, not gray
+        self.assertGreater(self.contrast(cli.THEME["panel"], cli.THEME["ground"]), 1.05)
+
+    def test_no_style_depends_on_the_consoles_own_sixteen_colors(self):
+        for key, value in cli._FS_STYLE.items():
+            if key in cli._UI_STYLE and key not in ("frame.border", "prompt", "status", "question", "pick.current", "pick.meta",
+                                                    "current", "auto", "admin", "flash"):
+                continue
+            self.assertNotIn("ansi", value, key)
+
+    def test_rich_colors_and_dim_become_exact_theme_colors(self):
+        soft = cli._soften_style
+        self.assertEqual(soft("ansiyellow bold"), f"{cli.THEME['yellow']} bold")       # PowerShell's "dark yellow" is nearly white
+        self.assertEqual(soft("dim"), cli.THEME["dim"])                               # the console ignores "dim"
+        self.assertEqual(soft("ansigreen dim"), cli.THEME["dim_green"])
+        self.assertEqual(soft("bold"), f"bold {cli.THEME['strong']}")
+        self.assertEqual(soft("ansicyan bg:ansiblack bold"), f"{cli.THEME['cyan']} bg:{cli.THEME['panel']} bold")
+        self.assertEqual(soft("#ffc1c5 bg:#4a1519"), "#ffc1c5 bg:#4a1519")           # exact colors pass through
+        self.assertEqual(soft(""), "")
+        self.assertEqual(soft("italic underline"), "italic underline")
+        with sandbox(), bare_screen() as screen:
+            screen.console.print("[dim]quiet[/dim] [bold yellow]loud[/bold yellow]")
+            styles = " ".join(style for style, _ in screen.transcript.lines[-1][1])
+        self.assertNotIn("ansi", styles)
+        self.assertNotIn("dim", styles)
+
+    def test_the_theme_setting(self):
+        with sandbox():
+            self.assertEqual(cli.get_theme(), "soft")
+            cli._update_config(theme="Console")
+            self.assertEqual(cli.get_theme(), "console")
+            with bare_screen() as screen:                      # builds without painting its own ground
+                self.assertTrue(screen.app is not None)
+            cli._update_config(theme=7)
+            self.assertEqual(cli.get_theme(), "soft")
+
+
 if __name__ == "__main__":
     unittest.main()
