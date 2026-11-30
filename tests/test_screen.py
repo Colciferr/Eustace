@@ -493,5 +493,213 @@ class ApiErrorTextTests(unittest.TestCase):
         self.assertNotIn("<html", line)
 
 
+class SidePanelTests(unittest.TestCase):
+    def setUp(self):
+        self.saved = (list(cli._TASKS), dict(cli._ACTIVITY))
+
+    def tearDown(self):
+        cli.set_tasks(self.saved[0])
+        cli._ACTIVITY.update(self.saved[1])
+
+    def side(self, screen):
+        return "".join(t for _, t in screen._side_text())
+
+    def test_it_shows_progress_documents_and_changes_and_hides_when_narrow_or_empty(self):
+        with sandbox(), bare_screen() as screen:
+            class Wide: rows, columns = 36, 124
+            class Narrow: rows, columns = 36, 90
+            screen._size = lambda: Wide
+            cli.set_tasks([])
+            cli._ACTIVITY.update(using=[], changed=[])
+            self.assertFalse(screen.side_shown())                      # nothing to show yet
+            cli.set_tasks([{"text": "Read the three reports", "status": "done"},
+                           {"text": "Write a summary that is long enough to need a second line here", "status": "in_progress"}])
+            cli._ACTIVITY.update(using=["C:\\Users\\me\\Downloads\\Kadena trip report.pdf", "notes.docx"],
+                                 changed=[("/x/Summary.docx", False), ("/x/roster.xlsx", True)])
+            self.assertTrue(screen.side_shown())
+            shown = self.side(screen)
+            self.assertIn("PROGRESS · 1 OF 2", shown)
+            self.assertIn("✓ Read the three reports", shown)
+            self.assertIn("❯ Write a summary", shown)
+            self.assertIn("notes.docx", shown)
+            self.assertIn("Summary.docx new", shown)
+            self.assertIn("roster.xlsx\n", shown)
+            self.assertTrue(all(cli.cell_len(line) <= cli.SIDE_PANEL_WIDTH for line in shown.splitlines()))
+            self.assertEqual(screen.body_size()[0], 124 - cli.SIDE_PANEL_WIDTH - 2)   # Rich draws beside it, not under
+            screen.side = False                                                       # Ctrl+B
+            self.assertFalse(screen.side_shown())
+            screen.side = True
+            screen._size = lambda: Narrow
+            self.assertFalse(screen.side_shown())
+            self.assertEqual(screen.body_size()[0], 89)
+
+    def test_a_request_records_what_it_read_and_changed_and_the_next_one_starts_clean(self):
+        client = ScriptedClient(
+            [call("read_file", json.dumps({"path": "notes.txt"}), id="r"), call("read_file", json.dumps({"path": "missing.txt"}), id="m", index=1),
+             call("write_file", json.dumps({"path": "out.txt", "content": "x"}), id="w", index=2)],
+            [text("done")], [text("hello again")])
+        with sandbox(client=client, approval=RecordingApproval(default=True)) as (ws, _):
+            with open(os.path.join(ws, "notes.txt"), "w") as f:
+                f.write("n")
+            messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "go"}]
+            cli.run_agent_turn(messages)
+            self.assertEqual(cli._ACTIVITY["using"], ["notes.txt"])                    # the failed read is not listed
+            self.assertEqual([(os.path.basename(p), existed) for p, existed in cli._ACTIVITY["changed"]], [("out.txt", False)])
+            messages.append({"role": "user", "content": "hi"})
+            cli.run_agent_turn(messages)
+            self.assertEqual(cli._ACTIVITY, {"using": [], "changed": []})
+
+    def test_with_the_panel_showing_a_checklist_update_is_one_line_in_the_conversation(self):
+        with sandbox(), bare_screen() as screen:
+            class Wide: rows, columns = 36, 124
+            screen._size = lambda: Wide
+            saved, saved_console = cli.SCREEN, cli.console
+            cli.SCREEN, cli.console = screen, screen.console
+            try:
+                cli.update_tasks([{"text": "Read them", "status": "done"}, {"text": "Write it", "status": "in_progress"}])
+            finally:
+                cli.SCREEN, cli.console = saved, saved_console
+            shown = screen.transcript.plain_text()
+            self.assertIn("❯ Write it", shown)
+            self.assertNotIn("Progress 1/2", shown)
+
+
+class PlainCardTests(unittest.TestCase):
+    """Approval and result cards in the full-screen view."""
+
+    def card(self, ws, context, title, detail="", diff=""):
+        from prompt_toolkit.input import create_pipe_input
+        with bare_screen() as screen:
+            saved, saved_console = cli.SCREEN, cli.console
+            cli.SCREEN, cli.console = screen, screen.console
+            handler = cli.CLIApprovalHandler()
+            handler.context = context
+            try:
+                cut = handler._plain_card(title, detail, diff)
+            finally:
+                cli.SCREEN, cli.console = saved, saved_console
+            return screen.transcript.plain_text(), cut, "\n".join("".join(t for _, t in row) for row in screen.transcript.visible(False))
+
+    def test_a_new_file_says_so_names_its_folder_and_previews_the_start(self):
+        diff = "--- a\n+++ b\n@@ -0,0 +1,9 @@\n" + "".join(f"+line {n}\n" for n in range(9))
+        with sandbox() as (ws, _):
+            target = os.path.join(ws, "Summary.txt")
+            everything, cut, plain = self.card(ws, {"kind": "write", "target": target, "command": None},
+                                               f"Create new file: {target}", "[bold red]Runs as Administrator[/bold red]", diff)
+        self.assertIn("Save this file?", plain)
+        self.assertIn("create Summary.txt in", plain)
+        self.assertIn(os.path.basename(ws), plain)                 # the folder is always named
+        self.assertIn("nothing you have will be replaced", plain)
+        self.assertIn("line 0", plain)
+        self.assertNotIn("line 8", plain)
+        self.assertIn("3 more lines (press V", plain)
+        self.assertTrue(cut)
+        self.assertIn("Runs as Administrator", plain)              # warnings are never dropped
+        self.assertNotIn("Create new file:", plain)                # the technical title is a detail (Ctrl+O)
+        self.assertIn(f"Create new file: {target}"[:60], everything.replace("\n", ""))
+
+    def test_an_existing_file_shows_what_goes_and_what_comes(self):
+        with sandbox() as (ws, _):
+            target = os.path.join(ws, "roster.txt")
+            open(target, "w").write("old\n")
+            _, cut, plain = self.card(ws, {"kind": "write", "target": target, "command": None}, "Edit",
+                                      diff="--- a\n+++ b\n@@\n-old name\n+new name\n")
+        self.assertIn("Change this file?", plain)
+        self.assertIn("1 line added, 1 removed", plain)
+        self.assertIn("- old name", plain)
+        self.assertIn("+ new name", plain)
+        self.assertIn("/undo", plain)
+        self.assertFalse(cut)
+
+    def test_a_command_is_shown_whole_with_control_characters_visible(self):
+        command = "Get-ChildItem C:\\Users | Sort-Object Length\x1b[2J" + " -Recurse" * 30
+        with sandbox() as (ws, _):
+            _, _, plain = self.card(ws, {"kind": "shell", "target": None, "command": command}, "Run PowerShell command")
+        self.assertIn("Run this command?", plain)
+        flat = plain.replace("\n", "").replace("│", "").replace(" ", "")
+        self.assertIn(cli._visible_controls(command).replace(" ", ""), flat)
+        self.assertNotIn("\x1b[2J", plain)
+        self.assertIn("can't be put back with /undo", plain)
+
+    def test_instruction_files_and_other_kinds(self):
+        with sandbox() as (ws, _):
+            _, _, plain = self.card(ws, {"kind": "write_instructions", "target": os.path.join(ws, "AGENT.md"), "command": None}, "Create")
+            self.assertIn("changes how Eustace behaves", plain)
+            _, _, plain = self.card(ws, {"kind": "read_outside", "target": "/elsewhere/regs/AFI.pdf", "command": None},
+                                    "Read file outside the working directory")
+            self.assertIn("Look outside your working folder?", plain)
+            self.assertIn("Read file: AFI.pdf in /elsewhere/regs", plain)
+            _, _, plain = self.card(ws, {"kind": "outlook", "target": None, "command": None}, "Create a draft email: Budget")
+            self.assertIn("Allow this?", plain)
+            self.assertIn("Create a draft email: Budget", plain)
+
+    def test_the_classic_layout_keeps_its_panel(self):
+        with sandbox() as (ws, _), typed("y"):
+            cli.write_file("a.txt", "x")
+            self.assertIn("Approval Required", output())
+            self.assertNotIn("Save this file?", output())
+
+    def test_result_card_open_and_show(self):
+        opened = []
+        saved_startfile = getattr(os, "startfile", None)
+        os.startfile = opened.append
+        try:
+            with sandbox(approval=RecordingApproval(default=True)) as (ws, _), bare_screen() as screen:
+                saved, saved_console = cli.SCREEN, cli.console
+                cli.SCREEN, cli.console = screen, screen.console
+                try:
+                    cli._TURN["id"] += 1
+                    cli.write_file("Summary.txt", "x")
+                    cli.write_file("tool.ps1", "x")
+                    cli._finalize_checkpoints(cli._TURN["id"])
+                    cli._print_result_card(cli._TURN["id"])
+                    shown = screen.transcript.plain_text()
+                    self.assertIn("Saved", shown)
+                    self.assertIn("Summary.txt", shown)
+                    self.assertIn("New · in", shown)
+                    cli._cmd_open({}, "")                      # two files: asks which
+                    self.assertEqual(opened, [])
+                    cli._cmd_open({}, "1")
+                    self.assertEqual(opened, [os.path.join(ws, "Summary.txt")])
+                    cli._cmd_open({}, "tool")                  # a script is never launched
+                    self.assertEqual(len(opened), 1)
+                    self.assertIn("only opens documents", screen.transcript.plain_text())
+                    cli._cmd_show({}, "2")
+                    self.assertEqual(opened[-1], ws)
+                finally:
+                    cli.SCREEN, cli.console = saved, saved_console
+                    cli._LAST_RESULT.clear()
+            with sandbox():
+                cli._cmd_open({}, "")
+                self.assertIn("hasn't saved a file", output())
+        finally:
+            if saved_startfile is None:
+                del os.startfile
+            else:
+                os.startfile = saved_startfile
+
+
+class StartScreenTests(unittest.TestCase):
+    def test_recent_work_is_named_by_what_was_asked(self):
+        with sandbox():
+            cli.save_session([{"role": "user", "content": "[Note from Eustace: x]\n\nLeave schedule for December\nmore"},
+                              {"role": "assistant", "content": "ok"}], name="auto_1", quiet=True)
+            cli._print_start_screen()
+            shown = output()
+        self.assertIn("/resume 1", shown)
+        self.assertIn("Today", shown)
+        self.assertIn("Leave schedule for December", shown)
+        self.assertNotIn("auto_1", shown)
+        self.assertNotIn("Note from Eustace", shown)
+
+    def test_friendly_folder(self):
+        home = os.path.expanduser("~")
+        self.assertEqual(cli._friendly_folder(os.path.join(home, "Downloads")), "Downloads")
+        self.assertEqual(cli._friendly_folder(os.path.join(home, "Projects", "Q3")), "~" + os.sep + os.path.join("Projects", "Q3"))
+        self.assertEqual(cli._friendly_folder(home), "your home folder")
+        outside = os.path.join(os.path.dirname(home) or os.sep, "shared-drive-x")
+        self.assertEqual(cli._friendly_folder(outside), outside)
+
+
 if __name__ == "__main__":
     unittest.main()

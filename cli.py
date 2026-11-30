@@ -32,7 +32,7 @@ from dotenv import load_dotenv
 from openai import APIConnectionError, OpenAI, Timeout as APITimeout
 from rich import box
 from rich.cells import cell_len, set_cell_size
-from rich.console import Console
+from rich.console import Console, ConsoleDimensions
 from rich.live import Live
 from rich.markdown import Markdown
 from rich.markup import escape
@@ -1324,6 +1324,7 @@ class CLIApprovalHandler:
         self.last_decision = "auto"
         self.last_feedback = ""  # what the user typed when denying with "tell Eustace what to do instead"
         self.rule_candidate = None  # set by _permission(): the allow rule "Yes, and always allow" would save
+        self.context = None         # set by _permission(): {"kind", "target", "command"} of the request
 
     def reset_turn(self):
         self.approved_tools.clear()
@@ -1360,23 +1361,27 @@ class CLIApprovalHandler:
         if hidden > 0:
             keys += "   [bold yellow]\\[V][/bold yellow] View Full Diff"
 
+        cut = False
         console.print()
-        if rows and detail_text:
-            console.print(f"  {detail_text}")
-        console.print(
-            Panel(
-                body,
-                title=f"[bold yellow]! Approval Required: {escape(action_title)}[/bold yellow]",
-                subtitle=None if interactive else keys,
-                border_style="yellow",
-                box=box.ROUNDED,
-                padding=(0, 1),
+        if SCREEN is not None and self.context:
+            cut = self._plain_card(action_title, detail_text, diff_text)
+        else:
+            if rows and detail_text:
+                console.print(f"  {detail_text}")
+            console.print(
+                Panel(
+                    body,
+                    title=f"[bold yellow]! Approval Required: {escape(action_title)}[/bold yellow]",
+                    subtitle=None if interactive else keys,
+                    border_style="yellow",
+                    box=box.ROUNDED,
+                    padding=(0, 1),
+                )
             )
-        )
 
         while True:
-            choice = (self._ask_menu(can_approve_all, hidden > 0, rule) if interactive
-                      else self._ask_typed(can_approve_all, hidden > 0, rule))
+            choice = (self._ask_menu(can_approve_all, hidden > 0 or cut, rule) if interactive
+                      else self._ask_typed(can_approve_all, hidden > 0 or cut, rule))
             if choice != "view":
                 break
             console.print(_render_diff(rows, max(console.width, 40)))
@@ -1398,6 +1403,67 @@ class CLIApprovalHandler:
         self.last_decision = "denied_user"
         return False
 
+    PLAIN_PREVIEW_LINES = 6
+
+    def _plain_card(self, action_title: str, detail_text: str, diff_text: str) -> bool:
+        """The full-screen view's approval card: what will happen, in plain words, with a short preview. Nothing
+        is left out that the classic panel shows: the file's folder is named, a command is shown whole, every
+        warning in detail_text is printed, and V shows every changed line. Returns whether the preview was cut."""
+        more = 0
+        kind, target, command = (self.context.get(k) for k in ("kind", "target", "command"))
+        name = _visible_controls(os.path.basename(target or "")) or _visible_controls(target or "")
+        where = _visible_controls(_friendly_folder(os.path.dirname(target))) if target else ""
+        body = Text()
+        if kind in ("write", "write_instructions") and target:
+            exists = os.path.isfile(target)
+            head = "Change this file?" if exists else "Save this file?"
+            body.append(f"Eustace wants to {'change' if exists else 'create'} ")
+            body.append(name, style="bold")
+            body.append(f" in {where}.\n")
+            body.append("You can put it back afterwards with /undo." if exists else
+                        "It's a new file, so nothing you have will be replaced. You can undo it afterwards.", style="dim")
+            if kind == "write_instructions":
+                body.append("\nThis file changes how Eustace behaves or runs by itself later, so it always asks.", style="yellow")
+        elif kind == "shell":
+            head = "Run this command?"
+            body.append(_visible_controls(command or action_title), style="bold")
+            body.append("\nWhat a command changes can't be put back with /undo.", style="dim")
+        elif kind == "read_outside":
+            head = "Look outside your working folder?"
+            body.append(f"{action_title.replace(' outside the working directory', '')}: ")
+            body.append(name, style="bold")
+            body.append(f" in {where}." if where else ".")
+        elif kind == "open_file":
+            head = "Open this?"
+            body.append("Eustace wants to open ")
+            body.append(name, style="bold")
+            body.append(f" in {where}, in the program Windows uses for it.")
+        else:
+            head = "Allow this?"
+            body.append(action_title)
+        lines = diff_text.replace("\r\n", "\n").split("\n") if diff_text else []
+        added = [ln[1:] for ln in lines if ln.startswith("+") and not ln.startswith("+++")]
+        removed = [ln[1:] for ln in lines if ln.startswith("-") and not ln.startswith("---")]
+        if added or removed:
+            if removed:
+                body.append(f"\n\n{len(added)} line{'s' if len(added) != 1 else ''} added, {len(removed)} removed:", style="dim")
+            else:
+                body.append("\n\nIt starts like this:" if len(added) > self.PLAIN_PREVIEW_LINES else "\n\nWhat it will say:", style="dim")
+            shown = ([("- ", ln, "red") for ln in removed] + [("+ ", ln, "green") for ln in added]) if removed \
+                else [("", ln, "") for ln in added]
+            for mark, ln, style in shown[:self.PLAIN_PREVIEW_LINES]:
+                body.append("\n  " + mark + _visible_controls(ln)[:200], style=style)
+            more = len(shown) - self.PLAIN_PREVIEW_LINES
+            if more > 0:
+                body.append(f"\n  ... and {more} more line{'s' if more != 1 else ''} (press V to see every change)", style="dim")
+        console.print(Panel(body, title=f"[bold yellow]{head}[/bold yellow]", title_align="left", border_style="yellow",
+                            box=box.ROUNDED, padding=(0, 1)))
+        if detail_text:
+            console.print(f"  {detail_text}")
+        if target:
+            _detail(f"  [dim]{escape(_visible_controls(action_title))}[/dim]")
+        return more > 0
+
     def _ask_typed(self, can_approve_all: bool, can_view: bool, rule: str | None = None) -> str:
         """Plain typed prompt (no real console, EUSTACE_PLAIN=1, or prompt_toolkit unavailable)."""
         options = ["y", "n"] + (["a"] if can_approve_all else []) + (["r"] if rule else []) + (["v"] if can_view else [])
@@ -1415,9 +1481,13 @@ class CLIApprovalHandler:
     def _ask_menu(self, can_approve_all: bool, can_view: bool, rule: str | None = None) -> str:
         """Arrow-key menu. Choosing "tell Eustace what to do instead" denies the action and records the user's
         words in last_feedback, which the agent loop passes to the model with the tool result."""
-        options = [("yes", "Yes")]
+        plain = SCREEN is not None and bool(self.context)
+        kind = (self.context or {}).get("kind")
+        yes = {"write": "Yes, save it", "write_instructions": "Yes, save it", "shell": "Yes, run it"}.get(kind, "Yes") if plain else "Yes"
+        options = [("yes", yes)]
         if can_approve_all:
-            options.append(("all", f"Yes, and don't ask again for {self.current_tool} this turn"))
+            options.append(("all", "Yes, and don't ask again for this kind of change during this request" if plain
+                            else f"Yes, and don't ask again for {self.current_tool} this turn"))
         options.append(("tell", "No, and tell Eustace what to do instead"))
         if rule:  # last, so the numbers of the existing choices never move (3 stays "No" where it was)
             options.append(("rule", f"Yes, and always allow {_visible_controls(rule)}"))
@@ -1736,6 +1806,7 @@ def _permission(kind: str, title: str, detail: str = "", diff: str = "", target:
         detail = f"{detail}\n{note}" if detail else note
     try:
         handler.rule_candidate = None if reason else rule_candidate(kind, tool_name, target, command)
+        handler.context = {"kind": kind, "target": target, "command": command}  # for the plain-language card
     except AttributeError:
         pass
     try:
@@ -1743,6 +1814,7 @@ def _permission(kind: str, title: str, detail: str = "", diff: str = "", target:
     finally:
         try:
             handler.rule_candidate = None
+            handler.context = None
         except AttributeError:
             pass
 
@@ -1752,6 +1824,33 @@ def _permission(kind: str, title: str, detail: str = "", diff: str = "", target:
 # ---------------------------------------------------------------------
 
 _TURN = {"id": 0}  # incremented at the start of each agent turn
+# What the current request has touched, for the side panel, the result card and /open:
+# "using" = documents read (paths), "changed" = (path, existed before) for every file a write tool was cleared to change.
+_ACTIVITY: dict = {"using": [], "changed": []}
+READING_TOOLS = {"read_file": ("path",), "fill_docx_template": ("template_path",), "write_pptx": ("template_path",),
+                 "edit_pptx": ("path",), "update_excel": ("path",)}
+
+
+def _friendly_folder(folder: str) -> str:
+    """A folder the way a person would say it: "Downloads", or a path from the home folder ("~\\Projects\\Q3")."""
+    home = os.path.expanduser("~")
+    folder = folder.rstrip("\\/") or folder
+    if os.path.normcase(folder) == os.path.normcase(home):
+        return "your home folder"
+    if os.path.normcase(folder).startswith(os.path.normcase(home) + os.sep):
+        inside = folder[len(home) + 1:]
+        return inside if os.sep not in inside else "~" + os.sep + inside
+    return folder
+
+
+def _note_reading(fn_name: str, fn_args: dict, result: str) -> None:
+    """Remembers a document a tool just read, unless the read was refused or failed."""
+    if str(result).startswith(("Error", "Security Error", "Operation aborted")):
+        return
+    for key in READING_TOOLS.get(fn_name, ()):
+        raw = str(fn_args.get(key) or "").strip()
+        if raw and not any(os.path.normcase(raw) == os.path.normcase(u) for u in _ACTIVITY["using"]):
+            _ACTIVITY["using"].append(raw)
 MAX_CHECKPOINT_FILE_BYTES = 100 * 1024 * 1024
 CHECKPOINT_MAX_AGE_DAYS = 7
 CHECKPOINT_MAX_TOTAL_BYTES = 200 * 1024 * 1024
@@ -1800,6 +1899,7 @@ def _checkpoint(target: str) -> None:
         if any(os.path.normcase(f.get("path", "")) == key for f in manifest["files"]):
             return
         entry = {"path": target, "existed": os.path.isfile(target)}
+        _ACTIVITY["changed"].append((target, entry["existed"]))
         if entry["existed"]:
             if os.path.getsize(target) > MAX_CHECKPOINT_FILE_BYTES:
                 raise OSError(f"larger than {MAX_CHECKPOINT_FILE_BYTES // (1024 * 1024)} MB")
@@ -1979,6 +2079,89 @@ def changed_files_note(turn: int) -> str | None:
     names = [os.path.basename(e["path"]) + ("" if e["existed"] else " (new)") for e in manifest["files"]]
     shown = ", ".join(names[:4]) + (f", and {len(names) - 4} more" if len(names) > 4 else "")
     return f"Changed {len(names)} file{'s' if len(names) != 1 else ''}: {shown}  ·  /undo puts {'them' if len(names) != 1 else 'it'} back"
+
+
+_LAST_RESULT: list[str] = []   # the files the newest request changed, for /open and /show
+
+
+def _print_result_card(turn: int) -> None:
+    """After a request that changed files (full-screen view): each file, where it is, and what can be done next."""
+    manifest = _load_manifest(_turn_dir(turn))
+    files = [e for e in (manifest or {}).get("files", []) if os.path.isfile(e["path"])]
+    if not files:
+        return
+    _LAST_RESULT[:] = [e["path"] for e in files]
+    body = Text()
+    for n, entry in enumerate(files[:6], 1):
+        name, folder = os.path.basename(entry["path"]), _friendly_folder(os.path.dirname(entry["path"]))
+        body.append(f"{n}. " if len(files) > 1 else "", style="dim")
+        body.append(_visible_controls(name), style="bold")
+        body.append(f"   {'Changed' if entry['existed'] else 'New'} · in {_visible_controls(folder)}\n", style="dim")
+    if len(files) > 6:
+        body.append(f"and {len(files) - 6} more\n", style="dim")
+    number = " 1" if len(files) > 1 else ""
+    body.append(f"/open{number}", style="cyan")
+    body.append(" opens it   ", style="dim")
+    body.append(f"/show{number}", style="cyan")
+    body.append(" shows it in its folder   ", style="dim")
+    body.append("/undo", style="cyan")
+    body.append(" puts everything back", style="dim")
+    console.print()
+    console.print(Panel(body, title="[bold green]Saved[/bold green]", title_align="left", border_style="green",
+                        box=box.ROUNDED, padding=(0, 1), expand=False))
+
+
+def _pick_result(arg: str) -> str | None:
+    """The file /open or /show means: the only one, the numbered one, or the one whose name was typed."""
+    files = [f for f in _LAST_RESULT if os.path.isfile(f)]
+    if not files:
+        console.print("[dim yellow]Eustace hasn't saved a file in this sitting yet.[/dim yellow]")
+        return None
+    a = arg.strip()
+    if a.isdigit() and 1 <= int(a) <= len(files):
+        return files[int(a) - 1]
+    if a:
+        named = [f for f in files if a.lower() in os.path.basename(f).lower()]
+        if len(named) == 1:
+            return named[0]
+    elif len(files) == 1:
+        return files[0]
+    console.print("[dim yellow]Which one? Type the number:[/dim yellow]")
+    for n, f in enumerate(files, 1):
+        console.print(f"  [bold]{n}.[/bold] {escape(_visible_controls(os.path.basename(f)))}")
+    return None
+
+
+def _cmd_open(state: dict, arg: str) -> None:
+    """/open [number or name]: opens a file Eustace just saved. Only document types, never a protected file."""
+    target = _pick_result(arg)
+    if target is None:
+        return
+    ext = os.path.splitext(target.rstrip(" ."))[1].lower()
+    if ext not in ALLOWED_OPEN_EXTENSIONS or _is_sensitive_canon(target) or _has_link_component(target):
+        console.print(f"[yellow]Eustace only opens documents, and {escape(_visible_controls(os.path.basename(target)))} "
+                      "isn't one it can open. /show opens its folder instead.[/yellow]")
+        return
+    try:
+        os.startfile(target)
+        console.print(f"  [green]✓ Opened {escape(_visible_controls(os.path.basename(target)))}[/green]")
+    except OSError as e:
+        console.print(f"[yellow]Could not open it ({escape(str(e))}).[/yellow]")
+
+
+def _cmd_show(state: dict, arg: str) -> None:
+    """/show [number or name]: opens the folder holding a file Eustace just saved."""
+    target = _pick_result(arg)
+    if target is None:
+        return
+    folder = os.path.dirname(target)
+    try:
+        if not os.path.isdir(folder) or _has_link_component(folder):
+            raise OSError("the folder is not available")
+        os.startfile(folder)
+        console.print(f"  [green]✓ Opened the folder {escape(_visible_controls(_friendly_folder(folder)))}[/green]")
+    except OSError as e:
+        console.print(f"[yellow]Could not open the folder ({escape(str(e))}).[/yellow]")
 
 
 def prune_checkpoints(max_age_days: int = CHECKPOINT_MAX_AGE_DAYS, max_total_bytes: int = CHECKPOINT_MAX_TOTAL_BYTES) -> None:
@@ -4386,8 +4569,13 @@ def update_tasks(tasks: list[dict]) -> str:
         return err
     set_tasks(clean)
     done = sum(t["status"] == "done" for t in clean)
-    console.print(Panel(_render_tasks(clean), title=f"[cyan]Progress {done}/{len(clean)}[/cyan]", title_align="left",
-                        border_style="dim cyan", box=box.ROUNDED, padding=(0, 1)))
+    if SCREEN is not None and SCREEN.side_shown():
+        now = next((t["text"] for t in clean if t["status"] == "in_progress"), "")
+        if now:
+            console.print(f"  [cyan]❯[/cyan] [dim]{escape(now)}[/dim]")   # the side panel holds the whole list
+    else:
+        console.print(Panel(_render_tasks(clean), title=f"[cyan]Progress {done}/{len(clean)}[/cyan]", title_align="left",
+                            border_style="dim cyan", box=box.ROUNDED, padding=(0, 1)))
     return f"Checklist updated: {done} of {len(clean)} done."
 
 
@@ -5266,6 +5454,7 @@ def run_agent_turn(messages: list[dict], request: str | None = None):
     turn = _TURN["id"]
     _TURN["request"] = _clean_line(request if request is not None else _request_label(messages), 200)
     _PLAN_GRANT["turn"] = None
+    _ACTIVITY.update(using=[], changed=[])
 
     try:
         for round_no in range(MAX_TOOL_ROUNDS + 1):
@@ -5405,6 +5594,7 @@ def run_agent_turn(messages: list[dict], request: str | None = None):
                             console.print(f"[bold red]Tool execution error inside '{escape(fn_name)}':[/bold red] {escape(str(fe))}")
                             result = f"Error: Tool execution failed: {fe}"
 
+                    _note_reading(fn_name, fn_args or {}, result)
                     feedback = getattr(APPROVAL_HANDLER, "last_feedback", "")
                     if feedback:
                         result = f"{result}\nThe user said: {feedback}"
@@ -5460,7 +5650,9 @@ def run_agent_turn(messages: list[dict], request: str | None = None):
         _PLAN_GRANT["turn"] = None
         _finalize_checkpoints(turn)
         changed = changed_files_note(turn)
-        if changed:
+        if changed and SCREEN is not None:
+            _print_result_card(turn)
+        elif changed:
             console.print(f"  [dim]{escape(_visible_controls(changed))}[/dim]")
 
 
@@ -6043,6 +6235,8 @@ def _prompt_box(status_left: str, status_right: str) -> str:
 
 SCREEN = None            # the running _Screen, or None in the classic layout
 MAX_TRANSCRIPT_LINES = 5000
+SIDE_PANEL_WIDTH = 32
+SIDE_PANEL_MIN_COLUMNS = 100
 CLASSIC_UI = "--classic" in _ARGS
 _FS_STYLE = {
     **_UI_STYLE,
@@ -6156,10 +6350,24 @@ class _Screen:
     def __init__(self):
         self.transcript = _Transcript()
         self.transcript.on_change = self.invalidate
-        self.console = Console(file=self.transcript, force_terminal=True, color_system="truecolor",
-                               legacy_windows=False, width=100, height=30, highlight=False)
+        screen = self
+
+        class ScreenConsole(Console):
+            """Always as wide as the conversation area is right now, so a panel printed in the moment the side
+            panel appears (or the window is resized) is drawn at the width it will be shown at."""
+            @property
+            def size(self):
+                return ConsoleDimensions(*screen.body_size())
+
+            @size.setter
+            def size(self, value):
+                pass
+
+        self.console = ScreenConsole(file=self.transcript, force_terminal=True, color_system="truecolor",
+                                     legacy_windows=False, highlight=False)
         self.mode = "busy"          # busy | input | menu | line
         self.details = False
+        self.side = True            # Ctrl+B hides or shows the side panel
         self.scroll = 0             # lines scrolled up from the newest
         self.status: str | None = None
         self.frame = 0
@@ -6301,6 +6509,10 @@ class _Screen:
         def _(event):
             self.details = not self.details
 
+        @kb.add("c-b")
+        def _(event):
+            self.side = not self.side
+
         @kb.add("pageup")
         def _(event):
             self.scroll += max(self._height() - 2, 1)
@@ -6325,10 +6537,15 @@ class _Screen:
                                   wrap_lines=True, height=layout.Dimension(min=1, max=3), dont_extend_height=True)
         text = lambda fn, **kw: layout.Window(controls.FormattedTextControl(fn), dont_extend_height=True, **kw)
         when = layout.ConditionalContainer
+        side_on = filters.Condition(self.side_shown)
         root = layout.HSplit([
             text(self._bar_text, height=1),
             layout.Window(height=1, char="─", style="class:bar.rule"),
-            self.body,
+            layout.VSplit([
+                self.body,
+                when(layout.Window(width=1, char="│", style="class:bar.rule"), filter=side_on),
+                when(layout.Window(controls.FormattedTextControl(self._side_text), width=SIDE_PANEL_WIDTH), filter=side_on),
+            ]),
             when(text(self._status_text, height=1), filter=filters.Condition(lambda: self.status is not None)),
             when(Frame(self.editor), filter=in_input),
             when(text(lambda: _suggestion_rows(buf)), filter=in_input & has_suggestions),
@@ -6346,16 +6563,21 @@ class _Screen:
     def _size(self):
         return self.app.output.get_size()
 
+    def body_size(self) -> tuple[int, int]:
+        """(columns, rows) Rich may draw on: the conversation area, less one spare column so nothing wraps."""
+        try:
+            size = self._size()
+            columns = size.columns - (SIDE_PANEL_WIDTH + 1 if self.side_shown() else 0)
+            return max(columns, 20) - 1, max(size.rows - 7, 5)
+        except Exception:
+            return 99, 30
+
     def _height(self) -> int:
         info = self.body.render_info
         return info.window_height if info else max(self._size().rows - 7, 3)
 
     def _body_text(self):
-        size = self._size()
-        width, height = max(size.columns, 20), self._height()
-        if self.console.width != width - 1:
-            self.console.width = width - 1    # one spare column: nothing Rich draws ever wraps in the window
-        self.console.height = max(height, 5)
+        width, height = self.body_size()[0] + 1, self._height()
         rows = self.transcript.visible(self.details)
         if self.preview and self.scroll == 0:
             tail = []
@@ -6377,6 +6599,59 @@ class _Screen:
             out.extend(row)
             out.append(("", "\n"))
         return out[:-1]
+
+    def side_shown(self) -> bool:
+        """The side panel needs a wide window and something to show."""
+        return self.side and self._size().columns >= SIDE_PANEL_MIN_COLUMNS and \
+            bool(_TASKS or _ACTIVITY["using"] or _ACTIVITY["changed"])
+
+    def _side_text(self):
+        room = SIDE_PANEL_WIDTH - 2
+
+        def fit(value: str) -> str:
+            value = _visible_controls(value)
+            return value if cell_len(value) <= room - 2 else value[:max(room - 3, 1)] + "…"
+
+        out: list[tuple[str, str]] = []
+
+        def section(title: str) -> None:
+            out.append(("class:hint", ("\n" if out else "") + f" {title}\n"))
+
+        if _TASKS:
+            done = sum(t["status"] == "done" for t in _TASKS)
+            section(f"PROGRESS · {'DONE' if done == len(_TASKS) else f'{done} OF {len(_TASKS)}'}")
+            filled = round(room * done / len(_TASKS))
+            out += [("class:ok" if done == len(_TASKS) else "class:prompt", " " + "━" * filled),
+                    ("class:bar.rule", "━" * (room - filled) + "\n")]
+            for t in _TASKS:
+                mark, style = {"done": ("✓", "class:ok"), "in_progress": ("❯", "class:prompt")}.get(t["status"], ("·", "class:hint"))
+                words, lines, current = t["text"].split(), [], ""
+                for word in words:                       # wrap a step over at most two lines
+                    if cell_len(current) + cell_len(word) + 1 > room - 2 and current:
+                        lines.append(current)
+                        current = word
+                    else:
+                        current = f"{current} {word}".strip()
+                lines.append(current)
+                if len(lines) > 2:
+                    lines = [lines[0], fit(" ".join(lines[1:]))]
+                out.append((style, f" {mark} "))
+                out.append(("" if t["status"] == "in_progress" else "class:hint", fit(lines[0]) + "\n"))
+                for extra in lines[1:]:
+                    out.append(("" if t["status"] == "in_progress" else "class:hint", "   " + fit(extra) + "\n"))
+        if _ACTIVITY["using"]:
+            section("USING")
+            names = [os.path.basename(str(u).rstrip("\\/")) or str(u) for u in _ACTIVITY["using"]]
+            for name in names[-8:]:
+                out.append(("", f" {fit(name)}\n"))
+            if len(names) > 8:
+                out.append(("class:hint", f" and {len(names) - 8} earlier\n"))
+        if _ACTIVITY["changed"]:
+            section("CHANGED")
+            for path, existed in _ACTIVITY["changed"][-8:]:
+                out.append(("", f" {fit(os.path.basename(path))}"))
+                out.append(("class:hint", "\n" if existed else " new\n"))
+        return out
 
     def _bar_text(self):
         columns = self._size().columns
@@ -6606,7 +6881,7 @@ def _cmd_help(state: dict, arg: str) -> None:
     console.print(
         "  [dim]Enter sends · Alt+Enter or a trailing \\ adds a line · ↑↓ history · @ completes a file path\n"
         "  Shift+Tab switches auto mode · ESC or Ctrl+C stops a reply · EUSTACE_PLAIN=1 switches back to the plain prompt\n"
-        "  Ctrl+O shows or hides details · PgUp/PgDn scroll · eustace --classic starts the layout from before 2.0\n"
+        "  Ctrl+O shows or hides details · Ctrl+B shows or hides the side panel · PgUp/PgDn scroll · eustace --classic starts the layout from before 2.0\n"
         "  /undo puts back files Eustace changed in the last 7 days, newest first; changes made by shell commands are not covered[/dim]"
     )
 
@@ -6831,6 +7106,8 @@ COMMANDS: dict[str, tuple[str, typing.Callable[[dict, str], None]]] = {
     "/undo": ("Put back files Eustace changed: /undo [number]", _cmd_undo),
     "/tasks": ("Show the current plan's checklist", _cmd_tasks),
     "/key": ("Check whether the API key works right now", _cmd_key),
+    "/open": ("Open a file Eustace just saved: /open [number]", _cmd_open),
+    "/show": ("Show a file Eustace just saved in its folder: /show [number]", _cmd_show),
     "/permissions": ("List allow rules: /permissions [remove N]", _cmd_permissions),
     "/skills": ("List the skills loaded for this folder", _cmd_skills),
     "/exit": ("Quit Eustace", _cmd_exit),
@@ -6860,6 +7137,23 @@ def _greeting() -> str:
     return "Good morning" if hour < 12 else "Good afternoon" if hour < 18 else "Good evening"
 
 
+def _session_title(item: dict) -> str:
+    """A saved conversation named by what was first asked, not by its file name."""
+    first = re.sub(r"\A\[Note from Eustace:.*?\]\s*", "", str(item.get("preview") or ""), flags=re.S)
+    first = next((line for line in first.splitlines() if line.strip()), "")
+    return _clean_line(first, 70) or str(item.get("name", ""))
+
+
+def _session_when(item: dict) -> str:
+    try:
+        when = datetime.strptime(str(item.get("updated_at", "")), "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return str(item.get("updated_at", ""))
+    days = (datetime.now().date() - when.date()).days
+    day = "Today" if days == 0 else "Yesterday" if days == 1 else when.strftime("%a") if 0 < days < 7 else when.strftime("%b %d")
+    return f"{day} {when:%H:%M}"
+
+
 def _print_start_screen() -> None:
     """The full-screen view's opening: what to do here, a few ways to start, and what was done recently."""
     console.print()
@@ -6878,9 +7172,9 @@ def _print_start_screen() -> None:
     sessions = list_saved_sessions()[:3]
     if sessions:
         console.print()
-        console.print("  [dim]RECENT (type /resume to pick one up)[/dim]")
+        console.print("  [dim]RECENT (type /resume and its number to pick one up)[/dim]")
         for n, item in enumerate(sessions, 1):
-            console.print(f"    [dim]{n}.[/dim] {escape(str(item['name']))} [dim]· {item['turn_count']} turns · {escape(str(item['updated_at']))}[/dim]")
+            console.print(f"    [cyan]/resume {n}[/cyan]  [dim]{escape(_session_when(item))}[/dim]  {escape(_session_title(item))}")
     if ELEVATED:
         console.print()
         console.print("  [bold red]Running as Administrator.[/bold red] [red]Everything Eustace runs gets admin rights, "
