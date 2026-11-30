@@ -159,6 +159,29 @@ class FontFileTests(unittest.TestCase):
         private = [cp for cp in cmap if 0xE000 <= cp <= 0xF8FF]
         self.assertEqual(sorted(private), [ord(g) for g in GLYPHS])
 
+    def test_box_drawing_runs_past_the_cell_so_borders_join(self):
+        # Cascadia's box characters end exactly on the cell's edges, which left a gap between them at most sizes
+        # in the classic console (panel borders showed as separate dashes and bars). The build pushes them past.
+        font, b = Ttf(FONT), builder()
+        cmap = font.cmap()
+        win_ascent, win_descent = struct.unpack(">HH", font.tables["OS/2"][74:78])
+        cell = font.advance(cmap[ord("─")])
+        over = b.BOX_OVERSHOOT
+        self.assertGreaterEqual(over, 2048 // 9, "at least one pixel at the smallest console size")
+        touches = {"│": "tb", "┃": "tb", "─": "lr", "━": "lr", "╭": "rb", "╮": "lb", "╰": "rt", "╯": "lt",
+                   "┼": "lrtb", "├": "rtb", "┤": "ltb", "┬": "lrb", "┴": "lrt", "█": "lrtb", "▄": "lrb"}
+        for ch, sides in touches.items():
+            x_min, y_min, x_max, y_max = font.box(cmap[ord(ch)])
+            self.assertEqual(font.advance(cmap[ord(ch)]), cell, ch)   # still one cell wide
+            for side, value, edge in (("l", -x_min, 0), ("r", x_max, cell), ("t", y_max, win_ascent), ("b", -y_min, win_descent)):
+                if side in sides:
+                    self.assertEqual(value, edge + over, f"{ch} {side}")
+                else:
+                    self.assertLess(value, edge, f"{ch} {side} should stay inside the cell")
+        self.assertIn(b.BOX_NOTE, font.names()[5])
+        x_min, _, x_max, _ = font.box(cmap[ord("A")])                 # ordinary letters are untouched
+        self.assertTrue(0 <= x_min and x_max <= cell)
+
     def test_every_symbol_eustace_prints_is_in_the_font(self):
         # Seven symbols used to be in neither Consolas nor Cascadia Mono and showed as boxes. Anything added to
         # cli.py later has to be a character the font can draw.
