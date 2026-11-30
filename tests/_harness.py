@@ -85,7 +85,7 @@ def sandbox(client=None, approval=None):
     names = ("console", "EUSTACE_HOME", "CONFIG_PATH", "AUDIT_LOG_PATH", "DENY_LIST_PATH", "SESSIONS_DIR",
              "GLOBAL_PROMPT_PATH", "client", "APPROVAL_HANDLER", "check_user_abort", "ELEVATED", "PERMISSION_MODE",
              "AGENTS_SKILLS_HOME", "SHIPPED_PROMPT_PATH", "_UPDATE_HOME", "_console_font_face", "_console_is_hosted",
-             "_install_star_font", "_read_console_font", "_set_console_font")
+             "_install_star_font", "_read_console_font", "_set_console_font", "BUILTIN_SKILLS_DIRS")
     saved = {n: getattr(cli, n) for n in names if hasattr(cli, n)}
     cwd = os.getcwd()
     cli.console = cli.Console(file=io.StringIO(), width=120)  # keep test logs readable; inspect via cli.console.file
@@ -109,6 +109,7 @@ def sandbox(client=None, approval=None):
     cli._install_star_font = lambda brief=False: 0  # an update installs the font; never on the machine running tests
     cli._STAR.update(on=False, text=None, frame=0, drawn=0.0)
     cli.AGENTS_SKILLS_HOME = os.path.join(home, ".agents", "skills")
+    cli.BUILTIN_SKILLS_DIRS = []  # the starter skills beside cli.py would otherwise load in every test
     cli.SKILLS.clear()
     cli._SKILL_SESSION_DENIED.clear()
     if client is not None:

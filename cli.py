@@ -39,7 +39,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-VERSION = "1.9.1"
+VERSION = "1.10.0"
 
 # When output is redirected to a file or pipe, Windows uses the ANSI code page, which cannot encode the symbols
 # printed here; degrade to "?" instead of crashing mid-turn.
@@ -1583,6 +1583,8 @@ def decide(kind: str, tool_name: str = "", target: str | None = None, command: s
             return "ask", f"deny-list ({hit})"
     if PERMISSION_MODE == "auto" and not ELEVATED:
         return "allow", "auto_mode"
+    if kind in PLAN_GRANT_KINDS and _PLAN_GRANT["turn"] == _TURN["id"] and not ELEVATED:
+        return "allow", "plan_approved"
     rule = matching_allow_rule(kind, tool_name, target, command)
     if rule:
         return "allow", f"allow_rule:{rule}"
@@ -1599,7 +1601,8 @@ def _permission(kind: str, title: str, detail: str = "", diff: str = "", target:
     verdict, reason = decide(kind, tool_name, target, command)
     if verdict == "allow":
         handler.last_decision = reason
-        how = "auto" if reason == "auto_mode" else f"allowed by rule {reason.split(':', 1)[1]}"
+        how = {"auto_mode": "auto", "plan_approved": "approved with the plan"}.get(reason) or \
+            f"allowed by rule {reason.split(':', 1)[-1]}"
         what = f"{title}: {command}" if command else title if not target or target in title else f"{title} ({target})"
         admin = " [bold red]\\[admin][/bold red]" if ELEVATED else ""
         console.print(f"  [dim green]✓ {escape(_visible_controls(how))}: {escape(_visible_controls(what))}[/dim green]{admin}")
@@ -1670,7 +1673,8 @@ def _checkpoint(target: str) -> None:
     turn_dir = _turn_dir(_TURN["id"])
     try:
         manifest = _load_manifest(turn_dir) or {
-            "turn": _TURN["id"], "created": datetime.now(timezone.utc).isoformat(), "files": []}
+            "turn": _TURN["id"], "created": datetime.now(timezone.utc).isoformat(),
+            "request": _TURN.get("request", ""), "files": []}
         key = os.path.normcase(target)
         if any(os.path.normcase(f.get("path", "")) == key for f in manifest["files"]):
             return
@@ -1709,57 +1713,107 @@ def _finalize_checkpoints(turn: int) -> None:
         pass
 
 
-def _latest_checkpoint_turn() -> tuple[str, dict] | None:
-    root = _checkpoints_root()
+def checkpoint_history(limit: int = 9) -> list[tuple[str, dict]]:
+    """Turns with file changes on record, newest first, from this run and earlier ones (pruning keeps 7 days)."""
+    base = _checkpoints_base()
+    found = []
     try:
-        names = sorted((n for n in os.listdir(root) if re.fullmatch(r"turn_\d{5}", n)), reverse=True)
+        runs = os.listdir(base)
     except OSError:
-        return None
-    for name in names:
-        manifest = _load_manifest(os.path.join(root, name))
-        if manifest and manifest["files"]:
-            return os.path.join(root, name), manifest
-    return None
+        return []
+    for run in runs:
+        try:
+            names = os.listdir(os.path.join(base, run))
+        except OSError:
+            continue
+        for name in names:
+            if not re.fullmatch(r"turn_\d{5}", name):
+                continue
+            turn_dir = os.path.join(base, run, name)
+            manifest = _load_manifest(turn_dir)
+            if manifest and manifest["files"]:
+                # run folders are named by start time, so (run, turn) orders turns even when "created" is missing
+                found.append(((str(manifest.get("created", "")), run, name), turn_dir, manifest))
+    found.sort(key=lambda f: f[0], reverse=True)
+    return [(d, m) for _, d, m in found[:limit]]
+
+
+def _change_label(manifest: dict) -> str:
+    """How a turn is named to the user: when it happened and what they asked for."""
+    when = ""
+    try:
+        when = datetime.fromisoformat(manifest["created"]).astimezone().strftime("%b %d %H:%M")
+    except (KeyError, TypeError, ValueError):
+        pass
+    request = _clean_line(manifest.get("request") or "", 60)
+    what = f"\u201c{request}\u201d" if request else "an earlier request"
+    n = len(manifest["files"])
+    return f"{when + '  ' if when else ''}{what}  ({n} file{'s' if n != 1 else ''})"
 
 
 def undo_last_turn() -> str | None:
-    """Restores the files the most recent writing turn changed, after one confirmation. Returns a note for
-    the model describing what was reverted, or None when nothing was undone."""
-    found = _latest_checkpoint_turn()
-    if not found:
-        console.print("[dim yellow]Nothing to undo: no file changes from Eustace are on record for this run.[/dim yellow]")
+    """Puts back the files the most recent request changed, after one confirmation."""
+    return undo_changes(1)
+
+
+def undo_changes(count: int, history: list[tuple[str, dict]] | None = None) -> str | None:
+    """Goes back to before the count-th most recent request that changed files: that request's changes and every
+    newer one are reverted together, after one confirmation. Each file returns to how it was before the oldest
+    of those requests touched it. Returns a note for the model, or None when nothing was undone."""
+    history = checkpoint_history(max(count, 1)) if history is None else history
+    if not history:
+        console.print("[dim yellow]Nothing to undo: Eustace has no file changes on record from the last "
+                      f"{CHECKPOINT_MAX_AGE_DAYS} days.[/dim yellow]")
         return None
-    turn_dir, manifest = found
+    chosen = history[:max(1, min(count, len(history)))]   # newest first
+
+    # Per file: the oldest chosen entry says what to restore; the newest says what Eustace last left there.
+    # A file that differs from what Eustace left, or that changed between two requests, was edited by someone else.
+    plan: dict[str, dict] = {}
+    for _, manifest in chosen:
+        for entry in reversed(manifest["files"]):
+            key = os.path.normcase(entry["path"])
+            item = plan.setdefault(key, {"path": entry["path"], "newest": entry, "drifted": False})
+            if item.get("oldest") is not None and "sha256_after" in entry and \
+                    item["oldest"].get("sha256_before") != entry["sha256_after"]:
+                item["drifted"] = True  # changed between this request and the next one that touched it
+            item["oldest"] = entry
     lines, changed_since = [], 0
-    for entry in reversed(manifest["files"]):
-        now = _read_bytes_or_none(entry["path"]) if os.path.isfile(entry["path"]) else None
-        now_sha = _sha256(now) if now is not None else None
-        drifted = "sha256_after" in entry and now_sha != entry["sha256_after"]
-        changed_since += drifted
-        action = "restore" if entry["existed"] else "delete (created that turn)" if now is not None else "already gone"
-        lines.append(f"{action:<26} {entry['path']}" + ("   [changed since; those changes will be lost]" if drifted else ""))
+    for item in plan.values():
+        now = _read_bytes_or_none(item["path"]) if os.path.isfile(item["path"]) else None
+        newest = item["newest"]
+        if "sha256_after" in newest and (_sha256(now) if now is not None else None) != newest["sha256_after"]:
+            item["drifted"] = True
+        changed_since += item["drifted"]
+        item["exists_now"] = now is not None
+        action = ("put back" if item["oldest"]["existed"] else
+                  "remove (Eustace created it)" if now is not None else "already gone")
+        lines.append(f"{action:<28} {item['path']}" + ("   [edited since Eustace changed it; those edits will be lost]"
+                                                       if item["drifted"] else ""))
     detail = "[dim]" + escape(_visible_controls("\n".join(lines))) + "[/dim]"
     if changed_since:
         detail += f"\n[bold yellow]{changed_since} file(s) changed after Eustace wrote them.[/bold yellow]"
+    title = (f"Undo changes from {_change_label(chosen[0][1])}" if len(chosen) == 1 else
+             f"Go back to before {_change_label(chosen[-1][1])} and the {len(chosen) - 1} newer request(s)")
     previous_tool = getattr(APPROVAL_HANDLER, "current_tool", "")
     APPROVAL_HANDLER.current_tool = ""
     try:
-        ok = APPROVAL_HANDLER.request_approval(f"Undo file changes from turn {manifest.get('turn', '?')}",
-                                               detail_text=detail, always_ask=True)
+        ok = APPROVAL_HANDLER.request_approval(title, detail_text=detail, always_ask=True)
     finally:
         APPROVAL_HANDLER.current_tool = previous_tool
     if not ok:
         console.print("[dim]Undo cancelled.[/dim]")
         return None
 
-    done, failed = [], []
-    for entry in reversed(manifest["files"]):
-        path = entry["path"]
+    blob_dirs = {id(e): d for d, m in chosen for e in m["files"]}
+    done, failed, settled = [], [], set()
+    for key, item in plan.items():
+        path, entry = item["path"], item["oldest"]
         try:
             if _has_link_component(path) or _is_protected_path(path) or _is_sensitive_canon(path):
                 raise OSError("the location is now protected or passes through a link")
             if entry["existed"]:
-                with open(os.path.join(turn_dir, entry["blob"]), "rb") as f:
+                with open(os.path.join(blob_dirs[id(entry)], entry["blob"]), "rb") as f:
                     data = f.read()
                 if _sha256(data) != entry.get("sha256_before"):
                     raise OSError("the saved copy is damaged")
@@ -1772,24 +1826,38 @@ def undo_last_turn() -> str | None:
             elif os.path.isfile(path):
                 os.remove(path)
                 done.append(f"deleted {path}")
+            settled.add(key)
         except OSError as e:
             failed.append(f"{path}: {e}")
-    if failed:
-        # Keep the checkpoint so the files that could not be restored can be tried again after fixing the cause
-        manifest["files"] = [e for e in manifest["files"] if any(e["path"] in f for f in failed)]
-        try:
-            _write_json_atomic(os.path.join(turn_dir, "manifest.json"), manifest)
-        except OSError:
-            pass
-    else:
-        shutil.rmtree(turn_dir, ignore_errors=True)
+    # Keep what could not be restored, so it can be tried again after fixing the cause
+    for turn_dir, manifest in chosen:
+        manifest["files"] = [e for e in manifest["files"] if os.path.normcase(e["path"]) not in settled]
+        if manifest["files"]:
+            try:
+                _write_json_atomic(os.path.join(turn_dir, "manifest.json"), manifest)
+            except OSError:
+                pass
+        else:
+            shutil.rmtree(turn_dir, ignore_errors=True)
     for line in done:
-        console.print(f"  [green]✓ {escape(_visible_controls(line))}[/green]")
+        verb, _, path = line.partition(" ")
+        shown = ("put back " if verb == "restored" else "removed ") + path
+        console.print(f"  [green]✓ {escape(_visible_controls(shown))}[/green]")
     for line in failed:
         console.print(f"  [bold red]× {escape(_visible_controls(line))}[/bold red]")
     if not done:
         return None
     return "The user ran /undo, which reverted these file changes: " + "; ".join(done) + "."
+
+
+def changed_files_note(turn: int) -> str | None:
+    """One line after a request that changed files: which ones, and that /undo puts them back."""
+    manifest = _load_manifest(_turn_dir(turn))
+    if not manifest or not manifest["files"]:
+        return None
+    names = [os.path.basename(e["path"]) + ("" if e["existed"] else " (new)") for e in manifest["files"]]
+    shown = ", ".join(names[:4]) + (f", and {len(names) - 4} more" if len(names) > 4 else "")
+    return f"Changed {len(names)} file{'s' if len(names) != 1 else ''}: {shown}  ·  /undo puts {'them' if len(names) != 1 else 'it'} back"
 
 
 def prune_checkpoints(max_age_days: int = CHECKPOINT_MAX_AGE_DAYS, max_total_bytes: int = CHECKPOINT_MAX_TOTAL_BYTES) -> None:
@@ -2007,7 +2075,8 @@ def read_file(path: str, max_chars: int = 30000) -> str:
             return phi_err
 
         if len(content) > max_chars:
-            content = content[:max_chars] + f"\n... [Truncated at {max_chars} chars]"
+            content = content[:max_chars] + (f"\n... [Truncated at {max_chars} chars: only the part above was read. "
+                                             "Tell the user which part you used.]")
         return content
     except Exception as e:
         return f"Error reading file '{path}': {e}"
@@ -3978,6 +4047,275 @@ def load_skill(name: str, file: str = "") -> str:
 
 
 # =====================================================================
+# PLAN AND PROGRESS: the user approves a plain-language plan before multi-step work, then sees a checklist
+# =====================================================================
+
+MAX_PLAN_STEPS = 12
+MAX_PLAN_TEXT = 300
+TASK_STATUSES = ("pending", "in_progress", "done")
+TASK_MARKS = {"pending": ("·", "dim"), "in_progress": ("❯", "bold cyan"), "done": ("✓", "green")}
+_TASKS: list[dict] = []           # the current checklist: [{"text", "status"}]
+_PLAN_GRANT = {"turn": None}      # the turn in which the user approved a plan without per-file prompts
+PLAN_GRANT_KINDS = {"write", "read_outside"}  # never shell, Outlook, the clipboard, or instruction files
+
+PLAN_GUIDANCE = (
+    "\n# Working with the user\n"
+    "Most users are office staff, not programmers. Many have not used an AI assistant before, so you carry the "
+    "work of understanding what they need.\n"
+    "- Ask before guessing. When a request is missing something that changes the result (which document, who it "
+    "is for, how long, what format, by when), call `ask_user` with a few likely answers as options. Ask one "
+    "question at a time and at most two before starting. When a sensible default exists, use it instead of asking "
+    "and say which one you picked.\n"
+    "- Say what you understood. Plan summaries start from what the user will have at the end, in their words.\n"
+    "- Speak plainly. Talk about documents, emails, and folders, not tools, code, paths, or file formats the user "
+    "did not mention. Keep replies short unless they ask for detail.\n"
+    "- Show where things came from. When you summarize or pull facts from documents, say which file (and page, "
+    "sheet, or slide when you know it) each point came from, so the user can check it.\n"
+    "- Be honest about limits, and give the workaround in the same reply:\n"
+    "  - Email bodies and recipients can't be read (Outlook security). Ask the user to open the email, select "
+    "the text, copy it (Ctrl+C), and tell you; then use `read_clipboard`.\n"
+    "  - Emails are never sent. Drafts open in Outlook for the user to review and send.\n"
+    "  - No internet, web pages, Teams, or SharePoint sites. Files work when they are on this PC, in a synced "
+    "OneDrive or SharePoint folder, or on a mapped drive letter.\n"
+    "  - Pictures and screenshots can't be seen; scanned PDFs may have no readable text.\n"
+    "  - Long documents may be cut off when read. If a result says it was truncated, tell the user which part "
+    "you used.\n"
+    "\n# Plans and progress\n"
+    "- Before work with three or more steps, or any work that saves files, drafts emails, or creates calendar "
+    "events, call `propose_plan` first and wait for the answer. Do the reading needed to make a concrete plan "
+    "before proposing it, but change nothing until it is approved.\n"
+    "- Write plans for someone who is not technical: name the documents, emails, and folders involved, say what "
+    "the user will have at the end, and leave out tool names, code, and file formats they did not mention.\n"
+    "- When the user asks for a change, propose the revised plan. When they cancel, stop and ask what they want.\n"
+    "- After approval, keep the checklist current with `update_tasks`: exactly one step in progress, and mark "
+    "steps done as they finish. Skip plans for questions, single quick changes, and anything you only read.\n"
+)
+
+
+def _clean_line(value, limit: int) -> str:
+    """One line of model-written text for display: whitespace collapsed, control characters exposed, capped."""
+    text = " ".join(_visible_controls(str(value)).split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _render_tasks(tasks: list[dict]) -> Text:
+    out = Text()
+    for i, t in enumerate(tasks):
+        mark, style = TASK_MARKS[t["status"]]
+        out.append(f"{mark} ", style=style)
+        out.append(t["text"], style="dim" if t["status"] == "done" else "")
+        if i < len(tasks) - 1:
+            out.append("\n")
+    return out
+
+
+def task_progress() -> str:
+    """"step 2 of 5" while a checklist has a step in progress, else ""."""
+    for i, t in enumerate(_TASKS):
+        if t["status"] == "in_progress":
+            return f"step {i + 1} of {len(_TASKS)}"
+    return ""
+
+
+def set_tasks(tasks: list[dict]) -> None:
+    _TASKS[:] = [dict(t) for t in tasks]
+
+
+def tasks_from_messages(messages: list[dict]) -> list[dict]:
+    """Rebuilds the checklist from a saved conversation: the arguments of the last update_tasks call, or the
+    steps of the last plan the user approved."""
+    answered: dict[str, str] = {m.get("tool_call_id", ""): str(m.get("content", "")) for m in messages
+                                if m.get("role") == "tool"}
+    for m in reversed(messages):
+        for tc in reversed(m.get("tool_calls") or []) if m.get("role") == "assistant" else []:
+            name, raw = tc["function"]["name"], tc["function"].get("arguments")
+            try:
+                args = json.loads(raw or "{}")
+            except (TypeError, ValueError):
+                continue
+            if name == "update_tasks":
+                tasks, err = _validate_tasks(args.get("tasks"))
+                if not err and answered.get(tc["id"], "").startswith("Checklist updated"):
+                    return tasks
+            elif name == "propose_plan" and answered.get(tc["id"], "").startswith(PLAN_APPROVED):
+                return [{"text": _clean_line(s, MAX_PLAN_TEXT), "status": "pending"} for s in args.get("steps") or []]
+    return []
+
+
+def tasks_summary() -> str:
+    """The checklist as plain text, carried through /compact."""
+    return "\n".join(f"- [{t['status']}] {t['text']}" for t in _TASKS)
+
+
+def _validate_tasks(raw) -> tuple[list[dict], str | None]:
+    if not isinstance(raw, list) or not raw:
+        return [], "Error: tasks must be a non-empty list of {text, status} objects."
+    if len(raw) > MAX_PLAN_STEPS * 2:
+        return [], f"Error: at most {MAX_PLAN_STEPS * 2} tasks."
+    tasks = []
+    for n, t in enumerate(raw, 1):
+        if not isinstance(t, dict) or not str(t.get("text", "")).strip():
+            return [], f"Error: task {n} needs a non-empty text."
+        status = str(t.get("status", "")).strip().lower()
+        if status not in TASK_STATUSES:
+            return [], f"Error: task {n} has status '{t.get('status')}'; use pending, in_progress, or done."
+        tasks.append({"text": _clean_line(t["text"], MAX_PLAN_TEXT), "status": status})
+    if sum(t["status"] == "in_progress" for t in tasks) > 1:
+        return [], "Error: only one task can be in_progress at a time."
+    return tasks, None
+
+
+PLAN_APPROVED = "The user approved the plan"
+
+
+def _ask_plan(can_skip_prompts: bool) -> tuple[str, str]:
+    """(choice, what the user typed) with choice in go, go_files, change, cancel."""
+    if _ui_enabled():
+        options = [("go", "Yes, go ahead (ask me before each change)")]
+        if can_skip_prompts:
+            options.append(("go_files", "Yes, and don't ask me about each file it reads or saves"))
+        options += [("change", "No, change the plan"), ("cancel", "No, cancel")]
+        choice = _ask_menu("Start this plan?", options) or "cancel"
+    else:
+        keys = "y = yes" + (", f = yes without asking about each file" if can_skip_prompts else "") + ", c = change it, n = cancel"
+        console.print(f"  [bold yellow]Start this plan? ({escape(keys)}) \\[default: n]:[/bold yellow] ", end="")
+        answer = input().strip().lower()
+        choice = {"y": "go", "yes": "go", "c": "change", "change": "change"}.get(answer, "cancel")
+        if answer in ("f", "files") and can_skip_prompts:
+            choice = "go_files"
+    feedback = ""
+    if choice == "change":
+        feedback = _ask_line("What should change? ") if _ui_enabled() else input("  What should change? ").strip()
+        if not feedback:
+            choice = "cancel"
+    return choice, feedback
+
+
+@tool(
+    "Showing plan",
+    summary="One or two plain sentences saying what the user will have when the work is done.",
+    steps={"type": "array", "items": {"type": "string"},
+           "description": f"The steps in order, 2 to {MAX_PLAN_STEPS}, in plain words for a non-technical reader, "
+                          "naming the documents, emails, or folders each step reads or changes."},
+)
+def propose_plan(summary: str, steps: list[str]) -> str:
+    """Show the user a plan and wait for their answer before starting work with three or more steps, or work
+    that saves files, drafts emails, or creates calendar events. Nothing may be changed until it is approved."""
+    if not isinstance(steps, list) or not 2 <= len(steps) <= MAX_PLAN_STEPS:
+        return f"Error: a plan needs 2 to {MAX_PLAN_STEPS} steps. For a single quick change, skip the plan."
+    if not str(summary).strip() or any(not str(s).strip() for s in steps):
+        return "Error: the summary and every step need text."
+    summary = _clean_line(summary, MAX_PLAN_TEXT * 2)
+    clean = [_clean_line(s, MAX_PLAN_TEXT) for s in steps]
+    body = Text(summary + "\n")
+    for i, s in enumerate(clean, 1):
+        body.append(f"\n{i:>2}. ", style="cyan")
+        body.append(s)
+    console.print()
+    console.print(Panel(body, title="[bold cyan]Eustace's plan[/bold cyan]", title_align="left",
+                        border_style="cyan", box=box.ROUNDED, padding=(0, 1)))
+    pending = [{"text": s, "status": "pending"} for s in clean]
+    _PLAN_GRANT["turn"] = None  # a new plan replaces any earlier one in this request, grant included
+
+    if PERMISSION_MODE == "auto" and not ELEVATED:
+        console.print("  [dim green]✓ auto: plan accepted[/dim green]")
+        APPROVAL_HANDLER.last_decision = "auto_mode"
+        set_tasks(pending)
+        return (f"{PLAN_APPROVED} (auto mode is on). Carry it out, and keep the checklist current with update_tasks; "
+                "it starts with every step pending.")
+
+    choice, feedback = _ask_plan(can_skip_prompts=not ELEVATED)
+    if choice == "change":
+        APPROVAL_HANDLER.last_decision = "denied_user"
+        console.print(f"  [dim]× Plan not started: {escape(_sanitize_for_display(feedback))}[/dim]")
+        return (f"The user did not approve the plan and asked for this change: {feedback}\n"
+                "Change nothing yet. Propose the revised plan with propose_plan.")
+    if choice == "cancel":
+        APPROVAL_HANDLER.last_decision = "denied_user"
+        console.print("  [dim]× Plan cancelled[/dim]")
+        return ("The user cancelled the plan. Do not start the work or change anything. "
+                "Ask what they would like instead.")
+    set_tasks(pending)
+    if choice == "go_files":
+        _PLAN_GRANT["turn"] = _TURN["id"]
+        APPROVAL_HANDLER.last_decision = "approved_plan_files"
+        console.print("  [dim green]✓ Plan approved: files it reads or saves for this request won't ask "
+                      "(commands, email, and calendar still do)[/dim green]")
+        return (f"{PLAN_APPROVED}, and said file reads and saves for this request need no further approval. "
+                "Commands, email, calendar, and clipboard actions still ask. Carry it out, and keep the "
+                "checklist current with update_tasks; it starts with every step pending.")
+    APPROVAL_HANDLER.last_decision = "approved_user"
+    console.print("  [dim green]✓ Plan approved[/dim green]")
+    return (f"{PLAN_APPROVED}. Carry it out; each change still asks for the user's approval. Keep the checklist "
+            "current with update_tasks; it starts with every step pending.")
+
+
+@tool(
+    "Updating checklist",
+    tasks={"type": "array", "description": "The whole checklist, in order. Exactly one task may be in_progress.",
+           "items": {"type": "object", "required": ["text", "status"], "properties": {
+               "text": {"type": "string", "description": "The step, in plain words."},
+               "status": {"type": "string", "enum": list(TASK_STATUSES)}}}},
+)
+def update_tasks(tasks: list[dict]) -> str:
+    """Replace the checklist the user sees: mark a step in_progress when you start it and done when it finishes.
+    Use it for approved plans and any work with three or more steps. Needs no approval."""
+    clean, err = _validate_tasks(tasks)
+    if err:
+        return err
+    set_tasks(clean)
+    done = sum(t["status"] == "done" for t in clean)
+    console.print(Panel(_render_tasks(clean), title=f"[cyan]Progress {done}/{len(clean)}[/cyan]", title_align="left",
+                        border_style="dim cyan", box=box.ROUNDED, padding=(0, 1)))
+    return f"Checklist updated: {done} of {len(clean)} done."
+
+
+
+MAX_QUESTION_OPTIONS = 5
+QUESTION_SKIPPED = ("The user skipped the question. Go with the most reasonable reading and tell them which one you "
+                    "chose, or stop and say what you need if nothing reasonable fits.")
+
+
+@tool(
+    "Asking you",
+    question="One short, plain question for the user.",
+    options={"type": "array", "items": {"type": "string"},
+             "description": f"Up to {MAX_QUESTION_OPTIONS} likely answers, each a few words. The user can always type "
+                            "their own answer instead. Leave empty for a free-text question."},
+)
+def ask_user(question: str, options: list[str] | None = None) -> str:
+    """Ask the user a question and wait for the answer. Use it when a request is missing a detail that changes the
+    result (which document, audience, length, format), offering likely answers as options. Needs no approval."""
+    q = _clean_line(question, MAX_PLAN_TEXT)
+    if not q:
+        return "Error: the question needs text."
+    if options is not None and not isinstance(options, list):
+        return "Error: options must be a list of short answers."
+    opts = [_clean_line(o, 100) for o in options or [] if str(o).strip()][:MAX_QUESTION_OPTIONS]
+    console.print()
+    if _ui_enabled():
+        if opts:
+            picked = _ask_menu(q, [(str(i), o) for i, o in enumerate(opts)] + [("other", "Something else (type it)")])
+            answer = "" if picked is None else _ask_line("Your answer: ") if picked == "other" else opts[int(picked)]
+        else:
+            answer = _ask_line(q + " ")
+        console.print(f"  [bold cyan]?[/bold cyan] {escape(q)}")
+    else:
+        console.print(f"  [bold cyan]?[/bold cyan] {escape(q)}")
+        for i, o in enumerate(opts, 1):
+            console.print(f"    [bold]{i}.[/bold] {escape(o)}")
+        prompt = "Type a number or your own answer" if opts else "Your answer"
+        console.print(f"  [bold yellow]{prompt} (Enter skips):[/bold yellow] ", end="")
+        raw = input().strip()
+        answer = opts[int(raw) - 1] if raw.isdigit() and 1 <= int(raw) <= len(opts) else raw
+    answer = answer.strip()
+    if not answer:
+        console.print("  [dim]× Skipped[/dim]")
+        return QUESTION_SKIPPED
+    console.print(f"  [bold cyan]>[/bold cyan] {escape(_sanitize_for_display(answer))}")
+    return f"The user answered: {answer}"
+
+# =====================================================================
 # SYSTEM PROMPT AND AGENT STREAMING LOOP
 # =====================================================================
 
@@ -4031,6 +4369,7 @@ def build_system_prompt() -> str:
         f"- Current Working Directory: `{cwd}`\n"
         f"- Available Tools: {tool_names}\n"
         f"{data_policy}"
+        f"{PLAN_GUIDANCE}"
     )
 
     # Instruction files: ~/.eustace/AGENT.md loads silently (it lives in the protected home). Project AGENT.md
@@ -4265,11 +4604,18 @@ def _read_skill(folder: str, source: str) -> tuple[dict | None, str | None]:
             "dir": os.path.realpath(folder), "source": source, "digest": digest}, None
 
 
+# Starter skills that ship with Eustace: under the install's share folder, or beside cli.py in a source checkout.
+BUILTIN_SKILLS_DIRS = [os.path.join(sys.prefix, "share", "eustace", "skills"),
+                       os.path.join(os.path.dirname(os.path.abspath(__file__)), "skills")]
+
+
 def _skill_roots(cwd: str) -> list[tuple[str, str, bool]]:
     """(skills folder, source label, needs trust) in precedence order: your own skills before a project's, so a
     repository can't replace one of yours by reusing its name. Project folders run from cwd up to the git root."""
     roots = [(os.path.join(EUSTACE_HOME, "skills"), "~/.eustace/skills", False),
              (AGENTS_SKILLS_HOME, "~/.agents/skills", True)]
+    # Eustace's own starter skills come last, so any skill of yours or a project's with the same name wins
+    tail = [(d, "built-in", False) for d in BUILTIN_SKILLS_DIRS]
     curr = os.path.realpath(cwd)
     top = _git_root(curr)
     while True:
@@ -4280,7 +4626,7 @@ def _skill_roots(cwd: str) -> list[tuple[str, str, bool]]:
         if parent == curr:
             break
         curr = parent
-    return roots
+    return roots + tail
 
 
 def _confirm_skills(pending: list[dict]) -> list[dict]:
@@ -4758,13 +5104,25 @@ def _abandon_status_line() -> None:
 atexit.register(_abandon_status_line)
 
 
-def run_agent_turn(messages: list[dict]):
-    """Streams responses & tool calls with instant ESC or Ctrl+C cancellation."""
+def _request_label(messages: list[dict]) -> str:
+    """The user's latest request, as /undo names it: its first line, without a note Eustace put in front."""
+    for m in reversed(messages):
+        if m.get("role") == "user":
+            text = re.sub(r"\A\[Note from Eustace:.*?\]\n\n", "", str(m.get("content") or ""), flags=re.S)
+            return next((line for line in text.splitlines() if line.strip()), "")
+    return ""
+
+
+def run_agent_turn(messages: list[dict], request: str | None = None):
+    """Streams responses & tool calls with instant ESC or Ctrl+C cancellation. `request` is what the user typed,
+    used to name this turn's file changes in /undo (default: the latest user message)."""
     turn_start_len = len(messages)
     partial_reply = ""
     APPROVAL_HANDLER.reset_turn()
     _TURN["id"] += 1
     turn = _TURN["id"]
+    _TURN["request"] = _clean_line(request if request is not None else _request_label(messages), 200)
+    _PLAN_GRANT["turn"] = None
 
     try:
         for round_no in range(MAX_TOOL_ROUNDS + 1):
@@ -4775,7 +5133,8 @@ def run_agent_turn(messages: list[dict]):
                 messages.append({"role": "assistant", "content": note})
                 break
             check_user_abort()
-            _show_status_line("Thinking... (press ESC or Ctrl+C to stop)")
+            progress = task_progress()
+            _show_status_line(f"Thinking...{' ' + progress if progress else ''} (press ESC or Ctrl+C to stop)")
 
             stream = _StreamWorker(
                 model=MODEL,
@@ -4933,7 +5292,11 @@ def run_agent_turn(messages: list[dict]):
         messages.append({"role": "assistant", "content": note})
     finally:
         _abandon_status_line()
+        _PLAN_GRANT["turn"] = None
         _finalize_checkpoints(turn)
+        changed = changed_files_note(turn)
+        if changed:
+            console.print(f"  [dim]{escape(_visible_controls(changed))}[/dim]")
 
 
 COMPACT_INSTRUCTION = (
@@ -4974,7 +5337,8 @@ def compact_messages(messages: list[dict]) -> list[dict]:
 
     return [
         {"role": "system", "content": build_system_prompt()},
-        {"role": "user", "content": f"[Context compacted] Summary of our conversation so far:\n\n{summary}"},
+        {"role": "user", "content": f"[Context compacted] Summary of our conversation so far:\n\n{summary}"
+                                    + (f"\n\nCurrent checklist:\n{tasks_summary()}" if _TASKS else "")},
         {"role": "assistant", "content": "Understood. I have the summary and will continue from here."},
     ]
 
@@ -5552,7 +5916,7 @@ def _cmd_help(state: dict, arg: str) -> None:
     console.print(
         "  [dim]Enter sends · Alt+Enter or a trailing \\ adds a line · ↑↓ history · @ completes a file path\n"
         "  Shift+Tab switches auto mode · ESC or Ctrl+C stops a reply · EUSTACE_PLAIN=1 switches back to the plain prompt\n"
-        "  /undo restores files changed by Eustace's file tools; changes made by shell commands are not covered[/dim]"
+        "  /undo puts back files Eustace changed in the last 7 days, newest first; changes made by shell commands are not covered[/dim]"
     )
 
 
@@ -5578,6 +5942,7 @@ def _cmd_resume(state: dict, arg: str) -> None:
     restored = load_session(arg)
     if restored is not None:
         state["messages"] = restored
+        set_tasks(tasks_from_messages(restored))
 
 
 def _cmd_sessions(state: dict, arg: str) -> None:
@@ -5606,6 +5971,7 @@ def _cmd_compact(state: dict, arg: str) -> None:
 def _cmd_clear(state: dict, arg: str) -> None:
     state["messages"] = [{"role": "system", "content": build_system_prompt()}]
     state.pop("pending_note", None)
+    set_tasks([])
     console.print("[dim cyan]✓ Context cleared & system_prompt.md reloaded[/dim cyan]")
 
 
@@ -5644,9 +6010,45 @@ def _cmd_auto(state: dict, arg: str) -> None:
 
 
 def _cmd_undo(state: dict, arg: str) -> None:
-    note = undo_last_turn()
+    """/undo: the latest request's file changes, or a list to go further back when there is more than one.
+    /undo N goes back to before the N-th most recent request that changed files."""
+    a = arg.strip()
+    if a and not a.isdigit():
+        console.print("[dim yellow]Usage: /undo \\[number][/dim yellow]")
+        return
+    history = checkpoint_history()
+    count = int(a) if a else 1
+    if not a and len(history) > 1:
+        options = [(str(i), _change_label(m)) for i, (_, m) in enumerate(history, 1)]
+        if _ui_enabled():
+            picked = _ask_menu("Go back to before which request? Newer changes are undone with it.", options)
+        else:
+            console.print("[bold cyan]Recent changes, newest first:[/bold cyan]")
+            for key, label in options:
+                console.print(f"  [bold]{key}.[/bold] {escape(label)}")
+            console.print("  [bold yellow]Go back to before which one? Newer changes are undone with it. "
+                          "(Enter = 1, 0 = cancel):[/bold yellow] ", end="")
+            answer = input().strip()
+            picked = None if answer == "0" else answer or "1"
+        if not picked or not picked.isdigit() or not 1 <= int(picked) <= len(history):
+            console.print("[dim]Undo cancelled.[/dim]")
+            return
+        count = int(picked)
+    if count < 1 or (history and count > len(history)):
+        console.print(f"[dim yellow]There are {len(history)} change(s) on record; /undo with no number lists them.[/dim yellow]")
+        return
+    note = undo_changes(count, history)
     if note:
         state["pending_note"] = (state.get("pending_note", "") + "\n" + note).strip()
+
+
+def _cmd_tasks(state: dict, arg: str) -> None:
+    if not _TASKS:
+        console.print("[dim]No checklist yet. Eustace makes one when you approve a plan.[/dim]")
+        return
+    done = sum(t["status"] == "done" for t in _TASKS)
+    console.print(Panel(_render_tasks(_TASKS), title=f"[cyan]Progress {done}/{len(_TASKS)}[/cyan]", title_align="left",
+                        border_style="dim cyan", box=box.ROUNDED, padding=(0, 1)))
 
 
 def _cmd_permissions(state: dict, arg: str) -> None:
@@ -5716,12 +6118,30 @@ COMMANDS: dict[str, tuple[str, typing.Callable[[dict, str], None]]] = {
     "/clear": ("Start over with an empty conversation", _cmd_clear),
     "/model": ("Choose the model: /model [id]", _cmd_model),
     "/auto": ("Switch auto mode (also Shift+Tab): /auto [on|off]", _cmd_auto),
-    "/undo": ("Restore the files changed in the last turn that wrote any", _cmd_undo),
+    "/undo": ("Put back files Eustace changed: /undo [number]", _cmd_undo),
+    "/tasks": ("Show the current plan's checklist", _cmd_tasks),
     "/permissions": ("List allow rules: /permissions [remove N]", _cmd_permissions),
     "/skills": ("List the skills loaded for this folder", _cmd_skills),
     "/exit": ("Quit Eustace", _cmd_exit),
 }
 _COMMAND_ALIASES = {"/quit": "/exit", "exit": "/exit", "quit": "/exit"}
+
+
+STARTER_EXAMPLES = (
+    "Summarize the PDFs in my Downloads folder",
+    "Turn notes.docx into a one-page memo for the commander",
+    "What's on my calendar this week?",
+)
+
+
+def _print_starter_tips() -> None:
+    """A few example requests and the skill shortcuts, so a new user isn't facing an empty box."""
+    console.print("[dim]Try asking:[/dim] " + "  [dim]·[/dim]  ".join(f"[cyan]{escape(e)}[/cyan]" for e in STARTER_EXAMPLES))
+    if SKILLS:
+        names = list(SKILLS)[:8]
+        more = f" [dim](+{len(SKILLS) - len(names)} more: /skills)[/dim]" if len(SKILLS) > len(names) else ""
+        console.print("[dim]Shortcuts:[/dim] " + " ".join(f"[cyan]/{escape(n)}[/cyan]" for n in names)
+                      + more + " [dim]followed by your request[/dim]")
 
 
 def main():
@@ -5754,7 +6174,7 @@ def main():
             + f"[dim]Workspace:[/dim] {escape(cwd)}\n"
             f"[dim]Audit Log:[/dim] {escape(AUDIT_LOG_PATH)}\n"
             "[dim]Commands:[/dim] [cyan]/help[/cyan], [cyan]/save [name][/cyan], [cyan]/resume [name|#][/cyan], [cyan]/sessions[/cyan], "
-            "[cyan]/compact[/cyan], [cyan]/clear[/cyan], [cyan]/model[/cyan], [cyan]/auto[/cyan], [cyan]/undo[/cyan], "
+            "[cyan]/compact[/cyan], [cyan]/clear[/cyan], [cyan]/model[/cyan], [cyan]/auto[/cyan], [cyan]/undo[/cyan], [cyan]/tasks[/cyan], "
             "[cyan]/permissions[/cyan], [cyan]/skills[/cyan], [cyan]/exit[/cyan]\n"
             "[dim]Tip:[/dim] Press [bold]ESC[/bold] or [bold]Ctrl+C[/bold] while generating to stop mid-reply · "
             "[bold]Shift+Tab[/bold] switches auto mode"
@@ -5768,6 +6188,7 @@ def main():
                       "Start Eustace from a normal (non-elevated) PowerShell window to use it.[/yellow]")
 
     state = {"messages": [{"role": "system", "content": build_system_prompt()}]}
+    _print_starter_tips()
     prune_checkpoints()
 
     while True:
@@ -5775,6 +6196,7 @@ def main():
             user_input = _read_user_input(state["messages"]).strip()
             if not user_input:
                 continue
+            raw_input = user_input.splitlines()[0]
 
             word, _, arg = user_input.partition(" ")
             name = _COMMAND_ALIASES.get(word.lower(), word.lower())
@@ -5792,7 +6214,7 @@ def main():
             note = state.pop("pending_note", "")
             content = f"[Note from Eustace: {note}]\n\n{user_input}" if note else user_input
             state["messages"].append({"role": "user", "content": content})
-            run_agent_turn(state["messages"])
+            run_agent_turn(state["messages"], request=raw_input)
             # Checkpoint every completed turn to this run's autosave file
             save_session(state["messages"], quiet=True)
 

@@ -551,5 +551,98 @@
         ]
       }
     }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "propose_plan",
+      "description": "Show the user a plan and wait for their answer before starting work with three or more steps, or work that saves files, drafts emails, or creates calendar events. Nothing may be changed until it is approved.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "summary": {
+            "type": "string",
+            "description": "One or two plain sentences saying what the user will have when the work is done."
+          },
+          "steps": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The steps in order, 2 to 12, in plain words for a non-technical reader, naming the documents, emails, or folders each step reads or changes."
+          }
+        },
+        "required": [
+          "summary",
+          "steps"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "update_tasks",
+      "description": "Replace the checklist the user sees: mark a step in_progress when you start it and done when it finishes. Use it for approved plans and any work with three or more steps. Needs no approval.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "tasks": {
+            "type": "array",
+            "description": "The whole checklist, in order. Exactly one task may be in_progress.",
+            "items": {
+              "type": "object",
+              "required": [
+                "text",
+                "status"
+              ],
+              "properties": {
+                "text": {
+                  "type": "string",
+                  "description": "The step, in plain words."
+                },
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "pending",
+                    "in_progress",
+                    "done"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "required": [
+          "tasks"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ask_user",
+      "description": "Ask the user a question and wait for the answer. Use it when a request is missing a detail that changes the result (which document, audience, length, format), offering likely answers as options. Needs no approval.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "question": {
+            "type": "string",
+            "description": "One short, plain question for the user."
+          },
+          "options": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Up to 5 likely answers, each a few words. The user can always type their own answer instead. Leave empty for a free-text question."
+          }
+        },
+        "required": [
+          "question"
+        ]
+      }
+    }
   }
 ]

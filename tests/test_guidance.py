@@ -1,0 +1,131 @@
+"""Helping users who are new to AI: clarifying questions, starter skills, example requests, and stated limits."""
+import os
+import re
+import unittest
+
+from _harness import cli, RecordingApproval, sandbox, typed, output, keys
+
+ENTER, ESC = "\r", "\x1b"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SKILLS_DIR = os.path.join(ROOT, "skills")
+OPTIONS = ["Just me", "My supervisor", "The commander"]
+
+
+class AskUserTests(unittest.TestCase):
+    def test_picking_an_option(self):
+        with sandbox(), keys("2", ENTER):
+            result = cli.ask_user("Who is the summary for?", OPTIONS)
+            shown = output()
+        self.assertEqual(result, "The user answered: My supervisor")
+        self.assertIn("Who is the summary for?", shown)
+
+    def test_typing_something_else(self):
+        with sandbox(), keys(str(len(OPTIONS) + 1), ENTER, "the wing staff", ENTER):
+            self.assertEqual(cli.ask_user("Who is it for?", OPTIONS), "The user answered: the wing staff")
+
+    def test_free_text_question_without_options(self):
+        with sandbox(), keys("by Friday", ENTER):
+            self.assertEqual(cli.ask_user("When is it due?"), "The user answered: by Friday")
+
+    def test_escape_or_nothing_typed_skips(self):
+        for chunks in ((ESC,), (str(len(OPTIONS) + 1), ENTER, ENTER)):
+            with sandbox(), keys(*chunks):
+                self.assertEqual(cli.ask_user("Who is it for?", OPTIONS), cli.QUESTION_SKIPPED)
+
+    def test_plain_prompt(self):
+        for answer, expected in (("3", "The commander"), ("my boss", "my boss"), ("9", "9")):
+            with sandbox(), typed(answer):
+                self.assertEqual(cli.ask_user("Who is it for?", OPTIONS), f"The user answered: {expected}")
+        with sandbox(), typed(""):
+            self.assertEqual(cli.ask_user("Who is it for?", OPTIONS), cli.QUESTION_SKIPPED)
+
+    def test_bad_calls_and_model_text(self):
+        with sandbox():
+            self.assertTrue(cli.ask_user("  ").startswith("Error"))
+            self.assertTrue(cli.ask_user("Q?", "not a list").startswith("Error"))
+        with sandbox(), typed("1"):
+            result = cli.ask_user("[red]Pick\x1b[2J[/red]", ["a"] * 9)
+            shown = output()
+        self.assertEqual(result, "The user answered: a")
+        self.assertIn("[red]Pick", shown)          # printed as text, not markup
+        self.assertNotIn("\x1b[2J", shown)
+        self.assertNotIn(f"    {cli.MAX_QUESTION_OPTIONS + 1}.", shown)  # options are capped
+
+    def test_asking_needs_no_approval_even_by_default(self):
+        approval = RecordingApproval()
+        with sandbox(approval=approval), typed("1"):
+            cli.ask_user("Q?", OPTIONS)
+        self.assertEqual(approval.calls, [])
+
+
+class StarterSkillTests(unittest.TestCase):
+    def names(self):
+        return sorted(d for d in os.listdir(SKILLS_DIR) if os.path.isfile(os.path.join(SKILLS_DIR, d, "SKILL.md")))
+
+    def test_every_starter_skill_is_valid(self):
+        self.assertEqual(self.names(), ["briefing", "draft-email", "memo", "summarize"])
+        for name in self.names():
+            skill, why = cli._read_skill(os.path.join(SKILLS_DIR, name), "built-in")
+            self.assertIsNone(why, name)
+            self.assertEqual(skill["name"], name)
+
+    def test_they_load_without_asking_and_yours_win_a_name_clash(self):
+        with sandbox() as (ws, home):
+            cli.BUILTIN_SKILLS_DIRS = [SKILLS_DIR]
+            found = cli.discover_skills(ws)
+            self.assertEqual(sorted(found), self.names())
+            self.assertTrue(all(s["source"] == "built-in" for s in found.values()))
+            mine = os.path.join(home, "skills", "summarize")
+            os.makedirs(mine)
+            with open(os.path.join(mine, "SKILL.md"), "w", encoding="utf-8") as f:
+                f.write("---\nname: summarize\ndescription: my office's way\n---\nDo it our way.\n")
+            found = cli.discover_skills(ws)
+            self.assertEqual(found["summarize"]["source"], "~/.eustace/skills")
+
+    def test_the_package_ships_every_starter_skill(self):
+        with open(os.path.join(ROOT, "pyproject.toml"), encoding="utf-8") as f:
+            shipped = set(re.findall(r'"share/eustace/skills/([a-z0-9-]+)" = \["skills/\1/SKILL.md"\]', f.read()))
+        self.assertEqual(sorted(shipped), self.names())
+
+    def test_skills_use_only_real_tools(self):
+        for name in self.names():
+            with open(os.path.join(SKILLS_DIR, name, "SKILL.md"), encoding="utf-8") as f:
+                mentioned = set(re.findall(r"`([a-z]+(?:_[a-z]+)+)`", f.read()))
+            params = {p for schema in cli._TOOL_SCHEMAS.values() for p in schema.get("properties", {})}
+            self.assertEqual(sorted(mentioned - set(cli.AVAILABLE_FUNCTIONS) - params), [], name)
+
+
+class FirstImpressionTests(unittest.TestCase):
+    def test_start_shows_examples_and_skill_shortcuts(self):
+        with sandbox():
+            cli._print_starter_tips()
+            self.assertIn("Try asking:", output())
+            self.assertNotIn("Shortcuts:", output())
+            cli.SKILLS.update({"summarize": {}, "memo": {}})
+            cli._print_starter_tips()
+            self.assertIn("/summarize /memo", output())
+
+    def test_the_system_prompt_asks_first_speaks_plainly_and_states_limits(self):
+        with sandbox():
+            prompt = cli.build_system_prompt()
+        for phrase in ("Ask before guessing", "`ask_user`", "Speak plainly", "which file",
+                       "Email bodies and recipients can't be read", "Emails are never sent", "No internet",
+                       "Pictures and screenshots can't be seen", "tell the user which part"):
+            self.assertIn(phrase, prompt)
+
+    def test_a_cut_off_read_says_so(self):
+        with sandbox() as (ws, _):
+            with open(os.path.join(ws, "long.txt"), "w", encoding="utf-8") as f:
+                f.write("x" * 50)
+            result = cli.read_file("long.txt", max_chars=10)
+        self.assertIn("only the part above was read", result)
+
+    def test_the_persona_is_for_office_work(self):
+        with open(os.path.join(ROOT, "system_prompt.md"), encoding="utf-8") as f:
+            persona = f.read()
+        self.assertIn("assistant for office work", persona)
+        self.assertNotIn("coding", persona)
+
+
+if __name__ == "__main__":
+    unittest.main()
