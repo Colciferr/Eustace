@@ -6535,6 +6535,16 @@ class _Screen:
                                     height=layout.Dimension(min=1, max=8), dont_extend_height=True)
         self.line = layout.Window(controls.BufferControl(buffer=self.line_buf), get_line_prefix=line_prefix,
                                   wrap_lines=True, height=layout.Dimension(min=1, max=3), dont_extend_height=True)
+        def rounded(inside):
+            """A box with the same rounded corners as the panels in the conversation (prompt_toolkit's own Frame
+            has square ones)."""
+            edge = lambda char, **kw: layout.Window(char=char, style="class:frame.border", **kw)
+            return layout.HSplit([
+                layout.VSplit([edge("╭", width=1, height=1), edge("─", height=1), edge("╮", width=1, height=1)]),
+                layout.VSplit([edge("│", width=1), inside, edge("│", width=1)]),
+                layout.VSplit([edge("╰", width=1, height=1), edge("─", height=1), edge("╯", width=1, height=1)]),
+            ])
+
         text = lambda fn, **kw: layout.Window(controls.FormattedTextControl(fn), dont_extend_height=True, **kw)
         when = layout.ConditionalContainer
         side_on = filters.Condition(self.side_shown)
@@ -6547,10 +6557,10 @@ class _Screen:
                 when(layout.Window(controls.FormattedTextControl(self._side_text), width=SIDE_PANEL_WIDTH), filter=side_on),
             ]),
             when(text(self._status_text, height=1), filter=filters.Condition(lambda: self.status is not None)),
-            when(Frame(self.editor), filter=in_input),
+            when(rounded(self.editor), filter=in_input),
             when(text(lambda: _suggestion_rows(buf)), filter=in_input & has_suggestions),
             when(text(self._menu_text), filter=in_menu),
-            when(Frame(self.line), filter=in_line),
+            when(rounded(self.line), filter=in_line),
             text(self._hint_text, height=1),
         ])
         style = _need("prompt_toolkit.styles", UI_FEATURE).Style.from_dict(_FS_STYLE)
