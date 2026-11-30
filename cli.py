@@ -6934,7 +6934,16 @@ class _Screen:
         return parts[:-1] + [(parts[-1][0], parts[-1][1].rstrip("\n"))]
 
     def _hint_text(self):
-        room = self._size().columns - 1
+        """The bottom row: the keys that matter right now on the left, the running version at the far right."""
+        columns = self._size().columns
+        version = f"v{VERSION} "
+        left = self._hint_keys(columns - 1 - cell_len(version) - 1)
+        gap = columns - sum(cell_len(t) for _, t in left) - cell_len(version)
+        if gap < 1:   # a very narrow window keeps the keys and drops the version
+            return left
+        return left + [("", " " * gap), ("class:hint", version)]
+
+    def _hint_keys(self, room: int):
 
         def keys(*pairs):
             out, used = [("", " ")], 1

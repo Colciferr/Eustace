@@ -812,6 +812,24 @@ class ThemeTests(unittest.TestCase):
         self.assertNotIn("ansi", styles)
         self.assertNotIn("dim", styles)
 
+    def test_the_version_sits_at_the_bottom_right_in_every_mode(self):
+        with sandbox(), bare_screen() as screen:
+            class Wide: rows, columns = 36, 124
+            class Tiny: rows, columns = 36, 14
+            screen._size = lambda: Wide
+            for mode, request in (("input", {}), ("busy", {}), ("line", {}), ("menu", {"options": [], "allow_view": True})):
+                screen.mode, screen._request = mode, request
+                row = "".join(t for _, t in screen._hint_text())
+                self.assertTrue(row.endswith(f"v{cli.VERSION} "), mode)
+                self.assertEqual(cli.cell_len(row), 124, mode)        # flush with the right edge, never wrapping
+            screen.mode, screen.scroll = "input", 5
+            self.assertTrue("".join(t for _, t in screen._hint_text()).endswith(f"v{cli.VERSION} "))
+            screen.scroll, screen._flash = 0, "Auto mode is off while running as Administrator"
+            self.assertTrue("".join(t for _, t in screen._hint_text()).endswith(f"v{cli.VERSION} "))
+            screen._flash = ""
+            screen._size = lambda: Tiny
+            self.assertLessEqual(cli.cell_len("".join(t for _, t in screen._hint_text())), 14)
+
     def test_the_theme_setting(self):
         with sandbox():
             self.assertEqual(cli.get_theme(), "soft")
