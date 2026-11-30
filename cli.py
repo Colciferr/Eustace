@@ -5575,6 +5575,7 @@ def run_agent_turn(messages: list[dict], request: str | None = None):
     _PLAN_GRANT["turn"] = None
     _ACTIVITY.update(using=[], changed=[])
 
+    empty_replies = 0
     try:
         for round_no in range(MAX_TOOL_ROUNDS + 1):
             if round_no == MAX_TOOL_ROUNDS:
@@ -5585,7 +5586,8 @@ def run_agent_turn(messages: list[dict], request: str | None = None):
                 break
             check_user_abort()
             progress = task_progress()
-            _show_status_line(f"Thinking...{' ' + progress if progress else ''} (press ESC or Ctrl+C to stop)")
+            again = "No reply yet, asking again... " if empty_replies else "Thinking..."
+            _show_status_line(f"{again}{' ' + progress if progress else ''} (press ESC or Ctrl+C to stop)")
 
             stream = _StreamWorker(
                 model=MODEL,
@@ -5599,6 +5601,7 @@ def run_agent_turn(messages: list[dict], request: str | None = None):
             tool_calls_buffer = {}
             live = None
             first_chunk = True
+            finish_reason = ""
 
             try:
                 for chunk in stream:
@@ -5610,6 +5613,7 @@ def run_agent_turn(messages: list[dict], request: str | None = None):
 
                     if not chunk.choices:
                         continue
+                    finish_reason = str(getattr(chunk.choices[0], "finish_reason", None) or finish_reason)
                     delta = chunk.choices[0].delta
                     if delta is None:
                         continue
@@ -5644,6 +5648,21 @@ def run_agent_turn(messages: list[dict], request: str | None = None):
                 stream.cancel()
                 if first_chunk:
                     _clear_status_line()
+
+            if not full_reply.strip() and not tool_calls_buffer:
+                # The model sent nothing at all (Gemini does this for a blocked or malformed answer). Saying nothing
+                # back looks like Eustace ignored the user, so try once more and then say what happened.
+                reason = _clean_line(finish_reason or "none given", 60)
+                if empty_replies == 0:
+                    empty_replies += 1
+                    _detail(f"  [dim]The model sent an empty reply (reason: {escape(reason)}); asking again.[/dim]")
+                    continue
+                note = (f"(No reply came back from the AI service, twice in a row. Reason it gave: {reason}.)")
+                console.print(f"\n  [bold yellow]Eustace got no reply from the AI service. Try again.[/bold yellow]\n"
+                              "  [dim]It asked twice and both answers came back empty, which is usually a brief network or "
+                              f"service hiccup. If it keeps happening, pick another model with /model. (Reason given: {escape(reason)})[/dim]")
+                messages.append({"role": "assistant", "content": note})
+                break
 
             if full_reply and SCREEN is not None:
                 # The full-screen view names the speaker instead of boxing the reply
@@ -6006,7 +6025,9 @@ _UI_IO: dict = {"input": None, "output": None}  # tests substitute a pipe input 
 _DEL_STYLE, _ADD_STYLE = "#ffc1c5 on #4a1519", "#b9f0c0 on #12361a"
 _UI_STYLE = {
     "frame.border": "#6a6a6a", "prompt": "bold ansicyan", "status": "#8f8f8f",
-    "menu.current": "bg:#1f3a3a #ffffff", "menu.meta": "#8f8f8f", "question": "bold", "current": "ansicyan",
+    # Not "menu.*": prompt_toolkit styles its own "menu" class white on gray, and these would inherit that
+    # background (the descriptions in the / list were gray on gray).
+    "pick.current": "bg:#1f3a3a #ffffff", "pick.meta": "#a8a8a8", "question": "bold", "current": "ansicyan",
     "auto": "bold ansiyellow", "admin": "bg:ansired #0c0c0c bold", "flash": "ansiyellow",
 }
 ADMIN_BADGE = " ! ADMIN "
@@ -6455,9 +6476,9 @@ def _suggestion_rows(buf) -> list[tuple[str, str]]:
     width = max((cell_len(c.text) for c in items), default=0)
     parts = []
     for i, c in enumerate(items[first:first + 8], start=first):
-        style = "class:menu.current" if i == current else ""
+        style = "class:pick.current" if i == current else ""
         parts.append((style, f"  {set_cell_size(c.text, width)}  "))
-        parts.append((style or "class:menu.meta", f"{c.display_meta_text}\n"))
+        parts.append((style or "class:pick.meta", f"{c.display_meta_text}\n"))
     parts.append(("class:status", "  Up/Down to move · Tab to complete · Enter to choose"))
     return parts
 
@@ -6487,6 +6508,7 @@ class _Screen:
         self.mode = "busy"          # busy | input | menu | line
         self.details = False
         self.side = True            # Ctrl+B hides or shows the side panel
+        self.started = False        # set by the first message sent
         self.scroll = 0             # lines scrolled up from the newest
         self.status: str | None = None
         self.frame = 0
@@ -6546,6 +6568,7 @@ class _Screen:
                 text = buf.text
                 buf.reset()
                 self.scroll = 0
+                self.started = self.started or not text.lstrip().startswith("/")
                 self._ui_finish(text)
 
         @kb.add("escape", "enter", filter=in_input)
@@ -6730,9 +6753,9 @@ class _Screen:
         return out[:-1]
 
     def side_shown(self) -> bool:
-        """The side panel needs a wide window and something to show."""
+        """The side panel needs a wide window. It stays off the start screen and appears with the first request."""
         return self.side and self._size().columns >= SIDE_PANEL_MIN_COLUMNS and \
-            bool(_TASKS or _ACTIVITY["using"] or _ACTIVITY["changed"])
+            bool(self.started or _TASKS or _ACTIVITY["using"] or _ACTIVITY["changed"])
 
     def _side_text(self):
         room = SIDE_PANEL_WIDTH - 2
@@ -6768,6 +6791,12 @@ class _Screen:
                 out.append(("" if t["status"] == "in_progress" else "class:hint", fit(lines[0]) + "\n"))
                 for extra in lines[1:]:
                     out.append(("" if t["status"] == "in_progress" else "class:hint", "   " + fit(extra) + "\n"))
+        else:
+            section("PROGRESS")
+            out.append(("class:hint", " Steps show here once you\n approve a plan.\n"))
+        if not _ACTIVITY["using"] and not _ACTIVITY["changed"]:
+            section("FILES")
+            out.append(("class:hint", " Documents Eustace reads\n and files it changes show\n here.\n"))
         if _ACTIVITY["using"]:
             section("USING")
             names = [os.path.basename(str(u).rstrip("\\/")) or str(u) for u in _ACTIVITY["using"]]
@@ -6789,12 +6818,9 @@ class _Screen:
         state = API_STATUS["state"]
         api_style = {"ok": "class:ok", "locked": "class:bad", "unreachable": "class:warn"}.get(state, "class:bar")
         api = ("○ " if state in ("checking", "unknown") else "● ") + API_STATUS_LABELS[state]
-        if PERMISSION_MODE == "auto":
-            mode = ("class:warn", "● Not asking before changes")
-        else:
-            mode = ("class:ok", "● Asks before changes")
-        right = [("class:bar", f"Working in {os.path.basename(os.getcwd()) or os.getcwd()} · "), mode,
-                 ("class:bar", " · "), (api_style, api), ("", " ")]
+        right = [("class:bar", f"Working in {os.path.basename(os.getcwd()) or os.getcwd()} · "), (api_style, api), ("", " ")]
+        if PERMISSION_MODE == "auto":   # the same badge the classic status line shows; nothing in the default mode
+            right[1:1] = [("class:auto", AUTO_BADGE.strip()), ("class:bar", " · ")]
         if ELEVATED:
             right.insert(0, ("class:admin", ADMIN_BADGE))
             right.insert(1, ("", " "))
@@ -6817,7 +6843,7 @@ class _Screen:
         parts = [("class:question", " " + req.get("question", "") + "\n")]
         for i, (_, label) in enumerate(req.get("options", [])):
             current = i == req.get("index")
-            parts.append(("class:menu.current" if current else "", f" {'❯' if current else ' '} {i + 1}. {label} \n"))
+            parts.append(("class:pick.current" if current else "", f" {'❯' if current else ' '} {i + 1}. {label} \n"))
         return parts[:-1] + [(parts[-1][0], parts[-1][1].rstrip("\n"))]
 
     def _hint_text(self):
@@ -6836,8 +6862,8 @@ class _Screen:
         details = ("Ctrl+O", "hide details" if self.details else "details")
         if self.mode == "input":
             parts = keys(("Enter", "send"), ("/", "shortcuts"), details,
-                         ("Shift+Tab", "ask before changes" if PERMISSION_MODE == "auto" else "stop asking before changes"),
-                         ("PgUp", "scroll back"), ("@", "name a file"))
+                         ("Shift+Tab", "auto mode off" if PERMISSION_MODE == "auto" else "auto mode"),
+                         ("PgUp", "scroll back"), ("Ctrl+B", "side panel"), ("@", "name a file"))
         elif self.mode == "menu":
             parts = keys(("Up/Down", "choose"), ("Enter", "confirm"), ("Esc", "cancel"),
                          *([("V", "see every change")] if self._request.get("allow_view") else []), details)
