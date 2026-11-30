@@ -636,6 +636,26 @@ def load_saved_model() -> str:
     return str(_read_config().get("model") or "").strip() or DEFAULT_MODEL
 
 
+TOOLS_SUFFIX = "-withtools"
+CHAT_ONLY_WARNING = ("is a chat-only model on GenAI.mil: it cannot use Eustace's tools (files, Outlook, search) and "
+                     "does not follow Eustace's instructions, so it answers as a plain chatbot. Type /model and pick "
+                     "one ending in -withtools.")
+
+
+def tool_enabled_model(model_id: str, known: list[str] | None = None) -> str:
+    """GenAI.mil lists most models twice: "gemini-4-neon" is chat only, "gemini-4-neon-withtools" is the one an
+    agent needs. Returns the -withtools twin when model_id is the chat-only one and the twin is known; otherwise
+    model_id unchanged. Other services (dev mode, EUSTACE_API_URL) have no such pairs and are left alone."""
+    if DEV_MODE or BACKEND_BASE_URL != DEFAULT_API_URL or model_id.endswith(TOOLS_SUFFIX):
+        return model_id
+    twin = model_id + TOOLS_SUFFIX
+    return twin if twin in (known if known is not None else [m[0] for m in AVAILABLE_MODELS]) else model_id
+
+
+def is_chat_only(model_id: str) -> bool:
+    return not DEV_MODE and BACKEND_BASE_URL == DEFAULT_API_URL and not model_id.endswith(TOOLS_SUFFIX)
+
+
 def short_model_label(model_name: str) -> str:
     """Returns a compact badge name like 'gemini-4-argon' for UI headers."""
     return model_name.replace("-withtools", "")
@@ -5989,8 +6009,14 @@ def select_model_interactive(arg: str = "") -> str:
 
     def _switch(new_id: str, note: str = "") -> str:
         global MODEL
+        wanted, new_id = new_id, tool_enabled_model(new_id, [m[0] for m in models])
+        if new_id != wanted:
+            note = ""   # the chat-only name was typed; its tool-enabled twin is a model Eustace knows
+            console.print(f"  [dim]{escape(wanted)} is chat only; using its tool-enabled version.[/dim]")
         MODEL = new_id
         _update_config(model=MODEL)
+        if is_chat_only(MODEL):
+            console.print(f"  [bold yellow]{escape(MODEL)} {escape(CHAT_ONLY_WARNING)}[/bold yellow]")
         label = "✓ Switched to custom model ID:" if note == "custom" else "✓ Switched model to:"
         console.print(f"  [bold {'yellow' if note == 'custom' else 'green'}]{label}[/bold {'yellow' if note == 'custom' else 'green'}] [bold cyan]{escape(MODEL)}[/bold cyan]")
         return MODEL
@@ -7380,6 +7406,20 @@ def _print_banner() -> None:
     )
 
 
+def _check_saved_model() -> None:
+    """A chat-only model saved earlier (by typing its short name into /model) makes Eustace answer as a plain
+    chatbot with no tools. Move to its tool-enabled twin when there is one; otherwise say so plainly."""
+    global MODEL
+    better = tool_enabled_model(MODEL)
+    if better != MODEL:
+        console.print(f"  [yellow]Your saved model, {escape(MODEL)}, is chat only. Switched to {escape(better)} so "
+                      "Eustace can use its tools.[/yellow]")
+        MODEL = better
+        _update_config(model=MODEL)
+    elif is_chat_only(MODEL):
+        console.print(f"  [bold yellow]{escape(MODEL)} {escape(CHAT_ONLY_WARNING)}[/bold yellow]")
+
+
 def _session() -> None:
     """One sitting: the opening screen, then requests until the user leaves. Runs on the worker thread in the
     full-screen view and on the main thread in the classic layout."""
@@ -7392,6 +7432,7 @@ def _session() -> None:
         _print_start_screen()
     if API_URL_WARNING:
         console.print(f"[yellow]{escape(API_URL_WARNING)}[/yellow]")
+    _check_saved_model()
     if ELEVATED and START_IN_AUTO_MODE:
         console.print("[yellow]--auto was ignored: auto mode isn't available while Eustace runs as Administrator.\n"
                       "Start Eustace from a normal (non-elevated) PowerShell window to use it.[/yellow]")
