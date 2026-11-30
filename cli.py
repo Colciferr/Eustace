@@ -41,7 +41,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-VERSION = "2.0.1"
+VERSION = "2.0.2"
 
 # When output is redirected to a file or pipe, Windows uses the ANSI code page, which cannot encode the symbols
 # printed here; degrade to "?" instead of crashing mid-turn.
@@ -5138,7 +5138,7 @@ def discover_skills(cwd: str) -> dict[str, dict]:
             if not skill:
                 continue
             name = skill["name"]
-            if f"/{name}" in COMMANDS or name in _COMMAND_ALIASES:
+            if f"/{name}" in COMMANDS or f"/{name}" in _COMMAND_ALIASES:
                 console.print(f"  [dim yellow]Skipped skill {escape(name)}: /{escape(name)} is a built-in command.[/dim yellow]")
                 continue
             if name in found or any(p["name"] == name for p in pending):
@@ -5808,6 +5808,9 @@ def run_agent_turn(messages: list[dict], request: str | None = None):
         _PLAN_GRANT["turn"] = None
         _finalize_checkpoints(turn)
         changed = changed_files_note(turn)
+        if changed:
+            manifest = _load_manifest(_turn_dir(turn)) or {"files": []}
+            _LAST_RESULT[:] = [e["path"] for e in manifest["files"] if os.path.isfile(e["path"])]
         if changed and SCREEN is not None:
             _print_result_card(turn)
         elif changed:
@@ -6751,8 +6754,15 @@ class _Screen:
             return [("class:prompt", (self._request.get("prompt") or "> ") if lineno == 0 and wrap_count == 0 else "  ")]
 
         Point = _need("prompt_toolkit.data_structures", UI_FEATURE).Point
+        def body_text():
+            try:
+                return self._body_text()
+            except Exception as e:
+                self._last_row = 0
+                return [("class:bad", f" (the conversation could not be drawn: {type(e).__name__}) ")]
+
         self.body = layout.Window(controls.FormattedTextControl(
-            self._body_text, focusable=True, show_cursor=False, get_cursor_position=lambda: Point(0, self._last_row)),
+            body_text, focusable=True, show_cursor=False, get_cursor_position=lambda: Point(0, self._last_row)),
             wrap_lines=False)
         soft_panel = "class:panel" if get_theme() == "soft" else ""
         self.editor = layout.Window(controls.BufferControl(buffer=buf), get_line_prefix=prefix, wrap_lines=True,
@@ -6770,7 +6780,16 @@ class _Screen:
                 layout.VSplit([edge("╰", width=1, height=1), edge("─", height=1), edge("╯", width=1, height=1)]),
             ])
 
-        text = lambda fn, **kw: layout.Window(controls.FormattedTextControl(fn), dont_extend_height=True, **kw)
+        def guarded(fn):
+            """A part that fails to draw shows a short note in its place; the rest of the screen keeps working."""
+            def draw():
+                try:
+                    return fn()
+                except Exception as e:
+                    return [("class:bad", f" (this part could not be drawn: {type(e).__name__}) ")]
+            return draw
+
+        text = lambda fn, **kw: layout.Window(controls.FormattedTextControl(guarded(fn)), dont_extend_height=True, **kw)
         when = layout.ConditionalContainer
         side_on = filters.Condition(self.side_shown)
         soft = get_theme() == "soft"
@@ -6782,7 +6801,7 @@ class _Screen:
             layout.VSplit([
                 self.body,
                 when(layout.Window(width=1, char=" " if soft else "│", style="class:bar.rule"), filter=side_on),
-                when(layout.Window(controls.FormattedTextControl(self._side_text), width=SIDE_PANEL_WIDTH, style=panel),
+                when(layout.Window(controls.FormattedTextControl(guarded(self._side_text)), width=SIDE_PANEL_WIDTH, style=panel),
                      filter=side_on),
             ]),
             when(text(self._status_text, height=1), filter=filters.Condition(lambda: self.status is not None)),
@@ -6849,7 +6868,7 @@ class _Screen:
 
         def fit(value: str) -> str:
             value = _visible_controls(value)
-            return value if cell_len(value) <= room - 2 else value[:max(room - 3, 1)] + "…"
+            return value if cell_len(value) <= room - 2 else set_cell_size(value, max(room - 3, 1)).rstrip() + "…"
 
         out: list[tuple[str, str]] = []
 
@@ -6873,11 +6892,12 @@ class _Screen:
                         current = f"{current} {word}".strip()
                 lines.append(current)
                 if len(lines) > 2:
-                    lines = [lines[0], fit(" ".join(lines[1:]))]
+                    lines = [lines[0], " ".join(lines[1:])]
                 out.append((style, f" {mark} "))
                 out.append(("" if t["status"] == "in_progress" else "class:hint", fit(lines[0]) + "\n"))
                 for extra in lines[1:]:
-                    out.append(("" if t["status"] == "in_progress" else "class:hint", "   " + fit(extra) + "\n"))
+                    out.append(("" if t["status"] == "in_progress" else "class:hint",
+                                "   " + (fit(extra) if cell_len(extra) <= room - 5 else set_cell_size(extra, room - 6).rstrip() + "…") + "\n"))
         else:
             section("PROGRESS")
             out.append(("class:hint", " Steps show here once you\n approve a plan.\n"))
@@ -6905,7 +6925,11 @@ class _Screen:
         state = API_STATUS["state"]
         api_style = {"ok": "class:ok", "locked": "class:bad", "unreachable": "class:warn"}.get(state, "class:bar")
         api = ("○ " if state in ("checking", "unknown") else "● ") + API_STATUS_LABELS[state]
-        right = [("class:bar", f"Working in {os.path.basename(os.getcwd()) or os.getcwd()} · "), (api_style, api), ("", " ")]
+        try:
+            folder = os.path.basename(os.getcwd()) or os.getcwd()
+        except OSError:
+            folder = "a folder that is gone"   # deleted or disconnected while Eustace was running
+        right = [("class:bar", f"Working in {folder} · "), (api_style, api), ("", " ")]
         if PERMISSION_MODE == "auto":   # the same badge the classic status line shows; nothing in the default mode
             right[1:1] = [("class:auto", AUTO_BADGE.strip()), ("class:bar", " · ")]
         if ELEVATED:
@@ -6917,7 +6941,7 @@ class _Screen:
         while len(right) > 2 and left_fixed + sum(cell_len(t) for _, t in right) > columns:
             right.pop(0)   # a narrow window loses the folder first; the key indicator goes last
         room = max(columns - left_fixed - sum(cell_len(t) for _, t in right) - 1, 0)
-        shown = title if cell_len(title) <= room else (title[:max(room - 1, 0)] + "…" if room else "")
+        shown = title if cell_len(title) <= room else (set_cell_size(title, max(room - 1, 0)).rstrip() + "…" if room else "")
         return ([("class:prompt", f" {star}"), ("class:bar.name", "Eustace  "),
                  ("class:bar.title", set_cell_size(shown, room)), ("", " ")] + right)
 
@@ -7190,6 +7214,8 @@ def _cmd_clear(state: dict, arg: str) -> None:
     state["messages"] = [{"role": "system", "content": build_system_prompt()}]
     state.pop("pending_note", None)
     set_tasks([])
+    _TURN["request"] = ""
+    _ACTIVITY.update(using=[], changed=[])
     console.print("[dim cyan]✓ Context cleared & system_prompt.md reloaded[/dim cyan]")
 
 
@@ -7363,7 +7389,8 @@ COMMANDS: dict[str, tuple[str, typing.Callable[[dict, str], None]]] = {
     "/skills": ("List the skills loaded for this folder", _cmd_skills),
     "/exit": ("Quit Eustace", _cmd_exit),
 }
-_COMMAND_ALIASES = {"/quit": "/exit", "exit": "/exit", "quit": "/exit"}
+# Every command starts with a slash. A bare word ("exit", "clear") is always a message for Eustace.
+_COMMAND_ALIASES = {"/quit": "/exit", "/cls": "/clear"}
 
 
 STARTER_EXAMPLES = (

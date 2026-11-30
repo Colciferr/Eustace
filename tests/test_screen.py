@@ -841,5 +841,100 @@ class ThemeTests(unittest.TestCase):
             self.assertEqual(cli.get_theme(), "soft")
 
 
+
+class SecondLookTests(unittest.TestCase):
+    """Defects found by going over 2.0 again after its first real run."""
+
+    def test_wide_characters_never_push_the_bar_or_side_panel_past_their_width(self):
+        saved = (list(cli._TASKS), dict(cli._ACTIVITY), cli._TURN.get("request", ""))
+        try:
+            with sandbox(), bare_screen() as screen:
+                class Wide: rows, columns = 30, 110
+                screen._size = lambda: Wide
+                cli._TURN["request"] = "横田基地の休暇スケジュールをまとめてください。" * 4
+                cli.set_tasks([{"text": "休暇スケジュールを読み込んで要約を作成する" * 2, "status": "in_progress"},
+                               {"text": "one two three four five six seven eight nine ten eleven twelve", "status": "pending"}])
+                cli._ACTIVITY.update(using=["日本語のとても長いファイル名のレポート最終版.docx"], changed=[("/x/" + "長" * 40 + ".docx", False)])
+                self.assertLessEqual(cli.cell_len("".join(t for _, t in screen._bar_text())), 110)
+                side = "".join(t for _, t in screen._side_text())
+                self.assertLessEqual(max(cli.cell_len(line) for line in side.splitlines()), cli.SIDE_PANEL_WIDTH)
+                self.assertIn("…", side)
+        finally:
+            cli.set_tasks(saved[0])
+            cli._ACTIVITY.update(saved[1])
+            cli._TURN["request"] = saved[2]
+
+    def test_a_part_that_fails_to_draw_does_not_take_the_view_down(self):
+        with sandbox(), bare_screen() as screen:
+            saved = os.getcwd
+            os.getcwd = lambda: (_ for _ in ()).throw(FileNotFoundError())
+            try:
+                self.assertIn("a folder that is gone", "".join(t for _, t in screen._bar_text()))
+            finally:
+                os.getcwd = saved
+            for rows, columns in ((5, 20), (3, 10), (1, 1), (40, 300)):
+                size = type("S", (), {"rows": rows, "columns": columns})
+                screen._size = lambda size=size: size
+                for part in (screen._bar_text, screen._hint_text, screen._body_text, screen._side_text, screen._menu_text):
+                    part()
+            screen._side_text = lambda: 1 / 0
+            screen._build()                                          # the layout wraps each part when it is built
+            from prompt_toolkit.layout.containers import Window
+            from prompt_toolkit.layout import walk
+            drawn = []
+            for window in walk(screen.app.layout.container):
+                control = getattr(window, "content", None)
+                text_fn = getattr(control, "text", None)
+                if callable(text_fn):
+                    drawn.append("".join(t for _, t, *_ in text_fn()))
+            self.assertTrue(any("could not be drawn: ZeroDivisionError" in d for d in drawn))
+
+    def test_open_knows_the_file_in_the_classic_layout_too(self):
+        opened = []
+        saved = getattr(os, "startfile", None)
+        os.startfile = opened.append
+        try:
+            client = ScriptedClient([call("write_file", json.dumps({"path": "a.txt", "content": "x"}), id="w")], [text("done")])
+            with sandbox(client=client, approval=RecordingApproval(default=True)) as (ws, _):
+                cli.run_agent_turn([{"role": "system", "content": "s"}, {"role": "user", "content": "go"}])
+                cli._cmd_open({}, "")
+                self.assertEqual(opened, [os.path.join(ws, "a.txt")])
+                cli._LAST_RESULT.clear()
+        finally:
+            if saved is None:
+                del os.startfile
+            else:
+                os.startfile = saved
+
+    def test_clear_starts_the_screen_over(self):
+        saved = (dict(cli._ACTIVITY), cli._TURN.get("request", ""))
+        try:
+            with sandbox():
+                cli._TURN["request"] = "old task"
+                cli._ACTIVITY.update(using=["a.pdf"], changed=[("/x/b.docx", False)])
+                cli._cmd_clear({"messages": []}, "")
+                self.assertEqual((cli._TURN["request"], cli._ACTIVITY), ("", {"using": [], "changed": []}))
+        finally:
+            cli._ACTIVITY.update(saved[0])
+            cli._TURN["request"] = saved[1]
+
+    def test_only_slash_commands_are_commands(self):
+        saved_init, saved_model, saved_name = cli._init_client, cli.MODEL, cli.AUTOSAVE_NAME
+        cli._init_client = lambda: None
+        try:
+            client = ScriptedClient(*[[text(f"reply {n}")] for n in range(6)])
+            with sandbox(client=client, approval=RecordingApproval()):
+                with typed("exit", "quit", "cls", "clear", "exit interview questions please", "help", "/cls", "/quit"):
+                    cli.main()
+                shown = output()
+            self.assertEqual(len(client.requests), 6)                # every bare word went to the model as a message
+            self.assertIn("reply 5", shown)
+            self.assertIn("Context cleared", shown)                  # /cls
+            self.assertEqual(shown.count("Goodbye"), 1)              # only /quit left
+        finally:
+            cli._init_client, cli.MODEL, cli.AUTOSAVE_NAME = saved_init, saved_model, saved_name
+        self.assertTrue(all(key.startswith("/") for key in list(cli.COMMANDS) + list(cli._COMMAND_ALIASES)))
+
+
 if __name__ == "__main__":
     unittest.main()
