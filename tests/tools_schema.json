@@ -638,6 +638,50 @@
   {
     "type": "function",
     "function": {
+      "name": "emails_to_pdf",
+      "description": "Turn saved Outlook emails (.msg files) into PDFs: one PDF per email, named by the date sent and the subject, with From, Sent, To, Cc, Subject and the attachment names at the top. The user gets .msg files by dragging emails from Outlook into a folder; tell them that when the folder has none. Existing files are never replaced and the .msg files are left where they are. Needs Word. The result lists the files made, never the emails' text.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "source": {
+            "type": "string",
+            "description": "A folder that holds .msg files (emails dragged out of Outlook), or the path of one .msg file."
+          },
+          "output_folder": {
+            "type": "string",
+            "description": "Optional folder for the PDFs. Default: the folder the emails are in."
+          },
+          "save_attachments": {
+            "type": "boolean",
+            "description": "If true, each email's attachments are also saved, in a folder beside its PDF (default false)."
+          }
+        },
+        "required": [
+          "source"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "print_email_to_pdf",
+      "description": "Print one Outlook email to a PDF exactly as Outlook shows it. Outlook opens a Save window and the user types the file name and picks the folder: Eustace cannot choose them and does not learn where the PDF went. Works only when 'Microsoft Print to PDF' is the Windows default printer; otherwise this returns the setup steps and prints nothing. For several emails at once, or to name the files automatically, use `emails_to_pdf`.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "entry_id": {
+            "type": "string",
+            "description": "Optional EntryID from `list_inbox`. Leave empty for the one email the user has selected in Outlook."
+          }
+        },
+        "required": []
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
       "name": "load_skill",
       "description": "Load a skill's full instructions (its SKILL.md), or a file the skill points to. Call it when a request matches a skill in the Skills list, before starting the work.",
       "parameters": {
