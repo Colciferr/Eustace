@@ -41,7 +41,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 
 # When output is redirected to a file or pipe, Windows uses the ANSI code page, which cannot encode the symbols
 # printed here; degrade to "?" instead of crashing mid-turn.
@@ -546,15 +546,16 @@ CONFIG_PATH = os.path.join(EUSTACE_HOME, "config.json")
 
 # --- Backend selection ---
 # The endpoint is a setting kept beside the key: EUSTACE_API_URL in <EUSTACE_HOME>/.env (or the environment).
-# Any OpenAI-compatible address works. Left out, Eustace talks to GenAI.mil.
+# Any OpenAI-compatible address works. No address is built in: the first run asks for it, like the key.
 API_URL_ENV = "EUSTACE_API_URL"
-DEFAULT_API_URL = "https://api.genai.mil/v1"
 API_URL_WARNING = ""
+GENAI_MIL_DOMAIN = "genai.mil"
 
 
-def _endpoint_setting(raw: str | None, default: str) -> tuple[str, str]:
-    """(the endpoint to use, a warning to show at startup or ""). The key is sent to this address, so it must be
-    https; plain http is accepted only for this PC itself (a local model server)."""
+def _endpoint_setting(raw: str | None, default: str = "") -> tuple[str, str]:
+    """(the endpoint to use, a warning to show or ""). The key is sent to this address, so it must be https; plain
+    http is accepted only for this PC itself (a local model server). default is what an empty or unusable value
+    becomes: "" means there is no endpoint yet and the first run has to ask."""
     value = (raw or "").strip().strip('"').strip("'")
     if not value:
         return default, ""
@@ -567,8 +568,20 @@ def _endpoint_setting(raw: str | None, default: str) -> tuple[str, str]:
     if not host or parts.scheme not in ("https", "http") or (parts.scheme == "http" and not local) \
             or parts.username or parts.password or any(ord(c) <= 32 or ord(c) == 127 for c in value):
         return default, (f"{API_URL_ENV} is not a usable address (it must start with https://, or http:// for "
-                         f"localhost), so Eustace is using {default}")
+                         "localhost)" + (f", so Eustace is using {default}" if default else "."))
     return value, ""
+
+
+def _backend_name(url: str) -> str:
+    host = (urlsplit(url).hostname or "").lower() if url else ""
+    if host == GENAI_MIL_DOMAIN or host.endswith("." + GENAI_MIL_DOMAIN):
+        return "GenAI.mil"
+    return host or "the AI service"
+
+
+def _on_genai_mil() -> bool:
+    """Whether the endpoint in use is GenAI.mil's, which lists most models twice (see tool_enabled_model)."""
+    return not DEV_MODE and _backend_name(BACKEND_BASE_URL) == "GenAI.mil"
 
 
 if DEV_MODE:
@@ -580,13 +593,11 @@ if DEV_MODE:
         (DEFAULT_MODEL, "Dev-mode default (override with EUSTACE_DEV_MODEL); /model lists live IDs"),
     ]
 else:
-    BACKEND_NAME = "GenAI.mil"
-    BACKEND_BASE_URL = DEFAULT_API_URL
     API_KEY_ENV = "STARK_API_KEY"
-    BACKEND_BASE_URL, API_URL_WARNING = _endpoint_setting(os.environ.get(API_URL_ENV), DEFAULT_API_URL)
-    if BACKEND_BASE_URL != DEFAULT_API_URL:
-        BACKEND_NAME = urlsplit(BACKEND_BASE_URL).hostname or BACKEND_NAME
-    # IDs as listed by https://api.genai.mil/v1/models on 2026-11-30. /model also adds anything the service lists
+    # "" until the first run has asked for the address (ensure_api_url); an unusable saved one is asked for again
+    BACKEND_BASE_URL, API_URL_WARNING = _endpoint_setting(os.environ.get(API_URL_ENV))
+    BACKEND_NAME = _backend_name(BACKEND_BASE_URL)
+    # IDs as listed by GenAI.mil's model list on 2026-11-30. /model also adds anything the service lists
     # that is not here, so a new model shows up without a code change. Older IDs saved in config.json keep working.
     AVAILABLE_MODELS = [
         ("gemini-4-hydrogen-withtools", "Fast & light (quick tasks)"),
@@ -645,15 +656,15 @@ CHAT_ONLY_WARNING = ("is a chat-only model on GenAI.mil: it cannot use Eustace's
 def tool_enabled_model(model_id: str, known: list[str] | None = None) -> str:
     """GenAI.mil lists most models twice: "gemini-4-neon" is chat only, "gemini-4-neon-withtools" is the one an
     agent needs. Returns the -withtools twin when model_id is the chat-only one and the twin is known; otherwise
-    model_id unchanged. Other services (dev mode, EUSTACE_API_URL) have no such pairs and are left alone."""
-    if DEV_MODE or BACKEND_BASE_URL != DEFAULT_API_URL or model_id.endswith(TOOLS_SUFFIX):
+    model_id unchanged. Other services (dev mode, another EUSTACE_API_URL) have no such pairs and are left alone."""
+    if not _on_genai_mil() or model_id.endswith(TOOLS_SUFFIX):
         return model_id
     twin = model_id + TOOLS_SUFFIX
     return twin if twin in (known if known is not None else [m[0] for m in AVAILABLE_MODELS]) else model_id
 
 
 def is_chat_only(model_id: str) -> bool:
-    return not DEV_MODE and BACKEND_BASE_URL == DEFAULT_API_URL and not model_id.endswith(TOOLS_SUFFIX)
+    return _on_genai_mil() and not model_id.endswith(TOOLS_SUFFIX)
 
 
 def short_model_label(model_name: str) -> str:
@@ -679,6 +690,38 @@ def _merge_env_line(path: str, key: str, value: str) -> None:
 def _clean_api_key(raw: str | None) -> str:
     """Keeps only printable, non-space ASCII; anything else (control codes, stray whitespace) cannot be part of a key."""
     return "".join(c for c in (raw or "") if 32 < ord(c) < 127)
+
+
+def ensure_api_url() -> str:
+    """Returns the service's address, asking for it and saving it to <EUSTACE_HOME>/.env when none usable is set.
+    Dev mode has a fixed address and never asks."""
+    global BACKEND_BASE_URL, BACKEND_NAME, API_URL_WARNING
+    if BACKEND_BASE_URL:
+        return BACKEND_BASE_URL
+    if API_URL_WARNING:
+        console.print(f"[yellow]{escape(API_URL_WARNING)}[/yellow]")
+        API_URL_WARNING = ""
+    console.print("[bold yellow]Eustace needs the address of your AI service.[/bold yellow] Paste its API address "
+                  f"({API_URL_ENV}). It starts with https:// and usually ends in /v1.\n"
+                  "[dim]For GenAI.mil, it is the API address shown on the GenAI.mil site where you got your key.[/dim]")
+    url = ""
+    for _ in range(3):
+        typed = console.input("> ")
+        if "\x16" in typed:   # the legacy console host delivers Ctrl+V as a literal 0x16 (see ensure_api_key)
+            typed = _clipboard_text_raw()
+            if typed is None:
+                console.print("[yellow]Could not read the clipboard. Right-click to paste, or type the address.[/yellow]")
+                continue
+        url, warning = _endpoint_setting(typed)
+        if url:
+            break
+        console.print("[yellow]" + escape(warning or "That was empty. Try again.") + "[/yellow]")
+    if not url:
+        raise SystemExit("The address of an AI service is required.")
+    _merge_env_line(global_env_path, API_URL_ENV, url)
+    console.print(f"[dim]Saved to {escape(global_env_path)}[/dim]")
+    BACKEND_BASE_URL, BACKEND_NAME = url, _backend_name(url)
+    return url
 
 
 def ensure_api_key() -> str:
@@ -724,8 +767,9 @@ API_MAX_RETRIES = 1
 
 def _init_client() -> None:
     global client
+    base_url = ensure_api_url()   # before the key, so the key prompt can name the service
     client = OpenAI(
-        base_url=BACKEND_BASE_URL,
+        base_url=base_url,
         api_key=ensure_api_key(),
         timeout=APITimeout(API_READ_TIMEOUT_SECONDS, connect=API_CONNECT_TIMEOUT_SECONDS),
         max_retries=API_MAX_RETRIES,

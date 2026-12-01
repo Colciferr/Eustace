@@ -139,4 +139,4 @@ if (-not (Test-Path $prompt)) {
 
 Write-Host ""
 Write-Host "Done. Open a NEW terminal and run:  eustace" -ForegroundColor Green
-Write-Host "It will ask for your GenAI.mil API key on first run and save it to $cfg\.env"
+Write-Host "On first run it asks for your AI service's API address and your API key, and saves both to $cfg\.env"
