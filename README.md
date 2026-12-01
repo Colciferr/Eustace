@@ -4,7 +4,7 @@ Although this was built with GenAI.mil in mind, it can technically access any Op
 
 ## Prerequisites
 * **Windows Workstation** (No administrator rights required)
-* **GenAI.mil API Key** (Eustace will prompt you for it)
+* **GenAI.mil API Key and API address** (Eustace will prompt you for both)
 
 ---
 
@@ -53,13 +53,14 @@ powershell -ExecutionPolicy Bypass -File .\setup.ps1
 
 ---
 
-### 3. Launch & Enter Your API Key
+### 3. Launch & Enter Your API Address and Key
 1. **Close your current PowerShell window** and open a **new** PowerShell terminal (so your updated `PATH` loads).
 2. Navigate to any folder you want to work in and run:
    ```powershell
    eustace
    ```
-3. On your first run, Eustace will prompt you to paste your **GenAI.mil API Key** and automatically save it to `~/.eustace/.env` (as `STARK_API_KEY`).
+3. On your first run, Eustace will prompt you to paste your **API address** (the one shown on the GenAI.mil site where you got your key) and then your **GenAI.mil API Key**. It saves both to `~/.eustace/.env` (as `EUSTACE_API_URL` and `STARK_API_KEY`).
+4. To use a different OpenAI-compatible service, change `EUSTACE_API_URL` in that file.
 
 ---
 
