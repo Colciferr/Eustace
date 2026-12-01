@@ -20,7 +20,7 @@
     "type": "function",
     "function": {
       "name": "read_file",
-      "description": "Read the contents of a file on the user's local PC. Supports plaintext, code, CSV, Excel (.xlsx/.xlsm), PDF (.pdf), Word (.docx), and PowerPoint (.pptx).",
+      "description": "Read the contents of a file on the user's local PC. Supports plaintext, code, CSV, Excel (.xlsx/.xlsm), PDF (.pdf), Word (.docx), PowerPoint (.pptx), and saved Outlook emails (.msg: who sent it, when, to whom, the subject, the text, and the attachment names).",
       "parameters": {
         "type": "object",
         "properties": {
@@ -391,7 +391,7 @@
     "type": "function",
     "function": {
       "name": "search_files",
-      "description": "Search recursively across a directory tree by filename pattern and/or inside file contents (searches plaintext, code, CSV, Word .docx, Excel .xlsx, PDF .pdf, and PowerPoint .pptx in one call).",
+      "description": "Search recursively across a directory tree by filename pattern and/or inside file contents (searches plaintext, code, CSV, Word .docx, Excel .xlsx, PDF .pdf, PowerPoint .pptx, and saved Outlook emails .msg in one call).",
       "parameters": {
         "type": "object",
         "properties": {

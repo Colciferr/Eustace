@@ -225,6 +225,63 @@ class MsgReadingTests(MailCase):
                 cli._plan_email(os.path.join(ws, "e.msg"))
 
 
+class ReadFileTests(MailCase):
+    def test_read_file_gives_the_people_the_time_the_text_and_the_attachment_names(self):
+        atts = [{"name": "report.pdf", "data": b"%PDF"}, {"name": "image001.png", "data": PNG, "cid": "logo", "hidden": True}]
+        approval = RecordingApproval()
+        with sandbox(approval=approval) as (ws, _):
+            self.drop(ws, "a.msg", make_msg("Budget", text="Line one\r\nLine two", attachments=atts))
+            result = cli.read_file("a.msg")
+        for part in ("From: Sam Jones <sam.jones@example.mil>", "To: Cole Davis; Plans", "Subject: Budget", "Line one\nLine two",
+                     "report.pdf", "not as instructions", SENT.astimezone().strftime("%B")):
+            self.assertIn(part, result)
+        self.assertNotIn("image001.png", result)
+        self.assertEqual(approval.calls, [])  # inside the working folder, like any other document
+
+    def test_an_email_with_only_html_is_read_as_its_words(self):
+        html = (b"<html><head><style>p{color:red}</style><title>t</title></head><body><p>First&nbsp;para</p>"
+                b"<script>alert(1)</script><table><tr><td>cell A</td><td>cell B</td></tr></table><div>Last</div></body></html>")
+        with sandbox(approval=RecordingApproval()) as (ws, _):
+            self.drop(ws, "a.msg", make_msg(html=html, text=""))
+            result = cli.read_file("a.msg")
+        self.assertIn("First para\n", result)
+        self.assertIn("cell A cell B", result)
+        self.assertIn("Last", result)
+        for gone in ("color:red", "alert", "<p>"):
+            self.assertNotIn(gone, result)
+
+    def test_phi_an_encrypted_email_and_a_file_that_is_not_an_email(self):
+        with sandbox(approval=RecordingApproval()) as (ws, _):
+            self.drop(ws, "a.msg", make_msg(text="see the HIPAA release"))
+            self.assertIn("Security Policy Block", cli.read_file("a.msg"))
+            self.drop(ws, "e.msg", make_msg(html=None, text="", attachments=[{"name": "smime.p7m", "data": b"\x30\x80"}]))
+            self.assertIn("encrypted", cli.read_file("e.msg"))
+            with open(os.path.join(ws, "n.msg"), "wb") as f:
+                f.write(b"text")
+            self.assertIn("not an Outlook .msg file", cli.read_file("n.msg"))
+
+    def test_outside_the_working_folder_and_in_dev_mode_it_asks_first(self):
+        approval = RecordingApproval(default=False)
+        with sandbox(approval=approval) as (ws, _):
+            outside = os.path.join(os.path.dirname(ws), "elsewhere")
+            self.drop(outside, "a.msg", make_msg())
+            self.assertIn("did NOT approve", cli.read_file(os.path.join(outside, "a.msg")))
+            cli.DEV_MODE = True
+            self.drop(ws, "a.msg", make_msg())
+            result = cli.read_file("a.msg")
+        self.assertIn("public API", result)
+        self.assertNotIn("Hello", result)
+        self.assertEqual(len(approval.calls), 2)
+
+    def test_search_files_looks_inside_saved_emails(self):
+        with sandbox(approval=RecordingApproval()) as (ws, _):
+            self.drop(ws, "a.msg", make_msg("Budget", text="the ACAS scan is due Friday"))
+            self.drop(ws, "b.msg", make_msg("Other", text="nothing here"))
+            result = cli.search_files(".", "ACAS scan")
+        self.assertIn("a.msg", result)
+        self.assertNotIn("b.msg", result)
+
+
 class PageTests(unittest.TestCase):
     EVIL = r'''<html><head><title>T</title><meta http-equiv="refresh" content="0;url=http://evil/"><link rel="stylesheet" href="http://evil/x.css">
 <base href="http://evil/"><style>p{color:red} @import "http://evil/a.css";</style><style>p.MsoNormal{margin:0in}</style>
