@@ -20,7 +20,7 @@
     "type": "function",
     "function": {
       "name": "read_file",
-      "description": "Read the contents of a file on the user's local PC. Supports plaintext, code, CSV, Excel (.xlsx/.xlsm), PDF (.pdf), Word (.docx), and PowerPoint (.pptx).",
+      "description": "Read the contents of a file on the user's local PC. Supports plaintext, code, CSV, Excel (.xlsx/.xlsm), PDF (.pdf), Word (.docx), PowerPoint (.pptx), and saved Outlook emails (.msg: who sent it, when, to whom, the subject, the text, and the attachment names).",
       "parameters": {
         "type": "object",
         "properties": {
@@ -391,7 +391,7 @@
     "type": "function",
     "function": {
       "name": "search_files",
-      "description": "Search recursively across a directory tree by filename pattern and/or inside file contents (searches plaintext, code, CSV, Word .docx, Excel .xlsx, PDF .pdf, and PowerPoint .pptx in one call).",
+      "description": "Search recursively across a directory tree by filename pattern and/or inside file contents (searches plaintext, code, CSV, Word .docx, Excel .xlsx, PDF .pdf, PowerPoint .pptx, and saved Outlook emails .msg in one call).",
       "parameters": {
         "type": "object",
         "properties": {
@@ -629,6 +629,50 @@
           "stop_processing": {
             "type": "boolean",
             "description": "create: if true, no later rule runs on mail this rule handled."
+          }
+        },
+        "required": []
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "emails_to_pdf",
+      "description": "Turn saved Outlook emails (.msg files) into PDFs: one PDF per email, named by the date sent and the subject, with From, Sent, To, Cc, Subject and the attachment names at the top. The user gets .msg files by dragging emails from Outlook into a folder; tell them that when the folder has none. Existing files are never replaced and the .msg files are left where they are. Needs Word. The result lists the files made, never the emails' text.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "source": {
+            "type": "string",
+            "description": "A folder that holds .msg files (emails dragged out of Outlook), or the path of one .msg file."
+          },
+          "output_folder": {
+            "type": "string",
+            "description": "Optional folder for the PDFs. Default: the folder the emails are in."
+          },
+          "save_attachments": {
+            "type": "boolean",
+            "description": "If true, each email's attachments are also saved, in a folder beside its PDF (default false)."
+          }
+        },
+        "required": [
+          "source"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "print_email_to_pdf",
+      "description": "Print one Outlook email to a PDF exactly as Outlook shows it. Outlook opens a Save window and the user types the file name and picks the folder: Eustace cannot choose them and does not learn where the PDF went. Works only when 'Microsoft Print to PDF' is the Windows default printer; otherwise this returns the setup steps and prints nothing. For several emails at once, or to name the files automatically, use `emails_to_pdf`.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "entry_id": {
+            "type": "string",
+            "description": "Optional EntryID from `list_inbox`. Leave empty for the one email the user has selected in Outlook."
           }
         },
         "required": []

@@ -16,6 +16,8 @@ dependencies = [
     "pypdf",
     "python-docx",
     "python-pptx",
+    # reads .msg files (emails dragged out of Outlook) for emails_to_pdf. Pure Python, no compiled parts
+    "olefile",
     # python-docx and python-pptx need lxml. 6.2.1 has no Windows wheel for Python 3.14 or 3.15, so pip tries to
     # compile it and the install fails; every other release is fine.
     "lxml!=6.2.1",
