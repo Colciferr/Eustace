@@ -205,8 +205,11 @@ class ModelCatalogTests(unittest.TestCase):
             self.assertEqual(cli.load_saved_model(), "gemini-3.5-flash-lite-withtools")
 
     def test_a_chat_only_model_is_swapped_for_its_tool_enabled_twin(self):
-        if cli.DEV_MODE or cli.BACKEND_BASE_URL != cli.DEFAULT_API_URL:
+        if cli.DEV_MODE:
             self.skipTest("GenAI.mil only")
+        saved_url = cli.BACKEND_BASE_URL
+        cli.BACKEND_BASE_URL = "https://api.test.genai.mil/v1"
+        self.addCleanup(setattr, cli, "BACKEND_BASE_URL", saved_url)
         self.assertEqual(cli.tool_enabled_model("gemini-4-neon"), "gemini-4-neon-withtools")
         self.assertEqual(cli.tool_enabled_model("gemini-4-neon-withtools"), "gemini-4-neon-withtools")
         self.assertEqual(cli.tool_enabled_model("some-other-model"), "some-other-model")     # no twin known
@@ -241,6 +244,9 @@ class ModelCatalogTests(unittest.TestCase):
             cli.BACKEND_BASE_URL = "https://example.mil/v1"
             self.assertEqual(cli.tool_enabled_model("gemini-4-neon"), "gemini-4-neon")
             self.assertFalse(cli.is_chat_only("llama-local"))
+            cli.BACKEND_BASE_URL = ""                           # no address yet: nothing is assumed about the service
+            self.assertEqual(cli.tool_enabled_model("gemini-4-neon"), "gemini-4-neon")
+            self.assertFalse(cli.is_chat_only("gemini-4-neon"))
         finally:
             cli.BACKEND_BASE_URL, = saved
 

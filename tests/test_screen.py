@@ -1,6 +1,7 @@
 """The full-screen view (2.0), the API key indicator, and the endpoint setting."""
 import json
 import os
+import re
 import threading
 import time
 import unittest
@@ -453,10 +454,18 @@ class ModelListTests(unittest.TestCase):
 
 
 class EndpointSettingTests(unittest.TestCase):
-    DEFAULT = "https://api.genai.mil/v1"
+    """No service address is built in: it is a setting like the key, and the first run asks for it."""
+    DEFAULT = "https://fallback.example/v1"
 
-    def test_unset_or_blank_uses_the_default(self):
+    def setUp(self):
+        self.saved = (cli.BACKEND_BASE_URL, cli.BACKEND_NAME, cli.API_URL_WARNING, cli.global_env_path, cli._clipboard_text_raw)
+
+    def tearDown(self):
+        cli.BACKEND_BASE_URL, cli.BACKEND_NAME, cli.API_URL_WARNING, cli.global_env_path, cli._clipboard_text_raw = self.saved
+
+    def test_unset_or_blank_means_no_endpoint_yet(self):
         for raw in (None, "", "   "):
+            self.assertEqual(cli._endpoint_setting(raw), ("", ""))
             self.assertEqual(cli._endpoint_setting(raw, self.DEFAULT), (self.DEFAULT, ""))
 
     def test_https_and_local_http_are_accepted(self):
@@ -464,19 +473,64 @@ class EndpointSettingTests(unittest.TestCase):
             url, warning = cli._endpoint_setting(raw, self.DEFAULT)
             self.assertEqual((url, warning), (raw.strip().strip('"'), ""))
 
-    def test_anything_that_would_leak_the_key_or_is_not_an_address_falls_back_with_a_warning(self):
+    def test_anything_that_would_leak_the_key_or_is_not_an_address_is_refused_with_a_warning(self):
         for raw in ("http://example.mil/v1", "ftp://example.mil", "example.mil/v1", "https://", "https://user:pw@example.mil/v1",
                     "https://exa mple.mil", "https://example.mil/\x1b[2J", "javascript:alert(1)", "https://[bad"):
-            url, warning = cli._endpoint_setting(raw, self.DEFAULT)
-            self.assertEqual(url, self.DEFAULT, raw)
+            url, warning = cli._endpoint_setting(raw)
+            self.assertEqual(url, "", raw)
             self.assertIn("EUSTACE_API_URL", warning)
+            self.assertEqual(cli._endpoint_setting(raw, self.DEFAULT)[0], self.DEFAULT)
 
-    def test_the_setting_is_read_like_the_key(self):
+    def test_no_service_address_is_written_into_the_program(self):
         self.assertEqual(cli.API_URL_ENV, "EUSTACE_API_URL")
-        self.assertEqual(cli.DEFAULT_API_URL, self.DEFAULT)
-        if not os.environ.get(cli.API_URL_ENV):
-            self.assertEqual(cli.BACKEND_BASE_URL, self.DEFAULT)
+        self.assertFalse(hasattr(cli, "DEFAULT_API_URL"))
+        here = os.path.dirname(os.path.abspath(__file__))
+        for name in ("cli.py", "setup.ps1", "system_prompt.md", "pyproject.toml"):
+            with open(os.path.join(here, "..", name), encoding="utf-8") as f:
+                self.assertIsNone(re.search(r"https?://[\w.-]*genai\.mil", f.read(), re.I), name)
 
+    def test_the_service_is_named_from_its_address(self):
+        self.assertEqual(cli._backend_name("https://api.anything.genai.mil/v1"), "GenAI.mil")
+        self.assertEqual(cli._backend_name("https://genai.mil/v1"), "GenAI.mil")
+        self.assertEqual(cli._backend_name("https://notgenai.mil/v1"), "notgenai.mil")
+        self.assertEqual(cli._backend_name("http://localhost:11434/v1"), "localhost")
+        self.assertEqual(cli._backend_name(""), "the AI service")
+
+    def test_the_first_run_asks_for_the_address_and_saves_it_beside_the_key(self):
+        with sandbox() as (_, home):
+            cli.global_env_path = os.path.join(home, ".env")
+            cli.BACKEND_BASE_URL, cli.API_URL_WARNING = "", ""
+            answers = ["", "http://example.mil/v1", " https://svc.genai.mil/v1 "]
+            cli.console.input = lambda prompt="", **kw: answers.pop(0)
+            self.assertEqual(cli.ensure_api_url(), "https://svc.genai.mil/v1")
+            self.assertEqual((cli.BACKEND_BASE_URL, cli.BACKEND_NAME), ("https://svc.genai.mil/v1", "GenAI.mil"))
+            with open(cli.global_env_path, encoding="utf-8") as f:
+                self.assertIn("EUSTACE_API_URL=https://svc.genai.mil/v1", f.read())
+            said = " ".join(output().split())
+            self.assertIn("needs the address of your AI service", said)
+            self.assertIn("That was empty", said)
+            self.assertIn("is not a usable address", said)
+            cli.console.input = lambda prompt="", **kw: self.fail("asked again with an address already set")
+            self.assertEqual(cli.ensure_api_url(), "https://svc.genai.mil/v1")
+
+    def test_a_saved_address_that_cannot_be_used_is_said_and_asked_for_again(self):
+        with sandbox() as (_, home):
+            cli.global_env_path = os.path.join(home, ".env")
+            cli.BACKEND_BASE_URL, cli.API_URL_WARNING = cli._endpoint_setting("http://example.mil/v1")
+            cli.console.input = lambda prompt="", **kw: "\x16"            # Ctrl+V in the old console
+            cli._clipboard_text_raw = lambda: "https://example.mil/v1"
+            self.assertEqual(cli.ensure_api_url(), "https://example.mil/v1")
+            self.assertIn("is not a usable address", " ".join(output().split()))
+            self.assertEqual(cli.BACKEND_NAME, "example.mil")
+
+    def test_three_bad_answers_stop_eustace_without_saving_anything(self):
+        with sandbox() as (_, home):
+            cli.global_env_path = os.path.join(home, ".env")
+            cli.BACKEND_BASE_URL, cli.API_URL_WARNING = "", ""
+            cli.console.input = lambda prompt="", **kw: "nope"
+            with self.assertRaises(SystemExit):
+                cli.ensure_api_url()
+            self.assertFalse(os.path.exists(cli.global_env_path))
 
 
 class ApiErrorTextTests(unittest.TestCase):
