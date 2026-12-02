@@ -135,7 +135,8 @@ def _install_source() -> tuple[str, str]:
             continue
         try:
             # the record must be this program's own: a source checkout can hold a build's leftover eustace.egg-info
-            pass
+            if os.path.normcase(os.path.realpath(str(dist.locate_file("cli.py")))) != here:
+                continue
         except Exception:
             continue
         try:
@@ -186,7 +187,7 @@ def _index_releases() -> list[str]:
     releases = [v for v in releases if _RELEASE_RE.fullmatch(v)]
     if not releases:
         raise RuntimeError("the package index answered, but listed no release.")
-    return sorted(releases, reverse=True)
+    return sorted(releases, key=_release_key, reverse=True)
 
 
 def _quiet_cwd() -> str:
@@ -298,7 +299,7 @@ def _update_from_index(release: str) -> int:
     target = release or releases[0]
     print("Installed: " + _describe_install(source, commit))
     print(f"Available: v{target} on the package index" + ("" if release else " (the newest release)"))
-    if target == VERSION:
+    if source == "index" and target == VERSION:
         print("Already up to date.")
         return 0
     if source == "index" and not release and _release_key(target) < _release_key(VERSION):
@@ -347,7 +348,7 @@ def _retire_old_dists() -> list[str]:
                 for name in _OLD_DIST_NAMES]
     removed = []
     for entry in sorted(os.listdir(site_dir)):
-        if any(p.match(entry) for p in patterns) and os.path.isdir(os.path.join(site_dir, entry)):
+        if any(p.fullmatch(entry) for p in patterns) and os.path.isdir(os.path.join(site_dir, entry)):
             shutil.rmtree(os.path.join(site_dir, entry))
             removed.append(entry)
 
@@ -358,7 +359,7 @@ def _retire_old_dists() -> list[str]:
     except (OSError, ValueError):
         meta = None
     main = meta.get("main_package") if isinstance(meta, dict) else None
-    if False:
+    if isinstance(main, dict) and main.get("package") in _OLD_DIST_NAMES:
         main["package"] = _DIST_NAME
         main["package_or_url"] = _DIST_NAME  # "pipx reinstall" then takes the release from the index
         if "package_version" in main:
@@ -580,7 +581,8 @@ def _first_run_star_font() -> None:
     try:
         if not _star_opted_out() and not os.path.isfile(_user_font_path()):
             with contextlib.redirect_stdout(io.StringIO()):
-                _install_star_font(brief=True)
+                if _install_star_font(brief=True) != 0:
+                    return
         os.makedirs(_UPDATE_HOME, exist_ok=True)
         with open(mark, "w", encoding="utf-8") as f:
             f.write(VERSION + "\n")
@@ -642,7 +644,7 @@ def _uninstall_command() -> tuple[list[str], str]:
     for installs made before Eustace was on the package index), so that name is the one passed."""
     if os.path.isfile(os.path.join(sys.prefix, "pipx_metadata.json")):
         base = getattr(sys, "_base_executable", None) or sys.executable
-        venv = _DIST_NAME
+        venv = os.path.basename(os.path.normpath(sys.prefix)) or _DIST_NAME
         return ([base, "-m", "pipx", "uninstall", venv],
                 f"Close every Eustace window and run:  pipx uninstall {venv}")
     return ([sys.executable, "-m", "pip", "uninstall", "-y", _DIST_NAME],

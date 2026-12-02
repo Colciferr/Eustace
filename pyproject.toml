@@ -41,9 +41,9 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/Colciferr/eustace"
-Source = "https://github.com/Colciferr/eustace"
-Issues = "https://github.com/Colciferr/eustace/issues"
+Homepage = "https://github.com/Colciferr/Eustace"
+Source = "https://github.com/Colciferr/Eustace"
+Issues = "https://github.com/Colciferr/Eustace/issues"
 
 [project.scripts]
 eustace = "cli:main"
