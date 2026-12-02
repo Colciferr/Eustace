@@ -538,7 +538,7 @@ class RetireOldNameTests(unittest.TestCase):
 
     def test_any_spelling_of_the_old_name_matches_and_nothing_else_does(self):
         records = ("Genai.CLI-2.0.0.dist-info", "genai_cli_extra-1.0.dist-info", "genai_clix-1.0.dist-info",
-                   "eustace-2.4.0.dist-info")
+                   "genai_cli-1.0.dist-info.old", "eustace-2.4.0.dist-info")
         with self._env(records=records) as e:
             self.assertEqual(e.removed(), ["Genai.CLI-2.0.0.dist-info"])
 
