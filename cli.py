@@ -127,9 +127,16 @@ def _install_source() -> tuple[str, str]:
     commit of the repository, ("folder", "") for a folder (setup.ps1) or a source checkout. pip records a direct
     install's origin in direct_url.json; a release from the index has none."""
     import importlib.metadata
+    here = os.path.normcase(os.path.realpath(__file__))
     for name in (_DIST_NAME,) + _OLD_DIST_NAMES:
         try:
             dist = importlib.metadata.distribution(name)
+        except Exception:
+            continue
+        try:
+            # the record must be this program's own: a source checkout can hold a build's leftover eustace.egg-info
+            if os.path.normcase(os.path.realpath(str(dist.locate_file("cli.py")))) != here:
+                continue
         except Exception:
             continue
         try:

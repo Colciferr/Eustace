@@ -56,6 +56,8 @@ def _patched(run=None, installed="", git="C:\\Git\\cmd\\git.exe"):
         stack.enter_context(mock.patch.object(cli.subprocess, "run", run))
         stack.enter_context(mock.patch.object(cli, "_git_exe", lambda: git))
         stack.enter_context(mock.patch.object(cli, "_installed_commit", lambda: installed))
+        stack.enter_context(mock.patch.object(cli, "_install_source", lambda: ("git", installed) if installed
+                                              else ("folder", "")))
         stack.enter_context(mock.patch.object(cli, "_UPDATE_HOME", os.path.join(home, ".eustace")))
         stack.enter_context(mock.patch.object(cli, "SHIPPED_PROMPT_PATH", os.path.join(home, "shipped.md")))
         # an update also installs the star font; never on the machine running the tests (test_star covers it)
@@ -456,10 +458,20 @@ def _dists(table):
 
 
 class InstallSourceTests(unittest.TestCase):
-    def _source(self, table):
+    def _source(self, table, running_from=None):
         import importlib.metadata
-        with mock.patch.object(importlib.metadata, "distribution", _dists(table)):
-            return cli._install_source(), cli._installed_commit()
+        with tempfile.TemporaryDirectory() as site:
+            for dist in table.values():
+                dist.site = site
+            with mock.patch.object(importlib.metadata, "distribution", _dists(table)), \
+                    mock.patch.object(cli, "__file__", running_from or os.path.join(site, "cli.py")):
+                return cli._install_source(), cli._installed_commit()
+
+    def test_a_record_that_is_not_this_programs_own_is_ignored(self):
+        # run from a source checkout, where a build left eustace.egg-info beside cli.py's copy elsewhere
+        with tempfile.TemporaryDirectory() as checkout:
+            self.assertEqual(self._source({"eustace": _Dist(None)}, os.path.join(checkout, "cli.py")),
+                             (("folder", ""), ""))
 
     def test_each_origin_is_told_apart(self):
         git = '{"url": "https://github.com/Colciferr/eustace.git", "vcs_info": {"vcs": "git", "commit_id": "%s"}}' % MAIN
@@ -489,6 +501,7 @@ class RetireOldNameTests(unittest.TestCase):
         import json
         with tempfile.TemporaryDirectory() as tmp:
             prefix = os.path.join(tmp, "genai-cli")
+            os.makedirs(prefix)
             site = os.path.join(prefix if site_inside else tmp, "Lib", "site-packages")
             os.makedirs(site)
             for record in records:
@@ -504,7 +517,7 @@ class RetireOldNameTests(unittest.TestCase):
                     mock.patch.object(cli, "VERSION", "2.4.0"), \
                     contextlib.redirect_stdout(io.StringIO()) as out:
                 yield NS(site=site, prefix=prefix, out=out, removed=lambda: cli._retire_old_dists(),
-                         meta=lambda: json.load(open(os.path.join(prefix, "pipx_metadata.json"), encoding="utf-8")))
+                         meta=lambda: json.loads(_read(os.path.join(prefix, "pipx_metadata.json"))))
 
     def test_the_old_record_goes_and_the_files_and_new_record_stay(self):
         with self._env() as e:
@@ -533,9 +546,9 @@ class RetireOldNameTests(unittest.TestCase):
         meta = {"main_package": {"package": "eustace", "package_or_url": "eustace", "package_version": "2.4.0"}}
         with self._env(records=("eustace-2.4.0.dist-info",), meta=meta) as e:
             path = os.path.join(e.prefix, "pipx_metadata.json")
-            before = os.path.getmtime(path), open(path, encoding="utf-8").read()
+            before = os.path.getmtime(path), _read(path)
             self.assertEqual(e.removed(), [])
-            self.assertEqual((os.path.getmtime(path), open(path, encoding="utf-8").read()), before)
+            self.assertEqual((os.path.getmtime(path), _read(path)), before)
             self.assertEqual(e.out.getvalue(), "")
 
     def test_no_pipx_record_or_an_unreadable_one_is_fine(self):

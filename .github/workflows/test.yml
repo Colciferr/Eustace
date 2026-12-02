@@ -178,13 +178,17 @@ jobs:
           $venvs = (python -m pipx environment --value PIPX_LOCAL_VENVS | Select-Object -Last 1).Trim()
           $py = Join-Path $venvs "genai-cli\Scripts\python.exe"
           $names = (& $py -m pip list --format=freeze --disable-pip-version-check) -join "`n"
-          if ($names -notmatch "(?m)^eustace @ ") { Write-Host "eustace is not installed:`n$names"; exit 1 }
+          if ($names -notmatch "(?m)^eustace( @ |==)") { Write-Host "eustace is not installed:`n$names"; exit 1 }
           if ($names -match "(?mi)^genai[-_]cli") { Write-Host "genai-cli is still recorded:`n$names"; exit 1 }
           $meta = Get-Content (Join-Path $venvs "genai-cli\pipx_metadata.json") -Raw | ConvertFrom-Json
           if ($meta.main_package.package -ne "eustace") { Write-Host "pipx still says $($meta.main_package.package)"; exit 1 }
           # pipx itself still reads the environment
           python -m pipx list
           if ($LASTEXITCODE -ne 0) { exit 1 }
+          # the moved install knows the commit it came from, so asking for it again installs nothing
+          $again = (eustace --update $env:GITHUB_SHA) -join "`n"
+          $again
+          if ($again -notmatch "Already up to date") { exit 1 }
       - name: This commit's setup.ps1 replaces the old-named environment
         shell: powershell
         run: |
