@@ -1,4 +1,5 @@
 import atexit
+import contextlib
 import ctypes
 from ctypes import wintypes
 from datetime import datetime, timedelta, timezone
@@ -45,7 +46,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-VERSION = "2.3.0"
+VERSION = "2.4.0"
 
 # When output is redirected to a file or pipe, Windows uses the ANSI code page, which cannot encode the symbols
 # printed here; degrade to "?" instead of crashing mid-turn.
@@ -59,8 +60,10 @@ for _stream in (sys.stdout, sys.stderr):
 # Defined and handled before anything below is configured, so an update still works when the config, the API key
 # or a dependency is broken. Nothing here is a model tool.
 UPDATE_REPO_URL = "https://github.com/Colciferr/eustace.git"
-UPDATE_DEFAULT_REF = "main"
-_DIST_NAME = "genai-cli"  # the name in pyproject.toml
+_DIST_NAME = "eustace"  # the name in pyproject.toml, and on the package index
+_OLD_DIST_NAMES = ("genai-cli",)  # earlier names of the same program; an update retires their records
+# "eustace --update 2.4.0" names a release on the package index; any other name is a branch, tag or commit in git
+_RELEASE_RE = re.compile(r"\d+\.\d+\.\d+")
 # system_prompt.md as installed with this version (pyproject.toml data-files). setup.ps1 copies the persona to
 # ~/.eustace once; this copy is what a later update compares that one against.
 SHIPPED_PROMPT_PATH = os.path.join(sys.prefix, "share", "eustace", "system_prompt.md")
@@ -119,14 +122,75 @@ sys.exit(code)
 """
 
 
+def _install_source() -> tuple[str, str]:
+    """Where this install came from: ("index", "") for a release from the package index, ("git", commit) for a
+    commit of the repository, ("folder", "") for a folder (setup.ps1) or a source checkout. pip records a direct
+    install's origin in direct_url.json; a release from the index has none."""
+    import importlib.metadata
+    for name in (_DIST_NAME,) + _OLD_DIST_NAMES:
+        try:
+            dist = importlib.metadata.distribution(name)
+        except Exception:
+            continue
+        try:
+            text = dist.read_text("direct_url.json")
+            if not text:
+                return "index", ""
+            commit = str(json.loads(text).get("vcs_info", {}).get("commit_id") or "")
+        except Exception:
+            return "folder", ""
+        return ("git", commit) if commit else ("folder", "")
+    return "folder", ""  # not installed: run from a checkout
+
+
 def _installed_commit() -> str:
-    """The git commit this install was built from, or "" (installed from a folder, or run from a checkout)."""
+    """The git commit this install was built from, or "" (a release from the index, a folder, or a checkout)."""
+    source, commit = _install_source()
+    return commit if source == "git" else ""
+
+
+def _release_key(version: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in re.findall(r"\d+", version)[:3])
+
+
+def _index_releases() -> list[str]:
+    """The releases of Eustace on the package index, newest first, as this install's pip sees them (so a pip.ini
+    pointing at a mirror is honored). RuntimeError with a message for the user when the index cannot be read."""
     try:
-        import importlib.metadata
-        info = json.loads(importlib.metadata.distribution(_DIST_NAME).read_text("direct_url.json") or "{}")
-        return str(info.get("vcs_info", {}).get("commit_id") or "")
-    except Exception:
-        return ""
+        out = subprocess.run([sys.executable, "-m", "pip", "index", "versions", _DIST_NAME,
+                              "--disable-pip-version-check"],
+                             capture_output=True, text=True, timeout=120, cwd=_quiet_cwd(),
+                             stdin=subprocess.DEVNULL, env=dict(os.environ, PIP_DEFAULT_TIMEOUT=os.environ.get(
+                                 "PIP_DEFAULT_TIMEOUT", "60")))
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("the package index did not answer within 2 minutes.")
+    except OSError as e:
+        raise RuntimeError(f"pip could not be started ({e}).")
+    if out.returncode != 0:
+        detail = (out.stderr or out.stdout or "").strip()
+        if "no matching distribution" in detail.lower():
+            raise RuntimeError(f"there is no release of {_DIST_NAME} on the package index yet.")
+        last = detail.splitlines()[-1:] or ["no details"]
+        raise RuntimeError(f"could not read the package index ({last[0]}).")
+    listed = re.search(r"^Available versions:\s*(.+)$", out.stdout, re.M)
+    releases = [v.strip() for v in listed.group(1).split(",")] if listed else []
+    if not releases:
+        newest = re.search(rf"^{re.escape(_DIST_NAME)} \(([^)]+)\)", out.stdout, re.M | re.I)
+        releases = [newest.group(1)] if newest else []
+    releases = [v for v in releases if _RELEASE_RE.fullmatch(v)]
+    if not releases:
+        raise RuntimeError("the package index answered, but listed no release.")
+    return sorted(releases, key=_release_key, reverse=True)
+
+
+def _quiet_cwd() -> str:
+    """A folder to run pip and git in that is not the user's project: Windows starts a program named without a
+    path from the current folder first."""
+    try:
+        os.makedirs(_UPDATE_HOME, exist_ok=True)
+        return _UPDATE_HOME
+    except OSError:
+        return tempfile.gettempdir()
 
 
 def _git_exe() -> str | None:
@@ -189,25 +253,18 @@ def _persona_hash(text: str | None) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest() if text is not None else "-"
 
 
-def _self_update(args: list[str]) -> int:
-    """eustace --update [branch|tag|commit]: installs that commit of the repository over this install. Returns
-    the exit code."""
-    ref = args[0] if args else UPDATE_DEFAULT_REF
-    try:
-        commit, what = _resolve_update_ref(ref)
-    except RuntimeError as e:
-        print(f"Update failed: {e}")
-        return 1
-    have = _installed_commit()
-    print(f"Installed: Eustace v{VERSION} " + (f"(commit {have[:7]})" if have else "(installed from a folder; commit unknown)"))
-    print(f"Available: {what} at commit {commit[:7]}" if what != "commit" else f"Available: commit {commit[:7]}")
-    if have == commit:
-        print("Already up to date.")
-        return 0
+def _describe_install(source: str, commit: str) -> str:
+    return {"index": f"Eustace v{VERSION} (a release from the package index)",
+            "git": f"Eustace v{VERSION} (commit {commit[:7]})"}.get(
+        source, f"Eustace v{VERSION} (installed from a folder; commit unknown)")
+
+
+def _start_update_window(spec: str) -> int:
+    """Opens the installer window for a pip requirement. Returns the exit code."""
     os.makedirs(_UPDATE_HOME, exist_ok=True)
     try:
         subprocess.Popen(
-            [sys.executable, "-c", _UPDATE_HELPER, str(os.getpid()), f"git+{UPDATE_REPO_URL}@{commit}", VERSION,
+            [sys.executable, "-c", _UPDATE_HELPER, str(os.getpid()), spec, VERSION,
              _persona_hash(_persona_text(SHIPPED_PROMPT_PATH))],
             cwd=_UPDATE_HOME,  # not the project folder: pip starts git by bare name (see _git_exe)
             creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0), close_fds=True)
@@ -216,6 +273,97 @@ def _self_update(args: list[str]) -> int:
         return 1
     print("Updating in a new window. Close any other Eustace windows, and start Eustace again when it finishes.")
     return 0
+
+
+def _update_from_index(release: str) -> int:
+    """eustace --update [X.Y.Z]: installs the newest release on the package index, or the one named."""
+    source, commit = _install_source()
+    try:
+        releases = _index_releases()
+    except RuntimeError as e:
+        print(f"Update failed: {e}")
+        if source != "index":
+            print("To install a commit from GitHub instead, name a branch:  eustace --update main")
+        return 1
+    if release and release not in releases:
+        print(f"Update failed: there is no release {release} on the package index. Releases: "
+              + ", ".join(releases[:10]) + (", ..." if len(releases) > 10 else ""))
+        return 1
+    target = release or releases[0]
+    print("Installed: " + _describe_install(source, commit))
+    print(f"Available: v{target} on the package index" + ("" if release else " (the newest release)"))
+    if source == "index" and target == VERSION:
+        print("Already up to date.")
+        return 0
+    if source == "index" and not release and _release_key(target) < _release_key(VERSION):
+        print(f"This install is newer than the newest release. To go back to v{target}:  eustace --update {target}")
+        return 0
+    # a commit or folder install at the same version number is still replaced: the release is what was asked for
+    return _start_update_window(f"{_DIST_NAME}=={target}")
+
+
+def _self_update(args: list[str]) -> int:
+    """eustace --update [X.Y.Z | branch | tag | commit]: with no name or a release number, a release from the
+    package index; with any other name, that commit of the repository (needs git). Returns the exit code."""
+    ref = args[0] if args else ""
+    if not ref or _RELEASE_RE.fullmatch(ref):
+        return _update_from_index(ref)
+    try:
+        commit, what = _resolve_update_ref(ref)
+    except RuntimeError as e:
+        print(f"Update failed: {e}")
+        return 1
+    have = _installed_commit()
+    print("Installed: " + _describe_install(*(("git", have) if have else (_install_source()[0], ""))))
+    print(f"Available: {what} at commit {commit[:7]}" if what != "commit" else f"Available: commit {commit[:7]}")
+    if have == commit:
+        print("Already up to date.")
+        return 0
+    return _start_update_window(f"git+{UPDATE_REPO_URL}@{commit}")
+
+
+def _retire_old_dists() -> list[str]:
+    """After an update installed Eustace under its current name into an environment made under an earlier one
+    (genai-cli): removes the earlier name's record, so pip and pipx see one program instead of two that claim
+    the same files. The files now belong to the current name and stay. pipx's own record is renamed too, so
+    pipx still knows what this environment holds. Returns the records removed."""
+    import importlib.metadata
+    try:
+        current = importlib.metadata.distribution(_DIST_NAME)
+    except Exception:
+        return []  # running from a checkout, or this environment has no install under the current name
+    site_dir = os.path.abspath(str(current.locate_file("")))
+    prefix = os.path.abspath(sys.prefix)
+    if os.path.commonpath([site_dir, prefix]) != prefix:
+        return []  # only ever this environment's own folders
+    # pip writes genai-cli's record as genai_cli-2.3.0.dist-info; any separator and any case match
+    patterns = [re.compile("[-_.]".join(map(re.escape, re.split(r"[-_.]+", name))) + r"-.+\.dist-info", re.I)
+                for name in _OLD_DIST_NAMES]
+    removed = []
+    for entry in sorted(os.listdir(site_dir)):
+        if any(p.fullmatch(entry) for p in patterns) and os.path.isdir(os.path.join(site_dir, entry)):
+            shutil.rmtree(os.path.join(site_dir, entry))
+            removed.append(entry)
+
+    meta_path = os.path.join(prefix, "pipx_metadata.json")
+    try:
+        with open(meta_path, encoding="utf-8") as f:
+            meta = json.load(f)
+    except (OSError, ValueError):
+        meta = None
+    main = meta.get("main_package") if isinstance(meta, dict) else None
+    if isinstance(main, dict) and main.get("package") in _OLD_DIST_NAMES:
+        main["package"] = _DIST_NAME
+        main["package_or_url"] = _DIST_NAME  # "pipx reinstall" then takes the release from the index
+        if "package_version" in main:
+            main["package_version"] = VERSION
+        tmp = meta_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(meta, f, indent=4, sort_keys=True)
+        os.replace(tmp, meta_path)
+    if removed:
+        print(f"[ok] Eustace is now installed under its new name, {_DIST_NAME} (was " + ", ".join(_OLD_DIST_NAMES) + ").")
+    return removed
 
 
 def _post_update(args: list[str]) -> int:
@@ -227,8 +375,14 @@ def _post_update(args: list[str]) -> int:
     at = f" (commit {commit[:7]})" if commit else ""
     if old_version and old_version != VERSION:
         print(f"\n[ok] Eustace updated: v{old_version} -> v{VERSION}{at}")
+    elif commit:
+        print(f"\n[ok] Eustace v{VERSION} is now at commit {commit[:7]}")
     else:
-        print(f"\n[ok] Eustace v{VERSION} is now at the newest commit{at}")
+        print(f"\n[ok] Eustace v{VERSION} is installed.")
+    try:
+        _retire_old_dists()
+    except Exception as e:
+        print(f"[..] Could not tidy up the old install's records ({e}). Eustace works; this only affects pip's list.")
     try:
         _install_star_font(brief=True)  # the font travels with every version; an update keeps it current
     except Exception as e:
@@ -406,6 +560,29 @@ def _remove_star_font() -> int:
     return 0
 
 
+_FONT_FIRST_RUN_MARK = "star-font-checked"
+
+
+def _first_run_star_font() -> None:
+    """Installs the star font the first time Eustace starts on an account. An install from the package index never
+    runs setup.ps1, which is where the font used to come from. Only once: someone who removes the font later keeps
+    it removed until an update (as --remove-font says), and "star": "off" in config.json is always respected.
+    Silent, and never stops Eustace from starting; a font that would not install is tried again next start."""
+    mark = os.path.join(_UPDATE_HOME, _FONT_FIRST_RUN_MARK)
+    if os.path.exists(mark):
+        return
+    try:
+        if not _star_opted_out() and not os.path.isfile(_user_font_path()):
+            with contextlib.redirect_stdout(io.StringIO()):
+                if _install_star_font(brief=True) != 0:
+                    return
+        os.makedirs(_UPDATE_HOME, exist_ok=True)
+        with open(mark, "w", encoding="utf-8") as f:
+            f.write(VERSION + "\n")
+    except Exception:
+        pass
+
+
 # --- Uninstall (eustace --uninstall) ---
 # Runs in its own console window after this process has exited, under the Python Eustace's environment was made
 # from: neither eustace.exe nor the environment's own python.exe can be deleted while it is running.
@@ -455,11 +632,14 @@ sys.exit(code)
 
 def _uninstall_command() -> tuple[list[str], str]:
     """(the command that removes this install, what to tell the user if it fails). An install made by setup.ps1
-    is a pipx environment and is removed whole, with its eustace.exe; any other install is removed with pip."""
+    is a pipx environment and is removed whole, with its eustace.exe; any other install is removed with pip.
+    pipx finds an environment by its folder's name, which is the name it was first installed under (genai-cli
+    for installs made before Eustace was on the package index), so that name is the one passed."""
     if os.path.isfile(os.path.join(sys.prefix, "pipx_metadata.json")):
         base = getattr(sys, "_base_executable", None) or sys.executable
-        return ([base, "-m", "pipx", "uninstall", _DIST_NAME],
-                f"Close every Eustace window and run:  pipx uninstall {_DIST_NAME}")
+        venv = os.path.basename(os.path.normpath(sys.prefix)) or _DIST_NAME
+        return ([base, "-m", "pipx", "uninstall", venv],
+                f"Close every Eustace window and run:  pipx uninstall {venv}")
     return ([sys.executable, "-m", "pip", "uninstall", "-y", _DIST_NAME],
             f"Close every Eustace window and run:  python -m pip uninstall {_DIST_NAME}")
 
@@ -499,7 +679,7 @@ def _uninstall(args: list[str]) -> int:
 _ARGS = sys.argv[1:]
 if "--help" in _ARGS or "-h" in _ARGS:
     print(
-        "usage: eustace [--auto] [--classic] [--devmode] [--version] [--update [BRANCH|TAG|COMMIT]]\n"
+        "usage: eustace [--auto] [--classic] [--devmode] [--version] [--update [RELEASE|BRANCH|TAG|COMMIT]]\n"
         "               [--install-font | --remove-font] [--uninstall [--yes]]\n\n"
         "  --auto      Start in auto mode: file reads, file writes and shell commands run without asking,\n"
         "              except shell commands on the deny-list. Shift+Tab or /auto switches it off.\n"
@@ -509,9 +689,10 @@ if "--help" in _ARGS or "-h" in _ARGS:
         "  --devmode   Use the PUBLIC Google Gemini API (GEMINI_API_KEY, config in ~/.eustace-dev)\n"
         "              for functional testing off DODIN. Synthetic test data only; never CUI/PII/PHI.\n"
         "  --version   Print the version and exit.\n"
-        "  --update    Install the newest commit on the main branch of the Eustace repository over this\n"
-        "              install, in a new window. Name a branch, tag or full commit hash to get that instead:\n"
-        "              eustace --update v1.5.0\n"
+        "  --update    Install the newest release of Eustace from the package index over this install, in a\n"
+        "              new window. Name a release to get that one (eustace --update 2.3.0), or a branch, tag or\n"
+        "              full commit hash to get it from the GitHub repository instead (needs git):\n"
+        "              eustace --update main\n"
         "  --install-font  Install the Eustace Mono font for your account (no admin rights; setup and updates\n"
         "              already do this unless config.json has \"star\": \"off\"). With it as the\n"
         "              window's font, a star spins and bounces in front of \"Thinking...\" while Eustace works.\n"
@@ -9387,6 +9568,7 @@ def _session() -> None:
 
 
 def main():
+    _first_run_star_font()  # before the window's font is chosen, so the first start already shows the star
     _adopt_star_font()  # before anything is printed, so the banner is drawn once, in the font it will keep
     _init_client()
     start_api_key_check()

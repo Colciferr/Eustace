@@ -60,8 +60,11 @@ def _patched(run=None, installed="", git="C:\\Git\\cmd\\git.exe"):
         stack.enter_context(mock.patch.object(cli, "SHIPPED_PROMPT_PATH", os.path.join(home, "shipped.md")))
         # an update also installs the star font; never on the machine running the tests (test_star covers it)
         stack.enter_context(mock.patch.object(cli, "_install_star_font", lambda brief=False: 0))
+        # an update tidies the old name's records out of the environment; never the one running the tests
+        retired = []
+        stack.enter_context(mock.patch.object(cli, "_retire_old_dists", lambda: retired.append(1) or []))
         out = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
-        yield NS(home=home, run=run, popen=popen, out=out)
+        yield NS(home=home, run=run, popen=popen, out=out, retired=retired)
 
 
 class ResolveRefTests(unittest.TestCase):
@@ -137,7 +140,7 @@ class GitLookupTests(unittest.TestCase):
 class SelfUpdateTests(unittest.TestCase):
     def test_the_same_commit_installs_nothing(self):
         with _patched(installed=MAIN) as p:
-            self.assertEqual(cli._self_update([]), 0)
+            self.assertEqual(cli._self_update(["main"]), 0)
             p.popen.assert_not_called()
             self.assertIn("Already up to date.", p.out.getvalue())
             self.assertIn(f"commit {MAIN[:7]}", p.out.getvalue())
@@ -146,7 +149,7 @@ class SelfUpdateTests(unittest.TestCase):
         with _patched(installed="9" * 40) as p:
             with open(cli.SHIPPED_PROMPT_PATH, "w", encoding="utf-8") as f:
                 f.write("old persona\n")
-            self.assertEqual(cli._self_update([]), 0)
+            self.assertEqual(cli._self_update(["main"]), 0)
             (argv,), kwargs = p.popen.call_args
             self.assertEqual(argv[:3], [sys.executable, "-c", cli._UPDATE_HELPER])
             self.assertEqual(argv[3:6], [str(os.getpid()), f"git+{cli.UPDATE_REPO_URL}@{MAIN}", cli.VERSION])
@@ -179,7 +182,7 @@ class SelfUpdateTests(unittest.TestCase):
     def test_an_installer_that_cannot_start_is_reported(self):
         with _patched() as p:
             p.popen.side_effect = OSError("blocked")
-            self.assertEqual(cli._self_update([]), 1)
+            self.assertEqual(cli._self_update(["main"]), 1)
             self.assertIn("could not be started (blocked)", p.out.getvalue())
 
 
@@ -315,6 +318,242 @@ class PostUpdateTests(unittest.TestCase):
                 r = self._run(mine, shipped, "-")
                 self.assertEqual(r.mine, mine)
                 self.assertEqual(r.asked, [])
+
+
+class PostUpdateNameTests(unittest.TestCase):
+    def test_the_same_version_from_the_index_says_it_is_installed_and_the_old_name_is_retired(self):
+        with _patched() as p:
+            self.assertEqual(cli._post_update([cli.VERSION, "-"]), 0)
+            self.assertIn(f"Eustace v{cli.VERSION} is installed.", p.out.getvalue())
+            self.assertNotIn("newest commit", p.out.getvalue())
+            self.assertEqual(p.retired, [1])
+
+    def test_a_failure_to_tidy_up_is_reported_and_does_not_stop_the_update(self):
+        def broken():
+            raise OSError("access denied")
+        with _patched() as p, mock.patch.object(cli, "_retire_old_dists", broken):
+            self.assertEqual(cli._post_update(["1.0.0", "-"]), 0)
+            self.assertIn("access denied", p.out.getvalue())
+
+
+INDEX_OUT = "eustace (2.4.0)\nAvailable versions: 2.4.0, 2.10.0, 2.3.0, 2.5.0rc1, 2.2.0\n  LATEST:    2.10.0\n"
+
+
+def _pip_index(stdout=INDEX_OUT, returncode=0, stderr="", error=None):
+    """Stands in for subprocess.run answering "pip index versions eustace"; fails the test if git is asked."""
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        assert argv[1:4] == ["-m", "pip", "index"], argv
+        if error:
+            raise error
+        return NS(returncode=returncode, stdout=stdout, stderr=stderr)
+
+    run.calls = calls
+    return run
+
+
+@contextlib.contextmanager
+def _index(source=("index", ""), version="2.3.0", **pip):
+    with _patched(run=_pip_index(**pip)) as p, \
+            mock.patch.object(cli, "_install_source", lambda: source), \
+            mock.patch.object(cli, "VERSION", version):
+        yield p
+
+
+class IndexUpdateTests(unittest.TestCase):
+    def test_no_name_installs_the_newest_release_pinned_by_number(self):
+        with _index() as p:
+            self.assertEqual(cli._self_update([]), 0)
+            argv = p.popen.call_args[0][0]
+            self.assertEqual(argv[3:6], [str(os.getpid()), "eustace==2.10.0", "2.3.0"])  # 2.10 is newer than 2.4
+            self.assertIn("Available: v2.10.0 on the package index (the newest release)", p.out.getvalue())
+            argv, kwargs = p.run.calls[0]
+            self.assertEqual(argv[:6], [sys.executable, "-m", "pip", "index", "versions", "eustace"])
+            self.assertEqual(kwargs["cwd"], cli._UPDATE_HOME)  # not the project folder
+
+    def test_the_newest_release_already_installed_from_the_index_installs_nothing(self):
+        with _index(version="2.10.0") as p:
+            self.assertEqual(cli._self_update([]), 0)
+            p.popen.assert_not_called()
+            self.assertIn("Already up to date.", p.out.getvalue())
+            self.assertIn("a release from the package index", p.out.getvalue())
+
+    def test_a_commit_or_folder_install_at_the_same_number_moves_to_the_release(self):
+        for source in (("git", MAIN), ("folder", "")):
+            with self.subTest(source=source[0]), _index(source=source, version="2.10.0") as p:
+                self.assertEqual(cli._self_update([]), 0)
+                self.assertEqual(p.popen.call_args[0][0][4], "eustace==2.10.0")
+
+    def test_a_named_release_is_installed_even_when_it_is_older(self):
+        with _index(version="2.10.0") as p:
+            self.assertEqual(cli._self_update(["2.2.0"]), 0)
+            self.assertEqual(p.popen.call_args[0][0][4], "eustace==2.2.0")
+            self.assertNotIn("(the newest release)", p.out.getvalue())
+
+    def test_a_release_that_does_not_exist_is_refused_with_the_list(self):
+        with _index() as p:
+            self.assertEqual(cli._self_update(["9.9.9"]), 1)
+            p.popen.assert_not_called()
+            self.assertIn("no release 9.9.9", p.out.getvalue())
+            self.assertIn("2.10.0, 2.4.0, 2.3.0, 2.2.0", p.out.getvalue())  # newest first; 2.5.0rc1 is no release
+
+    def test_an_install_newer_than_every_release_is_left_alone(self):
+        with _index(version="3.0.0") as p:
+            self.assertEqual(cli._self_update([]), 0)
+            p.popen.assert_not_called()
+            self.assertIn("eustace --update 2.10.0", p.out.getvalue())
+
+    def test_release_shaped_names_never_reach_git_and_other_names_do(self):
+        with _index() as p:
+            cli._self_update(["2.3.0"])  # _pip_index fails the test if this asks git
+        with _patched() as p:
+            self.assertEqual(cli._self_update(["v1.5.0"]), 0)
+            self.assertEqual(p.run.calls[0][0][1], "ls-remote")
+
+    def test_problems_reading_the_index_are_explained(self):
+        cases = [
+            (dict(returncode=1, stderr="ERROR: No matching distribution found for eustace"),
+             "no release of eustace on the package index yet"),
+            (dict(returncode=1, stderr="WARNING: retrying\nERROR: ProxyError 403"), "ProxyError 403"),
+            (dict(error=subprocess.TimeoutExpired("pip", 120)), "did not answer within 2 minutes"),
+            (dict(error=OSError("blocked by policy")), "blocked by policy"),
+            (dict(stdout="nothing useful\n"), "listed no release"),
+        ]
+        for pip, message in cases:
+            with self.subTest(message=message), _index(source=("folder", ""), **pip) as p:
+                self.assertEqual(cli._self_update([]), 1)
+                p.popen.assert_not_called()
+                self.assertIn(message, p.out.getvalue())
+                self.assertIn("eustace --update main", p.out.getvalue())  # the git route is offered instead
+
+    def test_an_older_pip_that_prints_only_the_newest_release_is_understood(self):
+        with _index(stdout="eustace (2.4.0)\n") as p:
+            self.assertEqual(cli._self_update([]), 0)
+            self.assertEqual(p.popen.call_args[0][0][4], "eustace==2.4.0")
+
+
+class _Dist:
+    """Stands in for an importlib.metadata distribution."""
+
+    def __init__(self, direct_url=None, site=""):
+        self.direct_url, self.site = direct_url, site
+
+    def read_text(self, name):
+        return self.direct_url if name == "direct_url.json" else None
+
+    def locate_file(self, path):
+        return os.path.join(self.site, path)
+
+
+def _dists(table):
+    def distribution(name):
+        if name not in table:
+            raise ModuleNotFoundError(name)  # importlib.metadata.PackageNotFoundError is a subclass of this
+        return table[name]
+    return distribution
+
+
+class InstallSourceTests(unittest.TestCase):
+    def _source(self, table):
+        import importlib.metadata
+        with mock.patch.object(importlib.metadata, "distribution", _dists(table)):
+            return cli._install_source(), cli._installed_commit()
+
+    def test_each_origin_is_told_apart(self):
+        git = '{"url": "https://github.com/Colciferr/eustace.git", "vcs_info": {"vcs": "git", "commit_id": "%s"}}' % MAIN
+        folder = '{"url": "file:///C:/Users/me/eustace", "dir_info": {}}'
+        cases = [
+            ({"eustace": _Dist(None)}, (("index", ""), "")),
+            ({"eustace": _Dist(git)}, (("git", MAIN), MAIN)),
+            ({"eustace": _Dist(folder)}, (("folder", ""), "")),
+            ({"eustace": _Dist("not json")}, (("folder", ""), "")),
+            ({}, (("folder", ""), "")),  # a source checkout
+            ({"genai-cli": _Dist(git)}, (("git", MAIN), MAIN)),  # still under the old name
+        ]
+        for table, expected in cases:
+            with self.subTest(table=list(table)):
+                self.assertEqual(self._source(table), expected)
+
+
+class RetireOldNameTests(unittest.TestCase):
+    META = {"main_package": {"package": "genai-cli", "package_or_url": "C:\\Users\\me\\eustace",
+                             "package_version": "2.3.0", "apps": ["eustace.exe"], "pip_args": []},
+            "pipx_metadata_version": "0.5", "python_version": "Python 3.14.0"}
+
+    @contextlib.contextmanager
+    def _env(self, records=("genai_cli-2.3.0.dist-info", "eustace-2.4.0.dist-info"), meta=META, site_inside=True,
+             installed=True):
+        import importlib.metadata
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = os.path.join(tmp, "genai-cli")
+            site = os.path.join(prefix if site_inside else tmp, "Lib", "site-packages")
+            os.makedirs(site)
+            for record in records:
+                os.makedirs(os.path.join(site, record))
+                open(os.path.join(site, record, "RECORD"), "w").close()
+            open(os.path.join(site, "cli.py"), "w").close()
+            if meta is not None:
+                with open(os.path.join(prefix, "pipx_metadata.json"), "w", encoding="utf-8") as f:
+                    json.dump(meta, f)
+            table = {"eustace": _Dist(None, site)} if installed else {}
+            with mock.patch.object(importlib.metadata, "distribution", _dists(table)), \
+                    mock.patch.object(cli.sys, "prefix", prefix), \
+                    mock.patch.object(cli, "VERSION", "2.4.0"), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                yield NS(site=site, prefix=prefix, out=out, removed=lambda: cli._retire_old_dists(),
+                         meta=lambda: json.load(open(os.path.join(prefix, "pipx_metadata.json"), encoding="utf-8")))
+
+    def test_the_old_record_goes_and_the_files_and_new_record_stay(self):
+        with self._env() as e:
+            self.assertEqual(e.removed(), ["genai_cli-2.3.0.dist-info"])
+            self.assertEqual(sorted(os.listdir(e.site)), ["cli.py", "eustace-2.4.0.dist-info"])
+            self.assertIn("installed under its new name, eustace", e.out.getvalue())
+
+    def test_pipx_is_told_the_new_name_and_its_other_settings_are_kept(self):
+        with self._env() as e:
+            e.removed()
+            meta = e.meta()
+            self.assertEqual(meta["main_package"]["package"], "eustace")
+            self.assertEqual(meta["main_package"]["package_or_url"], "eustace")
+            self.assertEqual(meta["main_package"]["package_version"], "2.4.0")
+            self.assertEqual(meta["main_package"]["apps"], ["eustace.exe"])
+            self.assertEqual(meta["pipx_metadata_version"], "0.5")
+            self.assertFalse(os.path.exists(os.path.join(e.prefix, "pipx_metadata.json.tmp")))
+
+    def test_any_spelling_of_the_old_name_matches_and_nothing_else_does(self):
+        records = ("Genai.CLI-2.0.0.dist-info", "genai_cli_extra-1.0.dist-info", "genai_clix-1.0.dist-info",
+                   "eustace-2.4.0.dist-info")
+        with self._env(records=records) as e:
+            self.assertEqual(e.removed(), ["Genai.CLI-2.0.0.dist-info"])
+
+    def test_an_environment_already_on_the_new_name_is_left_as_it_is(self):
+        meta = {"main_package": {"package": "eustace", "package_or_url": "eustace", "package_version": "2.4.0"}}
+        with self._env(records=("eustace-2.4.0.dist-info",), meta=meta) as e:
+            path = os.path.join(e.prefix, "pipx_metadata.json")
+            before = os.path.getmtime(path), open(path, encoding="utf-8").read()
+            self.assertEqual(e.removed(), [])
+            self.assertEqual((os.path.getmtime(path), open(path, encoding="utf-8").read()), before)
+            self.assertEqual(e.out.getvalue(), "")
+
+    def test_no_pipx_record_or_an_unreadable_one_is_fine(self):
+        for meta in (None, "not a dict"):
+            with self.subTest(meta=meta), self._env(meta=meta) as e:
+                if meta is not None:
+                    with open(os.path.join(e.prefix, "pipx_metadata.json"), "w") as f:
+                        f.write("{broken")
+                self.assertEqual(e.removed(), ["genai_cli-2.3.0.dist-info"])
+
+    def test_nothing_is_touched_outside_this_environment_or_without_the_new_install(self):
+        with self._env(site_inside=False) as e:
+            self.assertEqual(e.removed(), [])
+            self.assertIn("genai_cli-2.3.0.dist-info", os.listdir(e.site))
+        with self._env(installed=False) as e:
+            self.assertEqual(e.removed(), [])
+            self.assertIn("genai_cli-2.3.0.dist-info", os.listdir(e.site))
+            self.assertEqual(e.meta()["main_package"]["package"], "genai-cli")
 
 
 class ShippedPersonaTests(unittest.TestCase):

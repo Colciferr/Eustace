@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace as NS
 from unittest import mock
 
 from rich.cells import cell_len
@@ -750,6 +751,67 @@ class InstallTests(unittest.TestCase):
             cli._install_star_font = broken
             self.assertEqual(cli._post_update(["1.7.0", "-"]), 0)
             self.assertIn("font folder is read-only", printed.getvalue())
+
+    @contextlib.contextmanager
+    def first_run(self, font_exists=False, opted_out=False, result=0):
+        """A fresh account for _first_run_star_font: its own .eustace folder, a font path, and the install recorded."""
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()) as printed:
+            font = os.path.join(tmp, "Fonts", cli.STAR_FONT_FILE)
+            if font_exists:
+                os.makedirs(os.path.dirname(font))
+                open(font, "w").close()
+            calls = []
+
+            def install(brief=False):
+                calls.append(brief)
+                print("[ok] Star font installed")  # the real one prints; the first start must not show it
+                if isinstance(result, Exception):
+                    raise result
+                return result
+
+            home = os.path.join(tmp, ".eustace")
+            with mock.patch.object(cli, "_UPDATE_HOME", home), \
+                    mock.patch.object(cli, "_user_font_path", lambda: font), \
+                    mock.patch.object(cli, "_star_opted_out", lambda: opted_out), \
+                    mock.patch.object(cli, "_install_star_font", install):
+                yield NS(calls=calls, printed=printed, mark=os.path.join(home, cli._FONT_FIRST_RUN_MARK))
+
+    def test_the_first_start_installs_the_font_once_and_silently(self):
+        # an install from the package index never runs setup.ps1, which is where the font used to come from
+        with self.first_run() as r:
+            cli._first_run_star_font()
+            cli._first_run_star_font()
+            self.assertEqual(r.calls, [True])
+            self.assertTrue(os.path.exists(r.mark))
+            self.assertEqual(r.printed.getvalue(), "")
+
+    def test_a_font_already_there_or_switched_off_is_left_alone(self):
+        for kwargs in (dict(font_exists=True), dict(opted_out=True)):
+            with self.subTest(**kwargs), self.first_run(**kwargs) as r:
+                cli._first_run_star_font()
+                self.assertEqual(r.calls, [])
+                self.assertTrue(os.path.exists(r.mark))
+
+    def test_a_font_removed_after_the_first_start_stays_removed(self):
+        with self.first_run() as r:
+            os.makedirs(os.path.dirname(r.mark))
+            open(r.mark, "w").close()
+            cli._first_run_star_font()
+            self.assertEqual(r.calls, [])
+
+    def test_a_font_that_would_not_install_is_tried_again_and_never_stops_eustace(self):
+        for result in (1, OSError("blocked by policy")):
+            with self.subTest(result=result), self.first_run(result=result) as r:
+                cli._first_run_star_font()
+                self.assertFalse(os.path.exists(r.mark))
+                cli._first_run_star_font()
+                self.assertEqual(len(r.calls), 2)
+
+    def test_the_first_start_check_comes_before_the_window_font_is_chosen(self):
+        with open(os.path.join(ROOT, "cli.py"), encoding="utf-8") as f:
+            source = f.read()
+        body = source[source.index("def main():"):]
+        self.assertLess(body.index("_first_run_star_font()"), body.index("_adopt_star_font()"))
 
     def test_setup_installs_the_font_through_the_installed_command(self):
         with open(os.path.join(ROOT, "setup.ps1"), encoding="utf-8") as f:

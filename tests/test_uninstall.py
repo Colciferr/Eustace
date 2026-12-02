@@ -93,7 +93,9 @@ class UninstallTests(unittest.TestCase):
             self.assertIn(cli._uninstall_command()[1], p.out.getvalue())
 
     def test_a_setup_install_is_removed_with_pipx_under_the_python_it_was_made_from(self):
-        with tempfile.TemporaryDirectory() as env:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = os.path.join(tmp, "eustace")
+            os.makedirs(env)
             with mock.patch.object(cli.sys, "prefix", env):
                 command, hint = cli._uninstall_command()
                 self.assertEqual(command, [sys.executable, "-m", "pip", "uninstall", "-y", cli._DIST_NAME])
@@ -101,8 +103,19 @@ class UninstallTests(unittest.TestCase):
                 with mock.patch.object(cli.sys, "_base_executable", r"C:\Python314\python.exe", create=True):
                     command, hint = cli._uninstall_command()
                     # not the environment's own python.exe: pipx could not delete a folder that is running it
-                    self.assertEqual(command, [r"C:\Python314\python.exe", "-m", "pipx", "uninstall", cli._DIST_NAME])
-                    self.assertIn(f"pipx uninstall {cli._DIST_NAME}", hint)
+                    self.assertEqual(command, [r"C:\Python314\python.exe", "-m", "pipx", "uninstall", "eustace"])
+                    self.assertIn("pipx uninstall eustace", hint)
+
+    def test_an_install_made_under_the_old_name_is_removed_by_its_folder_name(self):
+        # pipx finds an environment by its folder; one made as genai-cli keeps that folder after an update
+        with tempfile.TemporaryDirectory() as tmp:
+            env = os.path.join(tmp, "genai-cli")
+            os.makedirs(env)
+            open(os.path.join(env, "pipx_metadata.json"), "w").close()
+            with mock.patch.object(cli.sys, "prefix", env):
+                command, hint = cli._uninstall_command()
+            self.assertEqual(command[-2:], ["uninstall", "genai-cli"])
+            self.assertIn("pipx uninstall genai-cli", hint)
 
     def test_the_flag_is_documented_and_handled_before_a_session_starts(self):
         cli_py = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cli.py")
