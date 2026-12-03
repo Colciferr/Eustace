@@ -4,15 +4,43 @@ Although this was built with GenAI.mil in mind, it can technically access any Op
 
 ## Prerequisites
 * **Windows Workstation** (No administrator rights required)
+* **Python 3.11 or later** (check with `py --version`; if it's missing, see "Other ways to install")
 * **GenAI.mil API Key and API address** (Eustace will prompt you for both)
 
 ---
 
 ## Installation
 
-### 1. Download Eustace
-**Option A - Using Git:**
-Open PowerShell and run: (use http to bypass signing in)
+### 1. Install Eustace
+Open PowerShell and run:
+```powershell
+py -m pip install --user pipx; py -m pipx install eustace; py -m pipx ensurepath
+```
+If `py` isn't recognized, use `python` in its place.
+
+**What this does:**
+* Installs `pipx`, which keeps Eustace and everything it needs in its own folder.
+* Downloads Eustace from [PyPI](https://pypi.org/project/eustace/) and registers the `eustace` command for your user account.
+
+If a download times out, run `$env:PIP_DEFAULT_TIMEOUT=180` and then the same line again. Finished downloads are kept, so each run gets further.
+
+---
+
+### 2. Launch & Enter Your API Address and Key
+1. **Close your current PowerShell window** and open a **new** PowerShell terminal (so your updated `PATH` loads).
+2. Navigate to any folder you want to work in and run:
+   ```powershell
+   eustace
+   ```
+3. On your first run, Eustace will prompt you to paste your **API address** (the one shown on the GenAI.mil site where you got your key) and then your **GenAI.mil API Key**. It saves both to `~/.eustace/.env` (as `EUSTACE_API_URL` and `STARK_API_KEY`).
+4. To use a different OpenAI-compatible service, change `EUSTACE_API_URL` in that file.
+
+---
+
+### Other ways to install
+Use these if your PC can't reach PyPI, or has no Python. Download the repository, then run its installer, which also installs Python (via `winget`, user-scope) when it's missing.
+
+**Download, Option A - Using Git:** (use http to bypass signing in)
 ```powershell
 git clone https://github.com/Colciferr/eustace
 ```
@@ -21,46 +49,12 @@ or
 git clone https://gitlab.com/Colciferr/eustace
 ```
 
-**Option B - Without Git (ZIP Download):**
-1. Click the green **Code** button on GitHub and select **Download ZIP**.
-2. Extract the ZIP folder to your computer (e.g., `Documents\eustace`).
-3. Open **PowerShell** and navigate into that folder:
-   ```powershell
-   cd "$HOME\Documents\eustace"
-   ```
+**Download, Option B - ZIP:** click the green **Code** button on GitHub, select **Download ZIP**, and extract it (e.g., to `Documents\eustace`).
 
-**Option C - Manual Copy & Paste (if Git and ZIP downloads are blocked)**
-Open PowerShell and run this command to create the folder and empty files:
-```powershell
-mkdir "$HOME\Documents\eustace" -Force; cd "$HOME\Documents\eustace"
-"cli.py","pyproject.toml","setup.ps1","system_prompt.md" | ForEach-Object { New-Item $_ -ItemType File -Force }
-```
-
-On GitHub, click into each of those four files, click the "Copy Raw File" button (top-right, next to "Raw"), paste the contents into the matching local file you created, and save.
-
----
-
-### 2. Run the Installer Script
-In your PowerShell window, from the `\eustace` folder, run:
+**Then run the installer** from inside that folder:
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\setup.ps1
 ```
-**What this script does automatically:**
-* Checks for **Python 3.11+** (and installs Python via `winget` in user-scope if missing).
-* Installs `pipx` and registers the `eustace` command globally for your user account.
-* Creates your user config folder at `C:\Users\<YourUsername>\.eustace\`.
-
-
----
-
-### 3. Launch & Enter Your API Address and Key
-1. **Close your current PowerShell window** and open a **new** PowerShell terminal (so your updated `PATH` loads).
-2. Navigate to any folder you want to work in and run:
-   ```powershell
-   eustace
-   ```
-3. On your first run, Eustace will prompt you to paste your **API address** (the one shown on the GenAI.mil site where you got your key) and then your **GenAI.mil API Key**. It saves both to `~/.eustace/.env` (as `EUSTACE_API_URL` and `STARK_API_KEY`).
-4. To use a different OpenAI-compatible service, change `EUSTACE_API_URL` in that file.
 
 ---
 
@@ -76,7 +70,8 @@ Eustace opens in a full-screen view. `eustace --classic` starts the older scroll
 ## What Eustace Can Do
 * **Files and folders:** read, search, create, and edit files in the folder you start it in.
 * **Office documents:** read and write Word, Excel, and PowerPoint files, and read PDFs.
-* **Outlook:** list mail folders, read calendars, open drafts for you to send, and set up categories and mail rules. It can't read email bodies or send email.
+* **Outlook:** list mail folders, read calendars (shared ones too), open drafts for you to send, and set up categories and mail rules. It can't send email or read an email straight from Outlook.
+* **Reading emails:** drag an email out of Outlook into your working folder and Eustace can read it, search it, or turn a folder of them into PDFs.
 * **PowerShell:** run commands for you, asking first.
 * **Clipboard and web:** read or fill the clipboard, and search the web for public information.
 
@@ -101,7 +96,7 @@ By default, Eustace asks before it writes a file, runs a command, or reads outsi
 
 ## Customization & Updating
 * **Custom Persona:** You can edit `~/.eustace/system_prompt.md` at any time to customize Eustace's instructions or tone.
-* **Updating:** Run `eustace --update`. If that is blocked on your PC, pull or download the latest files from GitHub and re-run `powershell -ExecutionPolicy Bypass -File .\setup.ps1`.
+* **Updating:** Run `eustace --update` to install the newest release from PyPI. `eustace --update 2.4.0` installs a specific release, and `eustace --update main` installs the newest commit from GitHub (needs Git).
 * **Uninstalling:** Run `eustace --uninstall`. Your `.eustace` folder (API key, config, saved sessions) is kept.
 
 ## AI Disclaimer
