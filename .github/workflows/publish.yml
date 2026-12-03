@@ -42,12 +42,13 @@ jobs:
           python -m twine check --strict dist/*
       - name: The wheel carries everything Eustace looks for under share/eustace
         run: |
-          wheel=$(ls dist/*.whl)
+          # listed once into a variable: under the runner's pipefail, "unzip | grep -q" fails when grep stops reading early
+          listing=$(unzip -Z1 dist/*.whl)
           for f in system_prompt.md EustaceMono-Regular.ttf OFL.txt skills/briefing/SKILL.md skills/draft-email/SKILL.md \
                    skills/memo/SKILL.md skills/summarize/SKILL.md; do
-            unzip -l "$wheel" | grep -q "data/share/eustace/$f" || { echo "::error::$f is missing from the wheel"; exit 1; }
+            grep -qx ".*\.data/data/share/eustace/$f" <<< "$listing" || { echo "::error::$f is missing from the wheel"; exit 1; }
           done
-          unzip -l "$wheel" | grep -q " cli.py$" || { echo "::error::cli.py is missing from the wheel"; exit 1; }
+          grep -qx "cli.py" <<< "$listing" || { echo "::error::cli.py is missing from the wheel"; exit 1; }
       - uses: actions/upload-artifact@v4
         with:
           name: dist
