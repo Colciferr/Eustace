@@ -3,10 +3,23 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "genai-cli"
+# The name on the package index (pipx install eustace). Existing installs made under the old name, genai-cli,
+# move to this one on their next update (see _retire_old_dists in cli.py).
+name = "eustace"
 dynamic = ["version"]
-description = "CLI agent for GenAI.mil models with local file, Office, and Outlook tools"
+description = "Office-work AI agent for the Windows console: local files, Word, Excel, PowerPoint, PDF, and Outlook"
+readme = "README.md"
 requires-python = ">=3.11"
+keywords = ["agent", "cli", "outlook", "office", "genai.mil", "openai-compatible"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Office/Business",
+]
 dependencies = [
     "openai",
     "python-dotenv",
@@ -26,6 +39,11 @@ dependencies = [
     # prompt_toolkit needs wcwidth; 0.9+ ships compiled Windows wheels, which application control can block
     "wcwidth<0.9"
 ]
+
+[project.urls]
+Homepage = "https://github.com/Colciferr/Eustace"
+Source = "https://github.com/Colciferr/Eustace"
+Issues = "https://github.com/Colciferr/Eustace/issues"
 
 [project.scripts]
 eustace = "cli:main"

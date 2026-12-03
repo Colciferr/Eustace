@@ -105,6 +105,19 @@ if (Test-Quiet { & $py -m pipx --version }) {
 }
 
 # 3. Eustace (install or upgrade)
+# Installs made before Eustace was on the package index live in a pipx environment named genai-cli (an update
+# keeps that folder name). Remove it first, so it and the new one don't both claim eustace.exe. The settings
+# folder (.eustace) is not part of it and is kept.
+$venvs = $null
+try { $venvs = (& $py -m pipx environment --value PIPX_LOCAL_VENVS 2>$null | Select-Object -Last 1) } catch { }
+if ($venvs -and (Test-Path (Join-Path "$venvs".Trim() "genai-cli"))) {
+    Write-Host "[..] Removing the install made under the old name (genai-cli); your settings are kept..." -ForegroundColor Yellow
+    if (Test-Quiet { & $py -m pipx uninstall genai-cli }) {
+        Write-Host "[ok] Old install removed"
+    } else {
+        Write-Host "[..] Could not remove it; carrying on. Afterwards you can run:  pipx uninstall genai-cli"
+    }
+}
 Write-Host "[..] Installing eustace from $here (downloads dependencies; can take several minutes) ..." -ForegroundColor Yellow
 & $py -m pipx install "$here" --force --python "$py"
 if ($LASTEXITCODE -ne 0) {
