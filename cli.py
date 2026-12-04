@@ -44,10 +44,13 @@ from rich.markdown import Markdown
 from rich.markup import escape
 from rich.padding import Padding
 from rich.panel import Panel
+from rich.rule import Rule
+from rich.segment import Segment
+from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
-VERSION = "2.4.1"
+VERSION = "2.5.0"
 
 # When output is redirected to a file or pipe, Windows uses the ANSI code page, which cannot encode the symbols
 # printed here; degrade to "?" instead of crashing mid-turn.
@@ -1853,7 +1856,7 @@ class CLIApprovalHandler:
                     title=f"[bold yellow]! Approval Required: {escape(action_title)}[/bold yellow]",
                     subtitle=None if interactive else keys,
                     border_style="yellow",
-                    box=box.ROUNDED,
+                    box=_panel_box(),
                     padding=(0, 1),
                 )
             )
@@ -1952,7 +1955,7 @@ class CLIApprovalHandler:
             if more > 0:
                 body.append(f"\n  ... and {more} more line{'s' if more != 1 else ''} (press V to see every change)", style="dim")
         console.print(Panel(body, title=f"[bold yellow]{head}[/bold yellow]", title_align="left", border_style="yellow",
-                            box=box.ROUNDED, padding=(0, 1)))
+                            box=_panel_box(), padding=(0, 1)))
         if detail_text:
             console.print(f"  {detail_text}")
         if target:
@@ -2323,7 +2326,7 @@ def _permission(kind: str, title: str, detail: str = "", diff: str = "", target:
 # CHECKPOINTS (/undo): the bytes of every file a write tool is about to change, saved per turn.
 # ---------------------------------------------------------------------
 
-_TURN = {"id": 0}  # incremented at the start of each agent turn
+_TURN = {"id": 0, "actions": 0, "tokens": 0}  # id: incremented at the start of each agent turn
 # What the current request has touched, for the side panel, the result card and /open:
 # "using" = documents read (paths), "changed" = (path, existed before) for every file a write tool was cleared to change.
 _ACTIVITY: dict = {"using": [], "changed": []}
@@ -2608,7 +2611,7 @@ def _print_result_card(turn: int) -> None:
     body.append(" puts everything back", style="dim")
     console.print()
     console.print(Panel(body, title="[bold green]Saved[/bold green]", title_align="left", border_style="green",
-                        box=box.ROUNDED, padding=(0, 1), expand=False))
+                        box=_panel_box(), padding=(0, 1), expand=False))
 
 
 def _pick_result(arg: str) -> str | None:
@@ -6440,7 +6443,7 @@ def propose_plan(summary: str, steps: list[str]) -> str:
         body.append(s)
     console.print()
     console.print(Panel(body, title="[bold cyan]Eustace's plan[/bold cyan]", title_align="left",
-                        border_style="cyan", box=box.ROUNDED, padding=(0, 1)))
+                        border_style="cyan", box=_panel_box(), padding=(0, 1)))
     pending = [{"text": s, "status": "pending"} for s in clean]
     _PLAN_GRANT["turn"] = None  # a new plan replaces any earlier one in this request, grant included
 
@@ -6498,7 +6501,7 @@ def update_tasks(tasks: list[dict]) -> str:
             console.print(f"  [cyan]❯[/cyan] [dim]{escape(now)}[/dim]")   # the side panel holds the whole list
     else:
         console.print(Panel(_render_tasks(clean), title=f"[cyan]Progress {done}/{len(clean)}[/cyan]", title_align="left",
-                            border_style="dim cyan", box=box.ROUNDED, padding=(0, 1)))
+                            border_style="dim cyan", box=_panel_box(), padding=(0, 1)))
     return f"Checklist updated: {done} of {len(clean)} done."
 
 
@@ -6636,8 +6639,9 @@ def ask_user(question: str, options: list[str] | None = None) -> str:
         return "Error: options must be a list of short answers."
     opts = [_clean_line(o, 100) for o in options or [] if str(o).strip()][:MAX_QUESTION_OPTIONS]
     console.print()
-    if not _ROUND["named"]:
-        # The model asked without saying anything first, so nothing on screen says who is asking
+    if not _ROUND["named"] and SCREEN is None:
+        # The model asked without saying anything first, so nothing on screen says who is asking. (The
+        # full-screen view marks the user's messages instead; anything unmarked is Eustace.)
         console.print(Text("  Eustace", style=f"bold {_accent()}"))
         _ROUND["named"] = True
     if _ui_enabled():
@@ -6821,7 +6825,7 @@ def _load_trusted_agent_md(path: str) -> str | None:
             title=f"[bold yellow]! Untrusted instruction file: {escape(path)}[/bold yellow]",
             subtitle=f"[dim]{len(raw)} bytes | sha256 {digest[:16]}... | will be loaded as system instructions[/dim]",
             border_style="yellow",
-            box=box.ROUNDED,
+            box=_panel_box(),
             padding=(0, 1),
         )
     )
@@ -6987,7 +6991,7 @@ def _confirm_skills(pending: list[dict]) -> list[dict]:
         escape(_visible_controls("\n".join(lines))),
         title=f"[bold yellow]! {len(pending)} untrusted skill{'s' if len(pending) != 1 else ''}[/bold yellow]",
         subtitle="[dim]a trusted skill's instructions are followed like AGENT.md; its scripts still ask before running[/dim]",
-        border_style="yellow", box=box.ROUNDED, padding=(0, 1),
+        border_style="yellow", box=_panel_box(), padding=(0, 1),
     ))
     console.print("  [bold yellow]Trust which? (a = all, numbers like 1,3, or Enter for none):[/bold yellow] ", end="")
     choice = _typed().strip().lower()
@@ -7280,11 +7284,11 @@ _STAR_BOUNCE = (0, 1, 2, 3, 3, 2, 1, 0)    # height index per frame. Out of step
 STAR_FRAME_SECONDS = 0.1                   # one frame per wake-up of _StreamWorker's wait loop
 STAR_IDLE = chr(STAR_BASE)
 _STAR: dict = {"on": False, "text": None, "frame": 0, "drawn": 0.0, "plain": False}
-# The full-screen view is drawn for Eustace Mono. In a classic console window with any other font, these seven
+# The full-screen view is drawn for Eustace Mono. In a classic console window with any other font, these eight
 # characters are missing from the window's font; Windows then borrows them from another font whose lines sit
 # elsewhere in the cell, so a box's rounded corners no longer meet its sides. Each has a stand-in that every
 # console font has had since the DOS character set.
-_PLAIN_SYMBOLS = str.maketrans({"╭": "┌", "╮": "┐", "╰": "└", "╯": "┘", "━": "─", "❯": ">", "✓": "√"})
+_PLAIN_SYMBOLS = str.maketrans({"╭": "┌", "╮": "┐", "╰": "└", "╯": "┘", "━": "─", "❯": ">", "✓": "√", "▸": ">"})
 _STD_OUTPUT_HANDLE = wintypes.DWORD(-11 & 0xFFFFFFFF)
 
 
@@ -7439,6 +7443,13 @@ def _refresh_star() -> bool:
     return _STAR["on"]
 
 
+def _panel_box():
+    """The box for a panel: rounded corners in the star font, square ones in a console font that lacks the
+    rounded ones (the full-screen view replaces them as it draws; the classic layout prints straight to the
+    console, so the choice is made here)."""
+    return box.SQUARE if _STAR["plain"] else box.ROUNDED
+
+
 def _sym(text: str) -> str:
     """text as the full-screen view shows it: unchanged in the star font, with plain stand-ins otherwise."""
     return text.translate(_PLAIN_SYMBOLS) if _STAR["plain"] else text
@@ -7511,6 +7522,18 @@ def _request_label(messages: list[dict]) -> str:
     return ""
 
 
+def _turn_summary(actions: int, seconds: float) -> str:
+    """The line that closes a request in the full-screen view: how many things Eustace did, how many files it
+    read or changed, and how long it ran. Each action is under Ctrl+O; the files are in the side panel."""
+    files = len({os.path.normcase(str(u)) for u in _ACTIVITY["using"]} | {os.path.normcase(p) for p, _ in _ACTIVITY["changed"]})
+    seconds = int(round(seconds))
+    took = f"{seconds}s" if seconds < 60 else f"{seconds // 60}m {seconds % 60:02d}s"
+    parts = [f"{actions} action{'' if actions == 1 else 's'}"]
+    if files:
+        parts.append(f"{files} file{'' if files == 1 else 's'}")
+    return "▸ " + " · ".join(parts + [took])
+
+
 def run_agent_turn(messages: list[dict], request: str | None = None):
     """Streams responses & tool calls with instant ESC or Ctrl+C cancellation. `request` is what the user typed,
     used to name this turn's file changes in /undo (default: the latest user message)."""
@@ -7522,6 +7545,8 @@ def run_agent_turn(messages: list[dict], request: str | None = None):
     _TURN["request"] = _clean_line(request if request is not None else _request_label(messages), 200)
     _PLAN_GRANT["turn"] = None
     _ACTIVITY.update(using=[], changed=[])
+    _TURN["actions"] = 0
+    started = time.monotonic()
 
     empty_replies = 0
     try:
@@ -7612,13 +7637,13 @@ def run_agent_turn(messages: list[dict], request: str | None = None):
                 messages.append({"role": "assistant", "content": note})
                 break
 
-            _ROUND["named"] = bool(full_reply)   # a reply's text carries Eustace's name; a bare question adds it
+            _ROUND["named"] = bool(full_reply)   # classic layout: a reply's box carries Eustace's name
             if full_reply and SCREEN is not None:
-                # The full-screen view names the speaker instead of boxing the reply
+                # In the full-screen view only the user's messages are marked (_UserMessage). Everything
+                # unmarked is Eustace, so a reply has no label and no box.
                 console.print()
-                console.print(Text("  Eustace", style=f"bold {_accent()}"))
-                console.print(Padding(_render_markdown(full_reply), (0, 2, 0, 4)))
-                _detail(f"    [dim]{escape(short_model_label(MODEL))}{' | DEV' if DEV_MODE else ''}[/dim]")
+                console.print(Padding(_render_markdown(full_reply), (0, 2, 0, 2)))
+                _detail(f"  [dim]{escape(short_model_label(MODEL))}{' | DEV' if DEV_MODE else ''}[/dim]")
                 partial_reply = ""
             elif full_reply:
                 console.print()
@@ -7628,7 +7653,7 @@ def run_agent_turn(messages: list[dict], request: str | None = None):
                         title=f"[bold cyan]Eustace[/bold cyan] [dim]({short_model_label(MODEL)}{' | DEV' if DEV_MODE else ''})[/dim]",
                         title_align="left",
                         border_style="cyan",
-                        box=box.ROUNDED,
+                        box=_panel_box(),
                         padding=(0, 1),
                     )
                 )
@@ -7665,7 +7690,13 @@ def run_agent_turn(messages: list[dict], request: str | None = None):
                     if SCREEN is None:
                         console.print(f"  [yellow]●[/yellow] {_summarize_args(fn_name, fn_args or {})}")
                     elif fn_name not in SELF_DESCRIBING_TOOLS:
-                        console.print(f"  [yellow]●[/yellow] {_summarize_args(fn_name, fn_args or {}, plain=True)}")
+                        # The full-screen view names what is being done on one row that the next action
+                        # replaces. The line itself is kept with the details (Ctrl+O), and the turn ends with a
+                        # count. "Step" is left to the plan's own steps, which the row names when there is one.
+                        action = _summarize_args(fn_name, fn_args or {}, plain=True)
+                        _TURN["actions"] += 1
+                        _detail(f"  [yellow]●[/yellow] {action}")
+                        SCREEN.set_status(f"{Text.from_markup(action).plain} · {task_progress() or 'action ' + str(_TURN['actions'])}")
                     _detail(f"    [dim]{escape(fn_name)} {escape(_visible_controls(json.dumps(fn_args or {}, ensure_ascii=False)[:400]))}[/dim]")
 
                     APPROVAL_HANDLER.last_decision = "auto"
@@ -7735,6 +7766,8 @@ def run_agent_turn(messages: list[dict], request: str | None = None):
     finally:
         _abandon_status_line()
         _PLAN_GRANT["turn"] = None
+        if _TURN["actions"]:   # counted in the full-screen view only
+            console.print(f"  [dim]{escape(_turn_summary(_TURN['actions'], time.monotonic() - started))}[/dim]")
         _finalize_checkpoints(turn)
         changed = changed_files_note(turn)
         if changed:
@@ -7918,7 +7951,19 @@ def select_model_interactive(arg: str = "") -> str:
     known = {m[0] for m in models}
     models += [m for m in _live_models() if m[0] not in known]  # whatever the service lists beyond the built-in ones
 
-    # If the user just typed "/model" without a name, show a pretty table of options
+    # "/model" without a name: a list to choose from with the arrow keys, starting on the model in use
+    if not choice and _can_pick():
+        options = []
+        for m_id, desc in models:
+            mode = "Tools" if (DEV_MODE or m_id.endswith("-withtools")) else "Chat only"
+            options.append((m_id, f"{m_id}{' (active)' if m_id == MODEL else ''}  ·  {mode}  ·  {_clean_line(desc, 60)}"))
+        current = next((i for i, (m_id, _) in enumerate(models) if m_id == MODEL), 0)
+        choice = _ask_menu(f"Choose the model ({BACKEND_NAME})", options, index=current) or ""
+        if not choice:
+            console.print(f"  [dim]Still using {escape(MODEL)}.[/dim]")
+            return MODEL
+
+    # Without the input box (a plain prompt): a table and a typed number or name
     if not choice:
         tbl = Table(box=box.SIMPLE_HEAVY, show_header=True, header_style="bold cyan")
         tbl.add_column("#", style="bold yellow", width=3)
@@ -7933,7 +7978,7 @@ def select_model_interactive(arg: str = "") -> str:
             tbl.add_row(str(idx), f"{escape(m_id)}{active}", mode, desc, style=style)
 
         title = f"[bold cyan]Select AI Model ({escape(BACKEND_NAME)})[/bold cyan]"
-        console.print(Panel(tbl, title=title, border_style="cyan", box=box.ROUNDED))
+        console.print(Panel(tbl, title=title, border_style="cyan", box=_panel_box()))
         console.print("[bold cyan]Enter model # or name (or press Enter to keep current):[/bold cyan] ", end="")
         choice = _typed().strip()
         if not choice:
@@ -8120,17 +8165,30 @@ def _ui_app(root, key_bindings, focus=None):
     return app
 
 
-def _ask_menu(question: str, options: list[tuple[str, str]], allow_view: bool = False) -> str | None:
+MENU_ROWS = 10   # choices shown at once; a longer list (saved sessions, models) scrolls under the highlight
+
+
+def _menu_window(count: int, current: int | None, rows: int = MENU_ROWS) -> tuple[int, int]:
+    """Which choices of a list to show, as (first, one past the last): all of a short list, and for a long one
+    the stretch around the highlighted choice."""
+    if count <= rows:
+        return 0, count
+    first = max(min((current or 0) - rows // 2, count - rows), 0)
+    return first, first + rows
+
+
+def _ask_menu(question: str, options: list[tuple[str, str]], allow_view: bool = False, index: int | None = None) -> str | None:
     """Arrow-key menu. Returns the chosen option's key, "view" (V, when allowed), or None when cancelled.
 
     Nothing is highlighted at first and only Enter confirms, so neither a stray key nor text typed before the
-    menu appeared can choose an option; pending keystrokes are discarded before it is shown."""
+    menu appeared can choose an option; pending keystrokes are discarded before it is shown. A list the user
+    asked for by name (/resume, /model) passes index to start on a choice: Enter then takes it."""
     if SCREEN is not None:
-        return SCREEN.ask_menu(question, options, allow_view)
+        return SCREEN.ask_menu(question, options, allow_view, index)
     kb = _need("prompt_toolkit.key_binding", UI_FEATURE).KeyBindings()
     layout = _need("prompt_toolkit.layout", UI_FEATURE)
     controls = _need("prompt_toolkit.layout.controls", UI_FEATURE)
-    chosen = {"index": None}
+    chosen = {"index": index}
 
     @kb.add("up")
     def _(event):
@@ -8140,7 +8198,7 @@ def _ask_menu(question: str, options: list[tuple[str, str]], allow_view: bool = 
     def _(event):
         chosen["index"] = 0 if chosen["index"] is None else (chosen["index"] + 1) % len(options)
 
-    for n in range(len(options)):
+    for n in range(min(len(options), 9)):   # one key each: the tenth choice and on are reached with the arrows
         kb.add(str(n + 1))(lambda event, n=n: chosen.update(index=n))
 
     @kb.add("enter")
@@ -8160,9 +8218,14 @@ def _ask_menu(question: str, options: list[tuple[str, str]], allow_view: bool = 
 
     def render():
         parts = [("class:question", question + "\n")]
-        for i, (_, label) in enumerate(options):
+        first, last = _menu_window(len(options), chosen["index"])
+        if first:
+            parts.append(("class:status", f"  ↑ {first} more\n"))
+        for i, (_, label) in list(enumerate(options))[first:last]:
             mark, style = ("❯ ", "class:current") if i == chosen["index"] else ("  ", "")
             parts.append((style, f"{mark}{i + 1}. {label}\n"))
+        if last < len(options):
+            parts.append(("class:status", f"  ↓ {len(options) - last} more\n"))
         hint = "↑↓ to move · Enter to confirm · Esc to cancel" + (" · V to view the full diff" if allow_view else "")
         parts.append(("class:status", "\n" + hint))
         return parts
@@ -8677,6 +8740,7 @@ class _Screen:
         self._result = None
         self._answered = threading.Event()
         self._drawn = 0.0
+        self._animating = False
         self._last_row = 0
         self._build()
 
@@ -8915,6 +8979,12 @@ class _Screen:
         side_on = filters.Condition(self.side_shown)
         soft = get_theme() == "soft"
         panel = "class:panel" if soft else ""
+        # hidden while a question waits for its answer: nothing is running then
+        self.status_row = when(text(self._status_text, height=1),
+                               filter=in_busy & filters.Condition(lambda: self.status is not None))
+        # In the soft theme the gap beside the side panel carries the panel's shade: left on the ground color
+        # it was a dark strip between the input box and the panel.
+        self.gap = layout.Window(width=1, char=" " if soft else "│", style=panel or "class:bar.rule")
         root = layout.HSplit([
             text(self._bar_text, height=1, style=panel),
             # with its own shade the bar needs no rule under it; on the console's ground the rule separates it
@@ -8924,13 +8994,13 @@ class _Screen:
             layout.VSplit([
                 layout.HSplit([
                     self.body,
-                    when(text(self._status_text, height=1), filter=filters.Condition(lambda: self.status is not None)),
+                    self.status_row,
                     when(rounded(self.editor), filter=in_input),
                     when(text(lambda: _suggestion_rows(buf)), filter=in_input & has_suggestions),
                     when(text(self._menu_text), filter=in_menu),
                     when(rounded(self.line), filter=in_line),
                 ]),
-                when(layout.Window(width=1, char=" " if soft else "│", style="class:bar.rule"), filter=side_on),
+                when(self.gap, filter=side_on),
                 when(layout.Window(Scrolling(guarded(self._side_text)), width=SIDE_PANEL_WIDTH, style=panel),
                      filter=side_on),
             ]),
@@ -9071,31 +9141,41 @@ class _Screen:
         return out
 
     def _bar_text(self):
+        """The top row: the name at the left; at the right the folder Eustace works in, the model, the size of
+        the conversation, the auto-mode badge and the state of the API key. It says where Eustace is and what
+        it is set to, never what was last asked: that is in the conversation."""
         columns = self._size().columns
         star = (STAR_IDLE + " ") if _STAR["on"] else ""
-        title = _TURN.get("request") or "New task"
         state = API_STATUS["state"]
         api_style = {"ok": "class:ok", "locked": "class:bad", "unreachable": "class:warn"}.get(state, "class:bar")
         api = ("○ " if state in ("checking", "unknown") else "● ") + API_STATUS_LABELS[state]
-        try:
-            folder = os.path.basename(os.getcwd()) or os.getcwd()
-        except OSError:
-            folder = "a folder that is gone"   # deleted or disconnected while Eustace was running
-        right = [("class:bar", f"Working in {folder} · "), (api_style, api), ("", " ")]
-        if PERMISSION_MODE == "auto":   # the same badge the classic status line shows; nothing in the default mode
-            right[1:1] = [("class:auto", AUTO_BADGE.strip()), ("class:bar", " · ")]
-        if ELEVATED:
-            right.insert(0, ("class:admin", ADMIN_BADGE))
-            right.insert(1, ("", " "))
-        if DEV_MODE:
-            right.insert(0, ("class:warn", "DEV · "))
-        left_fixed = cell_len(f" {star}Eustace  ")
-        while len(right) > 2 and left_fixed + sum(cell_len(t) for _, t in right) > columns:
-            right.pop(0)   # a narrow window loses the folder first; the key indicator goes last
-        room = max(columns - left_fixed - sum(cell_len(t) for _, t in right) - 1, 0)
-        shown = title if cell_len(title) <= room else (set_cell_size(title, max(room - 1, 0)).rstrip() + "…" if room else "")
-        return ([("class:prompt", f" {star}"), ("class:bar.name", "Eustace  "),
-                 ("class:bar.title", set_cell_size(shown, room)), ("", " ")] + right)
+        dot = ("class:bar", " · ")
+        # Each part with the order it is given up in when the window is narrow (lowest first); the key's state
+        # and the badges that warn (ADMIN, DEV, AUTO) stay the longest.
+        parts = [(6, [("class:warn", "DEV")] if DEV_MODE else []),
+                 (7, [("class:admin", ADMIN_BADGE)] if ELEVATED else []),
+                 (3, [("class:bar", _short_folder())]),
+                 (2, [("class:bar", short_model_label(MODEL))]),
+                 (1, [("class:bar", f"~{_short_count(_TURN['tokens'])} tokens")] if _TURN["tokens"] else []),
+                 (5, [("class:auto", AUTO_BADGE.strip())] if PERMISSION_MODE == "auto" else []),
+                 (8, [(api_style, api)])]
+        parts = [(rank, part) for rank, part in parts if part]
+        left = [("class:prompt", f" {star}"), ("class:bar.name", "Eustace")]
+
+        def joined():
+            out = []
+            for _, part in parts:
+                out += ([dot] if out else []) + part
+            return out
+
+        width = lambda fragments: sum(cell_len(t) for _, t in fragments)
+        while len(parts) > 1 and width(left) + 2 + width(joined()) + 1 > columns:
+            parts.remove(min(parts, key=lambda item: item[0]))
+        right = joined()
+        gap = columns - width(left) - width(right) - 1
+        if gap < 1:   # too narrow even for the key's state beside the name
+            return left
+        return left + [("", " " * gap)] + right + [("", " ")]
 
     def _status_text(self):
         if _STAR["on"]:
@@ -9110,12 +9190,18 @@ class _Screen:
         req = self._request
         room = self.body_size()[0] - 1
         parts = [("class:question", f" {row}\n") for row in _wrap_cells(req.get("question", ""), room)]
-        for i, (_, label) in enumerate(req.get("options", [])):
+        options = req.get("options", [])
+        first, last = _menu_window(len(options), req.get("index"))
+        if first:
+            parts.append(("class:hint", f"   ↑ {first} more\n"))
+        for i, (_, label) in list(enumerate(options))[first:last]:
             style = "class:pick.current" if i == req.get("index") else ""
             lead = f" {'❯' if style else ' '} {i + 1}. "
             click = self._menu_click(i)
             for n, row in enumerate(_wrap_cells(label, room - cell_len(lead) - 1)):
                 parts.append((style, f"{lead if n == 0 else ' ' * cell_len(lead)}{row} \n", click))
+        if last < len(options):
+            parts.append(("class:hint", f"   ↓ {len(options) - last} more\n"))
         return parts[:-1] + [(parts[-1][0], parts[-1][1].rstrip("\n"), *parts[-1][2:])]
 
     def _menu_click(self, i: int):
@@ -9160,8 +9246,8 @@ class _Screen:
         details = ("Ctrl+O", "hide details" if self.details else "details")
         scroll_key = "Wheel/PgUp" if self.mouse else "PgUp"
         if self.mode == "input":
+            # Shift+Tab (auto mode) is not listed: the top row shows the AUTO badge, and /help names the key
             parts = keys(("Enter", "send"), ("/", "shortcuts"), ("Ctrl+V", "paste"), details,
-                         ("Shift+Tab", "auto mode off" if PERMISSION_MODE == "auto" else "auto mode"),
                          (scroll_key, "scroll back"), ("Ctrl+B", "side panel"), ("@", "name a file"))
         elif self.mode == "menu":
             parts = keys(("Up/Down", "choose"), ("Enter", "confirm"), ("Esc", "cancel"),
@@ -9213,8 +9299,9 @@ class _Screen:
     def read_input(self) -> str:
         return self._ask("input", self.editor)
 
-    def ask_menu(self, question: str, options: list[tuple[str, str]], allow_view: bool = False) -> str | None:
-        return self._ask("menu", self.body, question=question, options=options, index=None, allow_view=allow_view)
+    def ask_menu(self, question: str, options: list[tuple[str, str]], allow_view: bool = False,
+                 index: int | None = None) -> str | None:
+        return self._ask("menu", self.body, question=question, options=options, index=index, allow_view=allow_view)
 
     def ask_line(self, prompt: str) -> str:
         return self._ask("line", self.line, prompt=prompt)
@@ -9227,6 +9314,21 @@ class _Screen:
     def set_status(self, text: str | None) -> None:
         self.status, self.frame = text, 0
         self.invalidate()
+        if text is not None and not self._animating:
+            # The wait for the model draws the star's frames itself (tick); while a tool runs nothing does,
+            # so the view keeps the mark moving on its own clock.
+            self._animating = True
+            try:
+                self.app.loop.call_soon_threadsafe(self._ui_animate)
+            except Exception:
+                self._animating = False   # the view is not running (a test, or it has closed)
+
+    def _ui_animate(self) -> None:
+        if self.status is None or self.closed:
+            self._animating = False
+            return
+        self.tick()
+        self.app.loop.call_later(STAR_FRAME_SECONDS, self._ui_animate)
 
     def tick(self) -> None:
         now = time.monotonic()
@@ -9323,10 +9425,57 @@ def _run_fullscreen(session) -> None:
         raise screen.error
 
 
+class _UserMessage:
+    """What the user typed, as the full-screen view shows it: a bar in the accent color down its left edge and,
+    in the soft theme, the panel's shade behind it. It is the only marked thing in the conversation, so the eye
+    finds the user's messages when scrolling back, and everything between two of them is Eustace."""
+
+    def __init__(self, text: str):
+        self.text = text
+
+    def __rich_console__(self, rich_console, options):
+        shade = Style(bgcolor=THEME["panel"]) if get_theme() == "soft" else Style()
+        bar = Style.parse(f"bold {_accent()}") + shade
+        inner = options.update(width=max(options.max_width - 4, 10))
+        for line in rich_console.render_lines(Text(self.text), inner, style=shade, pad=True):
+            yield Segment(" ")
+            yield Segment("▌ ", bar)
+            yield from line
+            yield Segment.line()
+
+
 def _estimate_tokens(messages: list[dict]) -> int:
     """Rough size of the conversation: about four characters per token. An estimate, not the provider's count."""
     chars = sum(len(str(m.get("content") or "")) + len(json.dumps(m.get("tool_calls") or "")) for m in messages)
     return chars // 4
+
+
+FOLDER_ROOM = 34   # cells the top row gives the working folder before the middle of its path is left out
+
+
+def _short_folder(room: int = FOLDER_ROOM) -> str:
+    """The working folder for the top row: under the user's own folder it starts with ~ (never the account's
+    name), and a path too long for the row keeps its start and its last folders, with … for what is between."""
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        return "a folder that is gone"   # deleted or disconnected while Eustace was running
+    home = os.path.expanduser("~").rstrip("\\/")
+    under_home = os.path.normcase(cwd) == os.path.normcase(home) or os.path.normcase(cwd).startswith(os.path.normcase(home) + os.sep)
+    shown = "~" + cwd[len(home):] if under_home else cwd
+    if cell_len(shown) <= room:
+        return shown
+    pieces = [p for p in shown.split(os.sep) if p]
+    lead = pieces[0] if shown[:1] != os.sep else ""
+    kept: list[str] = []
+    for piece in reversed(pieces[1:]):
+        if kept and cell_len(os.sep.join([lead, "…", piece] + kept)) > room:
+            break
+        kept.insert(0, piece)
+    short = os.sep.join([lead, "…"] + kept)
+    while cell_len(short) > room and len(short) > 2:   # one folder name longer than the row: its end is kept
+        short = "…" + short[2:]
+    return short
 
 
 def _short_count(n: int) -> str:
@@ -9336,11 +9485,12 @@ def _short_count(n: int) -> str:
 def _read_user_input(messages: list[dict]) -> str:
     """One message from the user: the input box on a real console, a plain prompt otherwise."""
     _refresh_star()
+    _TURN["tokens"] = _estimate_tokens(messages)   # the top row's size; every change to the conversation ends here
     if SCREEN is not None:
         text = SCREEN.read_input()
         console.print()
-        console.print("  [bold]You[/bold]")
-        console.print(Padding(Text(_sanitize_for_display(text)), (0, 2, 0, 4)))
+        console.print(Rule(Text(f" {datetime.now():%H:%M} ", style=THEME["dim"]), align="right", style=THEME["line"]))
+        console.print(_UserMessage(_sanitize_for_display(text)))
         return text
     if not _ui_enabled():
         badge = ("[bold red]ADMIN[/bold red] " if ELEVATED else "") + ("[bold yellow]AUTO[/bold yellow] " if PERMISSION_MODE == "auto" else "")
@@ -9430,7 +9580,37 @@ def _cmd_save(state: dict, arg: str) -> None:
     save_session(state["messages"], name=arg or datetime.now().strftime("session_%Y%m%d_%H%M"))
 
 
+def _can_pick() -> bool:
+    """True when a list can be chosen from with the arrow keys (the full-screen view or the classic input box)."""
+    return SCREEN is not None or _ui_enabled()
+
+
+def _pick_session() -> str | None:
+    """/resume and /sessions: the saved conversations as a list to choose from with the arrow keys, newest
+    first, starting on the newest one from an earlier run. Returns what load_session takes, or None."""
+    saved = list_saved_sessions()
+    if not saved:
+        console.print("[dim yellow]No saved sessions yet.[/dim yellow]")
+        return None
+    options = []
+    for number, item in enumerate(saved, start=1):
+        title = _session_title(item)
+        title = title if cell_len(title) <= 48 else set_cell_size(title, 47).rstrip() + "…"
+        turns = item["turn_count"]
+        here = " · this conversation" if item["name"] == AUTOSAVE_NAME else ""
+        options.append((str(number), f"{title}  ·  {turns} turn{'' if turns == 1 else 's'} · {_session_when(item)}{here}"))
+    start = next((i for i, item in enumerate(saved) if item["name"] != AUTOSAVE_NAME), 0)
+    picked = _ask_menu("Resume which conversation?", options, index=start)
+    if picked is None:
+        console.print("  [dim]Nothing resumed.[/dim]")
+    return picked
+
+
 def _cmd_resume(state: dict, arg: str) -> None:
+    if not arg.strip() and _can_pick():
+        arg = _pick_session()
+        if arg is None:
+            return
     restored = load_session(arg)
     if restored is not None:
         state["messages"] = restored
@@ -9438,6 +9618,8 @@ def _cmd_resume(state: dict, arg: str) -> None:
 
 
 def _cmd_sessions(state: dict, arg: str) -> None:
+    if _can_pick():
+        return _cmd_resume(state, "")
     saved = list_saved_sessions()
     if not saved:
         console.print("[dim yellow]No saved sessions yet.[/dim yellow]")
@@ -9560,7 +9742,7 @@ def _cmd_tasks(state: dict, arg: str) -> None:
         return
     done = sum(t["status"] == "done" for t in _TASKS)
     console.print(Panel(_render_tasks(_TASKS), title=f"[cyan]Progress {done}/{len(_TASKS)}[/cyan]", title_align="left",
-                        border_style="dim cyan", box=box.ROUNDED, padding=(0, 1)))
+                        border_style="dim cyan", box=_panel_box(), padding=(0, 1)))
 
 
 def _cmd_permissions(state: dict, arg: str) -> None:
@@ -9624,8 +9806,8 @@ COMMANDS: dict[str, tuple[str, typing.Callable[[dict, str], None]]] = {
     "/help": ("Show commands and keys", _cmd_help),
     "/status": ("Model, folder, session and token estimate", _cmd_status),
     "/save": ("Save this session: /save [name]", _cmd_save),
-    "/resume": ("Restore a saved session: /resume [name or number]", _cmd_resume),
-    "/sessions": ("List saved sessions", _cmd_sessions),
+    "/resume": ("Pick a saved session to restore, or name one: /resume [name or number]", _cmd_resume),
+    "/sessions": ("Pick a saved session to restore", _cmd_sessions),
     "/compact": ("Summarize the conversation to free up context", _cmd_compact),
     "/clear": ("Start over with an empty conversation", _cmd_clear),
     "/model": ("Choose the model: /model [id]", _cmd_model),

@@ -113,10 +113,11 @@ class FullScreenSessionTests(unittest.TestCase):
             shown, screen = fullscreen(cli._session, script)
             self.assertIsNone(cli.SCREEN)                      # the classic console is back afterwards
             self.assertNotIn("hello there", output())
-        self.assertIn("You", shown)
-        self.assertIn("hello there", shown)
-        self.assertIn("Eustace", shown)
-        self.assertNotIn("╭", shown.split("hello there")[1])  # the reply is not boxed in this view
+        self.assertIn(" ▌ hello there", shown)                # the user's message is the marked one
+        self.assertNotIn("You\n", shown)
+        self.assertNotIn("  Eustace\n", shown)                # the reply has no label
+        self.assertIn("\n  Hi.", shown)
+        self.assertNotIn("╭", shown.split("hello there")[1])  # and no box
         self.assertIn("Goodbye", shown)
 
     def test_main_uses_the_view_unless_classic_is_asked_for(self):
@@ -320,7 +321,7 @@ class FullScreenSessionTests(unittest.TestCase):
             screen._size = lambda: Size
             bar = "".join(t for _, t in screen._bar_text())
             self.assertIn("API key locked", bar)
-            self.assertNotIn("Working in", bar)
+            self.assertNotIn(os.path.basename(os.getcwd()), bar)   # the folder is given up before the key's state
             self.assertLessEqual(cli.cell_len("".join(t for _, t in screen._hint_text())), 40)
 
 
@@ -814,8 +815,8 @@ class RegressionsFromTheFirstRealRunTests(unittest.TestCase):
             self.assertNotIn("before changes", bar)
             cli.PERMISSION_MODE = "auto"
             self.assertIn(">> AUTO", "".join(t for _, t in screen._bar_text()))
-            screen.mode = "input"
-            self.assertIn("auto mode off", "".join(t for _, t in screen._hint_text()))
+            screen.mode = "input"   # the badge says it; the key row has room for the other keys instead
+            self.assertNotIn("auto mode", "".join(t for _, t in screen._hint_text()))
 
 
 
@@ -906,6 +907,8 @@ class SecondLookTests(unittest.TestCase):
                 class Wide: rows, columns = 30, 110
                 screen._size = lambda: Wide
                 cli._TURN["request"] = "横田基地の休暇スケジュールをまとめてください。" * 4
+                os.makedirs("横田基地の休暇スケジュール" * 3)
+                os.chdir("横田基地の休暇スケジュール" * 3)
                 cli.set_tasks([{"text": "休暇スケジュールを読み込んで要約を作成する" * 2, "status": "in_progress"},
                                {"text": "one two three four five six seven eight nine ten eleven twelve", "status": "pending"}])
                 cli._ACTIVITY.update(using=["日本語のとても長いファイル名のレポート最終版.docx"], changed=[("/x/" + "長" * 40 + ".docx", False)])
