@@ -177,6 +177,18 @@ class ProbeTests(unittest.TestCase):
         self.assertFalse(found["works"])
         self.assertIn("blocked by group policy", found["error"])
 
+    def test_where_in_the_checks_own_text_an_error_happened_is_left_out(self):
+        # as Windows PowerShell 5.1 and 7 really reported a program that Windows refused to start
+        for said, want in (
+                ("Program 'eustace.exe' failed to run: Access is deniedAt line:1 char:310 + ... ile=' + $c.ScriptBlock.File }; "
+                 "try { & eustace --version 2>&1 | ForEa ... + ~~~~~~~~~~", "Program 'eustace.exe' failed to run: Access is denied"),
+                ("Program 'eustace.exe' failed to run: Access is denied At C:\\Users\\me\\x.ps1:6 char:19 + try {",
+                 "Program 'eustace.exe' failed to run: Access is denied"),
+                ("An error occurred trying to start process 'C:\\bin\\eustace.exe' with working directory 'C:\\At home'. Access is denied.",
+                 "An error occurred trying to start process 'C:\\bin\\eustace.exe' with working directory 'C:\\At home'. Access is denied.")):
+            out = ("EUSTACE-PROBE kind=Application\nEUSTACE-PROBE error=" + said + "\n").encode()
+            self.assertEqual(self._probe(out)["error"], want)
+
     def test_a_function_comes_with_its_file_and_its_text(self):
         out = (b"EUSTACE-PROBE kind=Function\nEUSTACE-PROBE source= python C:\\old\\cli.py @args \n"
                b"EUSTACE-PROBE file=C:\\Users\\me\\Documents\\WindowsPowerShell\\profile.ps1\n"

@@ -890,6 +890,9 @@ _START_PROBE = (
     "'EUSTACE-PROBE exit=' + $LASTEXITCODE }"
 )
 _PATH_KINDS = ("none", "Application", "ExternalScript")  # what a change to the PATH can fix
+# Windows PowerShell ends an error's message with where in the script it happened ("At line:1 char:310 ..."),
+# which here is a place in the check's own text and says nothing to the user
+_PS_POSITION_RE = re.compile(r"\s*At (?:line|\S+\.ps1):\d+ char:\d+.*", re.S)
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _WM_SETTINGCHANGE = 0x001A
 
@@ -1040,7 +1043,7 @@ def _probe_start(shell: str) -> dict:
         if key == "out":
             found["out"].append(value.strip())
         elif key in ("kind", "source", "file", "error", "exit"):
-            found[key] = value.strip()
+            found[key] = _PS_POSITION_RE.sub("", value).strip() if key == "error" else value.strip()
     if not found["kind"]:
         said = " ".join(_decode_console(done.stderr or b"").split())
         found["error"] = said[:300] or f"PowerShell said nothing (exit code {done.returncode})"
