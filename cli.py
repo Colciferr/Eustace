@@ -13,6 +13,7 @@ import importlib
 import inspect
 import io
 import json
+import logging
 import msvcrt
 import os
 import queue
@@ -46,7 +47,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-VERSION = "2.4.0"
+VERSION = "2.4.1"
 
 # When output is redirected to a file or pipe, Windows uses the ANSI code page, which cannot encode the symbols
 # printed here; degrade to "?" instead of crashing mid-turn.
@@ -440,11 +441,15 @@ def _post_update(args: list[str]) -> int:
 # Cascadia Mono plus those glyphs (tools/build_star_font.py, license in fonts/OFL.txt). Installing it is the
 # user's choice and needs no admin rights; without it Eustace looks exactly as it did before.
 STAR_FONT_FAMILY = "Eustace Mono"
-STAR_FONT_FILE = "EustaceMono-Regular.ttf"
+STAR_FONT_FILE = "EustaceMono-Regular.ttf"   # the file as shipped; an installed copy has the font's hash in its name
 SHIPPED_FONT_PATH = os.path.join(sys.prefix, "share", "eustace", STAR_FONT_FILE)
 _FONT_REG_KEY = r"Software\Microsoft\Windows NT\CurrentVersion\Fonts"
 _FONT_REG_VALUE = f"{STAR_FONT_FAMILY} (TrueType)"
 _HWND_BROADCAST, _WM_FONTCHANGE, _SMTO_ABORTIFHUNG = 0xFFFF, 0x001D, 0x0002
+_FONT_REMOVED_MARK = "star-font-removed"   # written by --remove-font: starts leave the font alone until an install
+_FONT_FRESH = {"loaded": False}            # set when this run had to install or load the font
+_FONT_TAGS: dict = {}
+_LOG = logging.getLogger("eustace")
 
 
 def _star_font_source() -> str | None:
@@ -455,24 +460,110 @@ def _star_font_source() -> str | None:
     return None
 
 
-def _user_font_path() -> str:
+def _user_font_dir() -> str:
     """Where Windows keeps fonts installed for one user (the "Install" button in Explorer puts them here)."""
     local = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
-    return os.path.join(local, "Microsoft", "Windows", "Fonts", STAR_FONT_FILE)
+    return os.path.join(local, "Microsoft", "Windows", "Fonts")
+
+
+def _font_tag(path: str) -> str:
+    """Eight hex digits that name one build of the font ("" when the file cannot be read)."""
+    try:
+        info = os.stat(path)
+        key = (path, info.st_size, info.st_mtime_ns)
+        if key not in _FONT_TAGS:
+            with open(path, "rb") as f:
+                _FONT_TAGS[key] = hashlib.sha256(f.read()).hexdigest()[:8]
+        return _FONT_TAGS[key]
+    except OSError:
+        return ""
+
+
+def _user_font_path() -> str:
+    """Where this version's font is installed for the user. The name carries the font's hash, because Windows
+    keeps a loaded font file locked: a changed font could never be copied over the old one (2.4.0 and earlier
+    tried, and every install after the font changed ended in "permission denied"). A new build of the font is
+    a new file beside the old one, and the old one is deleted once nothing has it open."""
+    stem, ext = os.path.splitext(STAR_FONT_FILE)
+    source = _star_font_source()
+    tag = _font_tag(source) if source else ""
+    return os.path.join(_user_font_dir(), f"{stem}-{tag}{ext}" if tag else STAR_FONT_FILE)
+
+
+def _installed_font_files() -> list[str]:
+    """Every copy of the font in the user's font folder, whichever build it is."""
+    stem, ext = os.path.splitext(STAR_FONT_FILE.lower())
+    folder = _user_font_dir()
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return []
+    return sorted(os.path.join(folder, n) for n in names if n.lower().startswith(stem) and n.lower().endswith(ext))
+
+
+def _same_path(a: str | None, b: str | None) -> bool:
+    return bool(a) and bool(b) and os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
+
+
+def _registered_font_path() -> str | None:
+    """The file the user's registry names for the font, or None when the font is not registered."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _FONT_REG_KEY, 0, winreg.KEY_QUERY_VALUE) as key:
+            return str(winreg.QueryValueEx(key, _FONT_REG_VALUE)[0])
+    except OSError:
+        return None
 
 
 def _announce_font(path: str, add: bool) -> int:
     """Loads (or unloads) the font for this logon session and tells running programs the font list changed.
-    Returns how many fonts Windows loaded or unloaded: 0 means it refused."""
+    Returns how many fonts Windows loaded or unloaded: 0 means it refused. Unloading repeats until Windows has
+    nothing left to unload, because every load of the same file counts separately."""
     gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     change = gdi32.AddFontResourceW if add else gdi32.RemoveFontResourceW
     change.argtypes, change.restype = [wintypes.LPCWSTR], ctypes.c_int
     count = change(path)
+    for _ in range(31 if count and not add else 0):
+        if not change(path):
+            break
     user32.SendMessageTimeoutW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
                                            wintypes.UINT, wintypes.UINT, ctypes.c_void_p]
     user32.SendMessageTimeoutW(_HWND_BROADCAST, _WM_FONTCHANGE, 0, 0, _SMTO_ABORTIFHUNG, 1000, None)
     return count
+
+
+class _LogFontW(ctypes.Structure):
+    _fields_ = ([(n, wintypes.LONG) for n in ("lfHeight", "lfWidth", "lfEscapement", "lfOrientation", "lfWeight")]
+                + [(n, wintypes.BYTE) for n in ("lfItalic", "lfUnderline", "lfStrikeOut", "lfCharSet", "lfOutPrecision",
+                                                "lfClipPrecision", "lfQuality", "lfPitchAndFamily")]
+                + [("lfFaceName", wintypes.WCHAR * 32)])
+
+
+def _font_family_loaded() -> bool:
+    """True when Windows can draw with the font right now. A font file in the user's folder is not enough:
+    Windows loads it at logon only if it is registered, and otherwise only when a program asks."""
+    try:
+        gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        callback_type = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, wintypes.LPARAM)
+        user32.GetDC.argtypes, user32.GetDC.restype = [wintypes.HWND], wintypes.HDC
+        user32.ReleaseDC.argtypes, user32.ReleaseDC.restype = [wintypes.HWND, wintypes.HDC], ctypes.c_int
+        gdi32.EnumFontFamiliesExW.argtypes = [wintypes.HDC, ctypes.POINTER(_LogFontW), callback_type,
+                                              wintypes.LPARAM, wintypes.DWORD]
+        gdi32.EnumFontFamiliesExW.restype = ctypes.c_int
+        found = []
+        wanted = _LogFontW()
+        wanted.lfCharSet = 1  # DEFAULT_CHARSET: every character set the face has
+        wanted.lfFaceName = STAR_FONT_FAMILY
+        dc = user32.GetDC(None)
+        try:
+            seen = callback_type(lambda *_: found.append(1) or 0)   # 0 stops the listing at the first match
+            gdi32.EnumFontFamiliesExW(dc, ctypes.byref(wanted), seen, 0, 0)
+        finally:
+            user32.ReleaseDC(None, dc)
+        return bool(found)
+    except Exception:
+        return False
 
 
 def _same_file_bytes(a: str, b: str) -> bool:
@@ -493,10 +584,26 @@ def _star_opted_out() -> bool:
         return False
 
 
+def _font_removed_mark(write: bool | None = None) -> bool:
+    """Whether the user removed the font with --remove-font. write=True records that, write=False forgets it."""
+    mark = os.path.join(_UPDATE_HOME, _FONT_REMOVED_MARK)
+    try:
+        if write:
+            os.makedirs(_UPDATE_HOME, exist_ok=True)
+            with open(mark, "w", encoding="utf-8") as f:
+                f.write(VERSION + "\n")
+        elif write is False and os.path.exists(mark):
+            os.unlink(mark)
+    except OSError:
+        pass
+    return os.path.exists(mark)
+
+
 def _install_star_font(brief: bool = False) -> int:
-    """eustace --install-font: copies the font into the user's own font folder, registers it under HKCU and
-    loads it. Returns the exit code. brief is how setup.ps1 and an update call it: nothing happens when the
-    user switched the star off, and nothing is printed when the font was already in place."""
+    """eustace --install-font: puts this version's font into the user's own font folder, registers it under HKCU
+    and loads it. An earlier build of the font is unloaded and deleted; it is never written over. Returns the
+    exit code. brief is how setup.ps1, an update and every start call it: nothing happens when the user switched
+    the star off, and nothing is printed when the font was already in place."""
     if brief and _star_opted_out():
         return 0
     src = _star_font_source()
@@ -507,23 +614,42 @@ def _install_star_font(brief: bool = False) -> int:
     try:
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         copied = not _same_file_bytes(src, dest)
-        if copied:  # Windows will not overwrite a font a console window has loaded
-            shutil.copyfile(src, dest)
+        if copied:
+            shutil.copyfile(src, dest + ".part")
+            os.replace(dest + ".part", dest)
     except OSError as e:
         print(f"[!!] Could not copy the font to {dest} ({e}).\n"
               f"     If a window is using {STAR_FONT_FAMILY}, close it and run  eustace --install-font  again.")
         return 1
-    try:
-        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, _FONT_REG_KEY, 0, winreg.KEY_SET_VALUE) as key:
-            winreg.SetValueEx(key, _FONT_REG_VALUE, 0, winreg.REG_SZ, dest)
-    except OSError as e:
-        print(f"[!!] Copied the font to {dest}, but could not register it for your account ({e}).")
-        return 1
-    loaded = _announce_font(dest, add=True)
+    registered = _same_path(_registered_font_path(), dest)
+    if not registered:
+        try:
+            with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, _FONT_REG_KEY, 0, winreg.KEY_SET_VALUE) as key:
+                winreg.SetValueEx(key, _FONT_REG_VALUE, 0, winreg.REG_SZ, dest)
+        except OSError as e:
+            print(f"[!!] Copied the font to {dest}, but could not register it for your account ({e}).")
+            return 1
+    replaced = False
+    for old in _installed_font_files():
+        if _same_path(old, dest):
+            continue
+        replaced = True
+        _announce_font(old, add=False)
+        try:
+            os.remove(old)
+        except OSError:
+            pass  # a window that is still open draws with it; the next start tries again
+    loaded = 1
+    if copied or not registered or not _font_family_loaded():
+        loaded = _announce_font(dest, add=True)
+        _FONT_FRESH["loaded"] = bool(loaded)
+    _font_removed_mark(write=False)
     if brief:
         if copied:
             print(f"[ok] Star font installed for your account ({STAR_FONT_FAMILY}). Eustace switches its own window to\n"
                   "     it while it runs and puts your font back when it exits.")
+            if replaced:
+                print("     Windows that were already open keep the font's previous version until they are closed.")
         return 0
     print(f"[ok] {STAR_FONT_FAMILY} is installed for your account only (no admin rights used):\n     {dest}")
     if not loaded:
@@ -542,8 +668,7 @@ def _install_star_font(brief: bool = False) -> int:
 
 
 def _remove_star_font() -> int:
-    """eustace --remove-font: the reverse of --install-font. Returns the exit code."""
-    dest = _user_font_path()
+    """eustace --remove-font: the reverse of --install-font, for every build of the font. Returns the exit code."""
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _FONT_REG_KEY, 0, winreg.KEY_SET_VALUE) as key:
             winreg.DeleteValue(key, _FONT_REG_VALUE)
@@ -552,52 +677,59 @@ def _remove_star_font() -> int:
     except OSError as e:
         print(f"[!!] Could not remove the font's registration ({e}).")
         return 1
-    if not os.path.exists(dest):
+    _font_removed_mark(write=True)  # a file Windows still holds must not bring the font back at the next start
+    files = _installed_font_files()
+    if not files:
         print(f"[ok] {STAR_FONT_FAMILY} is not installed.")
         return 0
-    _announce_font(dest, add=False)
-    try:
-        os.remove(dest)
-    except OSError as e:
-        print(f"[ok] {STAR_FONT_FAMILY} is no longer registered, but its file is still in use ({e}).\n"
-              f"     Close the windows that use it, then delete {dest}")
+    left = []
+    for path in files:
+        _announce_font(path, add=False)
+        try:
+            os.remove(path)
+        except OSError as e:
+            left.append((path, e))
+    if left:
+        print(f"[ok] {STAR_FONT_FAMILY} is no longer registered, but its file is still in use ({left[0][1]}).\n"
+              "     Close the windows that use it, then delete " + "\n     and ".join(path for path, _ in left))
         return 0
     print(f"[ok] Removed {STAR_FONT_FAMILY}. Windows that still use it keep it until they are closed.\n"
           '     An update installs it again unless config.json in your .eustace folder has  "star": "off".')
     return 0
 
 
-_FONT_FIRST_RUN_MARK = "star-font-checked"
-
-
-def _first_run_star_font() -> None:
-    """Installs the star font the first time Eustace starts on an account. An install from the package index never
-    runs setup.ps1, which is where the font used to come from. Only once: someone who removes the font later keeps
-    it removed until an update (as --remove-font says), and "star": "off" in config.json is always respected.
-    Silent, and never stops Eustace from starting; a font that would not install is tried again next start."""
-    mark = os.path.join(_UPDATE_HOME, _FONT_FIRST_RUN_MARK)
-    if os.path.exists(mark):
-        return
+def _ensure_star_font() -> None:
+    """Every start: checks that this version's font is in the user's font folder, registered, the only build
+    there, and loaded, and puts right whatever is not. An install from the package index never runs setup.ps1,
+    so this is also what installs the font the first time. Left alone when config.json has "star": "off" or the
+    user removed the font with --remove-font. Silent, and never stops Eustace from starting; what went wrong is
+    written to the log."""
     try:
-        if not _star_opted_out() and not os.path.isfile(_user_font_path()):
-            with contextlib.redirect_stdout(io.StringIO()):
-                if _install_star_font(brief=True) != 0:
-                    return
-        os.makedirs(_UPDATE_HOME, exist_ok=True)
-        with open(mark, "w", encoding="utf-8") as f:
-            f.write(VERSION + "\n")
-    except Exception:
-        pass
+        if _font_removed_mark():
+            return
+        src, dest = _star_font_source(), _user_font_path()
+        if src is None:
+            return
+        if (_same_file_bytes(src, dest) and _same_path(_registered_font_path(), dest)
+                and len(_installed_font_files()) == 1 and _font_family_loaded()):
+            return
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            code = _install_star_font(brief=True)
+        if code != 0:   # "star": "off" is the install's own business: it does nothing then, and says so with 0
+            _LOG.warning("The star font could not be installed: %s", " ".join(said.getvalue().split()))
+    except Exception as e:
+        _LOG.warning("The star font could not be checked: %s: %s", type(e).__name__, e)
 
 
 # --- Uninstall (eustace --uninstall) ---
 # Runs in its own console window after this process has exited, under the Python Eustace's environment was made
 # from: neither eustace.exe nor the environment's own python.exe can be deleted while it is running.
-# argv: pid to wait for, the uninstall command as JSON, the font file to delete ("" for none), what to tell the
-# user if the command fails.
+# argv: pid to wait for, the uninstall command as JSON, the font files to delete (joined with "|", "" for none),
+# what to tell the user if the command fails.
 _UNINSTALL_HELPER = r"""
 import ctypes, datetime, json, os, subprocess, sys, time
-pid, command, font, hint = int(sys.argv[1]), json.loads(sys.argv[2]), sys.argv[3], sys.argv[4]
+pid, command, fonts, hint = int(sys.argv[1]), json.loads(sys.argv[2]), sys.argv[3], sys.argv[4]
 try:
     k32 = ctypes.windll.kernel32
     handle = k32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
@@ -613,7 +745,7 @@ try:
     code = subprocess.call(command)
 except OSError as e:
     print("[!!] Could not start", command[0], "(%s)" % e)
-if font and os.path.exists(font):  # the window that asked for the uninstall may have been the one using it
+for font in filter(os.path.exists, fonts.split("|")):  # the window that asked may have been the one using it
     try:
         os.remove(font)
     except OSError:
@@ -663,16 +795,17 @@ def _uninstall(args: list[str]) -> int:
         if answer.strip().lower() not in ("y", "yes"):
             print("Nothing was changed.")
             return 0
-    font = _user_font_path()
+    fonts = "|".join(_installed_font_files())
     try:
         _remove_star_font()
     except Exception as e:
         print(f"[!!] Could not remove the font ({e}); carrying on with the program.")
+    _font_removed_mark(write=False)  # the font goes with the program; installing Eustace again brings both back
     command, hint = _uninstall_command()
     os.makedirs(_UPDATE_HOME, exist_ok=True)
     try:
         subprocess.Popen(
-            [command[0], "-c", _UNINSTALL_HELPER, str(os.getpid()), json.dumps(command), font, hint],
+            [command[0], "-c", _UNINSTALL_HELPER, str(os.getpid()), json.dumps(command), fonts, hint],
             cwd=_UPDATE_HOME, creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0), close_fds=True)
     except OSError as e:
         print(f"Uninstall failed: the uninstaller could not be started ({e}). {hint}")
@@ -735,6 +868,95 @@ else:
     load_dotenv()
 
 CONFIG_PATH = os.path.join(EUSTACE_HOME, "config.json")
+
+# --- The log: what libraries report, kept off the screen ---
+# Python writes a library's warning to the console when nobody has said where warnings go. pypdf alone reports
+# dozens of lines for one ordinary PDF, and in the full-screen view they landed on top of the conversation and
+# the input box. Everything reported through logging or warnings goes to this file instead, and so does
+# anything written to sys.stderr while the full-screen view is up.
+LOG_NAME = "eustace.log"
+LOG_MAX_BYTES = 1_000_000
+LOG_LINE_MAX = 2000
+_LOG_STATE: dict = {"warnings": 0, "handler": None}
+
+
+def _log_path() -> str:
+    return os.path.join(EUSTACE_HOME, LOG_NAME)
+
+
+class _LogFile(logging.Handler):
+    """Appends each record to the log. The file is opened for each record and closed again, so two Eustace
+    windows share one log and a failure to write is never reported on the console."""
+
+    def emit(self, record):
+        try:
+            if record.levelno >= logging.WARNING:
+                _LOG_STATE["warnings"] += 1
+            line = " ".join(self.format(record).split())
+            if len(line) > LOG_LINE_MAX:
+                line = line[:LOG_LINE_MAX] + " [cut]"
+            os.makedirs(EUSTACE_HOME, exist_ok=True)
+            with open(_log_path(), "a", encoding="utf-8", errors="replace") as f:
+                f.write(line + "\n")
+        except Exception:
+            pass
+
+
+def _trim_log() -> None:
+    """Keeps the newer half of a log that has grown past LOG_MAX_BYTES."""
+    try:
+        path = _log_path()
+        if os.path.getsize(path) <= LOG_MAX_BYTES:
+            return
+        with open(path, "rb") as f:
+            f.seek(-LOG_MAX_BYTES // 2, os.SEEK_END)
+            kept = f.read()
+        with open(path, "wb") as f:
+            f.write(kept[kept.find(b"\n") + 1:])
+    except OSError:
+        pass
+
+
+def _setup_logging() -> None:
+    """Sends everything reported through logging and warnings to the log file. Called once at startup; calling
+    it again changes nothing."""
+    if _LOG_STATE["handler"] is None:
+        _LOG_STATE["handler"] = _LogFile()
+        _LOG_STATE["handler"].setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    root = logging.getLogger()
+    if _LOG_STATE["handler"] not in root.handlers:
+        root.addHandler(_LOG_STATE["handler"])
+    logging.captureWarnings(True)
+    _trim_log()
+
+
+class _LogStream(io.TextIOBase):
+    """Stands in for sys.stderr while the full-screen view is up: whole lines go to the log."""
+
+    def __init__(self):
+        self._pending = ""
+        self._lock = threading.Lock()
+
+    def writable(self) -> bool:
+        return True
+
+    def isatty(self) -> bool:
+        return False
+
+    def write(self, text) -> int:
+        text = str(text)
+        with self._lock:
+            *lines, self._pending = (self._pending + text).split("\n")
+        for line in lines:
+            if line.strip():
+                _LOG.warning("stderr: %s", line.rstrip())
+        return len(text)
+
+    def flush(self) -> None:
+        with self._lock:
+            line, self._pending = self._pending, ""
+        if line.strip():
+            _LOG.warning("stderr: %s", line.rstrip())
 
 # --- Backend selection ---
 # The endpoint is a setting kept beside the key: EUSTACE_API_URL in <EUSTACE_HOME>/.env (or the environment).
@@ -7057,7 +7279,12 @@ _STAR_SPIN = (0, 1, 2, 3, 2, 1)            # width index per frame. Half a turn;
 _STAR_BOUNCE = (0, 1, 2, 3, 3, 2, 1, 0)    # height index per frame. Out of step with the spin: repeats every 24 frames
 STAR_FRAME_SECONDS = 0.1                   # one frame per wake-up of _StreamWorker's wait loop
 STAR_IDLE = chr(STAR_BASE)
-_STAR: dict = {"on": False, "text": None, "frame": 0, "drawn": 0.0}
+_STAR: dict = {"on": False, "text": None, "frame": 0, "drawn": 0.0, "plain": False}
+# The full-screen view is drawn for Eustace Mono. In a classic console window with any other font, these seven
+# characters are missing from the window's font; Windows then borrows them from another font whose lines sit
+# elsewhere in the cell, so a box's rounded corners no longer meet its sides. Each has a stand-in that every
+# console font has had since the DOS character set.
+_PLAIN_SYMBOLS = str.maketrans({"╭": "┌", "╮": "┐", "╰": "└", "╯": "┘", "━": "─", "❯": ">", "✓": "√"})
 _STD_OUTPUT_HANDLE = wintypes.DWORD(-11 & 0xFFFFFFFF)
 
 
@@ -7150,7 +7377,13 @@ def _adopt_star_font() -> bool:
     if get_star_mode() == "off" or not _ui_enabled() or _console_is_hosted() or not os.path.isfile(_user_font_path()):
         return False
     before = _read_console_font()
-    if before is None or before.FaceName == STAR_FONT_FAMILY:
+    if before is None:
+        return False
+    if before.FaceName == STAR_FONT_FAMILY:
+        # The window's own setting is the star font. If the font was only loaded a moment ago the window opened
+        # without it and is showing Windows' substitute, so it is asked for the same font again.
+        if _FONT_FRESH["loaded"]:
+            _set_console_font(before)
         return False
     wanted = _ConsoleFontInfoEx()
     wanted.cbSize = ctypes.sizeof(wanted)
@@ -7161,6 +7394,8 @@ def _adopt_star_font() -> bool:
         _CONSOLE_FONT_BEFORE[:] = [before]
         return True
     _set_console_font(before)  # the console accepts a name it cannot use and picks something else
+    _LOG.warning("This window did not take the font %s (it reported %r); the star is off.",
+                 STAR_FONT_FAMILY, after.FaceName if after is not None else "nothing")
     return False
 
 
@@ -7192,9 +7427,21 @@ def _star_reason() -> tuple[bool, str]:
                    "run  eustace --install-font  and start Eustace again")
 
 
+def _console_lacks_star_font() -> bool:
+    """True in a classic console window whose font is not the star font (and config.json does not vouch for it
+    with "star": "on"). A hosted terminal finds missing characters in other fonts and lines them up itself."""
+    return get_star_mode() != "on" and not _console_is_hosted() and _console_font_face() != STAR_FONT_FAMILY
+
+
 def _refresh_star() -> bool:
     _STAR["on"] = _star_reason()[0]
+    _STAR["plain"] = not _STAR["on"] and _console_lacks_star_font()
     return _STAR["on"]
+
+
+def _sym(text: str) -> str:
+    """text as the full-screen view shows it: unchanged in the star font, with plain stand-ins otherwise."""
+    return text.translate(_PLAIN_SYMBOLS) if _STAR["plain"] else text
 
 
 def _show_status_line(text: str) -> None:
@@ -8230,7 +8477,7 @@ class _Transcript:
             return [(e["tag"], row) for e in self.entries for row in e["rows"]]
 
     def _parse(self, line: str) -> list[tuple[str, str]]:
-        raw = self._ansi.to_formatted_text(self._ansi.ANSI(line.replace("\r", "")))
+        raw = self._ansi.to_formatted_text(self._ansi.ANSI(_sym(line.replace("\r", ""))))
         return _merge_fragments((_soften_style(style), text) for style, text, *_ in raw)
 
     def printing(self, source, width: int):
@@ -8647,7 +8894,7 @@ class _Screen:
         def rounded(inside):
             """A box with the same rounded corners as the panels in the conversation (prompt_toolkit's own Frame
             has square ones)."""
-            edge = lambda char, **kw: layout.Window(char=char, style="class:frame.border " + panel, **kw)
+            edge = lambda char, **kw: layout.Window(char=lambda: _sym(char), style="class:frame.border " + panel, **kw)
             return layout.HSplit([
                 layout.VSplit([edge("╭", width=1, height=1), edge("─", height=1), edge("╮", width=1, height=1)]),
                 layout.VSplit([edge("│", width=1), inside, edge("│", width=1)]),
@@ -8658,7 +8905,7 @@ class _Screen:
             """A part that fails to draw shows a short note in its place; the rest of the screen keeps working."""
             def draw():
                 try:
-                    return fn()
+                    return [(style, _sym(shown), *rest) for style, shown, *rest in fn()]
                 except Exception as e:
                     return [("class:bad", f" (this part could not be drawn: {type(e).__name__}) ")]
             return draw
@@ -8851,8 +9098,11 @@ class _Screen:
                  ("class:bar.title", set_cell_size(shown, room)), ("", " ")] + right)
 
     def _status_text(self):
-        mark = star_frame(self.frame) if _STAR["on"] else "·:"[self.frame // 4 % 2]
-        return [("class:prompt", f"  {mark} "), ("class:working", self.status or "")]
+        if _STAR["on"]:
+            return [("class:prompt", f"  {star_frame(self.frame)} "), ("class:working", self.status or "")]
+        # Without the star font: one dot that brightens and fades in place. (It used to swap between a dot and
+        # a colon, which looked like a drawing fault.)
+        return [("class:prompt" if self.frame // 5 % 2 == 0 else "class:hint", "  · "), ("class:working", self.status or "")]
 
     def _menu_text(self):
         """A question and its choices, wrapped to the conversation's width: a long one takes more rows, it is
@@ -9057,10 +9307,16 @@ def _run_fullscreen(session) -> None:
     saved_mode = _console_input_mode() if screen.mouse else None
     if saved_mode is not None:
         _set_console_input_mode((saved_mode | _ENABLE_EXTENDED_FLAGS) & ~_ENABLE_QUICK_EDIT_MODE)
+    # Anything a library writes to stderr would be drawn straight over the view; it goes to the log instead
+    saved_stderr, sys.stderr = sys.stderr, _LogStream()
     try:
         screen.run(session)
     finally:
         SCREEN, console = None, classic
+        try:
+            sys.stderr.flush()
+        finally:
+            sys.stderr = saved_stderr
         if saved_mode is not None:
             _set_console_input_mode(saved_mode)
     if screen.error is not None and not isinstance(screen.error, (SystemExit, _Quit, EOFError)):
@@ -9165,6 +9421,7 @@ def _cmd_status(state: dict, arg: str) -> None:
         f"[dim]· {len(get_allow_rules())} allow rule(s)[/dim]"
         + (" [bold red]· running as Administrator: auto mode unavailable[/bold red]" if ELEVATED else "") + "\n"
         f"  [dim]Audit log:[/dim] {escape(AUDIT_LOG_PATH)}\n"
+        f"  [dim]Log:[/dim]      {escape(_log_path())} [dim]· {_LOG_STATE['warnings']} warning(s) from libraries this run[/dim]\n"
         f"  [dim]Star:[/dim]     {'on' if _star_reason()[0] else 'off'} [dim]· {escape(_star_reason()[1])}[/dim]"
     )
 
@@ -9575,8 +9832,10 @@ def _session() -> None:
 
 
 def main():
-    _first_run_star_font()  # before the window's font is chosen, so the first start already shows the star
+    _setup_logging()  # first, so nothing a library reports is ever written to the console
+    _ensure_star_font()  # before the window's font is chosen, so the first start already shows the star
     _adopt_star_font()  # before anything is printed, so the banner is drawn once, in the font it will keep
+    _refresh_star()     # the start screen is drawn before the first message is read
     _init_client()
     start_api_key_check()
     if not _fullscreen_wanted():
