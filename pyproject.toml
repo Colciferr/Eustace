@@ -48,8 +48,10 @@ Issues = "https://github.com/Colciferr/Eustace/issues"
 [project.scripts]
 eustace = "cli:main"
 
+# cli is the program. eustace is three lines that start it, so "python -m eustace" works on a PC that refuses
+# to run eustace.exe (see "The start command" in cli.py).
 [tool.setuptools]
-py-modules = ["cli"]
+py-modules = ["cli", "eustace"]
 
 # The persona ships with the package (to <prefix>/share/eustace) so "eustace --update" can offer its changes.
 # The star font ships the same way so "eustace --install-font" works on a PC with no access to the repository.

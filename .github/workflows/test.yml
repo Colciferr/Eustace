@@ -57,6 +57,13 @@ jobs:
         run: |
           $env:PATH = "$env:USERPROFILE\.local\bin;$env:PATH"
           eustace --version
+      - name: setup.ps1 checked the typed command, found it working, and changed nothing
+        shell: powershell
+        run: |
+          $record = Get-Content "$env:USERPROFILE\.eustace\start.json" -Raw | ConvertFrom-Json
+          $record
+          if ($record.kind -ne "exe") { Write-Host "Expected the typed command to be eustace.exe."; Get-Content "$env:USERPROFILE\.eustace\start.log"; exit 1 }
+          if (Test-Path "$env:USERPROFILE\.eustace\bin") { Write-Host "An eustace.cmd was made on a PC that did not need one."; exit 1 }
       - name: setup.ps1 installed the star font for this user
         shell: powershell
         run: |
@@ -207,3 +214,257 @@ jobs:
           $env:PATH = "$env:USERPROFILE\.local\bin;$env:PATH"
           eustace --version
           if ($LASTEXITCODE -ne 0) { exit 1 }
+
+  no-exe:
+    # A PC that refuses to run eustace.exe (what application control does on some work PCs). Windows itself
+    # refuses here: the account is denied the right to execute the file. Eustace has to start through Python,
+    # and has to make the typed word "eustace" work again by itself: first with eustace.cmd, then, with that
+    # ruled out too, with a function in the PowerShell profile. Every check of the typed command runs in a new
+    # PowerShell process with the PATH a newly opened window would get.
+    runs-on: windows-latest
+    env:
+      EUSTACE_UPDATE_NO_PAUSE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Install with pipx from this commit, without putting pipx's folder on the PATH
+        shell: powershell
+        run: |
+          # pipx's usual folders for a person's account, whatever this runner's image has preset
+          $env:PIPX_HOME = "$env:USERPROFILE\pipx"
+          $env:PIPX_BIN_DIR = "$env:USERPROFILE\.local\bin"
+          "PIPX_HOME=$env:PIPX_HOME" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "PIPX_BIN_DIR=$env:PIPX_BIN_DIR" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          python -m pip install --user pipx
+          python -m pipx install .
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if (-not (Test-Path "$env:PIPX_BIN_DIR\eustace.exe")) { Write-Host "pipx did not put eustace.exe in $env:PIPX_BIN_DIR"; exit 1 }
+          $venvs = (python -m pipx environment --value PIPX_LOCAL_VENVS | Select-Object -Last 1).Trim()
+          $want = (Select-String -Path cli.py -Pattern '^VERSION = "(.+)"').Matches[0].Groups[1].Value
+          "EUSTACE_PY=$venvs\eustace\Scripts\python.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "EUSTACE_WANT=Eustace v$want" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          # the checks below, as a script: what a newly opened Windows PowerShell window does with "eustace"
+          @'
+          $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
+          $c = Get-Command eustace -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $c) { "kind=none"; exit 0 }
+          "kind=" + $c.CommandType
+          "source=" + $c.Definition
+          try { "says=" + ((& eustace --version 2>&1) -join " ") } catch { "says=FAILED: $_" }
+          '@ | Set-Content "$env:RUNNER_TEMP\typed.ps1" -Encoding ASCII
+      - name: With eustace.exe able to run and only the PATH missing, --fix-start adds pipx's folder and nothing else
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          $bin = "$env:USERPROFILE\.local\bin"
+          # start from an account PATH without pipx's folder, whatever the runner's image put there
+          $before = (@([Environment]::GetEnvironmentVariable("PATH", "User") -split ";" | Where-Object { $_ -and $_.TrimEnd("\") -ne $bin }) -join ";")
+          [Environment]::SetEnvironmentVariable("PATH", $before, "User")
+          $before = [Environment]::GetEnvironmentVariable("PATH", "User")
+          if (";$env:PATH;" -like "*;$bin;*") { $env:PATH = (@($env:PATH -split ";" | Where-Object { $_ -ne $bin }) -join ";") }
+          & $env:EUSTACE_PY -P -m eustace --fix-start
+          if ($LASTEXITCODE -ne 0) { Get-Content "$env:USERPROFILE\.eustace\start.log"; exit 1 }
+          $after = [Environment]::GetEnvironmentVariable("PATH", "User")
+          if ($after -ne $bin -and $after -ne ("$before".TrimEnd(";") + ";$bin")) { Write-Host "PATH before: $before`nPATH after:  $after"; exit 1 }
+          $typed = (powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -File "$env:RUNNER_TEMP\typed.ps1") -join "`n"
+          $typed
+          if ($typed -notmatch "kind=Application" -or $typed -notmatch "eustace\.exe" -or $typed -notmatch [regex]::Escape("says=$env:EUSTACE_WANT")) { exit 1 }
+          if ((Get-Content "$env:USERPROFILE\.eustace\start.json" -Raw | ConvertFrom-Json).kind -ne "exe") { exit 1 }
+          if (Test-Path "$env:USERPROFILE\.eustace\bin") { Write-Host "An eustace.cmd was made where none was needed."; exit 1 }
+      - name: Deny this account the right to run eustace.exe, and see that Windows now refuses
+        shell: powershell
+        run: |
+          $venv = Split-Path (Split-Path $env:EUSTACE_PY)
+          foreach ($exe in @("$venv\Scripts\eustace.exe", "$env:USERPROFILE\.local\bin\eustace.exe")) {
+            if (-not (Test-Path $exe)) { Write-Host "No $exe"; exit 1 }
+            icacls $exe /deny "${env:USERNAME}:(X)"
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+            $ran = $false
+            try { & $exe --version; $ran = ($LASTEXITCODE -eq 0) } catch { Write-Host "Refused, as intended: $_" }
+            if ($ran) { Write-Host "$exe still runs; the rest of this job would test nothing."; exit 1 }
+          }
+          $typed = (powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -File "$env:RUNNER_TEMP\typed.ps1") -join "`n"
+          $typed
+          if ($typed -match [regex]::Escape("says=$env:EUSTACE_WANT")) { Write-Host "Typing eustace still works."; exit 1 }
+      - name: python -m eustace starts it all the same, from a folder with a cli.py of its own in it
+        shell: powershell
+        run: |
+          $work = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\work"
+          Set-Content "$work\cli.py" "print('PLANTED'); raise SystemExit(7)" -Encoding ASCII
+          Set-Content "$work\rich.py" "print('PLANTED'); raise SystemExit(7)" -Encoding ASCII
+          Set-Location $work
+          foreach ($flags in @(@("-P", "-m", "eustace"), @("-m", "eustace"))) {
+            $says = (& $env:EUSTACE_PY @flags --version) -join ""
+            "$flags : $says"
+            if ($says -ne $env:EUSTACE_WANT) { exit 1 }
+          }
+      - name: --fix-start makes eustace.cmd, and typing eustace works again in PowerShell and in cmd
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          & $env:EUSTACE_PY -P -m eustace --fix-start
+          $code = $LASTEXITCODE
+          Get-Content "$env:USERPROFILE\.eustace\start.log"
+          if ($code -ne 0) { exit 1 }
+          $typed = (powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -File "$env:RUNNER_TEMP\typed.ps1") -join "`n"
+          $typed
+          if ($typed -notmatch "kind=Application" -or $typed -notmatch "\.eustace\\bin\\eustace\.cmd" -or $typed -notmatch [regex]::Escape("says=$env:EUSTACE_WANT")) { exit 1 }
+          $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
+          $says = (cmd /d /c "eustace --version") -join ""
+          if ($says -ne $env:EUSTACE_WANT) { Write-Host "cmd.exe: $says"; exit 1 }
+          # arguments reach Eustace through the .cmd file
+          $help = (cmd /d /c "eustace --help") -join "`n"
+          if ($help -notmatch "--fix-start") { exit 1 }
+          if ((Get-Content "$env:USERPROFILE\.eustace\start.json" -Raw | ConvertFrom-Json).kind -ne "cmd") { exit 1 }
+          $docs = [Environment]::GetFolderPath("MyDocuments")
+          if (Test-Path "$docs\WindowsPowerShell\Microsoft.PowerShell_profile.ps1") { Write-Host "The profile was written though the .cmd file was enough."; exit 1 }
+          # a second run finds it working and changes nothing
+          $path = [Environment]::GetEnvironmentVariable("PATH", "User")
+          $again = (& $env:EUSTACE_PY -P -m eustace --fix-start) -join "`n"
+          $again
+          if ($LASTEXITCODE -ne 0 -or $again -notmatch "Nothing needed changing") { exit 1 }
+          if ([Environment]::GetEnvironmentVariable("PATH", "User") -ne $path) { Write-Host "The PATH changed on the second run."; exit 1 }
+      - name: With eustace.cmd ruled out too, --fix-start takes it back and uses a profile function
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          # a file where the folder for eustace.cmd would go: the .cmd file cannot be made
+          Remove-Item -Recurse -Force "$env:USERPROFILE\.eustace\bin"
+          Set-Content "$env:USERPROFILE\.eustace\bin" "in the way" -Encoding ASCII
+          $docs = [Environment]::GetFolderPath("MyDocuments")
+          $profile51 = "$docs\WindowsPowerShell\Microsoft.PowerShell_profile.ps1"
+          New-Item -ItemType Directory -Force (Split-Path $profile51) | Out-Null
+          Set-Content $profile51 "`$mine = 'kept'" -Encoding ASCII
+          & $env:EUSTACE_PY -P -m eustace --fix-start
+          $code = $LASTEXITCODE
+          Get-Content "$env:USERPROFILE\.eustace\start.log"
+          if ($code -ne 0) { exit 1 }
+          Get-Content $profile51
+          if ((Get-Content $profile51 -TotalCount 1) -ne "`$mine = 'kept'") { Write-Host "The user's own profile line is gone."; exit 1 }
+          if (-not (Select-String -Path $profile51 -Pattern "-P -m eustace @args" -SimpleMatch -Quiet)) { exit 1 }
+          if ([Environment]::GetEnvironmentVariable("PATH", "User") -like "*\.eustace\bin*") { Write-Host "The .cmd folder is still on the PATH."; exit 1 }
+          if ((Get-Content "$env:USERPROFILE\.eustace\start.json" -Raw | ConvertFrom-Json).kind -ne "function") { exit 1 }
+          # a new window, profile loaded as a person's window loads it
+          $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
+          $says = (powershell -NoLogo -Command "eustace --version") -join ""
+          if ($says -ne $env:EUSTACE_WANT) { Write-Host "Windows PowerShell: $says"; exit 1 }
+          $says = (pwsh -NoLogo -Command "eustace --version") -join ""
+          if ($says -ne $env:EUSTACE_WANT) { Write-Host "PowerShell 7: $says"; exit 1 }
+          $help = (powershell -NoLogo -Command "eustace --help") -join "`n"
+          if ($help -notmatch "--fix-start") { Write-Host "Arguments do not reach Eustace through the function."; exit 1 }
+      - name: A function of the user's own with the same name is found and named, and is not overridden unasked
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          $docs = [Environment]::GetFolderPath("MyDocuments")
+          $profile51 = "$docs\WindowsPowerShell\Microsoft.PowerShell_profile.ps1"
+          $theirs = "function eustace { python -c `"import a_module_that_is_not_there`" }"
+          Set-Content $profile51 $theirs -Encoding ASCII
+          $out = ("" | & $env:EUSTACE_PY -P -m eustace --fix-start) -join "`n"
+          $code = $LASTEXITCODE
+          $out
+          if ($code -ne 1) { Write-Host "Expected exit code 1, got $code."; exit 1 }
+          if ($out -notmatch [regex]::Escape($profile51)) { Write-Host "The file the function is in was not named."; exit 1 }
+          if ($out -notmatch "a_module_that_is_not_there") { Write-Host "The function's text or its error was not shown."; exit 1 }
+          if ((Get-Content $profile51 -Raw).Trim() -ne $theirs) { Write-Host "The user's profile was changed without a yes."; exit 1 }
+          # back to the state the uninstall below starts from: ours, after a line of the user's
+          Set-Content $profile51 "`$mine = 'kept'" -Encoding ASCII
+          & $env:EUSTACE_PY -P -m eustace --fix-start
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: eustace --uninstall, typed, removes the program and every trace of the start command
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          $docs = [Environment]::GetFolderPath("MyDocuments")
+          $profile51 = "$docs\WindowsPowerShell\Microsoft.PowerShell_profile.ps1"
+          $profile7 = "$docs\PowerShell\Microsoft.PowerShell_profile.ps1"
+          $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
+          powershell -NoLogo -Command "eustace --uninstall --yes"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $log = "$env:USERPROFILE\.eustace\uninstall.log"
+          for ($i = 0; $i -lt 60 -and -not (Test-Path $log); $i++) { Start-Sleep -Seconds 5 }
+          if (-not (Test-Path $log)) { Write-Host "The uninstall window never finished."; exit 1 }
+          Get-Content $log
+          if (-not (Select-String -Path $log -Pattern "exit=0" -Quiet)) { exit 1 }
+          if ((Get-Content $profile51 -Raw).Trim() -ne "`$mine = 'kept'") { Write-Host "Windows PowerShell's profile is not back to the user's own line:"; Get-Content $profile51; exit 1 }
+          if (Test-Path $profile7) { Write-Host "PowerShell 7's profile held only our lines and should be gone:"; Get-Content $profile7; exit 1 }
+          if (Test-Path "$env:USERPROFILE\.eustace\start.json") { Write-Host "start.json is still there."; exit 1 }
+          if (Test-Path $env:EUSTACE_PY) { Write-Host "The pipx environment is still there."; exit 1 }
+          if (Test-Path "$env:USERPROFILE\.local\bin\eustace.exe") { Write-Host "eustace.exe is still there."; exit 1 }
+
+  user-install:
+    # "py -m pip install --user eustace; py -P -m eustace": no pipx and no environment of Eustace's own. The data
+    # files, the typed command, an update and the uninstall all have to work from the account's own Python folders.
+    runs-on: windows-latest
+    env:
+      EUSTACE_UPDATE_NO_PAUSE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: pip install --user from this commit
+        shell: powershell
+        run: |
+          python -m pip install --user .
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $want = (Select-String -Path cli.py -Pattern '^VERSION = "(.+)"').Matches[0].Groups[1].Value
+          "EUSTACE_WANT=Eustace v$want" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: python -P -m eustace runs the installed copy and finds its data files
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          $says = (python -P -m eustace --version) -join ""
+          if ($says -ne $env:EUSTACE_WANT) { Write-Host $says; exit 1 }
+          python -P -c "import sys; sys.argv = ['x']; import cli, os; print(cli.__file__); print(cli.SHIPPED_PROMPT_PATH); assert cli._in_user_site() and cli._is_installed(); assert os.path.isfile(cli.SHIPPED_PROMPT_PATH); assert os.path.isfile(cli.SHIPPED_FONT_PATH); assert os.path.isfile(os.path.join(cli.BUILTIN_SKILLS_DIRS[0], 'memo', 'SKILL.md'))"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python -P -m eustace --install-font
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python -P -m eustace --remove-font
+      - name: --fix-start puts Python's Scripts folder for this account on the PATH, and typing eustace works
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          python -P -m eustace --fix-start
+          $code = $LASTEXITCODE
+          Get-Content "$env:USERPROFILE\.eustace\start.log"
+          if ($code -ne 0) { exit 1 }
+          if ((Get-Content "$env:USERPROFILE\.eustace\start.json" -Raw | ConvertFrom-Json).kind -ne "exe") { exit 1 }
+          $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
+          (Get-Command eustace).Source
+          $says = (powershell -NoLogo -Command "eustace --version") -join ""
+          if ($says -ne $env:EUSTACE_WANT) { Write-Host $says; exit 1 }
+      - name: eustace --update keeps the install in the account's folder, with no second copy in Python's own
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
+          eustace --update $env:GITHUB_SHA
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $log = "$env:USERPROFILE\.eustace\update.log"
+          for ($i = 0; $i -lt 120 -and -not (Test-Path $log); $i++) { Start-Sleep -Seconds 5 }
+          if (-not (Test-Path $log)) { Write-Host "The update window never finished."; exit 1 }
+          Get-Content $log
+          if (-not (Select-String -Path $log -Pattern "exit=0" -Quiet)) { exit 1 }
+          Start-Sleep -Seconds 10
+          python -P -c "import sys, sysconfig, os; sys.argv = ['x']; import cli; print(cli.__file__); assert cli._in_user_site(); assert not os.path.exists(os.path.join(sysconfig.get_path('purelib'), 'cli.py')), 'a second copy is in the main site-packages'"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $again = (eustace --update $env:GITHUB_SHA) -join "`n"
+          $again
+          if ($again -notmatch "Already up to date") { exit 1 }
+      - name: eustace --uninstall removes it
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
+          eustace --uninstall --yes
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $log = "$env:USERPROFILE\.eustace\uninstall.log"
+          for ($i = 0; $i -lt 60 -and -not (Test-Path $log); $i++) { Start-Sleep -Seconds 5 }
+          if (-not (Test-Path $log)) { Write-Host "The uninstall window never finished."; exit 1 }
+          Get-Content $log
+          if (-not (Select-String -Path $log -Pattern "exit=0" -Quiet)) { exit 1 }
+          python -P -c "import importlib.util, sys; sys.exit(importlib.util.find_spec('cli') is not None or importlib.util.find_spec('eustace') is not None)"
+          if ($LASTEXITCODE -ne 0) { Write-Host "Eustace is still importable."; exit 1 }
