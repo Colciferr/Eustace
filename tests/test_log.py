@@ -53,13 +53,15 @@ def broken_pdf(path: str) -> None:
 class LogTests(unittest.TestCase):
     def test_without_the_setup_python_writes_a_librarys_warning_to_the_console(self):
         # the fault as it was: nothing said where warnings go, so Python's last resort was stderr
+        root = logging.getLogger()
         with sandbox():
             saved, sys.stderr = sys.stderr, io.StringIO()
+            handlers, root.handlers[:] = list(root.handlers), []   # as in a fresh process
             try:
                 logging.getLogger("pypdf._reader").warning("Invalid Root object in trailer")
                 self.assertIn("Invalid Root object", sys.stderr.getvalue())
             finally:
-                sys.stderr = saved
+                sys.stderr, root.handlers[:] = saved, handlers
 
     def test_what_a_library_logs_goes_to_the_file_and_not_the_console(self):
         with logging_set_up() as (log, console):

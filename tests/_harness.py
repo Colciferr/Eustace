@@ -6,6 +6,7 @@ import builtins
 import contextlib
 import copy
 import io
+import logging
 import os
 import shutil
 import sys
@@ -131,6 +132,10 @@ def sandbox(client=None, approval=None):
             setattr(cli, n, v)
         cli.SKILLS.clear()
         cli._STAR.update(on=False, text=None, frame=0, drawn=0.0, plain=False)
+        # a test that ran main() switched Eustace's log on; it must not outlive the test's home folder
+        if cli._LOG_STATE["handler"] is not None:
+            logging.getLogger().removeHandler(cli._LOG_STATE["handler"])
+        logging.captureWarnings(False)
         shutil.rmtree(tmp, ignore_errors=True)
 
 
