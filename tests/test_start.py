@@ -161,6 +161,7 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(argv[-2:], ["-Command", cli._START_PROBE])
         self.assertNotIn('"', cli._START_PROBE)      # one argument, no quoting to go wrong
         self.assertNotIn("\n", cli._START_PROBE)
+        self.assertIn("$_.Exception.Message", cli._START_PROBE)  # the error alone, without "At line:1 char:310"
         self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
 
     def test_another_version_or_any_other_output_does_not_work(self):
@@ -398,6 +399,7 @@ class _PC:
                 with open(path, "w", newline="") as f:
                     f.write(profile)
         self.probes = 0
+        self.path_seen = [list(self.path)]   # every state the PATH went through
 
     # --- what the code under test is given in place of the real machine ---
     def path_set(self, folder, where):
@@ -407,6 +409,7 @@ class _PC:
         others = [p for p in self.path if p != folder]
         self.path = (others if where == "gone" else [folder] + others if where == "front"
                      else self.path if folder in self.path else self.path + [folder])
+        self.path_seen.append(list(self.path))
         return self.path != before
 
     def runs(self, argv):
@@ -431,7 +434,8 @@ class _PC:
             body = functions[-1].split("{", 1)[1].rsplit("}", 1)[0].strip()
             ours = body == f"& '{PYTHON}' -P -m eustace @args"
             found.update(kind="Function", source=body, file=profile,
-                         out=[OURS] if ours else ["ModuleNotFoundError: No module named 'openai'"])
+                         out=[OURS] if ours else ["Traceback (most recent call last):", '  File "cli.py", line 36',
+                                                  "ModuleNotFoundError: No module named 'openai'", ""])
         else:
             for folder in self.path:
                 if folder == os.path.dirname(self.exe):
@@ -497,6 +501,8 @@ class FixStartTests(unittest.TestCase):
             self.assertFalse(os.path.exists(pc.shim_dir))
             self.assertFalse(os.path.exists(pc.profile))
             self.assertEqual(pc.probes, 1)  # one look, no more
+            self.assertIn("Nothing needed changing", result["notes"][-1])
+            self.assertNotIn("From now on", "\n".join(result["notes"]))
             self.assertEqual(pc.record(), {"python": PYTHON, "version": cli.VERSION, "kind": "exe", "profiles": []})
 
     def test_an_exe_that_runs_but_is_not_on_the_path_gets_its_folder_added_at_the_end(self):
@@ -518,6 +524,8 @@ class FixStartTests(unittest.TestCase):
                 self.assertTrue(os.path.isfile(os.path.join(pc.shim_dir, "eustace.cmd")))
                 self.assertFalse(os.path.exists(pc.profile))  # the profile is the last resort, not used here
                 self.assertTrue(pc.types_eustace())
+                if not on_path:  # a program that will not run is no reason to put its folder on the PATH
+                    self.assertNotIn(os.path.dirname(pc.exe), pc.path)
                 if on_path:
                     self.assertIn("blocked by group policy", result["notes"][0])
 
@@ -526,7 +534,8 @@ class FixStartTests(unittest.TestCase):
             result = cli._fix_start()
             self.assertEqual((result["works"], result["changed"], result["kind"]), (True, True, "function"))
             self.assertFalse(os.path.exists(pc.shim_dir))
-            self.assertNotIn(pc.shim_dir, pc.path)
+            # a .cmd file that fails its own test never reaches the PATH, not even for a moment
+            self.assertFalse(any(pc.shim_dir in path for path in pc.path_seen))
             self.assertIn(f"& '{PYTHON}' -P -m eustace @args", self._text(pc.profile))
             self.assertEqual(pc.record()["profiles"], [pc.profile])
             self.assertTrue(pc.types_eustace())
@@ -573,6 +582,7 @@ class FixStartTests(unittest.TestCase):
                 self.assertIn(pc.profile, said)                       # where it is
                 self.assertIn("python C:\\old\\cli.py @args", said)    # what it is
                 self.assertIn("No module named 'openai'", said)        # what it does
+                self.assertNotIn("Traceback", said)                    # the error, not the lines leading to it
                 self.assertFalse(os.path.exists(pc.shim_dir))          # the PATH was never the problem
                 if ask is None:
                     self.assertIn("--fix-start", said)
@@ -600,16 +610,20 @@ class FixStartTests(unittest.TestCase):
             self.assertEqual(text.count("function eustace"), 1)
 
     def test_an_alias_is_reported_and_nothing_is_changed(self):
-        with self._pc(alias="C:\\old\\run.ps1") as pc:
+        with self._pc(alias="C:\\old\\run.ps1") as pc, mock.patch.object(cli, "_write_start_block") as write:
             result = cli._fix_start(ask=lambda question: True)
+            write.assert_not_called()  # a function never wins over an alias, so there is nothing to try
+            self.assertIn("remove the alias", "\n".join(result["notes"]))
             self.assertEqual((result["works"], result["changed"]), (False, False))
             self.assertFalse(os.path.exists(pc.profile))
             self.assertFalse(os.path.exists(pc.shim_dir))
             self.assertIn("alias", "\n".join(result["notes"]))
 
     def test_when_powershell_cannot_be_asked_nothing_is_changed(self):
-        with self._pc(powershell_runs=False, exe_on_path=False) as pc:
+        with self._pc(powershell_runs=False, exe_on_path=False) as pc, mock.patch.object(cli, "_write_start_block") as write:
             result = cli._fix_start(ask=lambda question: True)
+            write.assert_not_called()  # nothing is written that cannot be checked afterwards
+            self.assertEqual(pc.path_seen, [[]])
             self.assertEqual((result["works"], result["changed"]), (False, False))
             self.assertEqual(pc.path, [])
             self.assertFalse(os.path.exists(pc.profile))
@@ -644,6 +658,12 @@ class FixStartTests(unittest.TestCase):
             result = cli._fix_start(ask=None)
             self.assertEqual((result["works"], result["changed"]), (True, False))
             self.assertIn("PowerShell 7 is not set up", "\n".join(result["notes"]))
+        with self._pc(shells=("Windows PowerShell", "PowerShell 7")) as pc:
+            os.makedirs(os.path.dirname(pc.profile), exist_ok=True)
+            with open(pc.profile, "w", newline="") as f:
+                f.write(self.OLD)
+            result = cli._fix_start(ask=None)  # the PowerShell every PC has is the one that does not work
+            self.assertEqual((result["works"], result["kind"]), (False, "none"))
 
     def test_no_powershell_at_all_is_said_plainly(self):
         with self._pc(shells=()) as pc:
@@ -677,6 +697,13 @@ class FixStartTests(unittest.TestCase):
                     self.assertEqual(self._text(pc.profile), mine)
                 self.assertFalse(pc.types_eustace())
                 self.assertEqual(cli._remove_start_command(), [])  # and nothing to remove a second time
+
+    def test_uninstall_finds_the_profile_lines_without_the_record_of_them(self):
+        with self._pc(exe_runs=False, cmd_runs=False, profile="$x = 1\r\n") as pc:
+            cli._fix_start()
+            os.remove(os.path.join(pc.settings, "start.json"))
+            self.assertEqual(len(cli._remove_start_command()), 1)
+            self.assertEqual(self._text(pc.profile), "$x = 1\r\n")
 
 
 class FirstStartTests(unittest.TestCase):
@@ -781,6 +808,37 @@ class StartedByTests(unittest.TestCase):
                 self.assertEqual(cli._started_by_exe(argv0), by_exe, argv0)
 
 
+class IsInstalledTests(unittest.TestCase):
+    """An install is told from a folder of source code by pip's own record of the files it installed."""
+
+    def _dist(self, cli_path, record):
+        return NS(locate_file=lambda name: cli_path, read_text=lambda name: record if name == "RECORD" else None)
+
+    def _installed(self, dists):
+        import importlib.metadata
+
+        def distribution(name):
+            if name not in dists:
+                raise importlib.metadata.PackageNotFoundError(name)
+            return dists[name]
+        with mock.patch.object(importlib.metadata, "distribution", distribution):
+            return cli._is_installed()
+
+    def test_pips_record_of_this_very_file_is_an_install(self):
+        self.assertTrue(self._installed({"eustace": self._dist(cli.__file__, "cli.py,sha256=x,1\n")}))
+        self.assertTrue(self._installed({"genai-cli": self._dist(cli.__file__, "cli.py,sha256=x,1\n")}))
+
+    def test_a_build_leftover_beside_the_source_is_not(self):
+        # "pip install ." and "python -m build" leave eustace.egg-info in the folder; it names cli.py there
+        for record in (None, ""):
+            self.assertFalse(self._installed({"eustace": self._dist(cli.__file__, record)}))
+
+    def test_an_install_somewhere_else_or_none_at_all_is_not(self):
+        other = os.path.join(os.path.dirname(cli.__file__), "site-packages", "cli.py")
+        self.assertFalse(self._installed({"eustace": self._dist(other, "cli.py,sha256=x,1\n")}))
+        self.assertFalse(self._installed({}))
+
+
 class FixStartCommandTests(unittest.TestCase):
     def _run(self, works=True, installed=True, windows=True):
         with contextlib.ExitStack() as stack:
@@ -835,10 +893,13 @@ class ExeCandidateTests(unittest.TestCase):
 
     def test_another_environments_scripts_folder_is_never_offered(self):
         # on the PATH it would put that environment's python.exe and pip.exe in front of the user's own
+        import sysconfig
         with tempfile.TemporaryDirectory() as prefix:
-            os.makedirs(os.path.join(prefix, "Scripts"))
-            open(os.path.join(prefix, "Scripts", "eustace.exe"), "w").close()
-            with mock.patch.object(cli.sys, "prefix", prefix), mock.patch.object(cli.sys, "base_prefix", prefix + "-base"):
+            scripts = os.path.join(prefix, "Scripts")
+            os.makedirs(scripts)
+            open(os.path.join(scripts, "eustace.exe"), "w").close()
+            with mock.patch.object(cli.sys, "prefix", prefix), mock.patch.object(cli.sys, "base_prefix", prefix + "-base"), \
+                    mock.patch.object(sysconfig, "get_path", lambda name, scheme=None: scripts):
                 self.assertEqual(cli._exe_candidates(), [])
 
     def test_a_plain_python_offers_its_scripts_folders_that_hold_the_exe(self):
@@ -961,8 +1022,9 @@ class PackagingTests(unittest.TestCase):
             self.assertEqual(path[0], work)
             _, path = self._import_eustace(work, os.path.join(work, "lib"))   # not the working folder
             self.assertEqual(path[0], os.path.join(work, "lib"))
+        before = sys.path.count(REPO)
         _, path = self._import_eustace(REPO, REPO)                            # a checkout run where it lies
-        self.assertEqual(path[0], REPO)
+        self.assertEqual(path.count(REPO), before + 1)
 
     def test_a_planted_cli_in_the_working_folder_is_not_what_runs(self):
         if os.name != "nt":

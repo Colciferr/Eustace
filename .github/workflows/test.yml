@@ -440,6 +440,8 @@ jobs:
         shell: powershell
         working-directory: ${{ runner.temp }}
         run: |
+          # the PATH of a new window. This job's Python is not on it, so it is named by its folder from here on
+          $python = "$env:pythonLocation\python.exe"
           $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
           eustace --update $env:GITHUB_SHA
           if ($LASTEXITCODE -ne 0) { exit 1 }
@@ -449,7 +451,7 @@ jobs:
           Get-Content $log
           if (-not (Select-String -Path $log -Pattern "exit=0" -Quiet)) { exit 1 }
           Start-Sleep -Seconds 10
-          python -P -c "import sys, sysconfig, os; sys.argv = ['x']; import cli; print(cli.__file__); assert cli._in_user_site(); assert not os.path.exists(os.path.join(sysconfig.get_path('purelib'), 'cli.py')), 'a second copy is in the main site-packages'"
+          & $python -P -c "import sys, sysconfig, os; sys.argv = ['x']; import cli; print(cli.__file__); assert cli._in_user_site(); assert not os.path.exists(os.path.join(sysconfig.get_path('purelib'), 'cli.py')), 'a second copy is in the main site-packages'"
           if ($LASTEXITCODE -ne 0) { exit 1 }
           $again = (eustace --update $env:GITHUB_SHA) -join "`n"
           $again
@@ -458,6 +460,9 @@ jobs:
         shell: powershell
         working-directory: ${{ runner.temp }}
         run: |
+          $python = "$env:pythonLocation\python.exe"
+          & $python -P -c "import importlib.util, sys; sys.exit(importlib.util.find_spec('cli') is None)"
+          if ($LASTEXITCODE -ne 0) { Write-Host "Eustace is not importable before the uninstall; the check after it would prove nothing."; exit 1 }
           $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
           eustace --uninstall --yes
           if ($LASTEXITCODE -ne 0) { exit 1 }
@@ -466,5 +471,5 @@ jobs:
           if (-not (Test-Path $log)) { Write-Host "The uninstall window never finished."; exit 1 }
           Get-Content $log
           if (-not (Select-String -Path $log -Pattern "exit=0" -Quiet)) { exit 1 }
-          python -P -c "import importlib.util, sys; sys.exit(importlib.util.find_spec('cli') is not None or importlib.util.find_spec('eustace') is not None)"
+          & $python -P -c "import importlib.util, sys; sys.exit(importlib.util.find_spec('cli') is not None or importlib.util.find_spec('eustace') is not None)"
           if ($LASTEXITCODE -ne 0) { Write-Host "Eustace is still importable."; exit 1 }

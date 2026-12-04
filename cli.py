@@ -878,7 +878,7 @@ _START_PROBE = (
     "'EUSTACE-PROBE source=' + ($c.Definition -replace '\\s+', ' '); "
     "if ($c.ScriptBlock) { 'EUSTACE-PROBE file=' + $c.ScriptBlock.File }; "
     "try { & eustace --version 2>&1 | ForEach-Object { 'EUSTACE-PROBE out=' + $_ } } "
-    "catch { 'EUSTACE-PROBE error=' + ($_ -replace '\\s+', ' ') }; "
+    "catch { 'EUSTACE-PROBE error=' + ($_.Exception.Message -replace '\\s+', ' ') }; "
     "'EUSTACE-PROBE exit=' + $LASTEXITCODE }"
 )
 _PATH_KINDS = ("none", "Application", "ExternalScript")  # what a change to the PATH can fix
@@ -900,13 +900,16 @@ def _on_windows() -> bool:
 
 
 def _is_installed() -> bool:
-    """True for an install (pipx, pip), False for a folder of source code that is run where it lies."""
+    """True for an install (pipx, pip), False for a folder of source code that is run where it lies. Such a
+    folder can hold a record that names this very file (building the package leaves eustace.egg-info beside
+    cli.py), so the record must also be one pip wrote when it installed: only those list the installed files."""
     import importlib.metadata
     here = os.path.normcase(os.path.realpath(__file__))
     for name in (_DIST_NAME,) + _OLD_DIST_NAMES:
         try:
             dist = importlib.metadata.distribution(name)
-            if os.path.normcase(os.path.realpath(str(dist.locate_file("cli.py")))) == here:
+            if (os.path.normcase(os.path.realpath(str(dist.locate_file("cli.py")))) == here
+                    and dist.read_text("RECORD")):
                 return True
         except Exception:
             continue
@@ -1251,7 +1254,8 @@ def _describe_probe(name: str, state: dict) -> str:
     other = next((line for line in state["out"] if line.startswith("Eustace v")), "")
     if other:
         return f'[..] {name}: typing "eustace" runs {what}. That is another copy of Eustace ({other[8:]}), not this one (v{VERSION}).'
-    said = state["error"] or " ".join(state["out"]) or "it printed nothing"
+    # the last line a failing program prints is the one that says why (a Python traceback ends with the error)
+    said = state["error"] or next((line for line in reversed(state["out"]) if line), "") or "it printed nothing"
     return f'[..] {name}: typing "eustace" runs {what}. It does not start this install: {said[:400]}'
 
 
@@ -1360,8 +1364,8 @@ def _fix_start(ask=None) -> dict:
                     _remove_start_block(profile)
                 except OSError as e:
                     notes.append(f"[..] Could not take the lines out of {profile} again ({e}).")
-                notes.append(f"[..] {name}: a function in {profile} did not work either ("
-                             + (states[name]["error"] or " ".join(states[name]["out"]) or "no output")[:300] + ").")
+                said = states[name]["error"] or next((line for line in reversed(states[name]["out"]) if line), "")
+                notes.append(f"[..] {name}: a function in {profile} did not work either ({said[:300] or 'no output'}).")
 
     works = bool(shells) and states[shells[0][0]]["works"]
     kind = "none"
