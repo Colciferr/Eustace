@@ -759,7 +759,8 @@ def _ensure_star_font() -> None:
 # Runs in its own console window after this process has exited, under the Python Eustace's environment was made
 # from: neither eustace.exe nor the environment's own python.exe can be deleted while it is running.
 # argv: pid to wait for, the uninstall command as JSON, the font files to delete (joined with "|", "" for none),
-# what to tell the user if the command fails.
+# what to tell the user if the command fails, then any files to delete without a word, each with its folder when
+# that leaves the folder empty (eustace.cmd: it may be what started the process this one waits for).
 _UNINSTALL_HELPER = r"""
 import ctypes, datetime, json, os, subprocess, sys, time
 pid, command, fonts, hint = int(sys.argv[1]), json.loads(sys.argv[2]), sys.argv[3], sys.argv[4]
@@ -783,6 +784,12 @@ for font in filter(os.path.exists, fonts.split("|")):  # the window that asked m
         os.remove(font)
     except OSError:
         print("[..] The font file is still in use by an open window. Delete it later:", font)
+for extra in sys.argv[5:]:
+    for remove, path in ((os.remove, extra), (os.rmdir, os.path.dirname(extra))):
+        try:
+            remove(path)
+        except OSError:
+            pass
 try:
     with open(os.path.join(os.getcwd(), "uninstall.log"), "a", encoding="utf-8") as log:
         log.write("%s exit=%d\n" % (datetime.datetime.now().isoformat(timespec="seconds"), code))
@@ -834,9 +841,10 @@ def _uninstall(args: list[str]) -> int:
     except Exception as e:
         print(f"[!!] Could not remove the font ({e}); carrying on with the program.")
     _font_removed_mark(write=False)  # the font goes with the program; installing Eustace again brings both back
+    leftovers: list[str] = []  # deleted by the uninstall window, once this process is gone
     try:
         if _on_windows():
-            for line in _remove_start_command():
+            for line in _remove_start_command(leftovers):
                 print(line)
     except Exception as e:
         print(f"[!!] Could not remove the start command ({e}); carrying on with the program.")
@@ -844,7 +852,7 @@ def _uninstall(args: list[str]) -> int:
     os.makedirs(_UPDATE_HOME, exist_ok=True)
     try:
         subprocess.Popen(
-            [command[0], "-c", _UNINSTALL_HELPER, str(os.getpid()), json.dumps(command), fonts, hint],
+            [command[0], "-c", _UNINSTALL_HELPER, str(os.getpid()), json.dumps(command), fonts, hint] + leftovers,
             cwd=_UPDATE_HOME, creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0), close_fds=True)
     except OSError as e:
         print(f"Uninstall failed: the uninstaller could not be started ({e}). {hint}")
@@ -1108,12 +1116,17 @@ def _write_shim() -> str | None:
     return path
 
 
-def _remove_shim() -> bool:
+def _remove_shim(later: list | None = None) -> bool:
     """Deletes eustace.cmd, its folder when that leaves it empty, and the folder's PATH entry. True if any of
-    it was there."""
+    it was there. Given a list, the file is left where it is and its path is added to the list instead: cmd.exe
+    goes back to a .cmd file after each line of it, and complains when the file it is running has gone."""
     was = False
+    shim = os.path.join(_shim_dir(), "eustace.cmd")
     try:
-        os.remove(os.path.join(_shim_dir(), "eustace.cmd"))
+        if later is not None and os.path.isfile(shim):
+            later.append(shim)
+        else:
+            os.remove(shim)
         was = True
     except OSError:
         pass
@@ -1439,8 +1452,9 @@ def _check_start_command() -> None:
         pass
 
 
-def _remove_start_command() -> list[str]:
-    """For --uninstall: takes away what _fix_start set up. Returns lines saying what was removed."""
+def _remove_start_command(later: list | None = None) -> list[str]:
+    """For --uninstall: takes away what _fix_start set up. Returns lines saying what was removed. Given a list,
+    eustace.cmd is left for the caller to delete once this process has ended (see _remove_shim)."""
     removed = []
     record = _read_start_record()
     candidates = {p for p in record.get("profiles") or [] if isinstance(p, str)}
@@ -1452,7 +1466,7 @@ def _remove_start_command() -> list[str]:
         except OSError as e:
             removed.append(f'[!!] Could not remove the "eustace" function from {profile} ({e}); delete the lines '
                            f"between {_START_BLOCK_BEGIN} and {_START_BLOCK_END} yourself.")
-    if _remove_shim():
+    if _remove_shim(later):
         removed.append(f"[ok] Removed {os.path.join(_shim_dir(), 'eustace.cmd')} and its PATH entry")
     try:
         os.remove(os.path.join(_UPDATE_HOME, _START_RECORD))

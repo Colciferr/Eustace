@@ -364,6 +364,20 @@ class ShimTests(unittest.TestCase):
         with mock.patch.object(cli, "_user_path_set", return_value=False):
             self.assertFalse(cli._remove_shim())  # nothing was there
 
+    def test_left_for_later_the_file_stays_and_its_path_entry_goes(self):
+        # an uninstall started through eustace.cmd: cmd.exe is still reading that file
+        shim, later = cli._write_shim(), []
+        with mock.patch.object(cli, "_user_path_set", return_value=True) as path_set:
+            self.assertTrue(cli._remove_shim(later))
+        self.assertEqual(later, [shim])
+        self.assertTrue(os.path.isfile(shim))
+        path_set.assert_called_once_with(os.path.join(self.tmp.name, "bin"), "gone")
+        later = []
+        os.remove(shim)
+        with mock.patch.object(cli, "_user_path_set", return_value=False):
+            self.assertFalse(cli._remove_shim(later))
+        self.assertEqual(later, [])  # no file, nothing to leave for later
+
     def test_a_folder_holding_something_else_is_kept(self):
         cli._write_shim()
         other = os.path.join(self.tmp.name, "bin", "mine.txt")
@@ -1078,7 +1092,7 @@ class UninstallRemovesStartTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as home, contextlib.ExitStack() as stack:
             for name, value in (("_UPDATE_HOME", home), ("_remove_star_font", lambda: 0),
                                 ("_installed_font_files", lambda: []), ("_on_windows", lambda: True),
-                                ("_remove_start_command", removal)):
+                                ("_remove_start_command", removal), ("_uninstall_command", lambda: (["py", "-m", "x"], "hint"))):
                 stack.enter_context(mock.patch.object(cli, name, value))
             popen = stack.enter_context(mock.patch.object(cli.subprocess, "Popen"))
             out = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
@@ -1086,13 +1100,45 @@ class UninstallRemovesStartTests(unittest.TestCase):
         return code, out.getvalue(), popen
 
     def test_uninstall_removes_the_start_command_and_says_so(self):
-        code, out, popen = self._uninstall(lambda: ["[ok] Removed the function"])
+        code, out, popen = self._uninstall(lambda later: ["[ok] Removed the function"])
         self.assertEqual(code, 0)
         self.assertIn("[ok] Removed the function\n", out)
         popen.assert_called_once()
+        self.assertEqual(popen.call_args[0][0][-1], "hint")  # nothing left for the uninstall window to delete
+
+    def test_the_cmd_file_is_left_for_the_uninstall_window_to_delete(self):
+        def removal(later):
+            later.append("C:\\Users\\me\\.eustace\\bin\\eustace.cmd")
+            return ["[ok] Removed eustace.cmd"]
+        _, _, popen = self._uninstall(removal)
+        self.assertEqual(popen.call_args[0][0][-2:], ["hint", "C:\\Users\\me\\.eustace\\bin\\eustace.cmd"])
+
+    def test_the_uninstall_window_deletes_what_it_was_left_and_the_folder_when_empty(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            keep, gone = os.path.join(tmp, "keep"), os.path.join(tmp, "gone")
+            os.makedirs(keep)
+            os.makedirs(gone)
+            files = [os.path.join(gone, "eustace.cmd"), os.path.join(keep, "eustace.cmd"), os.path.join(tmp, "missing.cmd")]
+            for path in files[:2] + [os.path.join(keep, "mine.txt")]:
+                open(path, "w").close()
+            cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                stack.enter_context(mock.patch.object(sys, "argv", ["-c", "0", json.dumps(["x"]), "", "hint"] + files))
+                stack.enter_context(mock.patch.object(subprocess, "call", lambda argv: 0))
+                stack.enter_context(mock.patch("time.sleep", lambda s: None))
+                stack.enter_context(mock.patch("builtins.input", lambda *a: ""))
+                stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                with self.assertRaises(SystemExit) as done:
+                    exec(compile(cli._UNINSTALL_HELPER, "<uninstall helper>", "exec"), {"__name__": "__main__"})
+            finally:
+                os.chdir(cwd)
+            self.assertEqual(done.exception.code, 0)
+            self.assertFalse(os.path.exists(gone))
+            self.assertEqual(os.listdir(keep), ["mine.txt"])
 
     def test_a_failure_there_does_not_stop_the_uninstall(self):
-        def broken():
+        def broken(later):
             raise OSError("profile is read-only")
         code, out, popen = self._uninstall(broken)
         self.assertEqual(code, 0)
@@ -1101,7 +1147,7 @@ class UninstallRemovesStartTests(unittest.TestCase):
 
     def test_answering_no_removes_nothing(self):
         called = []
-        with mock.patch.object(cli, "_remove_start_command", lambda: called.append(1) or []), \
+        with mock.patch.object(cli, "_remove_start_command", lambda later=None: called.append(1) or []), \
                 mock.patch("builtins.input", lambda *a: "n"), contextlib.redirect_stdout(io.StringIO()):
             cli._uninstall(["--uninstall"])
         self.assertEqual(called, [])

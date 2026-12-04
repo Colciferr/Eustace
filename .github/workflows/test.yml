@@ -393,6 +393,31 @@ jobs:
           if (Test-Path "$env:USERPROFILE\.eustace\start.json") { Write-Host "start.json is still there."; exit 1 }
           if (Test-Path $env:EUSTACE_PY) { Write-Host "The pipx environment is still there."; exit 1 }
           if (Test-Path "$env:USERPROFILE\.local\bin\eustace.exe") { Write-Host "eustace.exe is still there."; exit 1 }
+      - name: Installed again and started through eustace.cmd, eustace --uninstall removes the .cmd file it is running from
+        shell: powershell
+        run: |
+          Remove-Item -Force "$env:USERPROFILE\.eustace\bin", "$env:USERPROFILE\.eustace\uninstall.log"
+          python -m pipx install .
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $venv = Split-Path (Split-Path $env:EUSTACE_PY)
+          foreach ($exe in @("$venv\Scripts\eustace.exe", "$env:USERPROFILE\.local\bin\eustace.exe")) { icacls $exe /deny "${env:USERNAME}:(X)" | Out-Null }
+          Set-Location $env:RUNNER_TEMP
+          & $env:EUSTACE_PY -P -m eustace --fix-start
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if ((Get-Content "$env:USERPROFILE\.eustace\start.json" -Raw | ConvertFrom-Json).kind -ne "cmd") { Write-Host "Expected eustace.cmd to be the way in."; exit 1 }
+          $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
+          $out = (cmd /d /c "eustace --uninstall --yes 2>&1") -join "`n"
+          $out
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if ($out -match "batch file cannot be found") { Write-Host "cmd.exe lost the file it was running."; exit 1 }
+          $log = "$env:USERPROFILE\.eustace\uninstall.log"
+          for ($i = 0; $i -lt 60 -and -not (Test-Path $log); $i++) { Start-Sleep -Seconds 5 }
+          if (-not (Test-Path $log)) { Write-Host "The uninstall window never finished."; exit 1 }
+          Get-Content $log
+          if (-not (Select-String -Path $log -Pattern "exit=0" -Quiet)) { exit 1 }
+          if (Test-Path "$env:USERPROFILE\.eustace\bin") { Write-Host "eustace.cmd or its folder is still there."; exit 1 }
+          if ([Environment]::GetEnvironmentVariable("PATH", "User") -like "*\.eustace\bin*") { Write-Host "The .cmd folder is still on the PATH."; exit 1 }
+          if (Test-Path $env:EUSTACE_PY) { Write-Host "The pipx environment is still there."; exit 1 }
 
   user-install:
     # "py -m pip install --user eustace; py -P -m eustace": no pipx and no environment of Eustace's own. The data
