@@ -24,10 +24,13 @@ def _patched(answer="y", popen_error=None, font_error=None):
         popen = stack.enter_context(mock.patch.object(cli.subprocess, "Popen", side_effect=popen_error))
         removed, asked = [], []
 
+        fonts = [os.path.join(home, "Fonts", name) for name in ("EustaceMono-Regular-0a1b2c3d.ttf", "EustaceMono-Regular.ttf")]
+
         def remove_font():
             removed.append(True)
             if font_error:
                 raise font_error
+            cli._font_removed_mark(write=True)   # as the real one does
             return 0
 
         def fake_input(prompt=""):
@@ -37,10 +40,11 @@ def _patched(answer="y", popen_error=None, font_error=None):
             return answer
 
         stack.enter_context(mock.patch.object(cli, "_remove_star_font", remove_font))
+        stack.enter_context(mock.patch.object(cli, "_installed_font_files", lambda: list(fonts)))
         stack.enter_context(mock.patch.object(cli, "_UPDATE_HOME", settings))
         stack.enter_context(mock.patch("builtins.input", fake_input))
         out = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
-        yield NS(settings=settings, popen=popen, removed=removed, asked=asked, out=out)
+        yield NS(settings=settings, popen=popen, removed=removed, asked=asked, out=out, fonts=fonts)
 
 
 class UninstallTests(unittest.TestCase):
@@ -66,10 +70,12 @@ class UninstallTests(unittest.TestCase):
                 (argv,), kwargs = p.popen.call_args
                 command, hint = cli._uninstall_command()
                 self.assertEqual(argv[:3], [command[0], "-c", cli._UNINSTALL_HELPER])
-                self.assertEqual(argv[3:], [str(os.getpid()), json.dumps(command), cli._user_font_path(), hint])
+                self.assertEqual(argv[3:], [str(os.getpid()), json.dumps(command), "|".join(p.fonts), hint])
                 self.assertEqual(kwargs["cwd"], p.settings)
                 self.assertEqual(kwargs["creationflags"], getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
                 self.assertIn(p.settings, p.out.getvalue())
+                # the font goes with the program: nothing is left that would keep a later install from adding it
+                self.assertFalse(os.path.exists(os.path.join(p.settings, cli._FONT_REMOVED_MARK)))
 
     def test_yes_flag_skips_the_question(self):
         with _patched(AssertionError("asked anyway")) as p:
@@ -133,17 +139,18 @@ class HelperWindowTests(unittest.TestCase):
 
     def run_helper(self, exit_code):
         with tempfile.TemporaryDirectory() as tmp:
-            font = os.path.join(tmp, "font.ttf")
-            open(font, "wb").close()
+            fonts = [os.path.join(tmp, name) for name in ("font-0a1b2c3d.ttf", "font.ttf")]   # two builds of the font
+            for font in fonts:
+                open(font, "wb").close()
             finished = subprocess.Popen([sys.executable, "-c", "pass"])
             finished.wait()
             command = [sys.executable, "-c", f"import sys; print('removing'); sys.exit({exit_code})"]
             done = subprocess.run(
-                [sys.executable, "-c", cli._UNINSTALL_HELPER, str(finished.pid), json.dumps(command), font, "RUN THIS"],
+                [sys.executable, "-c", cli._UNINSTALL_HELPER, str(finished.pid), json.dumps(command), "|".join(fonts + [os.path.join(tmp, "gone.ttf")]), "RUN THIS"],
                 cwd=tmp, capture_output=True, text=True, timeout=120, env={**os.environ, "EUSTACE_UPDATE_NO_PAUSE": "1"})
             with open(os.path.join(tmp, "uninstall.log"), encoding="utf-8") as f:
                 log = f.read()
-            return NS(code=done.returncode, out=done.stdout, log=log, font_left=os.path.exists(font), tmp=tmp)
+            return NS(code=done.returncode, out=done.stdout, log=log, font_left=any(map(os.path.exists, fonts)), tmp=tmp)
 
     def test_success_runs_the_command_deletes_the_font_file_and_logs(self):
         r = self.run_helper(0)

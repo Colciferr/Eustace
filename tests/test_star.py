@@ -20,6 +20,7 @@ from _harness import cli, ScriptedClient, RecordingApproval, sandbox, text, keys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FONT = os.path.join(ROOT, "fonts", cli.STAR_FONT_FILE)
 ENTER = "\r"
+REAL_ENSURE = cli._ensure_star_font   # the harness replaces it while a sandbox is open
 GLYPHS = [chr(cli.STAR_BASE + i) for i in range(len(cli.STAR_WIDTHS) * len(cli.STAR_HEIGHTS))]
 
 
@@ -360,10 +361,12 @@ class AdoptFontTests(unittest.TestCase):
                 open(cli._user_font_path(), "wb").close()
             cli._read_console_font, cli._set_console_font = console.read, console.set
             cli._CONSOLE_FONT_BEFORE.clear()
+            cli._FONT_FRESH["loaded"] = False
             try:
                 yield console
             finally:
                 cli._CONSOLE_FONT_BEFORE.clear()
+                cli._FONT_FRESH["loaded"] = False
 
     def test_it_switches_at_the_same_height_and_restores_exactly(self):
         with self.window(FakeConsole(height=20, weight=700)) as console:
@@ -414,6 +417,22 @@ class AdoptFontTests(unittest.TestCase):
             self.assertEqual(console.face, "Consolas")
             self.assertEqual([r[0] for r in console.requests], ["Eustace Mono", "Consolas"])
             self.assertEqual(cli._CONSOLE_FONT_BEFORE, [])
+
+    def test_a_window_that_refuses_the_font_is_noted_in_the_log(self):
+        with self.window(FakeConsole(accepts=("Consolas",))) as console, self.assertLogs("eustace", level="WARNING") as logged:
+            cli._adopt_star_font()
+        self.assertIn("did not take the font Eustace Mono", logged.output[0])
+        self.assertIn("Courier New", logged.output[0])
+
+    def test_a_window_set_to_the_font_but_opened_before_it_was_loaded_is_asked_again(self):
+        # A shortcut with Eustace Mono saved, started in a logon where the font was not loaded, shows Windows'
+        # substitute. Once this start has loaded the font, the window is asked for it again; nothing to restore.
+        with self.window(FakeConsole(face="Eustace Mono", height=18)) as console:
+            cli._FONT_FRESH["loaded"] = True
+            self.assertFalse(cli._adopt_star_font())
+            self.assertEqual(console.requests, [("Eustace Mono", 9, 18, 400)])
+            cli._restore_console_font()
+            self.assertEqual(len(console.requests), 1)
 
     def test_a_refused_call_changes_nothing(self):
         with self.window() as console:
@@ -613,7 +632,7 @@ class ThinkingLineTests(unittest.TestCase):
 
 class FakeRegistry:
     """Stands in for winreg: one key, values in a dict."""
-    HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ = "HKCU", 2, 1
+    HKEY_CURRENT_USER, KEY_SET_VALUE, KEY_QUERY_VALUE, REG_SZ = "HKCU", 2, 1, 1
 
     def __init__(self, fail=None):
         self.values, self.fail, self.opened = {}, fail, []
@@ -634,6 +653,11 @@ class FakeRegistry:
     def SetValueEx(self, key, name, reserved, kind, value):
         self.values[name] = (kind, value)
 
+    def QueryValueEx(self, key, name):
+        if name not in self.values:
+            raise FileNotFoundError(name)
+        return self.values[name][1], self.values[name][0]
+
     def DeleteValue(self, key, name):
         if name not in self.values:
             raise FileNotFoundError(name)
@@ -643,15 +667,40 @@ class FakeRegistry:
 class InstallTests(unittest.TestCase):
     @contextlib.contextmanager
     def machine(self, registry=None, loaded=1):
-        """A fake user profile: LOCALAPPDATA in a temp folder, a fake registry, and GDI calls recorded."""
+        """A fake user profile: LOCALAPPDATA and the .eustace folder in a temp folder, a fake registry, and GDI
+        calls recorded. Windows "has the font loaded" once it was announced and until it is unloaded."""
         registry = registry or FakeRegistry()
         announced = []
+        self.in_session = in_session = set()
+
+        def announce(path, add):
+            announced.append((path, add))
+            if loaded:
+                in_session.add(path) if add else in_session.discard(path)
+            return loaded
+
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"LOCALAPPDATA": tmp}), \
                 mock.patch.object(cli, "winreg", registry), \
-                mock.patch.object(cli, "_announce_font", lambda path, add: announced.append((path, add)) or loaded), \
+                mock.patch.object(cli, "_announce_font", announce), \
+                mock.patch.object(cli, "_font_family_loaded", lambda: bool(in_session)), \
+                mock.patch.object(cli, "_UPDATE_HOME", os.path.join(tmp, ".eustace")), \
                 mock.patch.object(cli, "SHIPPED_FONT_PATH", FONT), \
                 contextlib.redirect_stdout(io.StringIO()) as printed:
-            yield os.path.join(tmp, "Microsoft", "Windows", "Fonts", cli.STAR_FONT_FILE), registry, announced, printed
+            self.legacy = os.path.join(tmp, "Microsoft", "Windows", "Fonts", cli.STAR_FONT_FILE)
+            self.mark = os.path.join(tmp, ".eustace", cli._FONT_REMOVED_MARK)
+            self.assertNotEqual(cli._user_font_path(), self.legacy)
+            self.assertEqual(os.path.dirname(cli._user_font_path()), os.path.dirname(self.legacy))
+            yield cli._user_font_path(), registry, announced, printed
+
+    def old_install(self, registry, registered=True, loaded=True):
+        """What 2.4.0 and earlier left behind: an earlier build of the font under the plain file name."""
+        os.makedirs(os.path.dirname(self.legacy), exist_ok=True)
+        with open(self.legacy, "wb") as f:
+            f.write(b"the font as it was built on 13 Nov")
+        if registered:
+            registry.values["Eustace Mono (TrueType)"] = (registry.REG_SZ, self.legacy)
+        if loaded:
+            self.in_session.add(self.legacy)
 
     def test_install_copies_registers_for_the_user_only_and_loads(self):
         with self.machine() as (dest, registry, announced, printed):
@@ -659,7 +708,7 @@ class InstallTests(unittest.TestCase):
             with open(dest, "rb") as a, open(FONT, "rb") as b:
                 self.assertEqual(a.read(), b.read())
             self.assertEqual(registry.values, {"Eustace Mono (TrueType)": (registry.REG_SZ, dest)})
-            self.assertEqual(registry.opened, [("HKCU", r"Software\Microsoft\Windows NT\CurrentVersion\Fonts")])
+            self.assertEqual(set(registry.opened), {("HKCU", r"Software\Microsoft\Windows NT\CurrentVersion\Fonts")})
             self.assertEqual(announced, [(dest, True)])
             self.assertIn("puts your font back when it exits", printed.getvalue())
             self.assertIn("--remove-font", printed.getvalue())
@@ -671,13 +720,56 @@ class InstallTests(unittest.TestCase):
             with mock.patch.object(cli.shutil, "copyfile", side_effect=PermissionError("in use")):
                 self.assertEqual(cli._install_star_font(), 0)
 
-    def test_an_older_copy_is_replaced(self):
+    def test_a_damaged_copy_is_replaced(self):
         with self.machine() as (dest, registry, announced, printed):
             os.makedirs(os.path.dirname(dest))
             with open(dest, "wb") as f:
-                f.write(b"old font")
+                f.write(b"half a font")
             self.assertEqual(cli._install_star_font(), 0)
             self.assertEqual(os.path.getsize(dest), os.path.getsize(FONT))
+            self.assertEqual(cli._installed_font_files(), [dest])   # no ".part" file left behind
+
+    def test_the_installed_file_is_named_for_the_font_it_holds(self):
+        with self.machine() as (dest, registry, announced, printed), tempfile.TemporaryDirectory() as other:
+            self.assertRegex(os.path.basename(dest), r"^EustaceMono-Regular-[0-9a-f]{8}\.ttf$")
+            changed = os.path.join(other, cli.STAR_FONT_FILE)
+            with open(FONT, "rb") as f, open(changed, "wb") as g:
+                g.write(f.read() + b"\0")
+            with mock.patch.object(cli, "SHIPPED_FONT_PATH", changed):
+                self.assertNotEqual(cli._user_font_path(), dest)   # another build of the font is another file
+
+    def test_a_new_build_never_writes_over_the_old_file_which_windows_keeps_locked(self):
+        # The bug in 2.4.0: the font changed on 30 Nov, every install then copied it over the loaded file,
+        # Windows refused, and the install stopped before registering or loading anything.
+        with self.machine() as (dest, registry, announced, printed):
+            self.old_install(registry)
+            real_copy, real_remove, legacy = cli.shutil.copyfile, os.remove, self.legacy
+
+            def copy(src, dst):
+                if os.path.normcase(dst) == os.path.normcase(legacy):
+                    raise PermissionError(13, "Permission denied")
+                return real_copy(src, dst)
+
+            def remove(path):
+                if os.path.normcase(path) == os.path.normcase(legacy):
+                    raise PermissionError(13, "Permission denied")   # a window still draws with it
+                return real_remove(path)
+
+            with mock.patch.object(cli.shutil, "copyfile", copy), mock.patch.object(cli.os, "remove", remove):
+                self.assertEqual(cli._install_star_font(brief=True), 0)
+                self.assertTrue(cli._same_file_bytes(FONT, dest))
+                self.assertEqual(registry.values, {"Eustace Mono (TrueType)": (registry.REG_SZ, dest)})
+                self.assertEqual(announced, [(legacy, False), (dest, True)])
+                self.assertTrue(os.path.exists(legacy), "still locked: left for a later start")
+                self.assertIn("previous version until they are closed", printed.getvalue())
+                self.assertNotIn("[!!]", printed.getvalue())
+            # Windows has let go of the old file (the window was closed): the next start deletes it, silently
+            said = printed.getvalue()
+            REAL_ENSURE()
+            self.assertEqual(cli._installed_font_files(), [dest])
+            self.assertEqual(printed.getvalue(), said)
+            self.assertEqual(announced[-1], (legacy, False))
+            self.assertEqual(announced.count((dest, True)), 1, "the font is loaded once, not at every start")
 
     def test_a_copy_that_fails_stops_before_the_registry(self):
         with self.machine() as (dest, registry, announced, printed):
@@ -752,66 +844,93 @@ class InstallTests(unittest.TestCase):
             self.assertEqual(cli._post_update(["1.7.0", "-"]), 0)
             self.assertIn("font folder is read-only", printed.getvalue())
 
-    @contextlib.contextmanager
-    def first_run(self, font_exists=False, opted_out=False, result=0):
-        """A fresh account for _first_run_star_font: its own .eustace folder, a font path, and the install recorded."""
-        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()) as printed:
-            font = os.path.join(tmp, "Fonts", cli.STAR_FONT_FILE)
-            if font_exists:
-                os.makedirs(os.path.dirname(font))
-                open(font, "w").close()
-            calls = []
-
-            def install(brief=False):
-                calls.append(brief)
-                print("[ok] Star font installed")  # the real one prints; the first start must not show it
-                if isinstance(result, Exception):
-                    raise result
-                return result
-
-            home = os.path.join(tmp, ".eustace")
-            with mock.patch.object(cli, "_UPDATE_HOME", home), \
-                    mock.patch.object(cli, "_user_font_path", lambda: font), \
-                    mock.patch.object(cli, "_star_opted_out", lambda: opted_out), \
-                    mock.patch.object(cli, "_install_star_font", install):
-                yield NS(calls=calls, printed=printed, mark=os.path.join(home, cli._FONT_FIRST_RUN_MARK))
-
-    def test_the_first_start_installs_the_font_once_and_silently(self):
+    def test_a_start_installs_the_font_when_it_is_missing_and_says_nothing(self):
         # an install from the package index never runs setup.ps1, which is where the font used to come from
-        with self.first_run() as r:
-            cli._first_run_star_font()
-            cli._first_run_star_font()
-            self.assertEqual(r.calls, [True])
-            self.assertTrue(os.path.exists(r.mark))
-            self.assertEqual(r.printed.getvalue(), "")
+        with self.machine() as (dest, registry, announced, printed):
+            REAL_ENSURE()
+            self.assertTrue(cli._same_file_bytes(FONT, dest))
+            self.assertEqual(registry.values, {"Eustace Mono (TrueType)": (registry.REG_SZ, dest)})
+            self.assertEqual(announced, [(dest, True)])
+            REAL_ENSURE()
+            self.assertEqual(announced, [(dest, True)], "a font in place is left alone")
+            self.assertEqual(printed.getvalue(), "")
 
-    def test_a_font_already_there_or_switched_off_is_left_alone(self):
-        for kwargs in (dict(font_exists=True), dict(opted_out=True)):
-            with self.subTest(**kwargs), self.first_run(**kwargs) as r:
-                cli._first_run_star_font()
-                self.assertEqual(r.calls, [])
-                self.assertTrue(os.path.exists(r.mark))
+    def test_a_start_repairs_each_thing_that_can_be_missing(self):
+        # 2.4.0 took "the file exists" to mean "the font is installed" and never looked at the other two
+        with self.machine() as (dest, registry, announced, printed):
+            REAL_ENSURE()
+            del registry.values["Eustace Mono (TrueType)"]        # unregistered: Windows stops loading it at logon
+            REAL_ENSURE()
+            self.assertEqual(registry.values, {"Eustace Mono (TrueType)": (registry.REG_SZ, dest)})
+            self.in_session.clear()                                # registered, but not loaded in this logon
+            del announced[:]
+            REAL_ENSURE()
+            self.assertEqual(announced, [(dest, True)])
+            registry.values["Eustace Mono (TrueType)"] = (registry.REG_SZ, self.legacy)   # points at a file long gone
+            REAL_ENSURE()
+            self.assertEqual(registry.values, {"Eustace Mono (TrueType)": (registry.REG_SZ, dest)})
+            self.assertEqual(printed.getvalue(), "")
 
-    def test_a_font_removed_after_the_first_start_stays_removed(self):
-        with self.first_run() as r:
-            os.makedirs(os.path.dirname(r.mark))
-            open(r.mark, "w").close()
-            cli._first_run_star_font()
-            self.assertEqual(r.calls, [])
+    def test_a_start_moves_an_install_from_before_the_font_changed(self):
+        cases = {"as 2.4.0 left a working install": dict(),
+                 "file left behind by --remove-font, unregistered and not loaded": dict(registered=False, loaded=False)}
+        for name, kwargs in cases.items():
+            with self.subTest(name), self.machine() as (dest, registry, announced, printed):
+                self.old_install(registry, **kwargs)
+                REAL_ENSURE()
+                self.assertEqual(cli._installed_font_files(), [dest])
+                self.assertEqual(registry.values, {"Eustace Mono (TrueType)": (registry.REG_SZ, dest)})
+                self.assertEqual(self.in_session, {dest})
+                self.assertEqual(printed.getvalue(), "")
 
-    def test_a_font_that_would_not_install_is_tried_again_and_never_stops_eustace(self):
-        for result in (1, OSError("blocked by policy")):
-            with self.subTest(result=result), self.first_run(result=result) as r:
-                cli._first_run_star_font()
-                self.assertFalse(os.path.exists(r.mark))
-                cli._first_run_star_font()
-                self.assertEqual(len(r.calls), 2)
+    def test_a_start_leaves_the_font_alone_when_it_is_switched_off_or_was_removed(self):
+        with self.machine() as (dest, registry, announced, printed):
+            os.makedirs(cli._UPDATE_HOME)
+            with open(os.path.join(cli._UPDATE_HOME, "config.json"), "w", encoding="utf-8") as f:
+                json.dump({"star": "off"}, f)
+            REAL_ENSURE()
+            self.assertEqual((cli._installed_font_files(), registry.values, announced), ([], {}, []))
+        with self.machine() as (dest, registry, announced, printed):
+            cli._install_star_font()
+            cli._remove_star_font()
+            self.assertTrue(os.path.exists(self.mark))
+            del announced[:]
+            REAL_ENSURE()
+            self.assertEqual((cli._installed_font_files(), registry.values, announced), ([], {}, []))
+            # setup, an update or --install-font brings it back, and starts look after it again
+            self.assertEqual(cli._install_star_font(brief=True), 0)
+            self.assertFalse(os.path.exists(self.mark))
+            self.assertEqual(cli._installed_font_files(), [dest])
 
-    def test_the_first_start_check_comes_before_the_window_font_is_chosen(self):
+    def test_a_removed_font_whose_file_windows_still_holds_does_not_come_back(self):
+        # --remove-font in a window that uses the font: the registration goes and the file stays. 2.4.0 then
+        # saw the file, took the font for installed, and left it unregistered for good.
+        with self.machine() as (dest, registry, announced, printed):
+            cli._install_star_font()
+            with mock.patch.object(cli.os, "remove", side_effect=PermissionError("in use")):
+                cli._remove_star_font()
+            self.assertEqual(cli._installed_font_files(), [dest])
+            del announced[:]
+            REAL_ENSURE()
+            self.assertEqual((registry.values, announced), ({}, []))
+
+    def test_a_font_that_will_not_install_is_logged_and_never_stops_eustace(self):
+        for failure in (PermissionError("blocked by policy"), RuntimeError("something else")):
+            with self.subTest(failure=failure), self.machine() as (dest, registry, announced, printed), \
+                    self.assertLogs("eustace", level="WARNING") as logged:
+                with mock.patch.object(cli.shutil, "copyfile", side_effect=failure):
+                    REAL_ENSURE()
+                    REAL_ENSURE()   # and it is tried again at the next start
+                self.assertEqual(len(logged.records), 2)
+                self.assertIn(str(failure), logged.output[0])
+                self.assertEqual(printed.getvalue(), "")
+
+    def test_the_font_check_comes_before_the_window_font_is_chosen(self):
         with open(os.path.join(ROOT, "cli.py"), encoding="utf-8") as f:
             source = f.read()
         body = source[source.index("def main():"):]
-        self.assertLess(body.index("_first_run_star_font()"), body.index("_adopt_star_font()"))
+        self.assertLess(body.index("_ensure_star_font()"), body.index("_adopt_star_font()"))
+        self.assertLess(body.index("_setup_logging()"), body.index("_ensure_star_font()"))
 
     def test_setup_installs_the_font_through_the_installed_command(self):
         with open(os.path.join(ROOT, "setup.ps1"), encoding="utf-8") as f:
@@ -831,6 +950,16 @@ class InstallTests(unittest.TestCase):
             self.assertFalse(os.path.exists(dest))
             self.assertEqual(registry.values, {})
             self.assertEqual(announced[-1], (dest, False))
+
+    def test_remove_takes_every_build_of_the_font(self):
+        with self.machine() as (dest, registry, announced, printed):
+            self.old_install(registry)
+            cli._install_star_font()
+            with open(self.legacy, "wb") as f:   # an old build that could not be deleted at the time
+                f.write(b"old")
+            self.assertEqual(cli._remove_star_font(), 0)
+            self.assertEqual(cli._installed_font_files(), [])
+            self.assertEqual({path for path, add in announced if not add}, {dest, self.legacy})
 
     def test_remove_when_nothing_is_installed(self):
         with self.machine() as (dest, registry, announced, printed):
@@ -862,14 +991,42 @@ class InstallTests(unittest.TestCase):
 # draws with) whether it can see the font and the star glyphs, then switches that console to the font and reads
 # the face back the way Eustace does.
 REAL_CONSOLE_SCRIPT = r'''
-import ctypes, json, os, sys
+import contextlib, ctypes, io, json, os, shutil, sys, winreg
 from ctypes import wintypes
 sys.argv = ["cli"]
 out = {}
 try:
     sys.path.insert(0, ROOT)
     import cli
+    cli._UPDATE_HOME = os.path.dirname(RESULT)   # the "removed" mark goes here, not into the runner's own folder
+    names = lambda: sorted(os.path.basename(p) for p in cli._installed_font_files())
+    out["family_at_first"] = cli._font_family_loaded()
+    old = os.environ.get("EUSTACE_OLD_FONT", "")
+    if os.path.isfile(old):
+        # An install from before the font changed on 30 Nov: the old build under the plain name, registered,
+        # and loaded the way Windows loads a registered font at logon.
+        legacy = os.path.join(cli._user_font_dir(), cli.STAR_FONT_FILE)
+        os.makedirs(os.path.dirname(legacy), exist_ok=True)
+        shutil.copyfile(old, legacy)
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, cli._FONT_REG_KEY, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, cli._FONT_REG_VALUE, 0, winreg.REG_SZ, legacy)
+        out["old_loaded"] = cli._announce_font(legacy, add=True)
+        out["old_family"] = cli._font_family_loaded()
+        try:   # what 2.4.0 did next: copy the new build over it
+            shutil.copyfile(cli._star_font_source(), legacy)
+            out["old_overwrite"] = "written"
+        except OSError as e:
+            out["old_overwrite"] = type(e).__name__ + ": " + str(e)
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            out["upgrade"] = cli._install_star_font(brief=True)
+        out["upgrade_said"] = said.getvalue()
+        out["upgrade_files"] = names()
+        out["upgrade_registered"] = os.path.basename(cli._registered_font_path() or "")
+        out["upgrade_family"] = cli._font_family_loaded()
     out["install"] = cli._install_star_font()
+    out["install_files"] = names()
+    out["install_family"] = cli._font_family_loaded()
     gdi32, user32, k32 = ctypes.WinDLL("gdi32"), ctypes.WinDLL("user32"), ctypes.WinDLL("kernel32", use_last_error=True)
     user32.GetDC.restype = wintypes.HDC
     gdi32.CreateFontW.restype = wintypes.HFONT
@@ -931,6 +1088,9 @@ try:
     cli._restore_console_font()               # and at exit
     out["restored"] = [cli._console_font_face(), cli._read_console_font().dwFontSize.Y]
     out["remove"] = cli._remove_star_font()
+    out["remove_files"] = names()
+    out["remove_registered"] = cli._registered_font_path()
+    out["remove_family"] = cli._font_family_loaded()
 except BaseException:
     import traceback
     out["error"] = traceback.format_exc()
@@ -968,6 +1128,30 @@ class RealConsoleTests(unittest.TestCase):
         self.assertNotIn("error", self.result, self.result.get("error"))
         self.assertEqual(self.result["install"], 0)
         self.assertEqual(self.result["remove"], 0)
+
+    def test_eustace_can_tell_whether_windows_has_the_font_loaded(self):
+        self.assertFalse(self.result["family_at_first"], "the runner already had the font; the checks below prove less")
+        self.assertTrue(self.result["install_family"])
+        self.assertIn(os.path.basename(cli._user_font_path()), self.result["install_files"])
+        self.assertIsNone(self.result["remove_registered"])
+
+    def test_an_install_from_before_the_font_changed_moves_to_the_new_font(self):
+        if "upgrade" not in self.result:
+            self.skipTest("the workflow did not fetch the old font (EUSTACE_OLD_FONT)")
+        self.assertEqual(self.result["old_loaded"], 1, "Windows did not load the old font, so nothing was tested")
+        self.assertTrue(self.result["old_family"])
+        self.assertEqual(self.result["upgrade"], 0, self.result["upgrade_said"])
+        self.assertNotIn("[!!]", self.result["upgrade_said"])
+        self.assertIn(os.path.basename(cli._user_font_path()), self.result["upgrade_files"])
+        self.assertEqual(self.result["upgrade_registered"], os.path.basename(cli._user_font_path()))
+        self.assertTrue(self.result["upgrade_family"])
+
+    def test_windows_refuses_to_write_over_a_font_file_it_has_loaded(self):
+        # Why 2.4.0's install ended in "permission denied" once the font had changed. If this ever fails, Windows
+        # stopped locking loaded fonts and the hash in the file name is no longer needed.
+        if "old_overwrite" not in self.result:
+            self.skipTest("the workflow did not fetch the old font (EUSTACE_OLD_FONT)")
+        self.assertTrue(self.result["old_overwrite"].startswith("PermissionError"), self.result["old_overwrite"])
 
     def test_windows_resolves_the_font_by_name_and_finds_all_sixteen_stars(self):
         self.assertEqual(self.result["gdi_face"], cli.STAR_FONT_FAMILY)

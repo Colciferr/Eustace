@@ -1538,3 +1538,91 @@ class ScrollingTests(unittest.TestCase):
         with sandbox():
             fullscreen(session, script)
         self.assertEqual(seen["text"], "abc")
+
+
+class PlainSymbolTests(unittest.TestCase):
+    """In a classic console window whose font is not Eustace Mono, the view draws with characters every console
+    font has, so box corners meet their sides (2.4.1)."""
+
+    @staticmethod
+    def other_font(lacking=True):
+        cli._console_lacks_star_font = lambda: lacking
+        cli._refresh_star()
+
+    def test_only_a_classic_window_in_another_font_gets_the_stand_ins(self):
+        c, lacks = cli, PlainSymbolTests.real_check
+        with sandbox():
+            for face, hosted, star, expected in (("Consolas", False, "auto", True), ("Courier New", False, "auto", True),
+                                                 ("Eustace Mono", False, "auto", False), ("Consolas", True, "auto", False),
+                                                 ("Consolas", False, "on", False), ("Consolas", False, "off", True)):
+                c._console_font_face, c._console_is_hosted = (lambda face=face: face), (lambda hosted=hosted: hosted)
+                c._update_config(star=star)
+                self.assertEqual(lacks(), expected, (face, hosted, star))
+
+    def test_every_stand_in_is_in_the_dos_character_set_and_no_original_is(self):
+        for original, stand_in in cli._PLAIN_SYMBOLS.items():
+            stand_in.encode("cp437")   # raises if a console font might not have it
+            with self.assertRaises(UnicodeEncodeError, msg=chr(original)):
+                chr(original).encode("cp437")
+
+    def test_panels_in_the_conversation_get_square_corners(self):
+        from rich.panel import Panel
+        with sandbox(), bare_screen() as screen:
+            self.other_font()
+            screen.console.print(Panel("the plan", box=cli.box.ROUNDED))
+            screen.console.print("  ✓ Approved")
+            shown = screen.transcript.plain_text()
+            self.assertIn("┌", shown)
+            self.assertIn("┘", shown)
+            self.assertIn("√ Approved", shown)
+            for missing in "╭╮╰╯✓":
+                self.assertNotIn(missing, shown)
+
+    def test_the_input_box_the_side_panel_and_the_menu_use_them_too(self):
+        with sandbox(), bare_screen() as screen:
+            self.other_font()
+            corners = {w.char() for w in screen.app.layout.find_all_windows() if callable(w.char)}
+            self.assertEqual(corners & set("╭╮╰╯┌┐└┘"), set("┌┐└┘"))
+            cli.set_tasks([{"text": "Read the emails", "status": "done"}, {"text": "Write the briefing", "status": "in_progress"}])
+            try:
+                panel = next(w for w in screen.app.layout.find_all_windows() if w.width == cli.SIDE_PANEL_WIDTH)
+                side = "".join(t for _, t in panel.content.text())
+            finally:
+                cli.set_tasks([])
+            self.assertIn("√ Read the emails", side)
+            self.assertIn("> Write the briefing", side)
+            self.assertIn("─", side)
+            for missing in "✓❯━":
+                self.assertNotIn(missing, side)
+
+    def test_in_the_star_font_nothing_is_replaced(self):
+        from rich.panel import Panel
+        with sandbox(), bare_screen() as screen:
+            self.other_font(False)
+            screen.console.print(Panel("the plan", box=cli.box.ROUNDED))
+            self.assertIn("╭", screen.transcript.plain_text())
+            self.assertEqual({w.char() for w in screen.app.layout.find_all_windows() if callable(w.char)} & set("╭╮╰╯┌┐└┘"),
+                             set("╭╮╰╯"))
+
+    def test_the_start_screen_already_knows_the_font(self):
+        with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cli.py"), encoding="utf-8") as f:
+            body = f.read()
+        body = body[body.index("def main():"):]
+        self.assertLess(body.index("_adopt_star_font()"), body.index("_refresh_star()"))
+        self.assertLess(body.index("_refresh_star()"), body.index("_run_fullscreen(_session)"))
+
+    def test_without_the_star_the_working_mark_is_one_dot_that_stays_put(self):
+        with sandbox(), bare_screen() as screen:
+            screen.status = "Thinking..."
+            marks, styles = set(), set()
+            for frame in range(40):
+                screen.frame = frame
+                (style, mark), (_, words) = screen._status_text()
+                marks.add(mark)
+                styles.add(style)
+                self.assertEqual(words, "Thinking...")
+            self.assertEqual(marks, {"  · "})        # it used to swap between a dot and a colon
+            self.assertEqual(len(styles), 2)         # it brightens and fades instead
+
+
+PlainSymbolTests.real_check = staticmethod(cli._console_lacks_star_font)   # the harness replaces it in a sandbox
