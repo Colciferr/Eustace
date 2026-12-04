@@ -587,17 +587,15 @@ class PickerTests(SessionCase):
 
 class ClassicPanelTests(unittest.TestCase):
     def test_the_classic_layouts_panels_are_square_in_a_font_without_rounded_corners(self):
-        client = ScriptedClient([text("Hello.")], [text("Hello.")])
-        with sandbox(client=client, approval=RecordingApproval()):
-            cli.run_agent_turn([{"role": "system", "content": "s"}, {"role": "user", "content": "hi"}])
-            self.assertIn("╭", output())            # the star font (and any hosted terminal): as before
+        # (what the console prints cannot be compared here: the harness on Windows captures it in a code page
+        # without box characters)
+        with sandbox():
+            cli._refresh_star()
+            self.assertIs(cli._panel_box(), cli.box.ROUNDED)   # the star font, and any hosted terminal: as before
             cli._console_lacks_star_font = lambda: True
             cli._refresh_star()
-            cli.run_agent_turn([{"role": "system", "content": "s"}, {"role": "user", "content": "hi"}])
-            later = output().split("╯")[-1]
-            self.assertIn("┌", later)
-            self.assertIn("┘", later)
-            self.assertNotIn("╭", later)
+            self.assertIs(cli._panel_box(), cli.box.SQUARE)
+            self.assertTrue(set("┌┐└┘") <= set(str(cli._panel_box())))
 
     def test_no_panel_asks_for_rounded_corners_outright(self):
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
