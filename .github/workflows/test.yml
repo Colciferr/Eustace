@@ -516,7 +516,7 @@ jobs:
           python -m pip install --quiet build
           python -m build --wheel --outdir "$env:RUNNER_TEMP\wheels"
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          python -m pip uninstall -y pipx 2>$null
+          python -m pip uninstall -y pipx
           $want = (Select-String -Path cli.py -Pattern '^VERSION = "(.+)"').Matches[0].Groups[1].Value
           "EUSTACE_WANT=Eustace v$want" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "PIPX_HOME=$env:USERPROFILE\pipx" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
