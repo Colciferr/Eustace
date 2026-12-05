@@ -17,7 +17,7 @@ class ApproveAllScopeTests(unittest.TestCase):
                 self.assertTrue(h.request_approval("Create new file: a"))
             with typed():  # same tool: no prompt
                 self.assertTrue(h.request_approval("Create new file: b"))
-            self.assertEqual(h.last_decision, "approved_all_turn")
+            self.assertEqual(h.last_decision, "approved_all_session")
             h.current_tool = "edit_file"
             with typed("n"):  # different tool: asks again
                 self.assertFalse(h.request_approval("Edit file: c"))
@@ -34,13 +34,24 @@ class ApproveAllScopeTests(unittest.TestCase):
             with typed("y"):
                 self.assertTrue(h.request_approval("Run PowerShell command", always_ask=True))
 
-    def test_new_turn_forgets_approve_all(self):
+    def test_approve_all_lasts_across_turns(self):
         h = cli.CLIApprovalHandler()
         with sandbox():
             h.current_tool = "write_file"
             with typed("a"):
                 h.request_approval("x")
             h.reset_turn()
+            with typed():  # a new request in the same session: no prompt
+                self.assertTrue(h.request_approval("y"))
+            self.assertEqual(h.last_decision, "approved_all_session")
+
+    def test_new_session_forgets_approve_all(self):
+        h = cli.CLIApprovalHandler()
+        with sandbox():
+            h.current_tool = "write_file"
+            with typed("a"):
+                h.request_approval("x")
+            h.reset_session()
             with typed("n"):
                 self.assertFalse(h.request_approval("x"))
 

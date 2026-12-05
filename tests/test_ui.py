@@ -133,7 +133,7 @@ class ApprovalMenuTests(unittest.TestCase):
             self.assertNotIn("[Y]", output())  # the typed-letter legend is not shown with the menu
         self.assertEqual(h.last_decision, "approved_user")
 
-    def test_yes_for_this_tool_this_turn(self):
+    def test_yes_for_this_tool_this_session(self):
         h = self.handler()
         with sandbox(), keys("2", ENTER):
             self.assertTrue(h.request_approval("Create new file: a.txt"))
