@@ -567,27 +567,32 @@ jobs:
           $out
           if ($out -notmatch [regex]::Escape("[ok] $env:EUSTACE_WANT is installed. Starting it...")) { exit 1 }
           if ($out -match "Getting pipx") { Write-Host "pipx was installed a second time."; exit 1 }
+          if ($out -notmatch "is here\. Looking for a newer one") { Write-Host "The working install was not updated in place."; exit 1 }
+          if ($out -match "Installing Eustace") { Write-Host "A working install was replaced instead of updated."; exit 1 }
           if ($out -match "\[!!\]") { exit 1 }
           if (-not (Test-Path "$env:USERPROFILE\.eustace\mine.txt")) { Write-Host "A file in the settings folder is gone."; exit 1 }
-      - name: A package index that offers nothing is named, logged, and leaves both the window and the install alone
+      - name: A package index that offers nothing is named and logged, and the window stays open
         shell: powershell
         working-directory: ${{ runner.temp }}
         run: |
           $ErrorActionPreference = "Continue"
-          python -m pip uninstall -y pipx
+          # take Eustace away with the Python the block chose (the newest it listed), so there is something to install
+          $found = Select-String -Path "$env:USERPROFILE\.eustace\install.log" -Pattern "^Python ([\d.]+) at (.+)$" |
+            ForEach-Object { [pscustomobject]@{ V = [version]$_.Matches[0].Groups[1].Value; P = $_.Matches[0].Groups[2].Value.Trim() } } |
+            Sort-Object V -Descending | Select-Object -First 1
+          & $found.P -m pipx uninstall eustace
+          if (Test-Path $env:EUSTACE_PY) { Write-Host "Eustace is still installed."; exit 1 }
           $empty = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\empty-index"
           $env:PIP_NO_INDEX = "1"
           $env:PIP_FIND_LINKS = "$empty"
           $block = (Get-Content "$env:GITHUB_WORKSPACE\install-block.ps1" -Raw) + "`n'STILL-' + 'OPEN'`n"
           $out = ($block | powershell -NoLogo -NoProfile -Command - 2>&1 | ForEach-Object { "$_" }) -join "`n"
           $out
-          if ($out -notmatch "\[!!\] Could not get pipx\. The Python package index was reached but offered nothing that fits") { exit 1 }
+          if ($out -notmatch "\[!!\] Could not install Eustace\. The Python package index was reached but offered nothing that fits") { exit 1 }
           if ($out -notmatch "STILL-OPEN") { Write-Host "PowerShell did not go on after the block."; exit 1 }
           if ($out -match "is installed\. Starting it") { exit 1 }
           $log = Get-Content "$env:USERPROFILE\.eustace\install.log" -Raw
-          if ($log -notmatch "No matching distribution" -or $log -notmatch "Could not get pipx") { Write-Host "The log does not hold pip's own words:"; $log; exit 1 }
-          $says = (& $env:EUSTACE_PY -P -m eustace --version) -join ""
-          if ($says -ne $env:EUSTACE_WANT) { Write-Host "The install that was there is damaged: $says"; exit 1 }
+          if ($log -notmatch "No matching distribution" -or $log -notmatch "Could not install Eustace") { Write-Host "The log does not hold pip's own words:"; $log; exit 1 }
       - name: A PC without Python is told so, and the window stays open
         shell: powershell
         working-directory: ${{ runner.temp }}

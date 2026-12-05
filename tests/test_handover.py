@@ -72,12 +72,24 @@ class BlockTextTests(unittest.TestCase):
         self.assertIn('$net = @("--timeout", "180", "--retries", "10"', self.text)
         self.assertIn("-m pip install --user --quiet @net pipx", self.text)
         # one argument: a value that starts with -- would otherwise be read as another option
-        self.assertIn('"--pip-args=--timeout 180 --retries 10" eustace', self.text)
+        self.assertEqual(self.text.count('"--pip-args=--timeout 180 --retries 10" eustace'), 2)  # install, upgrade
 
     def test_it_installs_for_the_python_it_found_and_with_no_admin_rights(self):
         self.assertIn("pipx install --force --python $py", self.text)
         self.assertIn("--scope user", self.text)
         self.assertNotIn("RunAs", self.text)
+
+    def test_a_working_eustace_is_updated_in_place_and_only_a_missing_or_broken_one_is_replaced(self):
+        # "pipx install --force" deletes the install before it downloads: on a network that then fails, a
+        # person who pasted the lines a second time would be left with nothing
+        update, install = self.text.index("-m pipx upgrade"), self.text.index("-m pipx install --force")
+        check = self.text.index('if ($have -match "^Eustace v")')
+        self.assertLess(check, update)
+        self.assertLess(update, install)
+        self.assertIn("} elseif (-not (Step", self.text[update:install])
+        # asked through cli: installs from before 2.6.0 have no eustace module
+        self.assertIn("& $run -P -m cli --version", self.text)
+        self.assertIn("is still installed and unchanged", self.text)
 
     def test_any_python_from_3_11_counts_as_in_setup_ps1(self):
         self.assertIn('[version]"3.11"', self.text)

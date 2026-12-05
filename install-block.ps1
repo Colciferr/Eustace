@@ -71,11 +71,20 @@
   if (Test-Path (Join-Path $venvs "genai-cli")) {
     Step "Removing an older install of Eustace (your settings are kept)..." { & $py -m pipx uninstall genai-cli } | Out-Null
   }
-  if (-not (Step "Installing Eustace. This downloads its parts and can take a few minutes..." {
+  # An Eustace that works is updated in place, so a download that fails leaves it as it was. Anything else
+  # (none yet, or one that no longer starts) is installed from nothing.
+  $run = Join-Path $venvs "eustace\Scripts\python.exe"
+  $have = ""
+  if (Test-Path $run) { $have = "$(& $run -P -m cli --version 2>&1 | Select-Object -Last 1)" }
+  if ($have -match "^Eustace v") {
+    if (-not (Step "$have is here. Looking for a newer one..." {
+        & $py -m pipx upgrade "--pip-args=--timeout 180 --retries 10" eustace })) {
+      Give-Up ("Could not update Eustace. " + (Why) + " $have is still installed and unchanged."); return
+    }
+  } elseif (-not (Step "Installing Eustace. This downloads its parts and can take a few minutes..." {
       & $py -m pipx install --force --python $py "--pip-args=--timeout 180 --retries 10" eustace })) {
     Give-Up ("Could not install Eustace. " + (Why)); return
   }
-  $run = Join-Path $venvs "eustace\Scripts\python.exe"
   $version = "$(& $run -P -m eustace --version 2>&1 | Select-Object -Last 1)"
   Add-Content $log "Installed: $version ($run)"
   if ($version -notmatch "^Eustace v") {
