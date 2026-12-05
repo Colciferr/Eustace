@@ -57,7 +57,7 @@ py-modules = ["cli", "eustace"]
 # The star font ships the same way so "eustace --install-font" works on a PC with no access to the repository.
 # The starter skills ship the same way; Eustace loads them from there (see BUILTIN_SKILLS_DIRS in cli.py).
 [tool.setuptools.data-files]
-"share/eustace" = ["system_prompt.md", "fonts/EustaceMono-Regular.ttf", "fonts/OFL.txt"]
+"share/eustace" = ["system_prompt.md", "install-block.ps1", "fonts/EustaceMono-Regular.ttf", "fonts/OFL.txt"]
 "share/eustace/skills/briefing" = ["skills/briefing/SKILL.md"]
 "share/eustace/skills/draft-email" = ["skills/draft-email/SKILL.md"]
 "share/eustace/skills/memo" = ["skills/memo/SKILL.md"]

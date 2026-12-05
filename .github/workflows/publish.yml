@@ -46,7 +46,7 @@ jobs:
       - name: The wheel carries everything Eustace looks for under share/eustace
         run: |
           listing=$(unzip -Z1 "dist/eustace-${{ steps.version.outputs.version }}-py3-none-any.whl")
-          for f in system_prompt.md EustaceMono-Regular.ttf OFL.txt skills/briefing/SKILL.md skills/draft-email/SKILL.md \
+          for f in system_prompt.md install-block.ps1 EustaceMono-Regular.ttf OFL.txt skills/briefing/SKILL.md skills/draft-email/SKILL.md \
                    skills/memo/SKILL.md skills/summarize/SKILL.md; do
             grep -qx ".*\.data/data/share/eustace/$f" <<< "$listing" || { echo "::error::$f is missing from the wheel"; exit 1; }
           done

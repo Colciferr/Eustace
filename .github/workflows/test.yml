@@ -498,3 +498,109 @@ jobs:
           if (-not (Select-String -Path $log -Pattern "exit=0" -Quiet)) { exit 1 }
           & $python -P -c "import importlib.util, sys; sys.exit(importlib.util.find_spec('cli') is not None or importlib.util.find_spec('eustace') is not None)"
           if ($LASTEXITCODE -ne 0) { Write-Host "Eustace is still importable."; exit 1 }
+
+  handover:
+    # The install block (install-block.ps1), given to PowerShell the way pasted text arrives: on standard input,
+    # line by line. A PC with Python and nothing else gets Eustace installed and its typed command set up; the
+    # same lines again repair instead of failing; a package index that offers nothing and a PC without Python
+    # are each named in plain words, logged, and leave the PowerShell window open.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Build this commit as a wheel for the block to find ahead of the release on PyPI
+        shell: powershell
+        run: |
+          python -m pip install --quiet build
+          python -m build --wheel --outdir "$env:RUNNER_TEMP\wheels"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python -m pip uninstall -y pipx 2>$null
+          $want = (Select-String -Path cli.py -Pattern '^VERSION = "(.+)"').Matches[0].Groups[1].Value
+          "EUSTACE_WANT=Eustace v$want" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "PIPX_HOME=$env:USERPROFILE\pipx" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "PIPX_BIN_DIR=$env:USERPROFILE\.local\bin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "PIP_FIND_LINKS=$env:RUNNER_TEMP\wheels" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "EUSTACE_PY=$env:USERPROFILE\pipx\venvs\eustace\Scripts\python.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          # an account PATH without pipx's folder, so the first start has the typed command to set up
+          $bin = "$env:USERPROFILE\.local\bin"
+          [Environment]::SetEnvironmentVariable("PATH", (@([Environment]::GetEnvironmentVariable("PATH", "User") -split ";" | Where-Object { $_ -and $_.TrimEnd("\") -ne $bin }) -join ";"), "User")
+      - name: Pasted into Windows PowerShell on a PC with Python and nothing else, it installs Eustace and starts it
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          $ErrorActionPreference = "Continue"
+          $block = Get-Content "$env:GITHUB_WORKSPACE\install-block.ps1" -Raw
+          # no one answers the first start's question for the service's address, so Eustace ends there
+          $out = ($block | powershell -NoLogo -NoProfile -Command - 2>&1 | ForEach-Object { "$_" }) -join "`n"
+          $out
+          "---- install.log"; Get-Content "$env:USERPROFILE\.eustace\install.log"
+          if ($out -notmatch [regex]::Escape("[ok] $env:EUSTACE_WANT is installed. Starting it...")) { Write-Host "The block did not report the install."; exit 1 }
+          if ($out -notmatch "Getting pipx") { Write-Host "pipx was already there; its install was not tested."; exit 1 }
+          if (-not (Select-String -Path "$env:USERPROFILE\.eustace\install.log" -Pattern ("Installed: " + [regex]::Escape($env:EUSTACE_WANT)) -Quiet)) { exit 1 }
+          if ($out -notmatch "needs the address of your AI service") { Write-Host "Eustace itself did not start."; exit 1 }
+          # the first start, through Python, set up the typed command
+          "---- start.log"; Get-Content "$env:USERPROFILE\.eustace\start.log"
+          if ((Get-Content "$env:USERPROFILE\.eustace\start.json" -Raw | ConvertFrom-Json).kind -ne "exe") { exit 1 }
+          $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
+          $says = (powershell -NoLogo -Command "eustace --version") -join ""
+          if ($says -ne $env:EUSTACE_WANT) { Write-Host "Typed in a new window: $says"; exit 1 }
+      - name: The installed copy hands out the same block
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          $ErrorActionPreference = "Continue"
+          $printed = ((& $env:EUSTACE_PY -P -m eustace --handover 2>$null) -join "`n").TrimEnd()
+          $file = ((Get-Content "$env:GITHUB_WORKSPACE\install-block.ps1") -join "`n").TrimEnd()
+          if ($printed -ne $file) { Write-Host "eustace --handover printed something else:"; $printed; exit 1 }
+          if ($file.Length -lt 1000) { exit 1 }
+      - name: Pasted again, into PowerShell 7, it installs over what is there
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          $ErrorActionPreference = "Continue"
+          Set-Content "$env:USERPROFILE\.eustace\mine.txt" "the settings folder is the user's" -Encoding ASCII
+          $out = (Get-Content "$env:GITHUB_WORKSPACE\install-block.ps1" -Raw | pwsh -NoLogo -NoProfile -Command - 2>&1 | ForEach-Object { "$_" }) -join "`n"
+          $out
+          if ($out -notmatch [regex]::Escape("[ok] $env:EUSTACE_WANT is installed. Starting it...")) { exit 1 }
+          if ($out -match "Getting pipx") { Write-Host "pipx was installed a second time."; exit 1 }
+          if ($out -match "\[!!\]") { exit 1 }
+          if (-not (Test-Path "$env:USERPROFILE\.eustace\mine.txt")) { Write-Host "A file in the settings folder is gone."; exit 1 }
+      - name: A package index that offers nothing is named, logged, and leaves both the window and the install alone
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          $ErrorActionPreference = "Continue"
+          python -m pip uninstall -y pipx
+          $empty = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\empty-index"
+          $env:PIP_NO_INDEX = "1"
+          $env:PIP_FIND_LINKS = "$empty"
+          $block = (Get-Content "$env:GITHUB_WORKSPACE\install-block.ps1" -Raw) + "`n'STILL-' + 'OPEN'`n"
+          $out = ($block | powershell -NoLogo -NoProfile -Command - 2>&1 | ForEach-Object { "$_" }) -join "`n"
+          $out
+          if ($out -notmatch "\[!!\] Could not get pipx\. The Python package index was reached but offered nothing that fits") { exit 1 }
+          if ($out -notmatch "STILL-OPEN") { Write-Host "PowerShell did not go on after the block."; exit 1 }
+          if ($out -match "is installed\. Starting it") { exit 1 }
+          $log = Get-Content "$env:USERPROFILE\.eustace\install.log" -Raw
+          if ($log -notmatch "No matching distribution" -or $log -notmatch "Could not get pipx") { Write-Host "The log does not hold pip's own words:"; $log; exit 1 }
+          $says = (& $env:EUSTACE_PY -P -m eustace --version) -join ""
+          if ($says -ne $env:EUSTACE_WANT) { Write-Host "The install that was there is damaged: $says"; exit 1 }
+      - name: A PC without Python is told so, and the window stays open
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          $ErrorActionPreference = "Continue"
+          $nothing = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\nothing"
+          $shell = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+          # no python, py or winget anywhere the block looks
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
+          $env:LOCALAPPDATA = "$nothing"
+          $env:ProgramFiles = "$nothing"
+          $block = (Get-Content "$env:GITHUB_WORKSPACE\install-block.ps1" -Raw) + "`n'STILL-' + 'OPEN'`n"
+          $out = ($block | & $shell -NoLogo -NoProfile -Command - 2>&1 | ForEach-Object { "$_" }) -join "`n"
+          $out
+          if ($out -notmatch "\[!!\] Eustace needs Python 3\.11 or newer, and this PC has none") { exit 1 }
+          if ($out -notmatch "install\.log") { exit 1 }
+          if ($out -notmatch "STILL-OPEN") { Write-Host "PowerShell did not go on after the block."; exit 1 }
+          if ($out -match "Getting pipx|Installing Eustace") { Write-Host "It went on without Python."; exit 1 }
