@@ -556,7 +556,9 @@ jobs:
           if ($printed -ne $file) { Write-Host "eustace --handover printed something else:"; $printed; exit 1 }
           if ($file.Length -lt 1000) { exit 1 }
       - name: Pasted again, into PowerShell 7, it installs over what is there
-        shell: powershell
+        # run from PowerShell 7 itself: Windows PowerShell puts a byte-order mark at the head of what it pipes
+        # to another program, and PowerShell 7 reads the mark as a command name in front of the block
+        shell: pwsh
         working-directory: ${{ runner.temp }}
         run: |
           $ErrorActionPreference = "Continue"
