@@ -58,7 +58,7 @@
     Add-Content $log "winget $wargs"
     try {
       $w = Start-Process (Get-Command winget).Source -ArgumentList $wargs -NoNewWindow -PassThru -RedirectStandardOutput $wout -RedirectStandardError "$wout.err"
-      $null = $w.Handle  # without this, Windows PowerShell can lose the exit code
+      $null = $w.Handle  # read now, or Windows PowerShell loses ExitCode
       if (-not $w.WaitForExit($limit * 1000)) {
         $stuck = $true
         & (Join-Path $env:SystemRoot "System32\taskkill.exe") /T /F /PID $w.Id *> $null
