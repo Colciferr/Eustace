@@ -50,7 +50,7 @@ from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
-VERSION = "2.7.1"
+VERSION = "2.8.0"
 
 # When output is redirected to a file or pipe, Windows uses the ANSI code page, which cannot encode the symbols
 # printed here; degrade to "?" instead of crashing mid-turn.
@@ -3528,35 +3528,112 @@ def _need(module: str, feature: str):
         raise ToolUnavailable(f"{feature} is unavailable on this machine (could not load '{module}': {e})") from e
 
 
-def _read_excel(target: str) -> str:
-    """Extracts all sheets and rows from an .xlsx file as Markdown-style tables."""
-    wb = _need("openpyxl", "Excel support").load_workbook(target, data_only=True, read_only=True)
-    out = []
-    for sheet_name in wb.sheetnames:
-        sheet = wb[sheet_name]
-        out.append(f"### Sheet: {sheet_name}")
-        rows_added = 0
-        for row in sheet.iter_rows(values_only=True):
+EXCEL_OVERVIEW_ROWS = 500   # rows per sheet when no sheet or range is named
+
+
+def _excel_row(row) -> str:
+    return " | ".join("" if cell is None else str(cell).strip() for cell in row)
+
+
+def _read_excel(target: str, sheet: str = "", cells: str = "") -> str:
+    """Sheets and rows of an .xlsx file as Markdown-style tables. With no sheet and no range: every sheet, up to
+    EXCEL_OVERVIEW_ROWS rows each. With either: that sheet (default the first) in full or just the range, each row
+    led by its number (R12), so empty rows that are left out do not shift what the model counts."""
+    openpyxl = _need("openpyxl", "Excel support")
+    wb = openpyxl.load_workbook(target, data_only=True, read_only=True)
+    try:
+        if not sheet and not cells:
+            out = []
+            for sheet_name in wb.sheetnames:
+                ws = wb[sheet_name]
+                out.append(f"### Sheet: {sheet_name}")
+                rows_added = 0
+                for row in ws.iter_rows(values_only=True):
+                    if any(cell is not None for cell in row):
+                        out.append(_excel_row(row))
+                        rows_added += 1
+                        if rows_added >= EXCEL_OVERVIEW_ROWS:
+                            out.append(f"... [Sheet cut off at {EXCEL_OVERVIEW_ROWS} rows. To read further, call read_file "
+                                       f"with sheet=\"{sheet_name}\" and a range such as \"A{EXCEL_OVERVIEW_ROWS + 1}:Z{EXCEL_OVERVIEW_ROWS * 2}\".]")
+                            break
+                out.append("")
+            return "\n".join(out)
+        name = sheet.strip() or wb.sheetnames[0]
+        match = next((n for n in wb.sheetnames if n == name), None) or next((n for n in wb.sheetnames if n.lower() == name.lower()), None)
+        if match is None:
+            raise ValueError(f"no sheet named '{sheet}'. Sheets: {', '.join(wb.sheetnames)}")
+        ws = wb[match]
+        bounds = {}
+        if cells.strip():
+            try:
+                min_col, min_row, max_col, max_row = openpyxl.utils.cell.range_boundaries(cells.strip().upper())
+            except Exception:
+                raise ValueError(f"'{cells}' is not a cell range. Write it like A1:F200.") from None
+            bounds = {k: v for k, v in (("min_col", min_col), ("min_row", min_row), ("max_col", max_col), ("max_row", max_row)) if v}
+        first = bounds.get("min_row", 1)
+        out = [f"### Sheet: {match}" + (f" (range {cells.strip().upper()})" if cells.strip() else "")]
+        for n, row in enumerate(ws.iter_rows(values_only=True, **bounds), start=first):
             if any(cell is not None for cell in row):
-                row_str = " | ".join("" if cell is None else str(cell).strip() for cell in row)
-                out.append(row_str)
-                rows_added += 1
-                if rows_added >= 500:
-                    out.append("... [Sheet truncated at 500 rows]")
-                    break
-        out.append("")
-    wb.close()
-    return "\n".join(out)
+                out.append(f"R{n}: {_excel_row(row)}")
+        if len(out) == 1:
+            out.append("(no values there)")
+        return "\n".join(out)
+    finally:
+        wb.close()
 
 
-def _read_pdf(target: str) -> str:
-    """Extracts text page-by-page from a .pdf file."""
+def _parse_pages(spec: str, total: int) -> list[int]:
+    """Page numbers (1-based, in order, no repeats) for a spec like '3-7', '12' or '1-3,9'. ValueError names what is wrong."""
+    pages: list[int] = []
+    for part in spec.replace(" ", "").split(","):
+        m = re.fullmatch(r"(\d+)(?:-(\d+))?", part)
+        if not m:
+            raise ValueError(f"'{spec}' is not a page range. Write it like 3-7, or 12.")
+        lo, hi = int(m.group(1)), int(m.group(2) or m.group(1))
+        if lo < 1 or hi < lo:
+            raise ValueError(f"'{spec}' is not a page range. Write it like 3-7, or 12.")
+        if lo > total:
+            raise ValueError(f"the document has {total} page{'s' if total != 1 else ''}; there is no page {lo}.")
+        pages += [n for n in range(lo, min(hi, total) + 1) if n not in pages]
+    return pages
+
+
+def _page_spans(pages: list[int]) -> str:
+    """[1, 2, 3, 9] -> '1-3,9': the form the pages parameter takes."""
+    spans, start, prev = [], pages[0], pages[0]
+    for n in pages[1:] + [None]:
+        if n is not None and n == prev + 1:
+            prev = n
+            continue
+        spans.append(str(start) if start == prev else f"{start}-{prev}")
+        if n is not None:
+            start = prev = n
+    return ",".join(spans)
+
+
+def _pdf_page_text(reader, n: int) -> str:
+    return f"--- Page {n} ---\n" + (reader.pages[n - 1].extract_text() or "(No extractable text on this page)")
+
+
+def _read_pdf(target: str, pages: str = "", budget: int = 0) -> str | tuple[str, list[int], list[int], int]:
+    """Text of a .pdf, page by page. Called as a plain reader (search, no budget) it returns all the text.
+    With a budget it stops at the first page boundary past the budget (always at least one page) and returns
+    (text, pages read, pages left, total pages), so a long PDF is not extracted whole to show its start."""
     reader = _need("pypdf", "PDF support").PdfReader(target)
-    out = [f"PDF Pages: {len(reader.pages)}\n"]
-    for i, page in enumerate(reader.pages, start=1):
-        text = page.extract_text() or "(No extractable text on this page)"
-        out.append(f"--- Page {i} ---\n{text}")
-    return "\n".join(out)
+    total = len(reader.pages)
+    wanted = _parse_pages(pages, total) if pages.strip() else list(range(1, total + 1))
+    head = f"PDF Pages: {total}\n"
+    if not budget:
+        return "\n".join([head] + [_pdf_page_text(reader, n) for n in wanted])
+    out, used, done = [head], 0, []
+    for n in wanted:
+        text = _pdf_page_text(reader, n)
+        if done and used + len(text) > budget:
+            break
+        out.append(text)
+        used += len(text) + 1
+        done.append(n)
+    return "\n".join(out), done, wanted[len(done):], total
 
 
 def _read_docx(target: str) -> str:
@@ -3577,12 +3654,74 @@ _DOC_READERS = {".xlsx": _read_excel, ".xlsm": _read_excel, ".pdf": _read_pdf, "
                 ".pptx": lambda target: _read_pptx(target),  # defined with the PowerPoint tools below
                 ".msg": lambda target: _read_email_file(target)}  # defined with the email tools below
 
+READ_DEFAULT_CHARS = 10_000              # one read_file call; the rest of a file is reached with start_line or pages
+READ_WHOLE_CHARS = 28_000                # one call that asks for the whole file (the note it may end with still fits a result)
+MAX_READ_FILE_BYTES = 50 * 1024 * 1024   # a text file is read whole to count its lines; larger ones are refused
+LINE_NUMBER_PREFIX = re.compile(r"^ *\d+│ ?", re.MULTILINE)   # what a numbered read puts in front of each line
 
-@tool("Reading file", path="Relative or absolute path to the file to read.")
-def read_file(path: str, max_chars: int = 30000) -> str:
-    """Read the contents of a file on the user's local PC. Supports plaintext, code, CSV, Excel (.xlsx/.xlsm),
-    PDF (.pdf), Word (.docx), PowerPoint (.pptx), and saved Outlook emails (.msg: who sent it, when, to whom, the
-    subject, the text, and the attachment names)."""
+
+def _number_lines(lines: list[str], first: int) -> str:
+    width = max(len(str(first + len(lines) - 1)), 4)
+    return "\n".join(f"{n:>{width}}│ {line}" for n, line in enumerate(lines, start=first))
+
+
+def _slice_lines(text: str, start_line: int, end_line: int, max_chars: int, again: str = "") -> str:
+    """The part of text a read returns: whole lines from start_line (1-based) to end_line, cut at max_chars.
+    A read that names lines is numbered. A read that stops short says where, and how to ask for what follows;
+    `again` is what else to repeat in that call (pages, sheet)."""
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()   # a final newline is not one more line
+    total = len(lines)
+    numbered = bool(start_line or end_line)
+    first = max(start_line, 1)
+    if not total and not numbered:
+        return ""
+    if first > total:
+        return f"Error: start_line {first} is past the end: there {'is' if total == 1 else 'are'} {total:,} line{'' if total == 1 else 's'}."
+    last = min(end_line, total) if end_line else total
+    if last < first:
+        return f"Error: end_line {end_line} is before start_line {first}."
+    taken, used = [], 0
+    for line in lines[first - 1:last]:
+        cost = len(line) + 1
+        if taken and used + cost > max_chars:
+            break
+        taken.append(line)
+        used += cost
+    shown_last = first + len(taken) - 1
+    cut_inside = len(taken) == 1 and len(taken[0]) > max_chars   # one line longer than a whole read
+    if cut_inside:
+        taken[0] = taken[0][:max_chars]
+    body = _number_lines(taken, first) if numbered else "\n".join(taken)
+    if cut_inside:
+        return body + (f"\n... [Line {first} is longer than one read ({max_chars:,} characters): only the part above was read. "
+                       + (f"The lines after it: start_line={first + 1}{again}. " if first < last else "")
+                       + "Tell the user which part you used.]")
+    if shown_last < last:
+        return body + (f"\n... [Showing lines {first:,}-{shown_last:,} of {total:,}: only the part above was read. Call read_file "
+                       f"again with start_line={shown_last + 1}{again} for what follows. Tell the user which part you used.]")
+    if numbered and (first > 1 or last < total):
+        return body + f"\n[Lines {first:,}-{last:,} of {total:,}.]"
+    return body if numbered or not text.endswith("\n") else body + "\n"   # a whole file comes back as it is
+
+
+@tool(
+    "Reading file",
+    path="Relative or absolute path to the file to read.",
+    start_line="First line to read (1 is the first). Use it to go on where an earlier read stopped, or to read around a search hit.",
+    end_line="Last line to read. Leave out to read as far as one call allows.",
+    pages="PDF only: pages to read, like '3-7' or '12'.",
+    sheet="Excel only: the sheet to read (default: the first, when range is given).",
+    range="Excel only: the cells to read, like 'A1:F200'.",
+    whole="True when you need all of a long file at once (to summarize or rewrite it): one call then returns up to "
+          "28,000 characters. Leave it out when you are looking for something in the file.",
+)
+def read_file(path: str, start_line: int = 0, end_line: int = 0, pages: str = "", sheet: str = "", range: str = "",
+              whole: bool = False, max_chars: int = 0) -> str:
+    """Read a file on the user's local PC: plaintext, code, CSV, Excel (.xlsx/.xlsm), PDF, Word (.docx), PowerPoint
+    (.pptx), and saved Outlook emails (.msg). One call returns about the first 10,000 characters of a long file
+    and says how to read on. A read that names lines shows line numbers; they are not part of the file."""
     try:
         target, err = _resolve_model_path(path)
         if err:
@@ -3598,26 +3737,59 @@ def read_file(path: str, max_chars: int = 30000) -> str:
             return phi_err
         if not _confirm_outside_workspace(target, "Read file"):
             return "Operation aborted: User did NOT approve reading a file outside the working directory."
-        if target.lower().endswith(".msg"):
+        ext = os.path.splitext(target)[1].lower()
+        if ext == ".msg":
             gate = _dev_mode_gate("the text of a saved email")
             if gate:
                 return gate
+        try:
+            start_line, end_line = max(int(start_line or 0), 0), max(int(end_line or 0), 0)
+            max_chars = max(int(max_chars), 1) if max_chars else (READ_WHOLE_CHARS if whole is True else READ_DEFAULT_CHARS)
+        except (TypeError, ValueError):
+            return "Error: start_line and end_line must be whole numbers."
+        pages, sheet, cells = str(pages or "").strip(), str(sheet or "").strip(), str(range or "").strip()
+        if pages and ext != ".pdf":
+            return "Error: 'pages' is for PDF files. For this file use start_line and end_line."
+        if (sheet or cells) and ext not in (".xlsx", ".xlsm"):
+            return "Error: 'sheet' and 'range' are for Excel files. For this file use start_line and end_line."
 
-        reader = _DOC_READERS.get(os.path.splitext(target)[1].lower())
-        if reader:
-            content = reader(target)
-        else:
-            with _open_text_lenient(target) as f:
-                content = f.read(max_chars + 1)
+        again = ""
+        try:
+            if ext == ".pdf" and not (start_line or end_line):
+                # page by page, stopping once one call's worth is read: the usual way through a long PDF
+                content, done, left, total = _read_pdf(target, pages, budget=max_chars)
+                phi_err = _check_phi_guardrail(target, content)
+                if phi_err:
+                    return phi_err
+                if len(content) > max_chars + 200:   # a single page longer than one read: fall back to lines
+                    return _slice_lines(content, 0, 0, max_chars, f' and pages="{_page_spans(done)}"') + (
+                        f"\n[The pages after that: pages=\"{_page_spans(left)}\".]" if left else "")
+                if left:
+                    content += (f"\n... [Showing page{'s' if len(done) != 1 else ''} {_page_spans(done)} of {total}: only the part above "
+                                f"was read. Call read_file again with pages=\"{_page_spans(left)}\" for what follows. "
+                                "Tell the user which part you used.]")
+                return content
+            if ext == ".pdf":
+                content = _read_pdf(target, pages)
+                again = f' and pages="{pages}"' if pages else ""
+            elif ext in (".xlsx", ".xlsm"):
+                content = _read_excel(target, sheet, cells)
+                again = "".join(f' and {k}="{v}"' for k, v in (("sheet", sheet), ("range", cells)) if v)
+            elif ext in _DOC_READERS:
+                content = _DOC_READERS[ext](target)
+            else:
+                if os.path.getsize(target) > MAX_READ_FILE_BYTES:
+                    return (f"Error: '{path}' is larger than {MAX_READ_FILE_BYTES // (1024 * 1024)} MB, too large to read. "
+                            "Use search_files to find the part you need.")
+                with _open_text_lenient(target) as f:
+                    content = f.read()
+        except ValueError as e:
+            return f"Error: {e}"
 
         phi_err = _check_phi_guardrail(target, content)
         if phi_err:
             return phi_err
-
-        if len(content) > max_chars:
-            content = content[:max_chars] + (f"\n... [Truncated at {max_chars} chars: only the part above was read. "
-                                             "Tell the user which part you used.]")
-        return content
+        return _slice_lines(content, start_line, end_line, max_chars, again)
     except Exception as e:
         return f"Error reading file '{path}': {e}"
 
@@ -3786,6 +3958,14 @@ def edit_file(path: str, old_text: str = "", new_text: str = "", edits: list[dic
             if old_n == new_n:
                 return f"Error: {which}'old_text' and 'new_text' are identical. No changes made."
             hits = norm.count(old_n)
+            if hits == 0 and LINE_NUMBER_PREFIX.search(old_n):
+                # the line numbers of a numbered read, copied in by mistake: they are not in the file
+                bare = LINE_NUMBER_PREFIX.sub("", old_n)
+                if bare and norm.count(bare):
+                    old_n, new_n = bare, LINE_NUMBER_PREFIX.sub("", new_n)
+                    hits = norm.count(old_n)
+                    if old_n == new_n:
+                        return f"Error: {which}'old_text' and 'new_text' are identical. No changes made."
             if hits == 0:
                 return f"Error: {which}Target text block ('old_text') was not found in the file. No changes made."
             if hits > 1:
@@ -4873,24 +5053,44 @@ SEARCHABLE_TEXT_EXTS = {
 }
 MAX_OFFICE_PARSE_FILES = 40
 MAX_SEARCH_FILE_BYTES = 15 * 1024 * 1024  # 15 MB
+SEARCH_DEADLINE_SECONDS = 20      # a search that runs longer returns what it has found, with a note
+REGEX_MAX_LINE_CHARS = 5000       # Python's re cannot be interrupted: a longer line is matched as plain text only
+MAX_CONTEXT_LINES = 5
+MAX_MATCHES_PER_FILE = 4
+
+
+def _snippet(line: str, at: int = 0) -> str:
+    """A line for a search result: trimmed, and when long, the 140 characters around position `at`."""
+    lead = len(line) - len(line.lstrip())
+    snippet = line.strip()
+    if len(snippet) <= 140:
+        return snippet
+    start = max(0, at - lead - 40)
+    return ("..." if start > 0 else "") + snippet[start:start + 140] + "..."
 
 
 @tool(
     "Searching files",
     path="Root directory to search from (default is current directory '.').",
-    query="Optional case-insensitive text or keyword to search for inside files and filenames.",
+    query="Optional text or keyword to search for inside files and filenames (case-insensitive unless case_sensitive).",
     file_pattern="Optional filename filter or glob pattern (e.g. '*.docx', '*.xlsx', '*memo*', default '*').",
     max_results="Maximum number of matching files to return (default 30).",
+    regex="True to treat query as a regular expression (Python syntax), matched line by line.",
+    context_lines="Lines to show before and after each matching line (0-5, default 0).",
+    case_sensitive="True to match upper and lower case exactly.",
 )
 def search_files(
     path: str = ".",
     query: str = "",
     file_pattern: str = "*",
     max_results: int = 30,
+    regex: bool = False,
+    context_lines: int = 0,
+    case_sensitive: bool = False,
 ) -> str:
     """Search recursively across a directory tree by filename pattern and/or inside file contents (searches
     plaintext, code, CSV, Word .docx, Excel .xlsx, PDF .pdf, PowerPoint .pptx, and saved Outlook emails .msg in one
-    call)."""
+    call). Each hit gives its line number (L12), which read_file's start_line takes."""
     try:
         root_dir, err = _resolve_model_path(path)
         if err:
@@ -4905,7 +5105,24 @@ def search_files(
             return "Operation aborted: User did NOT approve searching outside the working directory."
 
         max_results = max(1, min(int(max_results), 100))
+        context = max(0, min(int(context_lines or 0), MAX_CONTEXT_LINES))
         q_lower = query.strip().lower()
+        needle = query.strip() if case_sensitive else q_lower
+        pattern = None
+        if regex and query.strip():
+            try:
+                pattern = re.compile(query.strip(), 0 if case_sensitive else re.IGNORECASE)
+            except re.error as e:
+                return f"Error: '{query}' is not a valid regular expression: {e}"
+        deadline = time.monotonic() + SEARCH_DEADLINE_SECONDS
+        timed_out = False
+
+        def find(line: str) -> int:
+            """Where the query is in a line, or -1."""
+            if pattern is not None and len(line) <= REGEX_MAX_LINE_CHARS:
+                m = pattern.search(line)
+                return m.start() if m else -1
+            return (line if case_sensitive else line.lower()).find(needle)
         pat_lower = (file_pattern.strip() or "*").lower()
         results = []
         office_parsed_count = 0
@@ -4925,6 +5142,9 @@ def search_files(
 
             for fname in sorted(filenames):
                 check_user_abort()
+                if time.monotonic() > deadline:
+                    timed_out = True
+                    break
                 full_path = os.path.join(dirpath, fname)
                 rel_path = os.path.relpath(full_path, root_dir)
 
@@ -4950,7 +5170,7 @@ def search_files(
 
                 # If query matches the filename itself, record that immediately
                 matched_lines = []
-                if q_lower in fname_lower:
+                if find(fname) >= 0:
                     matched_lines.append("  (Matched in filename)")
 
                 ext = os.path.splitext(fname_lower)[1]
@@ -4980,26 +5200,37 @@ def search_files(
                         pass
 
                 if text_to_scan and not _check_phi_guardrail(full_path, text_to_scan):
-                    for line_num, line in enumerate(text_to_scan.splitlines(), start=1):
-                        if q_lower in line.lower():
-                            snippet = line.strip()
-                            if len(snippet) > 140:
-                                idx = snippet.lower().find(q_lower)
-                                start = max(0, idx - 40)
-                                snippet = ("..." if start > 0 else "") + snippet[start : start + 140] + "..."
-                            matched_lines.append(f"  L{line_num}: {snippet}")
-                            if len(matched_lines) >= 4:
+                    lines = text_to_scan.split("\n")   # the same line numbers read_file's start_line counts
+                    if lines and lines[-1] == "":
+                        lines.pop()
+                    hits: dict[int, int] = {}   # line number -> where in the line
+                    for line_num, line in enumerate(lines, start=1):
+                        at = find(line)
+                        if at >= 0:
+                            hits[line_num] = at
+                            if len(hits) >= MAX_MATCHES_PER_FILE:
                                 break
+                    shown: set[int] = set()
+                    for hit in hits:
+                        for n in range(max(hit - context, 1), min(hit + context, len(lines)) + 1):
+                            if n in shown:
+                                continue
+                            shown.add(n)
+                            matched_lines.append(f"  L{n}: {_snippet(lines[n - 1], hits[n])}" if n in hits
+                                                 else f"  L{n}- {_snippet(lines[n - 1])}")
 
                 if matched_lines:
                     results.append(f"Match: {rel_path}\n" + "\n".join(matched_lines))
                     if len(results) >= max_results:
                         break
 
-            if len(results) >= max_results:
+            if len(results) >= max_results or timed_out:
                 break
 
         skipped = "".join(f"\nNote: some documents were not searched: {reason}" for reason in sorted(unreadable))
+        if timed_out:
+            skipped += (f"\nNote: the search was stopped after {SEARCH_DEADLINE_SECONDS} seconds, so these results are not "
+                        "complete. Search a smaller folder or use file_pattern to narrow it, and tell the user it was cut short.")
         if not results:
             return (
                 f"No matches found in '{root_dir}' for query='{query}', file_pattern='{file_pattern}' "
@@ -7012,6 +7243,23 @@ _TASKS: list[dict] = []           # the current checklist: [{"text", "status"}]
 _PLAN_GRANT = {"turn": None}      # the turn in which the user approved a plan without per-file prompts
 PLAN_GRANT_KINDS = {"write", "read_outside"}  # never shell, Outlook, the clipboard, or instruction files
 
+# Every request re-sends the conversation, so how the model works decides what a day of use costs. Kept in code,
+# not in the persona file, so an edited persona still gets it. Nothing here may change during a session: the
+# system prompt has to stay the same from one request to the next (see test_the_prefix_is_stable).
+ECONOMY_GUIDANCE = (
+    "\n# Working Economically\n"
+    "- Each step you take re-sends this whole conversation, so take few steps and keep what you read small.\n"
+    "- Make tool calls that do not depend on each other together, in one reply (three files read at once), not one per reply.\n"
+    "- Search before you read: `search_files` gives line numbers, and `read_file` takes `start_line`/`end_line` (or `pages` "
+    "for a PDF, `sheet`/`range` for Excel). When you are looking for something, read that part, not the whole file. When "
+    "you need all of a file (to summarize or rewrite it), pass `whole` so it comes in one call, not several. A file "
+    "too long for one call comes back in parts, and each part says how to get the next.\n"
+    "- Do not read again what is still in this conversation. Large results from earlier requests are replaced by a one-line "
+    "note saying they were cleared; call the tool again only if you need that content.\n"
+    "- A read that names lines shows line numbers (`  12│ text`). They are not in the file: never put them in `edit_file`.\n"
+    "- Keep replies short unless the user asks for detail.\n"
+)
+
 PLAN_GUIDANCE = (
     "\n# Working with the user\n"
     "Most users are office staff, not programmers. Many have not used an AI assistant before, so you carry the "
@@ -7421,12 +7669,255 @@ def _load_persona() -> str:
     return FALLBACK_SYSTEM_PROMPT
 
 
+# ---------------------------------------------------------------------
+# What a session costs. Every request re-sends the whole conversation and the tool list, so the count that
+# matters is tokens in per request, times requests. The service's own counts are used when it sends them
+# (stream_options.include_usage); otherwise about four characters per token.
+# ---------------------------------------------------------------------
+
+_USAGE = {"requests": 0, "prompt": 0, "completion": 0,                   # this run of Eustace
+          "turn_requests": 0, "turn_prompt": 0, "turn_completion": 0,    # the request being answered
+          "real": False,                                                 # the service has sent its own counts
+          "anchor_tokens": 0, "anchor_chars": 0}                         # the last real size of the conversation
+
+_CONTEXT_ERROR = re.compile(
+    r"context (length|window)|maximum.{0,40}tokens|too many tokens|token count.{0,60}exceed|"
+    r"exceeds? the (maximum|limit|context)|(prompt|input|request).{0,30}too (long|large)", re.IGNORECASE)
+
+
+def _is_context_error(e: Exception) -> bool:
+    """Whether the service refused a request because the conversation no longer fits the model."""
+    if getattr(e, "status_code", None) not in (400, 413, 422):
+        return False
+    body = getattr(e, "body", None)
+    text = json.dumps(body, default=str) if body is not None else str(e)
+    return bool(_CONTEXT_ERROR.search(text))
+
+
+def _message_chars(messages: list[dict]) -> int:
+    return sum(len(str(m.get("content") or "")) + len(json.dumps(m.get("tool_calls") or "")) for m in messages)
+
+
+def _usage_option(model: str) -> bool | None:
+    """Whether to ask this model for token counts: True (it sends them), False (it refused or ignored the ask),
+    None (not tried yet)."""
+    known = _read_config().get("usage_counts")
+    value = known.get(model) if isinstance(known, dict) else None
+    return value if isinstance(value, bool) else None
+
+
+def _remember_usage_option(model: str, works: bool) -> None:
+    known = _read_config().get("usage_counts")
+    known = dict(known) if isinstance(known, dict) else {}
+    if known.get(model) is not works:
+        known[model] = works
+        _update_config(usage_counts=known)
+
+
+def _reset_usage_anchor() -> None:
+    """The conversation was replaced (/clear, /resume, compaction): its last measured size no longer applies."""
+    _USAGE.update(anchor_tokens=0, anchor_chars=0)
+
+
+class _ChatRequest:
+    """One request to the model, streamed. Counts it, asks for the service's token counts where that works, and
+    keeps what comes back in _USAGE. A model that has not been asked for counts yet is asked once: if the service
+    refuses the request for it, the same request is sent again without the ask and the answer is remembered in
+    config.json (usage_counts), so the extra request happens at most once per model."""
+
+    def __init__(self, messages: list[dict], tool_choice: str = "auto"):
+        self.messages = messages
+        self.kwargs = dict(model=MODEL, messages=messages, tools=TOOLS, tool_choice=tool_choice, stream=True)
+        self.worker = None
+        self.reply_chars = 0
+
+    def _start(self, with_counts: bool):
+        kwargs = dict(self.kwargs)
+        if with_counts:
+            kwargs["stream_options"] = {"include_usage": True}
+        _USAGE["requests"] += 1
+        _USAGE["turn_requests"] += 1
+        self.worker = _StreamWorker(**kwargs)
+        return self.worker
+
+    def cancel(self):
+        if self.worker is not None:
+            self.worker.cancel()
+
+    def __iter__(self):
+        model = self.kwargs["model"]
+        known = _usage_option(model)
+        asked = known is not False
+        usage, started, finished = None, False, False
+        try:
+            try:
+                for chunk in self._start(asked):
+                    started = True
+                    usage = getattr(chunk, "usage", None) or usage
+                    yield chunk
+                finished = True
+            except Exception as e:
+                # Only an untried ask is retried, and only when the service answered with a refusal before anything
+                # arrived: that may be the ask itself. A key or quota refusal (401, 403, 429) is never that.
+                status = getattr(e, "status_code", None)
+                if not (asked and known is None and not started and isinstance(status, int)
+                        and status not in (401, 403, 429) and not _is_context_error(e)):
+                    raise
+                self.cancel()
+                asked = False
+                for chunk in self._start(False):
+                    started = True
+                    yield chunk
+                finished = True
+                _remember_usage_option(model, False)   # reached only when the request got through without the ask
+        finally:
+            if finished and started and asked and known is None:   # a reply with nothing in it settles nothing
+                _remember_usage_option(model, usage is not None)
+            if started:   # also a reply that was stopped partway: what was sent was still sent
+                self._count(usage)
+
+    def _count(self, usage) -> None:
+        chars = _message_chars(self.messages)
+        prompt = getattr(usage, "prompt_tokens", None) if usage is not None else None
+        if isinstance(prompt, int) and prompt > 0:
+            completion = getattr(usage, "completion_tokens", None)
+            completion = completion if isinstance(completion, int) else self.reply_chars // 4
+            _USAGE.update(real=True, anchor_tokens=prompt, anchor_chars=chars)
+        else:
+            prompt, completion = chars // 4 + _tools_tokens(), self.reply_chars // 4
+        for key, n in (("prompt", prompt), ("completion", completion)):
+            _USAGE[key] += n
+            _USAGE["turn_" + key] += n
+
+
+def _tools_tokens() -> int:
+    """About what the tool list adds to every request."""
+    return len(json.dumps(TOOLS)) // 4
+
+
+# ---------------------------------------------------------------------
+# Clearing old results. A tool result stays in the conversation and is sent again with every later request, so
+# three PDFs read in the morning are paid for all day. When a request is finished, large results are taken out
+# of the conversation and a one-line note is left in their place. What a tool can simply fetch again (a file, a
+# search, the calendar) goes entirely; what it cannot (a command's output, the clipboard, a web search) keeps
+# its start and end. The full text is kept beside the session in <session>.results.jsonl.
+# ---------------------------------------------------------------------
+
+CLEAR_RESULT_CHARS = 2000        # what a tool can fetch again: anything larger is cleared
+CLEAR_ONCE_CHARS = 8000          # what it cannot fetch again (a pasted email, a command's output): only past this size,
+CLEAR_KEEP_HEAD, CLEAR_KEEP_TAIL = 3000, 1000   # ... and then this much of its start and end stays
+REFETCHABLE_TOOLS = {"read_file", "search_files", "list_directory", "list_inbox", "list_calendars", "get_calendar"}
+NEVER_CLEARED_TOOLS = {"load_skill"}   # a skill's instructions are followed for the rest of the conversation
+# Tools whose call carries text that is afterwards in a file the model can read. A drafted email is not one of
+# them: Eustace cannot read a draft back, so its text has to stay in the conversation to be revised.
+WRITES_A_FILE_TOOLS = {"write_file", "edit_file", "write_docx", "fill_docx_template", "update_excel", "write_pptx", "edit_pptx"}
+CLEARED_MARK = "cleared after request"
+
+
+def _results_path() -> str:
+    return os.path.join(SESSIONS_DIR, f"{AUTOSAVE_NAME}.results.jsonl")
+
+
+def _call_label(name: str, raw_args: str) -> str:
+    """A tool call in a few words, for the note left where its result was: read_file(regs\\a.pdf, pages=1-4)."""
+    try:
+        args = json.loads(raw_args or "{}")
+    except ValueError:
+        args = {}
+    parts = []
+    for key, value in (args.items() if isinstance(args, dict) else ()):
+        if isinstance(value, (str, int, float)) and not isinstance(value, bool) and str(value).strip():
+            shown = _clean_line(str(value), 80)
+            parts.append(shown if key in ("path", "query", "command") else f"{key}={shown}")
+    return f"{name}({', '.join(parts)})"[:240]
+
+
+def _clear_long_strings(value, turn: int):
+    """value with every string over CLEAR_RESULT_CHARS replaced by a note; (new value, whether anything changed)."""
+    if isinstance(value, str):
+        if len(value) > CLEAR_RESULT_CHARS and CLEARED_MARK not in value[:200]:
+            return f"[{len(value):,} characters, {CLEARED_MARK} {turn} to save space]", True
+        return value, False
+    if isinstance(value, list):
+        done = [_clear_long_strings(v, turn) for v in value]
+        return [v for v, _ in done], any(c for _, c in done)
+    if isinstance(value, dict):
+        done = {k: _clear_long_strings(v, turn) for k, v in value.items()}
+        return {k: v for k, (v, _) in done.items()}, any(c for _, c in done.values())
+    return value, False
+
+
+def clear_old_results(messages: list[dict], turn: int) -> int:
+    """Shrinks every large tool result (and the text of a call that wrote a file) in the conversation, in place. Returns the characters taken out. Safe to run again: what it leaves
+    behind is under the size it looks for."""
+    if _read_config().get("keep_tool_results") is True:
+        return 0
+    calls: dict[str, tuple[str, str]] = {}
+    saved, kept = 0, []
+    for m in messages:
+        if m.get("role") == "assistant":
+            for tc in m.get("tool_calls") or []:
+                fn = tc.get("function") or {}
+                calls[tc.get("id", "")] = (fn.get("name", ""), fn.get("arguments", ""))
+                # The text a call wrote is on disk now. A call that carries a provider's signature is left as it
+                # is: the signature may be checked against the arguments.
+                if (tc.get("extra_content") or fn.get("name") not in WRITES_A_FILE_TOOLS
+                        or len(fn.get("arguments") or "") <= CLEAR_RESULT_CHARS):
+                    continue
+                try:
+                    args, changed = _clear_long_strings(json.loads(fn["arguments"]), turn)
+                except ValueError:
+                    continue
+                if changed:
+                    shorter = json.dumps(args, ensure_ascii=False)
+                    saved += len(fn["arguments"]) - len(shorter)
+                    fn["arguments"] = shorter
+        elif m.get("role") == "tool":
+            content = m.get("content")
+            name, raw_args = calls.get(m.get("tool_call_id", ""), ("", ""))
+            limit = CLEAR_RESULT_CHARS if name in REFETCHABLE_TOOLS else CLEAR_ONCE_CHARS
+            if not isinstance(content, str) or len(content) <= limit or name in NEVER_CLEARED_TOOLS:
+                continue
+            label = _call_label(name or "tool", raw_args)
+            if name in REFETCHABLE_TOOLS:
+                m["content"] = (f"[{label}: {len(content):,} characters, {CLEARED_MARK} {turn} to save space. "
+                                "Call it again if you need what it said.]")
+            else:
+                gone = len(content) - CLEAR_KEEP_HEAD - CLEAR_KEEP_TAIL
+                m["content"] = (content[:CLEAR_KEEP_HEAD] + f"\n... [{gone:,} characters here, {CLEARED_MARK} {turn} to save space] ...\n"
+                                + content[-CLEAR_KEEP_TAIL:])
+            saved += len(content) - len(m["content"])
+            kept.append({"request": turn, "tool": name, "arguments": raw_args[:2000], "result": content})
+    if kept:
+        try:
+            os.makedirs(SESSIONS_DIR, exist_ok=True)
+            with open(_results_path(), "a", encoding="utf-8") as f:
+                for entry in kept:
+                    f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except OSError:
+            pass   # the conversation is still made smaller; the full text can be fetched again
+    return saved
+
+
+DEFAULT_COMPACT_TOKENS = 100_000
+
+
+def get_compact_threshold(model: str | None = None) -> int:
+    """Conversation size (tokens) past which it is summarized before the next request. config.json
+    "auto_compact_tokens": a number for every model, or {"<model id>": n, "default": n}. 0 turns it off."""
+    value = _read_config().get("auto_compact_tokens", DEFAULT_COMPACT_TOKENS)
+    if isinstance(value, dict):
+        value = value.get(model or MODEL, value.get("default", DEFAULT_COMPACT_TOKENS))
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        return DEFAULT_COMPACT_TOKENS
+    return int(value)
+
+
 def build_system_prompt() -> str:
     """Loads global system_prompt.md from ~/.eustace/ and optional local AGENT.md."""
     cwd = os.getcwd()
     base_prompt = _load_persona()
 
-    tool_names = ", ".join(f"`{name}`" for name in AVAILABLE_FUNCTIONS.keys())
     if DEV_MODE:
         data_policy = (
             "- Data Handling Policy (DEV MODE): This session uses the PUBLIC Google Gemini API, not GenAI.mil. It exists "
@@ -7445,9 +7936,9 @@ def build_system_prompt() -> str:
     env_context = (
         f"\n\n# {heading}\n"
         f"- Current Working Directory: `{cwd}`\n"
-        f"- Available Tools: {tool_names}\n"
         f"{data_policy}"
         f"{PLAN_GUIDANCE}"
+        f"{ECONOMY_GUIDANCE}"
     )
 
     # Instruction files: ~/.eustace/AGENT.md loads silently (it lives in the protected home). Project AGENT.md
@@ -8264,11 +8755,15 @@ def _turn_summary(actions: int, seconds: float) -> str:
 def run_agent_turn(messages: list[dict], request: str | None = None):
     """Streams responses & tool calls with instant ESC or Ctrl+C cancellation. `request` is what the user typed,
     used to name this turn's file changes in /undo (default: the latest user message)."""
-    turn_start_len = len(messages)
     partial_reply = ""
     APPROVAL_HANDLER.reset_turn()
     _TURN["id"] += 1
     turn = _TURN["id"]
+    _USAGE.update(turn_requests=0, turn_prompt=0, turn_completion=0)
+    _auto_compact(messages)
+    turn_start_len = len(messages)
+    finished = False        # the request was answered in full (not paused, stopped, or failed)
+    shrunk = False          # the conversation was already made smaller once after the model refused its size
     _TURN["request"] = _clean_line(request if request is not None else _request_label(messages), 200)
     _PLAN_GRANT["turn"] = None
     _ACTIVITY.update(using=[], changed=[])
@@ -8289,13 +8784,7 @@ def run_agent_turn(messages: list[dict], request: str | None = None):
             again = "No reply yet, asking again... " if empty_replies else "Thinking..."
             _show_status_line(f"{again}{' ' + progress if progress else ''} (press ESC or Ctrl+C to stop)")
 
-            stream = _StreamWorker(
-                model=MODEL,
-                messages=messages,
-                tools=TOOLS,
-                tool_choice="auto",
-                stream=True,
-            )
+            stream = _ChatRequest(messages)
 
             full_reply = ""
             tool_calls_buffer = {}
@@ -8321,6 +8810,7 @@ def run_agent_turn(messages: list[dict], request: str | None = None):
                     if delta.content:
                         full_reply += delta.content
                         partial_reply = full_reply
+                        stream.reply_chars += len(delta.content)
                         if SCREEN is not None:
                             SCREEN.set_preview(_sanitize_for_display(full_reply))
                         else:
@@ -8340,6 +8830,16 @@ def run_agent_turn(messages: list[dict], request: str | None = None):
 
                     for tc in delta.tool_calls or []:
                         _accumulate_tool_call(tool_calls_buffer, tc)
+                        stream.reply_chars += len(getattr(getattr(tc, "function", None), "arguments", None) or "")
+            except Exception as e:
+                # The conversation no longer fits the model. Make it smaller and ask again, once per request.
+                if shrunk or not _is_context_error(e):
+                    raise
+                shrunk = True
+                stream.cancel()
+                turn_start_len = _shrink_after_refusal(messages, turn_start_len, turn, e)
+                partial_reply = ""
+                continue
             finally:
                 if live is not None:
                     live.stop()
@@ -8462,6 +8962,7 @@ def run_agent_turn(messages: list[dict], request: str | None = None):
             if SCREEN is None:
                 print()
             messages.append({"role": "assistant", "content": full_reply})
+            finished = True
             break
 
     except KeyboardInterrupt:
@@ -8493,6 +8994,12 @@ def run_agent_turn(messages: list[dict], request: str | None = None):
     finally:
         _abandon_status_line()
         _PLAN_GRANT["turn"] = None
+        if finished:
+            # Only once the answer is given: a paused or stopped request is carried on from what it had read
+            cleared = clear_old_results(messages, turn)
+            if cleared:
+                _detail(f"  [dim]Cleared {cleared:,} characters of old tool results from the conversation (kept in "
+                        f"{escape(os.path.basename(_results_path()))}).[/dim]")
         if _TURN["actions"]:   # counted in the full-screen view only
             console.print(f"  [dim]{escape(_turn_summary(_TURN['actions'], time.monotonic() - started))}[/dim]")
         _finalize_checkpoints(turn)
@@ -8521,19 +9028,14 @@ def compact_messages(messages: list[dict]) -> list[dict]:
     _show_status_line("Compacting conversation... (press ESC or Ctrl+C to cancel)")
     # Same worker as a normal turn, so ESC cancels. The history contains tool calls, so the tool list must
     # accompany it; tool_choice "none" makes the model answer in text.
-    worker = _StreamWorker(
-        model=MODEL,
-        messages=messages + [{"role": "user", "content": COMPACT_INSTRUCTION}],
-        tools=TOOLS,
-        tool_choice="none",
-        stream=True,
-    )
+    worker = _ChatRequest(messages + [{"role": "user", "content": COMPACT_INSTRUCTION}], tool_choice="none")
     summary = ""
     try:
         for chunk in worker:
             delta = chunk.choices[0].delta if chunk.choices else None
             if delta is not None and delta.content:
                 summary += delta.content
+                worker.reply_chars = len(summary)
     finally:
         worker.cancel()
         _clear_status_line()
@@ -8541,6 +9043,7 @@ def compact_messages(messages: list[dict]) -> list[dict]:
     summary = summary.strip()
     if not summary:
         raise RuntimeError("Model returned an empty summary; history left unchanged.")
+    _reset_usage_anchor()
 
     return [
         {"role": "system", "content": build_system_prompt()},
@@ -8548,6 +9051,53 @@ def compact_messages(messages: list[dict]) -> list[dict]:
                                     + (f"\n\nCurrent checklist:\n{tasks_summary()}" if _TASKS else "")},
         {"role": "assistant", "content": "Understood. I have the summary and will continue from here."},
     ]
+
+def _auto_compact(messages: list[dict]) -> bool:
+    """Before a request: when the conversation is past the size set for this model, it is saved and replaced by
+    a summary, and the request just typed (the last message) goes on top of that. A summary that fails or is
+    cancelled with ESC leaves the conversation as it was, and the request is still answered."""
+    limit = get_compact_threshold()
+    size = _estimate_tokens(messages)
+    if not limit or size <= limit or len(messages) < 4:
+        return False
+    request = messages.pop() if messages[-1].get("role") == "user" else None
+    try:
+        save_session(messages, quiet=True)
+        messages[:] = compact_messages(messages)
+        console.print(f"  [dim cyan]✓ The conversation had grown to about {_short_count(size)} tokens (limit {_short_count(limit)}), so it "
+                      "was summarized to keep requests small. The full conversation is saved; /resume lists it.[/dim cyan]")
+        return True
+    except KeyboardInterrupt:
+        console.print("  [dim yellow]Summarizing was cancelled; going on with the full conversation.[/dim yellow]")
+    except Exception as e:
+        console.print(f"  [dim yellow]The conversation could not be summarized ({escape(_clean_line(str(e), 200))}); "
+                      "going on with all of it.[/dim yellow]")
+    finally:
+        if request is not None:
+            messages.append(request)
+    return False
+
+
+def _shrink_after_refusal(messages: list[dict], turn_start: int, turn: int, error: Exception) -> int:
+    """The model refused the conversation as too long, in the middle of a request. Large tool results are
+    cleared (this request's too), the rest is summarized, and the request is put back on top to be carried on.
+    Returns where the request now starts. Raises the model's own error when summarizing does not work either."""
+    console.print("  [dim yellow]The conversation has grown past what the model accepts. Summarizing it and carrying on...[/dim yellow]")
+    request = messages[turn_start - 1].get("content") if 0 < turn_start <= len(messages) else ""
+    _close_open_tool_calls(messages, turn_start)
+    save_session(messages, quiet=True)
+    clear_old_results(messages, turn)
+    try:
+        compacted = compact_messages(messages)
+    except KeyboardInterrupt:
+        raise
+    except Exception:
+        raise error from None
+    messages[:] = compacted + [{"role": "user", "content":
+                                "Carry on with this request. The summary above was made partway through it, so do not "
+                                f"repeat what it says is already done:\n\n{request}"}]
+    return len(messages)
+
 
 # =====================================================================
 # PERSISTENT SESSIONS (/save, /resume, /sessions, autosave)
@@ -8600,6 +9150,11 @@ def _prune_autosaves() -> None:
         autos = sorted(f for f in os.listdir(SESSIONS_DIR) if re.fullmatch(r"auto_\d{8}_\d{6}\.json", f))
         for stale in autos[:-MAX_AUTOSAVES]:  # the timestamped names sort chronologically
             os.remove(os.path.join(SESSIONS_DIR, stale))
+        keep = {f[:-len(".json")] for f in autos[-MAX_AUTOSAVES:]} | {AUTOSAVE_NAME}
+        for f in os.listdir(SESSIONS_DIR):   # the cleared tool results kept beside each autosave go with it
+            m = re.fullmatch(r"(auto_\d{8}_\d{6})\.results\.jsonl", f)
+            if m and m.group(1) not in keep:
+                os.remove(os.path.join(SESSIONS_DIR, f))
     except OSError:
         pass
 
@@ -9883,7 +10438,7 @@ class _Screen:
                  (7, [("class:admin", ADMIN_BADGE)] if ELEVATED else []),
                  (3, [("class:bar", _short_folder())]),
                  (2, [("class:bar", short_model_label(MODEL))]),
-                 (1, [("class:bar", f"~{_short_count(_TURN['tokens'])} tokens")] if _TURN["tokens"] else []),
+                 (1, [("class:bar", _tokens_label(_TURN['tokens']))] if _TURN["tokens"] else []),
                  (5, [("class:auto", AUTO_BADGE.strip())] if PERMISSION_MODE == "auto" else []),
                  (8, [(api_style, api)])]
         parts = [(rank, part) for rank, part in parts if part]
@@ -10172,9 +10727,19 @@ class _UserMessage:
 
 
 def _estimate_tokens(messages: list[dict]) -> int:
-    """Rough size of the conversation: about four characters per token. An estimate, not the provider's count."""
-    chars = sum(len(str(m.get("content") or "")) + len(json.dumps(m.get("tool_calls") or "")) for m in messages)
+    """Size of the conversation in tokens. Once the service has reported the size of a request, that count is
+    the starting point and only what changed since is estimated (about four characters per token); before
+    that, all of it is an estimate."""
+    chars = _message_chars(messages)
+    if _USAGE["anchor_tokens"]:
+        return max(_USAGE["anchor_tokens"] + (chars - _USAGE["anchor_chars"]) // 4, chars // 8)
     return chars // 4
+
+
+def _tokens_label(n: int) -> str:
+    """'~84.0k / 100.0k tokens': the conversation's size against the size at which it is summarized."""
+    limit = get_compact_threshold()
+    return f"~{_short_count(n)}" + (f" / {limit // 1000}k" if limit >= 1000 else "") + " tokens"
 
 
 FOLDER_ROOM = 34   # cells the top row gives the working folder before the middle of its path is left out
@@ -10228,7 +10793,7 @@ def _read_user_input(messages: list[dict]) -> str:
     folder = "~" + cwd[len(home):] if os.path.normcase(cwd).startswith(os.path.normcase(home)) else cwd
     left = f"{short_model_label(MODEL)}{' · DEV' if DEV_MODE else ''} · {folder}"
     console.print()
-    text = _prompt_box(left, f"~{_short_count(_estimate_tokens(messages))} tokens")
+    text = _prompt_box(left, _tokens_label(_estimate_tokens(messages)))
     # The box erases itself; leave the message in the transcript the way a plain prompt would
     console.print("[bold cyan]>[/bold cyan] " + escape(_sanitize_for_display(text)).replace("\n", "\n  "))
     return text
@@ -10287,13 +10852,56 @@ def _cmd_copy(state: dict, arg: str) -> None:
         console.print(f"[green]✓ Copied {what} ({len(text):,} characters). Ctrl+V pastes it.[/green]")
 
 
+def _largest_items(messages: list[dict], count: int = 5) -> list[tuple[int, str]]:
+    """The biggest things in the conversation, as (characters, what it is)."""
+    calls, items = {}, []
+    for m in messages:
+        role = m.get("role")
+        if role == "assistant":
+            for tc in m.get("tool_calls") or []:
+                fn = tc.get("function") or {}
+                calls[tc.get("id", "")] = _call_label(fn.get("name", ""), fn.get("arguments", ""))
+                items.append((len(fn.get("arguments") or ""), "what Eustace sent to " + calls[tc.get("id", "")]))
+        size = len(str(m.get("content") or ""))
+        if role == "tool":
+            items.append((size, "result of " + calls.get(m.get("tool_call_id", ""), "a tool")))
+        elif role == "system":
+            items.append((size, "Eustace's instructions (sent with every request)"))
+        elif role == "user":
+            items.append((size, "your message: " + _clean_line(_message_text(m), 50)))
+        elif role == "assistant" and size:
+            items.append((size, "Eustace's reply: " + _clean_line(_message_text(m), 50)))
+    return sorted(items, key=lambda item: item[0], reverse=True)[:count]
+
+
+def _cmd_cost(state: dict, arg: str) -> None:
+    """/cost: what this session has used, and what is taking up room in the conversation."""
+    def line(requests: int, prompt: int, completion: int) -> str:
+        return (f"{requests} request{'' if requests == 1 else 's'} to the model · {_short_count(prompt)} tokens sent · "
+                f"{_short_count(completion)} received")
+    exact = _USAGE["real"]
+    console.print(
+        f"  [dim]Last request you made:[/dim] {line(_USAGE['turn_requests'], _USAGE['turn_prompt'], _USAGE['turn_completion'])}\n"
+        f"  [dim]Since Eustace started:[/dim] {line(_USAGE['requests'], _USAGE['prompt'], _USAGE['completion'])}\n"
+        f"  [dim]The conversation now:[/dim]  {_tokens_label(_estimate_tokens(state['messages']))}"
+        + (" [dim](summarized by itself past the second number)[/dim]" if get_compact_threshold() else "") + "\n"
+        f"  [dim]Every request also carries the list of tools, about {_short_count(_tools_tokens())} tokens.[/dim]\n"
+        + ("  [dim]Token counts are the service's own.[/dim]" if exact else
+           "  [dim]Token counts are estimates (about four characters each): the service has not sent its own.[/dim]"))
+    items = [(size, what) for size, what in _largest_items(state["messages"]) if size]
+    if items:
+        console.print("  [dim]Largest things in the conversation (each is sent again with every request):[/dim]")
+        for size, what in items:
+            console.print(f"    {_short_count(size):>7} characters  {escape(_visible_controls(what))}")
+
+
 def _cmd_status(state: dict, arg: str) -> None:
     turns = sum(1 for m in state["messages"] if m.get("role") == "user")
     console.print(
         f"  [dim]Model:[/dim]    {escape(MODEL)} [dim]({escape(BACKEND_NAME)})[/dim]\n"
         f"  [dim]Endpoint:[/dim] {escape(BACKEND_BASE_URL)} [dim]· {escape(API_STATUS_LABELS[API_STATUS['state']])}[/dim]\n"
         f"  [dim]Folder:[/dim]   {escape(os.getcwd())}\n"
-        f"  [dim]Session:[/dim]  {escape(AUTOSAVE_NAME)} [dim]({turns} turns, about {_short_count(_estimate_tokens(state['messages']))} tokens)[/dim]\n"
+        f"  [dim]Session:[/dim]  {escape(AUTOSAVE_NAME)} [dim]({turns} turns, {_tokens_label(_estimate_tokens(state['messages']))}; /cost has more)[/dim]\n"
         f"  [dim]Mode:[/dim]     {'auto' if PERMISSION_MODE == 'auto' else 'default (asks before writes and commands)'} "
         f"[dim]· {len(get_allow_rules())} allow rule(s)[/dim]"
         + (" [bold red]· running as Administrator: auto mode unavailable[/bold red]" if ELEVATED else "") + "\n"
@@ -10342,6 +10950,7 @@ def _cmd_resume(state: dict, arg: str) -> None:
     if restored is not None:
         state["messages"] = restored
         APPROVAL_HANDLER.reset_session()
+        _reset_usage_anchor()
         set_tasks(tasks_from_messages(restored))
 
 
@@ -10372,6 +10981,7 @@ def _cmd_compact(state: dict, arg: str) -> None:
 
 def _cmd_clear(state: dict, arg: str) -> None:
     APPROVAL_HANDLER.reset_session()
+    _reset_usage_anchor()
     state["messages"] = [{"role": "system", "content": build_system_prompt()}]
     state.pop("pending_note", None)
     set_tasks([])
@@ -10542,6 +11152,7 @@ COMMANDS: dict[str, tuple[str, typing.Callable[[dict, str], None]]] = {
     "/resume": ("Pick a saved session to restore, or name one: /resume [name or number]", _cmd_resume),
     "/sessions": ("Pick a saved session to restore", _cmd_sessions),
     "/compact": ("Summarize the conversation to free up context", _cmd_compact),
+    "/cost": ("What this session has used, and what takes up room in the conversation", _cmd_cost),
     "/clear": ("Start over with an empty conversation", _cmd_clear),
     "/model": ("Choose the model: /model [id]", _cmd_model),
     "/auto": ("Switch auto mode (also Shift+Tab): /auto [on|off]", _cmd_auto),

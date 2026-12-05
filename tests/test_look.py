@@ -288,7 +288,7 @@ class TopRowTests(SessionCase):
             cli._TURN["tokens"] = 12345
             with mock.patch.object(cli, "_short_folder", lambda: "~\\Projects\\Vultron"):
                 bar = self.bar(screen)
-            order = ["~\\Projects\\Vultron", cli.short_model_label(cli.MODEL), "~12.3k tokens", "● API key OK"]
+            order = ["~\\Projects\\Vultron", cli.short_model_label(cli.MODEL), "~12.3k / 100k tokens", "● API key OK"]
             self.assertEqual(sorted(order, key=bar.index), order)
             self.assertEqual(cli.cell_len(bar), 140)                 # it fills the row and ends at its edge
             self.assertTrue(bar.endswith("● API key OK "))
@@ -343,12 +343,12 @@ class TopRowTests(SessionCase):
         def script(pipe, screen):
             mode(screen, "input")
             seen["at_start"] = cli._TURN["tokens"]              # the instructions Eustace starts with
-            self.assertIn(f"~{cli._short_count(seen['at_start'])} tokens", self.bar(screen))
+            self.assertIn(f"~{cli._short_count(seen['at_start'])} / 100k tokens", self.bar(screen))
             pipe.send_text("tell me a long story" + ENTER)
             wait_for(lambda: "The end." in screen.transcript.plain_text())
             mode(screen, "input")
             seen["after_reply"] = cli._TURN["tokens"]
-            self.assertIn(f"~{cli._short_count(seen['after_reply'])} tokens", self.bar(screen))
+            self.assertIn(f"~{cli._short_count(seen['after_reply'])} / 100k tokens", self.bar(screen))
             pipe.send_text("/clear" + ENTER)
             wait_for(lambda: "Context cleared" in screen.transcript.plain_text())
             mode(screen, "input")
