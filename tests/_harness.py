@@ -90,7 +90,8 @@ def sandbox(client=None, approval=None):
              "GLOBAL_PROMPT_PATH", "client", "APPROVAL_HANDLER", "check_user_abort", "ELEVATED", "PERMISSION_MODE",
              "AGENTS_SKILLS_HOME", "SHIPPED_PROMPT_PATH", "_UPDATE_HOME", "_console_font_face", "_console_is_hosted",
              "_install_star_font", "_read_console_font", "_set_console_font", "BUILTIN_SKILLS_DIRS", "CLASSIC_UI",
-             "_ensure_star_font", "_console_lacks_star_font", "_check_start_command")
+             "_ensure_star_font", "_console_lacks_star_font", "_check_start_command", "_read_console_title",
+             "_set_console_title")
     saved = {n: getattr(cli, n) for n in names if hasattr(cli, n)}
     cwd = os.getcwd()
     cli.console = cli.Console(file=io.StringIO(), width=120)  # keep test logs readable; inspect via cli.console.file
@@ -111,6 +112,9 @@ def sandbox(client=None, approval=None):
     # Eustace switches its window's font at startup; tests must never do that to the window they run in
     cli._read_console_font = lambda: None
     cli._set_console_font = lambda info: False
+    # ... and it titles its window; the same goes for the title of the window the tests run in
+    cli._read_console_title = lambda: None
+    cli._set_console_title = lambda title: False
     cli._install_star_font = lambda brief=False: 0  # an update installs the font; never on the machine running tests
     cli._ensure_star_font = lambda: None            # every start checks the font; the same goes for that
     cli._check_start_command = lambda: None         # a start may set up the typed command; never on this machine
@@ -135,6 +139,7 @@ def sandbox(client=None, approval=None):
         for n, v in saved.items():
             setattr(cli, n, v)
         cli.SKILLS.clear()
+        cli._TITLE_BEFORE.clear()
         cli._STAR.update(on=False, text=None, frame=0, drawn=0.0, plain=False)
         # a test that ran main() switched Eustace's log on; it must not outlive the test's home folder
         if cli._LOG_STATE["handler"] is not None:

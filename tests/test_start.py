@@ -813,14 +813,14 @@ class FirstStartTests(unittest.TestCase):
 
     def test_main_runs_the_check_before_the_screen_starts(self):
         order = []
-        names = ("_setup_logging", "_check_start_command", "_ensure_star_font", "_adopt_star_font", "_refresh_star",
-                 "_init_client", "start_api_key_check", "_session")
+        names = ("_setup_logging", "_check_start_command", "_adopt_window_title", "_ensure_star_font", "_adopt_star_font",
+                 "_refresh_star", "_init_client", "start_api_key_check", "_session")
         with contextlib.ExitStack() as stack:
             for name in names:
                 stack.enter_context(mock.patch.object(cli, name, lambda name=name: order.append(name)))
             stack.enter_context(mock.patch.object(cli, "_fullscreen_wanted", lambda: False))
             cli.main()
-        self.assertEqual(order[:3], ["_setup_logging", "_check_start_command", "_ensure_star_font"])
+        self.assertEqual(order[:4], ["_setup_logging", "_check_start_command", "_adopt_window_title", "_ensure_star_font"])
         self.assertEqual(order[-1], "_session")
 
 
