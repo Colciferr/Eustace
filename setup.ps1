@@ -126,17 +126,23 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 
-# 4. Star font (your account only, no admin rights). Skipped when config.json says "star": "off"; never fatal.
-$bin = $null
-try { $bin = (& $py -m pipx environment --value PIPX_BIN_DIR 2>$null | Select-Object -Last 1) } catch { }
-$candidates = @()
-if ($bin) { $candidates += (Join-Path "$bin".Trim() "eustace.exe") }
-$candidates += (Join-Path $env:USERPROFILE ".local\bin\eustace.exe")
-$exe = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-if ($exe) {
-    & $exe --install-font auto
+# 4. Star font (your account only, no admin rights), then the typed command. Both run through the install's own
+# Python and never through eustace.exe, which some PCs refuse to run (-P: this folder holds a cli.py of its
+# own, and Python must take the installed one). The second step checks what typing
+# "eustace" does in a new window and, when that would not start this install, sets up a way that does.
+# Neither is fatal: the last line below says how to start Eustace either way.
+$venvs = $null
+try { $venvs = (& $py -m pipx environment --value PIPX_LOCAL_VENVS 2>$null | Select-Object -Last 1) } catch { }
+$envPython = $null
+if ($venvs) { $envPython = Join-Path "$venvs".Trim() "eustace\Scripts\python.exe" }
+$typed = $false
+if ($envPython -and (Test-Path $envPython)) {
+    & $envPython -P -m eustace --install-font auto
+    & $envPython -P -m eustace --fix-start
+    $typed = ($LASTEXITCODE -eq 0)
 } else {
-    Write-Host "[..] Could not find eustace.exe to install the star font; run  eustace --install-font  later."
+    Write-Host "[..] Could not find the install's Python to finish setup; run  eustace --install-font  and  eustace --fix-start  later."
+    $typed = $true
 }
 
 # 5. Global config
@@ -151,5 +157,9 @@ if (-not (Test-Path $prompt)) {
 }
 
 Write-Host ""
-Write-Host "Done. Open a NEW terminal and run:  eustace" -ForegroundColor Green
+if ($typed) {
+    Write-Host "Done. Open a NEW terminal and run:  eustace" -ForegroundColor Green
+} else {
+    Write-Host "Done. To start Eustace, run the line shown above that begins with &" -ForegroundColor Yellow
+}
 Write-Host "On first run it asks for your AI service's API address and your API key, and saves both to $cfg\.env"

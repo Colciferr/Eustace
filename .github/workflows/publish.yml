@@ -51,6 +51,7 @@ jobs:
             grep -qx ".*\.data/data/share/eustace/$f" <<< "$listing" || { echo "::error::$f is missing from the wheel"; exit 1; }
           done
           grep -qx "cli.py" <<< "$listing" || { echo "::error::cli.py is missing from the wheel"; exit 1; }
+          grep -qx "eustace.py" <<< "$listing" || { echo "::error::eustace.py (python -m eustace) is missing from the wheel"; exit 1; }
       - uses: actions/upload-artifact@v4
         with:
           name: dist
@@ -104,3 +105,11 @@ jobs:
           if ($update -notmatch "a release from the package index") { exit 1 }
           eustace --install-font
           if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: The same release starts through Python alone, for PCs that refuse to run eustace.exe
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          $venvs = (python -m pipx environment --value PIPX_LOCAL_VENVS | Select-Object -Last 1).Trim()
+          $version = (& "$venvs\eustace\Scripts\python.exe" -P -m eustace --version) -join ""
+          $version
+          if ($version -ne "Eustace v${{ needs.build.outputs.version }}") { exit 1 }

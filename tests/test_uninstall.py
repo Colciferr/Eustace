@@ -40,6 +40,8 @@ def _patched(answer="y", popen_error=None, font_error=None):
             return answer
 
         stack.enter_context(mock.patch.object(cli, "_remove_star_font", remove_font))
+        # the start command lives in the account's PATH and PowerShell profile; never this machine's (test_start)
+        stack.enter_context(mock.patch.object(cli, "_remove_start_command", lambda later=None: []))
         stack.enter_context(mock.patch.object(cli, "_installed_font_files", lambda: list(fonts)))
         stack.enter_context(mock.patch.object(cli, "_UPDATE_HOME", settings))
         stack.enter_context(mock.patch("builtins.input", fake_input))
