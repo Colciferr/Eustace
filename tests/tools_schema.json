@@ -20,13 +20,37 @@
     "type": "function",
     "function": {
       "name": "read_file",
-      "description": "Read the contents of a file on the user's local PC. Supports plaintext, code, CSV, Excel (.xlsx/.xlsm), PDF (.pdf), Word (.docx), PowerPoint (.pptx), and saved Outlook emails (.msg: who sent it, when, to whom, the subject, the text, and the attachment names).",
+      "description": "Read a file on the user's local PC: plaintext, code, CSV, Excel (.xlsx/.xlsm), PDF, Word (.docx), PowerPoint (.pptx), and saved Outlook emails (.msg). One call returns about the first 10,000 characters of a long file and says how to read on. A read that names lines shows line numbers; they are not part of the file.",
       "parameters": {
         "type": "object",
         "properties": {
           "path": {
             "type": "string",
             "description": "Relative or absolute path to the file to read."
+          },
+          "start_line": {
+            "type": "integer",
+            "description": "First line to read (1 is the first). Use it to go on where an earlier read stopped, or to read around a search hit."
+          },
+          "end_line": {
+            "type": "integer",
+            "description": "Last line to read. Leave out to read as far as one call allows."
+          },
+          "pages": {
+            "type": "string",
+            "description": "PDF only: pages to read, like '3-7' or '12'."
+          },
+          "sheet": {
+            "type": "string",
+            "description": "Excel only: the sheet to read (default: the first, when range is given)."
+          },
+          "range": {
+            "type": "string",
+            "description": "Excel only: the cells to read, like 'A1:F200'."
+          },
+          "whole": {
+            "type": "boolean",
+            "description": "True when you need all of a long file at once (to summarize or rewrite it): one call then returns up to 28,000 characters. Leave it out when you are looking for something in the file."
           }
         },
         "required": [
@@ -391,7 +415,7 @@
     "type": "function",
     "function": {
       "name": "search_files",
-      "description": "Search recursively across a directory tree by filename pattern and/or inside file contents (searches plaintext, code, CSV, Word .docx, Excel .xlsx, PDF .pdf, PowerPoint .pptx, and saved Outlook emails .msg in one call).",
+      "description": "Search recursively across a directory tree by filename pattern and/or inside file contents (searches plaintext, code, CSV, Word .docx, Excel .xlsx, PDF .pdf, PowerPoint .pptx, and saved Outlook emails .msg in one call). Each hit gives its line number (L12), which read_file's start_line takes.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -401,7 +425,7 @@
           },
           "query": {
             "type": "string",
-            "description": "Optional case-insensitive text or keyword to search for inside files and filenames."
+            "description": "Optional text or keyword to search for inside files and filenames (case-insensitive unless case_sensitive)."
           },
           "file_pattern": {
             "type": "string",
@@ -410,6 +434,18 @@
           "max_results": {
             "type": "integer",
             "description": "Maximum number of matching files to return (default 30)."
+          },
+          "regex": {
+            "type": "boolean",
+            "description": "True to treat query as a regular expression (Python syntax), matched line by line."
+          },
+          "context_lines": {
+            "type": "integer",
+            "description": "Lines to show before and after each matching line (0-5, default 0)."
+          },
+          "case_sensitive": {
+            "type": "boolean",
+            "description": "True to match upper and lower case exactly."
           }
         },
         "required": []
