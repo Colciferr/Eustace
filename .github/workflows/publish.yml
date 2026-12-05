@@ -85,9 +85,12 @@ jobs:
         run: |
           $version = "${{ needs.build.outputs.version }}"
           python -m pip install --user pipx
-          # a new release can take a minute or two to reach every index server
-          for ($i = 0; $i -lt 20; $i++) {
-            python -m pipx install "eustace==$version"
+          # A new release usually reaches every index server in a minute or two, but PyPI's CDN can serve
+          # a stale project page for up to 10 minutes per cache layer (max-age=600), and there are two layers.
+          # 2.8.1 was still missing on this runner 10 minutes after upload, so wait up to 25.
+          # --no-cache-dir keeps pip from reusing the page it fetched on an earlier try.
+          for ($i = 0; $i -lt 50; $i++) {
+            python -m pipx install --pip-args=--no-cache-dir "eustace==$version"
             if ($LASTEXITCODE -eq 0) { break }
             Start-Sleep -Seconds 30
           }
