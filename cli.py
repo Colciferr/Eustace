@@ -50,7 +50,7 @@ from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
-VERSION = "2.8.0"
+VERSION = "2.8.1"
 
 # When output is redirected to a file or pipe, Windows uses the ANSI code page, which cannot encode the symbols
 # printed here; degrade to "?" instead of crashing mid-turn.
@@ -4040,6 +4040,9 @@ def run_powershell(command: str) -> str:
             )
         except subprocess.TimeoutExpired:
             return f"Error: Command timed out after {SHELL_TIMEOUT_SECONDS} seconds."
+        finally:
+            if _TITLE_BEFORE:
+                _adopt_window_title()  # the command shares this window and may have retitled it
 
         parts = [f"Exit code: {proc.returncode}"]
         if proc.stdout.strip():
@@ -8630,6 +8633,57 @@ def _restore_console_font() -> None:
 atexit.register(_restore_console_font)
 
 
+# --- The window title: what the terminal tab (or the console window's title bar) says while Eustace runs ---
+# Windows Terminal draws its tab titles in its own interface font, not the console's, so the star there is the
+# standard Unicode one (U+2605, which Segoe UI Symbol has), never a glyph from Eustace Mono.
+WINDOW_TITLE = "\u2605 Eustace"  # the star is written as an escape: the console never draws it
+_TITLE_BUFFER_CHARS = 1024
+_kernel32.GetConsoleTitleW.argtypes = [wintypes.LPWSTR, wintypes.DWORD]
+_kernel32.GetConsoleTitleW.restype = wintypes.DWORD
+_kernel32.SetConsoleTitleW.argtypes = [wintypes.LPCWSTR]
+_kernel32.SetConsoleTitleW.restype = wintypes.BOOL
+_TITLE_BEFORE: list = []  # the title this window had when Eustace set its own; put back at exit
+
+
+def _read_console_title() -> str | None:
+    """This console's title, or None when there is no console or it cannot be read."""
+    try:
+        buffer = ctypes.create_unicode_buffer(_TITLE_BUFFER_CHARS)
+        return buffer.value if _kernel32.GetConsoleTitleW(buffer, _TITLE_BUFFER_CHARS) else None
+    except Exception:
+        return None
+
+
+def _set_console_title(title: str) -> bool:
+    """Sets this console's title. In Windows Terminal it becomes the tab's title, unless the profile has
+    "suppressApplicationTitle" on."""
+    try:
+        return bool(_kernel32.SetConsoleTitleW(title))
+    except Exception:
+        return False
+
+
+def _adopt_window_title() -> bool:
+    """Titles the window WINDOW_TITLE for as long as Eustace runs, remembering the title it had. Returns whether it
+    set it. Calling it again (after a command Eustace ran may have retitled the window) only sets the title."""
+    if _TITLE_BEFORE:
+        return _set_console_title(WINDOW_TITLE)
+    before = _read_console_title()
+    if before is None or not _set_console_title(WINDOW_TITLE):
+        return False
+    _TITLE_BEFORE.append(before)
+    return True
+
+
+def _restore_window_title() -> None:
+    """Puts back the title the window had before _adopt_window_title, if it set one."""
+    while _TITLE_BEFORE:
+        _set_console_title(_TITLE_BEFORE.pop())
+
+
+atexit.register(_restore_window_title)
+
+
 def _star_reason() -> tuple[bool, str]:
     """(whether the star can be shown, why), decided fresh so a font change takes effect at the next message."""
     mode = get_star_mode()
@@ -11360,6 +11414,7 @@ def _session() -> None:
 def main():
     _setup_logging()  # first, so nothing a library reports is ever written to the console
     _check_start_command()  # before the screen is taken over: it may have something to say, once
+    _adopt_window_title()  # the tab reads "Eustace" with a star until Eustace exits
     _ensure_star_font()  # before the window's font is chosen, so the first start already shows the star
     _adopt_star_font()  # before anything is printed, so the banner is drawn once, in the font it will keep
     _refresh_star()     # the start screen is drawn before the first message is read
