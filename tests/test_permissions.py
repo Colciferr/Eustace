@@ -269,7 +269,7 @@ class AllowRuleTests(unittest.TestCase):
         with sandbox() as (ws, home):
             cli.APPROVAL_HANDLER = cli.CLIApprovalHandler()
             cli.APPROVAL_HANDLER.current_tool = "write_file"
-            # Yes / Yes for this turn / No / Yes, and always allow: the new option is last, so "3" is still "No"
+            # Yes / Yes for this session / No / Yes, and always allow: the new option is last, so "3" is still "No"
             with keys("4", ENTER):
                 self.assertTrue(cli.write_file("a.txt", "x").startswith("Success"))
             rules = read_config(home)["allow"]

@@ -50,7 +50,7 @@ from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
-VERSION = "2.7.0"
+VERSION = "2.7.1"
 
 # When output is redirected to a file or pipe, Windows uses the ANSI code page, which cannot encode the symbols
 # printed here; degrade to "?" instead of crashing mid-turn.
@@ -2518,7 +2518,8 @@ def build_unified_diff(old_text: str, new_text: str, path: str) -> str:
 
 class CLIApprovalHandler:
     """Approval prompt with a diff preview: an arrow-key menu on a real console, a typed letter otherwise.
-    "Approve all" covers further calls of the *same tool* for the rest of the turn; requests marked always_ask (shell commands, access outside the working directory, dev-mode data
+    "Approve all" covers further calls of the *same tool* for the rest of the session (until Eustace closes, /clear, or
+    /resume); requests marked always_ask (shell commands, access outside the working directory, dev-mode data
     warnings, instruction files) are never covered by it. Callers go through _permission(), which decides first
     whether the prompt is needed at all (auto mode, allow rules)."""
 
@@ -2531,6 +2532,10 @@ class CLIApprovalHandler:
         self.context = None         # set by _permission(): {"kind", "target", "command"} of the request
 
     def reset_turn(self):
+        self.last_decision = "auto"
+
+    def reset_session(self):
+        """A new conversation (/clear, /resume) forgets what was approved for the old one."""
         self.approved_tools.clear()
         self.last_decision = "auto"
 
@@ -2539,8 +2544,8 @@ class CLIApprovalHandler:
         # would silently drop or the terminal would interpret are made visible before anything is rendered.
         action_title = _visible_controls(action_title)
         if not always_ask and self.current_tool in self.approved_tools:
-            self.last_decision = "approved_all_turn"
-            console.print(f"  [dim green]✓ Auto-approved ({escape(self.current_tool)} this turn): {escape(action_title)}[/dim green]")
+            self.last_decision = "approved_all_session"
+            console.print(f"  [dim green]✓ Auto-approved ({escape(self.current_tool)} this session): {escape(action_title)}[/dim green]")
             return True
 
         self.last_feedback = ""
@@ -2559,7 +2564,7 @@ class CLIApprovalHandler:
         interactive = _ui_enabled()
         keys = "[bold yellow]\\[Y][/bold yellow] Approve   [bold yellow]\\[N][/bold yellow] Deny"
         if can_approve_all:
-            keys += f"   [bold yellow]\\[A][/bold yellow] Approve all {escape(self.current_tool)} this turn"
+            keys += f"   [bold yellow]\\[A][/bold yellow] Approve all {escape(self.current_tool)} this session"
         if rule:
             keys += f"   [bold yellow]\\[R][/bold yellow] Always allow {escape(_visible_controls(rule))}"
         if hidden > 0:
@@ -2598,7 +2603,7 @@ class CLIApprovalHandler:
             return True
         if choice == "all":
             self.approved_tools.add(self.current_tool)
-            self.last_decision = "approved_all_turn"
+            self.last_decision = "approved_all_session"
             return True
         if choice == "yes":
             self.last_decision = "approved_user"
@@ -2707,8 +2712,8 @@ class CLIApprovalHandler:
                "web_search": "Yes, search"}.get(kind, "Yes") if plain else "Yes"
         options = [("yes", yes)]
         if can_approve_all:
-            options.append(("all", "Yes, and don't ask again for this kind of change during this request" if plain
-                            else f"Yes, and don't ask again for {self.current_tool} this turn"))
+            options.append(("all", "Yes, and don't ask again for this kind of change this session" if plain
+                            else f"Yes, and don't ask again for {self.current_tool} this session"))
         options.append(("tell", "No, and tell Eustace what to do instead"))
         if rule:  # last, so the numbers of the existing choices never move (3 stays "No" where it was)
             options.append(("rule", f"Yes, and always allow {_visible_controls(rule)}"))
@@ -2717,7 +2722,7 @@ class CLIApprovalHandler:
             self.last_feedback = _ask_line("What should Eustace do instead? ")
             console.print(f"  [dim]× Denied{': ' + escape(_sanitize_for_display(self.last_feedback)) if self.last_feedback else ''}[/dim]")
             return "no"
-        console.print({"yes": "  [dim green]✓ Approved[/dim green]", "all": f"  [dim green]✓ Approved, and for further {escape(self.current_tool)} calls this turn[/dim green]",
+        console.print({"yes": "  [dim green]✓ Approved[/dim green]", "all": f"  [dim green]✓ Approved, and for further {escape(self.current_tool)} calls this session[/dim green]",
                        "view": "", None: "  [dim]× Denied[/dim]"}.get(choice, ""))
         return choice or "no"
 
@@ -2735,7 +2740,7 @@ APPROVAL_HANDLER = CLIApprovalHandler()
 # tools before and after this and are never affected by it.
 # ---------------------------------------------------------------------
 
-# never covered by per-turn "approve all". outlook_setup (categories, rules) changes the mailbox itself and stays
+# never covered by "approve all" (session-wide). outlook_setup (categories, rules) changes the mailbox itself and stays
 # in force after Eustace closes, so each change is shown and asked for by itself.
 ALWAYS_ASK_KINDS = {"read_outside", "shell", "dev_data", "write_instructions", "web_search", "outlook_setup"}
 NEVER_AUTOMATIC_KINDS = {"write_instructions", "dev_data", "outlook", "outlook_setup", "clipboard_read", "clipboard_write",
@@ -10336,6 +10341,7 @@ def _cmd_resume(state: dict, arg: str) -> None:
     restored = load_session(arg)
     if restored is not None:
         state["messages"] = restored
+        APPROVAL_HANDLER.reset_session()
         set_tasks(tasks_from_messages(restored))
 
 
@@ -10365,6 +10371,7 @@ def _cmd_compact(state: dict, arg: str) -> None:
 
 
 def _cmd_clear(state: dict, arg: str) -> None:
+    APPROVAL_HANDLER.reset_session()
     state["messages"] = [{"role": "system", "content": build_system_prompt()}]
     state.pop("pending_note", None)
     set_tasks([])
@@ -10399,7 +10406,7 @@ def _cmd_auto(state: dict, arg: str) -> None:
     if not set_permission_mode(wanted):
         console.print("[bold red]Auto mode isn't available while Eustace runs as Administrator.[/bold red]\n"
                       "[dim]Restart Eustace from a normal (non-elevated) PowerShell window to use it.\n"
-                      "Approvals, \"approve all this turn\", and allow rules still work as usual.[/dim]")
+                      "Approvals, \"approve all this session\", and allow rules still work as usual.[/dim]")
         return
     if PERMISSION_MODE == "auto":
         console.print(f"[bold yellow]Auto mode on.[/bold yellow] [dim]{AUTO_MODE_SUMMARY}[/dim]")
@@ -10485,6 +10492,10 @@ def _cmd_permissions(state: dict, arg: str) -> None:
     switch = ("  [red](auto mode unavailable: running as Administrator)[/red]" if ELEVATED
               else "  [dim](Shift+Tab or /auto to switch)[/dim]")
     console.print(f"  [dim]Mode:[/dim] {'[bold yellow]auto[/bold yellow]' if PERMISSION_MODE == 'auto' else 'default'}{switch}")
+    session = sorted(getattr(APPROVAL_HANDLER, "approved_tools", ()))
+    if session:
+        console.print("  [dim]Allowed for this session (until Eustace closes, /clear, or /resume):[/dim] "
+                      + ", ".join(f"[cyan]{escape(t)}[/cyan]" for t in session))
     rules = _config_list("allow")
     if not rules:
         console.print("  [dim]No allow rules. Choose \"Yes, and always allow\" in an approval to add one.[/dim]")

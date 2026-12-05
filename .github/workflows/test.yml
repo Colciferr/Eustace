@@ -593,6 +593,36 @@ jobs:
           if ($out -match "is installed\. Starting it") { exit 1 }
           $log = Get-Content "$env:USERPROFILE\.eustace\install.log" -Raw
           if ($log -notmatch "No matching distribution" -or $log -notmatch "Could not install Eustace") { Write-Host "The log does not hold pip's own words:"; $log; exit 1 }
+      - name: A winget that never finishes is stopped, named, and leaves nothing running
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          $ErrorActionPreference = "Continue"
+          $nothing = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\nothing-w"
+          $fake = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\fake-winget"
+          $argsFile = "$env:RUNNER_TEMP\winget-args.txt"
+          # stands in for an installer waiting on an administrator prompt that never appears
+          Set-Content "$fake\winget.bat" -Encoding Ascii -Value @(
+            '@echo off',
+            ('echo %*>> "' + $argsFile + '"'),
+            'if "%2"=="--help" (echo   --disable-interactivity  Disable interactive prompts& exit /b 0)',
+            'ping -n 3600 127.0.0.1 > nul')
+          $shell = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+          $env:PATH = "$fake;$env:SystemRoot\System32;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
+          $env:LOCALAPPDATA = "$nothing"
+          $env:ProgramFiles = "$nothing"
+          $env:EUSTACE_WINGET_SECONDS = "15"
+          $before = @(Get-Process ping -ErrorAction SilentlyContinue).Count
+          $block = (Get-Content "$env:GITHUB_WORKSPACE\install-block.ps1" -Raw) + "`n'STILL-' + 'OPEN'`n"
+          $out = ($block | & $shell -NoLogo -NoProfile -Command - 2>&1 | ForEach-Object { "$_" }) -join "`n"
+          $out
+          if ($out -notmatch "\[!!\] Installing Python stopped after 10 minutes") { exit 1 }
+          if ($out -notmatch "STILL-OPEN") { Write-Host "PowerShell did not go on after the block."; exit 1 }
+          $sent = Get-Content $argsFile -Raw
+          if ($sent -notmatch "install -e --id Python\.Python\.3\.15 .*--disable-interactivity") { Write-Host "winget was not given the flag:"; $sent; exit 1 }
+          Start-Sleep 2
+          if (@(Get-Process ping -ErrorAction SilentlyContinue).Count -gt $before) { Write-Host "The installer's process was left running."; exit 1 }
+          if ((Get-Content "$env:USERPROFILE\.eustace\install.log" -Raw) -notmatch "stopped") { exit 1 }
       - name: A PC without Python is told so, and the window stays open
         shell: powershell
         working-directory: ${{ runner.temp }}

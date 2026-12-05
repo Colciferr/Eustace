@@ -49,6 +49,9 @@ class _CaptureApproval:
     def reset_turn(self):
         pass
 
+    def reset_session(self):
+        pass
+
 
 class CanonicalPathTests(unittest.TestCase):
     def test_rejects_device_unc_and_stream_spellings(self):

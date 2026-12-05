@@ -74,6 +74,9 @@ class RecordingApproval:
     def reset_turn(self):
         pass
 
+    def reset_session(self):
+        pass
+
 
 @contextlib.contextmanager
 def sandbox(client=None, approval=None):

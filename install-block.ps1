@@ -45,15 +45,36 @@
   }
 
   $python = Find-Python
+  $stuck = $false
   if (-not $python -and (Get-Command winget -ErrorAction SilentlyContinue)) {
-    if (-not (Step "No Python 3.11 or newer on this PC. Installing Python for your account (winget)..." {
-        winget install -e --id Python.Python.3.15 --scope user --accept-package-agreements --accept-source-agreements })) {
-      Say "[..] winget could not install it." "Gray" }
-    $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
-    $python = Find-Python
+    # winget is given 10 minutes. An installer that waits for an administrator prompt that never appears would
+    # otherwise hold the window forever. --disable-interactivity stops winget's own questions; an older winget
+    # that does not know the flag would refuse the whole command, so it is passed only when winget lists it.
+    $limit = if ("$env:EUSTACE_WINGET_SECONDS" -match "^\d+$") { [int]$env:EUSTACE_WINGET_SECONDS } else { 600 }  # tests set it shorter
+    $wargs = "install -e --id Python.Python.3.15 --scope user --accept-package-agreements --accept-source-agreements"
+    if ("$(winget install --help 2>&1)" -match "--disable-interactivity") { $wargs += " --disable-interactivity" }
+    Say "[..] No Python 3.11 or newer on this PC. Installing Python for your account (winget, up to 10 minutes)..." "Yellow"
+    $wout = Join-Path $dir "winget.log"
+    Add-Content $log "winget $wargs"
+    try {
+      $w = Start-Process (Get-Command winget).Source -ArgumentList $wargs -NoNewWindow -PassThru -RedirectStandardOutput $wout -RedirectStandardError "$wout.err"
+      $null = $w.Handle  # without this, Windows PowerShell can lose the exit code
+      if (-not $w.WaitForExit($limit * 1000)) {
+        $stuck = $true
+        & (Join-Path $env:SystemRoot "System32\taskkill.exe") /T /F /PID $w.Id *> $null
+        Add-Content $log "winget was still running after $limit seconds and was stopped."
+      } elseif ($w.ExitCode -ne 0) { Say "[..] winget could not install it (code $($w.ExitCode))." "Gray" }
+    } catch { Add-Content $log "winget did not start: $_" }
+    foreach ($f in $wout, "$wout.err") { if (Test-Path $f) { Add-Content $log (Get-Content $f -Raw); Remove-Item $f -ErrorAction SilentlyContinue } }
+    if (-not $stuck) {
+      $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
+      $python = Find-Python
+    }
   }
   if (-not $python) {
-    Give-Up "Eustace needs Python 3.11 or newer, and this PC has none. Install Python from the Software Center (or python.org), then paste these lines again."
+    $why = "Eustace needs Python 3.11 or newer, and this PC has none."
+    if ($stuck) { $why = "Installing Python stopped after 10 minutes, most likely waiting for an administrator prompt that never appeared." }
+    Give-Up "$why Install Python from the Software Center (or python.org), then paste these lines again."
     return
   }
   $py = $python.P
