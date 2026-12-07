@@ -14,6 +14,7 @@ import inspect
 import io
 import json
 import logging
+import math
 import msvcrt
 import os
 import queue
@@ -36,6 +37,10 @@ truststore.inject_into_ssl()
 
 from dotenv import load_dotenv
 from openai import APIConnectionError, OpenAI, Timeout as APITimeout
+try:
+    from openai import DefaultHttpxClient   # the SDK's own HTTP client, which takes a hook; absent from very old SDKs
+except ImportError:
+    DefaultHttpxClient = None
 from rich import box
 from rich.cells import cell_len, set_cell_size
 from rich.console import Console, ConsoleDimensions
@@ -50,7 +55,7 @@ from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
-VERSION = "2.8.2"
+VERSION = "2.9.0"
 
 # When output is redirected to a file or pipe, Windows uses the ANSI code page, which cannot encode the symbols
 # printed here; degrade to "?" instead of crashing mid-turn.
@@ -1790,6 +1795,11 @@ TOOLS_SUFFIX = "-withtools"
 CHAT_ONLY_WARNING = ("is a chat-only model on GenAI.mil: it cannot use Eustace's tools (files, Outlook, search) and "
                      "does not follow Eustace's instructions, so it answers as a plain chatbot. Type /model and pick "
                      "one ending in -withtools.")
+NO_TOOLS_WARNING = ("is listed by the service as a model without tools: it cannot use Eustace's tools (files, Outlook, "
+                    "search), so it answers as a plain chatbot. Type /model and pick another.")
+
+# What the service's model list says about each model (see _remember_model): capabilities and credit weights.
+MODEL_INFO: dict[str, dict] = {}
 
 
 def tool_enabled_model(model_id: str, known: list[str] | None = None) -> str:
@@ -1803,7 +1813,19 @@ def tool_enabled_model(model_id: str, known: list[str] | None = None) -> str:
 
 
 def is_chat_only(model_id: str) -> bool:
-    return _on_genai_mil() and not model_id.endswith(TOOLS_SUFFIX)
+    """Whether the model cannot use tools. The service's own word (capabilities.tools in its model list) decides
+    wherever the name is silent. On GenAI.mil the name speaks first: -withtools has tools, and the plain name of
+    a pair, or a name the service has said nothing about, is chat only."""
+    said = MODEL_INFO.get(model_id, {}).get("tools")
+    if not _on_genai_mil():
+        return said is False
+    if model_id.endswith(TOOLS_SUFFIX):
+        return False
+    return tool_enabled_model(model_id, [*MODEL_INFO, *(m[0] for m in AVAILABLE_MODELS)]) != model_id or said is not True
+
+
+def chat_only_warning(model_id: str) -> str:
+    return f"{model_id} {CHAT_ONLY_WARNING if _on_genai_mil() else NO_TOOLS_WARNING}"
 
 
 def short_model_label(model_name: str) -> str:
@@ -1907,11 +1929,14 @@ API_MAX_RETRIES = 1
 def _init_client() -> None:
     global client
     base_url = ensure_api_url()   # before the key, so the key prompt can name the service
+    timeout = APITimeout(API_READ_TIMEOUT_SECONDS, connect=API_CONNECT_TIMEOUT_SECONDS)
     client = OpenAI(
         base_url=base_url,
         api_key=ensure_api_key(),
-        timeout=APITimeout(API_READ_TIMEOUT_SECONDS, connect=API_CONNECT_TIMEOUT_SECONDS),
+        timeout=timeout,
         max_retries=API_MAX_RETRIES,
+        # every answer from the service, whichever request it is for, passes note_response on its way in
+        http_client=DefaultHttpxClient(timeout=timeout, event_hooks={"response": [note_response]}) if DefaultHttpxClient else None,
     )
     # The client holds the key from here on. Drop it from the process environment so nothing this process
     # launches (os.startfile handlers, PowerShell) can inherit it.
@@ -1989,18 +2014,23 @@ def _tool_call_extra(tc) -> dict | None:
     return extra if isinstance(extra, dict) and extra else None
 
 
-def _format_api_error(e: Exception) -> str:
-    """One readable line for an API failure: HTTP status, the provider's message, and (for quota errors)
-    the quota id and retry delay. Set EUSTACE_DEBUG=1 to append the full response (URL, headers, body)."""
-    status = getattr(e, "status_code", None)
+def _error_body(e: Exception) -> dict:
+    """The service's own account of a failure: the "error" object of its answer, or {} when it sent none."""
     body = getattr(e, "body", None)
     err = {}
     if isinstance(body, list) and body and isinstance(body[0], dict):   # Gemini: [{"error": {...}}]
         err = body[0].get("error") or {}
     elif isinstance(body, dict):                                         # OpenAI-style: {"error": {...}} or {...}
         err = body.get("error") or body
-    if not isinstance(err, dict):
-        err = {}
+    return err if isinstance(err, dict) else {}
+
+
+def _format_api_error(e: Exception) -> str:
+    """One readable line for an API failure: HTTP status, the provider's message, and (for quota errors)
+    the quota id, the retry delay and what to do. Set EUSTACE_DEBUG=1 to append the full response (URL,
+    headers, body)."""
+    status = getattr(e, "status_code", None)
+    err = _error_body(e)
     msg = str(err.get("message") or "").strip()
     for cut in (" For more information", " * Quota exceeded", " Please refer to"):
         msg = msg.split(cut)[0].strip()
@@ -2016,7 +2046,7 @@ def _format_api_error(e: Exception) -> str:
         if d.get("retryDelay"):
             parts.append(f"retry after {d['retryDelay']}")
     if status == 429:
-        parts.append("Switch models with /model" + (" or set EUSTACE_DEV_MODEL." if DEV_MODE else ", or wait and retry."))
+        parts.append(_limit_advice(e))
     resp = getattr(e, "response", None)
     if not msg:
         # Nothing parseable: show the start of whatever the server actually sent (HTML error page, proxy text...)
@@ -2050,13 +2080,44 @@ API_STATUS_LABELS = {"unknown": "API key not checked", "checking": "Checking API
                      "locked": "API key locked", "unreachable": "Can't reach the AI service"}
 API_LOCKED_HELP = ("The AI service rejected your API key. GenAI.mil keys lock themselves every few days: unlock "
                    "yours on the GenAI.mil site, then type /key to check it again.")
+MODEL_REFUSED_HELP = "Your API key works, but it is not allowed to use this model. Type /model and pick another."
+_MODEL_REFUSED = re.compile(r"insufficient.{0,10}scope|scope.{0,40}model|model.{0,40}scope", re.IGNORECASE)
+
+
+def _model_refused(e: Exception) -> bool:
+    """A 403 that is about the model asked for, not the key: the service accepted the key and says its scope does
+    not cover that model."""
+    err = _error_body(e)
+    return (getattr(e, "status_code", None) == 403
+            and bool(_MODEL_REFUSED.search(" ".join(str(err.get(k) or "") for k in ("code", "type", "message")))))
+
+
+def _unlock_url(e: Exception) -> str:
+    """The address the service gives for unlocking the key (error.unlock_url), when it is a plain https address
+    on the service's own site. Anything else is not shown: the user is being told where to sign in."""
+    url = str(_error_body(e).get("unlock_url") or "")
+    if not re.fullmatch(r"https://[!-~]{1,300}", url):
+        return ""
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower()
+    site = GENAI_MIL_DOMAIN if _on_genai_mil() else (urlsplit(BACKEND_BASE_URL).hostname or "").lower()
+    return url if site and parts.username is None and (host == site or host.endswith("." + site)) else ""
+
+
+def locked_help() -> str:
+    url = SERVICE.get("unlock_url")
+    return API_LOCKED_HELP + (f" The service gives this address for unlocking it: {url}" if url else "")
 
 
 def _api_state_for(e: Exception) -> tuple[str, str] | None:
     """What a failed request says about the key: locked (401/403), unreachable (no answer, or a server fault),
-    ok (the service answered and turned the request down for another reason), or None when it says nothing."""
+    ok (the service answered and turned the request down for another reason), or None when it says nothing.
+    A refusal of the key also leaves the unlock address the service sent with it, if any, for locked_help."""
     status = getattr(e, "status_code", None)
+    if _model_refused(e):
+        return "ok", ""
     if status in (401, 403):
+        SERVICE["unlock_url"] = _unlock_url(e)
         return "locked", f"{BACKEND_NAME} answered HTTP {status}"
     if isinstance(status, int):
         return ("unreachable", f"{BACKEND_NAME} answered HTTP {status}") if status >= 500 else ("ok", "")
@@ -2086,7 +2147,7 @@ def check_api_key() -> tuple[str, str]:
         return "unknown", "not connected yet"
     quick = client.with_options(timeout=API_CHECK_TIMEOUT_SECONDS, max_retries=0)
     try:
-        quick.models.list()
+        _list_models(quick)
         return "ok", ""
     except Exception as e:
         if getattr(e, "status_code", None) is None:
@@ -2114,6 +2175,43 @@ def start_api_key_check() -> threading.Thread:
 
 
 
+def _extra(obj, name: str):
+    """A field the service adds to an object beyond what the SDK's own type declares."""
+    value = getattr(obj, name, None)
+    if value is None:
+        value = (getattr(obj, "model_extra", None) or {}).get(name)
+    return value
+
+
+def _remember_model(m) -> str:
+    """Keeps what the service's model list says about one model, and returns its ID. GenAI.mil's gateway gives
+    each model its capabilities (chat, tools, vision, embeddings...) and its credit weights: what a token sent
+    and a token received cost against the daily allowance. A service that says neither leaves nothing here."""
+    mid = str(getattr(m, "id", "")).removeprefix("models/")
+    caps, weights = _extra(m, "capabilities"), _extra(m, "credit_weights")
+    info = {k: v for k, v in (caps.items() if isinstance(caps, dict) else ()) if isinstance(v, bool)}
+    if isinstance(weights, dict):
+        pair = (_number(weights.get("input")), _number(weights.get("output")))
+        if None not in pair:
+            info["weights"] = pair
+    if info:
+        MODEL_INFO[mid] = info
+    else:
+        MODEL_INFO.pop(mid, None)
+    return mid
+
+
+def _list_models(quick) -> list[str]:
+    """The IDs in the service's model list, asked for now. Free on GenAI.mil: it does not count against a limit."""
+    return [_remember_model(m) for m in getattr(quick.models.list(), "data", None) or []]
+
+
+def weights_label(model_id: str) -> str:
+    """'1x in, 2x out': the model's credit weights, or '' when the service has not given them."""
+    pair = MODEL_INFO.get(model_id, {}).get("weights")
+    return "{:g}x in, {:g}x out".format(*pair) if pair else ""
+
+
 def _live_models() -> list[tuple[str, str]]:
     """Chat model IDs the service itself lists right now, so /model shows new ones without a code change.
     Empty when the service has no model list, the key is locked, or it does not answer within a few seconds."""
@@ -2121,10 +2219,11 @@ def _live_models() -> list[tuple[str, str]]:
         return []
     try:
         found = []
-        for m in client.with_options(timeout=API_CHECK_TIMEOUT_SECONDS, max_retries=0).models.list().data:
-            mid = str(m.id).removeprefix("models/")
+        for mid in _list_models(client.with_options(timeout=API_CHECK_TIMEOUT_SECONDS, max_retries=0)):
             low = mid.lower()
-            if any(x in low for x in ("embedding", "imagen", "veo", "tts", "aqa", "image", "audio", "live", "robotics")):
+            chat = MODEL_INFO.get(mid, {}).get("chat")   # the service's word where it gives one, else the name
+            if chat is False or chat is None and any(
+                    x in low for x in ("embedding", "imagen", "veo", "tts", "aqa", "image", "audio", "live", "robotics")):
                 continue
             if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", mid):
                 continue   # an ID is shown and saved to config; anything unusual from the service is left out
@@ -2134,6 +2233,204 @@ def _live_models() -> list[tuple[str, str]]:
         return [(mid, f"Listed by {BACKEND_NAME}") for mid in sorted(set(found))]
     except Exception:
         return []
+
+
+# ---------------------------------------------------------------------
+# WHAT THE SERVICE SAYS ABOUT ITS LIMITS. GenAI.mil's gateway puts this in the headers of every answer: the
+# day's allowance of credits (tokens times the model's weights), how much of it is left and when it starts
+# again, the per-minute limits, and, in a key's last week, when the key expires. Another service sends none of
+# these headers and nothing here shows.
+# ---------------------------------------------------------------------
+
+SERVICE: dict = {}   # credits_limit, credits_left, credits_reset (a time.time()), credits_used (the last answer's),
+                     # spent (the fall in credits_left seen this run), tokens_limit, requests_limit (per minute),
+                     # key_expires (a time.time(), or None when only "soon" was said), key_expiring, warned (the low-credit level already said),
+                     # key_warned, unlock_url
+_SERVICE_HEADERS = {"x-ratelimit-limit-credits-day": "credits_limit", "x-ratelimit-remaining-credits-day": "credits_left",
+                    "x-ratelimit-reset-credits-day": "credits_reset", "x-ratelimit-credits-used": "credits_used",
+                    "x-ratelimit-limit-tokens-minute": "tokens_limit", "x-ratelimit-limit-requests-minute": "requests_limit"}
+CREDIT_WARNING_LEVELS = (10, 25)     # percent of the day's credits left at which Eustace says so, once each
+LIMIT_WAIT_MAX_SECONDS = 90.0        # a per-minute limit is waited out; a longer wait is the user's to decide
+LIMIT_WAIT_PAD_SECONDS = 1.0
+LIMIT_WAITS_PER_REQUEST = 1
+
+
+def _number(value) -> float | None:
+    """A count the service sent, or None for anything that is not a finite number of zero or more."""
+    try:
+        n = float(value)
+    except (TypeError, ValueError):
+        return None
+    return n if math.isfinite(n) and n >= 0 else None
+
+
+def _headers_of(e: Exception) -> dict:
+    """The headers of the answer behind a failed request, names in lower case; {} when there was no answer."""
+    try:
+        return {str(k).lower(): str(v) for k, v in e.response.headers.items()}
+    except Exception:
+        return {}
+
+
+def note_headers(headers: dict) -> None:
+    """Keeps what one answer's headers (names in lower case) say about credits and the key. Expiry, once said,
+    stays said for this run: an answer without it may only be an answer of a kind that never carries it."""
+    before = SERVICE.get("credits_left")
+    for header, key in _SERVICE_HEADERS.items():
+        n = _number(headers.get(header))
+        if n is not None:
+            SERVICE[key] = time.time() + n if key == "credits_reset" else n
+    left = SERVICE.get("credits_left")
+    if before is not None and left is not None and left < before:
+        SERVICE["spent"] = SERVICE.get("spent", 0) + before - left
+    soon = headers.get("x-stark-key-expiring-soon", "").strip().lower() == "true"
+    try:
+        expires = datetime.fromisoformat(headers.get("x-stark-key-expires-at", "").strip().replace("Z", "+00:00"))
+        expires = (expires if expires.tzinfo else expires.replace(tzinfo=timezone.utc)).timestamp()
+    except (ValueError, OverflowError, OSError):
+        expires = None
+    if soon or expires is not None:
+        SERVICE.update(key_expiring=True, key_expires=expires if expires is not None else SERVICE.get("key_expires"))
+    if SCREEN is not None:
+        SCREEN.invalidate()
+
+
+def note_response(response) -> None:
+    """The HTTP client calls this with every answer as its headers arrive, on whichever thread asked. It must
+    never raise: a fault here would fail the request it is watching."""
+    try:
+        note_headers({str(k).lower(): str(v) for k, v in response.headers.items()})
+    except Exception:
+        pass
+
+
+def credits_left() -> tuple[float, float | None] | None:
+    """(credits left today, the day's allowance or None), or None when the service has not said or what it said
+    is past its own reset time."""
+    left, reset = SERVICE.get("credits_left"), SERVICE.get("credits_reset")
+    if left is None or (reset is not None and time.time() >= reset):
+        return None
+    return left, SERVICE.get("credits_limit") or None
+
+
+def _credits_percent() -> int | None:
+    found = credits_left()
+    return None if not found or not found[1] else min(int(100 * found[0] / found[1]), 100)
+
+
+def _clock(when: float) -> str:
+    """'6:12 AM', with 'tomorrow' or the weekday when that is not today."""
+    t, today = datetime.fromtimestamp(when), datetime.now().date()
+    days = (t.date() - today).days
+    day = "" if days == 0 else " tomorrow" if days == 1 else f" on {t:%A}" if 1 < days < 7 else f" on {t:%d %b}"
+    return f"{t:%I:%M %p}".lstrip("0") + day
+
+
+def _span(seconds: float) -> str:
+    """'40 seconds', '23 min', '16 h 4 min'."""
+    seconds = int(math.ceil(seconds))
+    if seconds < 90:
+        return f"{seconds} second{'' if seconds == 1 else 's'}"
+    minutes = round(seconds / 60)
+    return f"{minutes} min" if minutes < 60 else f"{minutes // 60} h {minutes % 60} min"
+
+
+def credits_label(short: bool = False) -> str:
+    """'41.2k of 100.0k credits left today (41%), starting again at about 6:12 AM', or for the top row
+    '41% credits left'. '' when the service has not said."""
+    found = credits_left()
+    if not found:
+        return ""
+    left, limit = found
+    percent = _credits_percent()
+    if short:
+        return f"{percent}% credits left" if percent is not None else f"{_short_count(int(left))} credits left"
+    text = f"{_short_count(int(left))} credits left today"
+    if limit:
+        text = f"{_short_count(int(left))} of {_short_count(int(limit))} credits left today ({percent}%)"
+    reset = SERVICE.get("credits_reset")
+    return text + (f", starting again at about {_clock(reset)}" if reset else "")
+
+
+def key_expiry() -> str:
+    """'expires in 3 days' during the key's last week, else ''."""
+    if not SERVICE.get("key_expiring"):
+        return ""
+    expires = SERVICE.get("key_expires")
+    if expires is None:
+        return "expires within a week"
+    left = expires - time.time()
+    if left <= 0:
+        return "has expired"
+    if left < 86400:
+        return f"expires at {_clock(expires)}"
+    return f"expires in {int(left // 86400)} day{'' if left < 2 * 86400 else 's'}"
+
+
+def api_label() -> str:
+    """The state of the key in a few words, for the corner of the screen and /status."""
+    state = API_STATUS["state"]
+    return f"API key {key_expiry()}" if state == "ok" and key_expiry() else API_STATUS_LABELS[state]
+
+
+def service_notices() -> list[str]:
+    """What the user should hear now and has not yet: the day's credits running low (once at each level), and
+    the key nearing its expiry (once a run). Called between requests, never while an answer is arriving."""
+    out = []
+    percent = _credits_percent()
+    level = next((n for n in CREDIT_WARNING_LEVELS if percent is not None and percent <= n), None)
+    if level is None:
+        SERVICE["warned"] = None            # above every level (a new day): each can be said again
+    elif SERVICE.get("warned") is None or level < SERVICE["warned"]:
+        SERVICE["warned"] = level
+        if credits_left()[0] > 0:           # with none left the refusal has just said so, and when they start again
+                out.append(f"{credits_label()}. /compact makes every request smaller, /clear starts a fresh conversation, "
+                       "and /model shows what each model costs.")
+    if key_expiry() and not SERVICE.get("key_warned"):
+        SERVICE["key_warned"] = True
+        out.append(f"Your API key {key_expiry()}. Renew it on the {BACKEND_NAME} site.")
+    return out
+
+
+def _limit_hit(e: Exception) -> tuple[str | None, float | None]:
+    """Which limit a 429 is about, and how many seconds until it lifts where the service says: "day" (the day's
+    credits are used up), "minute" (a per-minute limit, short enough to wait out), "long" (told to wait longer
+    than that), or None when the service gave nothing to go on."""
+    headers, err = _headers_of(e), _error_body(e)
+    hint = next((n for n in (_number(headers.get("retry-after")), _number(err.get("retry_after_seconds"))) if n is not None), None)
+    left = _number(headers.get("x-ratelimit-remaining-credits-day"))
+    if "credit" in f"{err.get('code')} {err.get('type')}".lower() or (left is not None and left <= 0):
+        reset = _number(headers.get("x-ratelimit-reset-credits-day"))
+        return "day", reset if reset is not None else hint
+    if hint is None:   # no wait named: the per-minute window that is empty says when it refills
+        resets = [_number(headers.get(f"x-ratelimit-reset-{unit}-minute")) for unit in ("tokens", "requests")
+                  if _number(headers.get(f"x-ratelimit-remaining-{unit}-minute")) == 0]
+        hint = max((n for n in resets if n is not None), default=None)
+    if hint is None:
+        return None, None
+    return ("minute" if hint <= LIMIT_WAIT_MAX_SECONDS else "long"), hint
+
+
+def _limit_advice(e: Exception) -> str:
+    """What to do about a 429, in a sentence."""
+    kind, seconds = _limit_hit(e)
+    when = f"about {_clock(time.time() + seconds)} (in {_span(seconds)})" if seconds else ""
+    if kind == "day":
+        return (f"Today's credits are used up. They start again {'at ' + when if when else 'within a day'}. "
+                "Switching models is unlikely to help: one daily allowance covers them all.")
+    if kind == "minute":
+        return f"A per-minute limit was reached. Try again in {_span(seconds)}."
+    if kind == "long":
+        return f"The service asks you to wait until {when}."
+    return "Switch models with /model" + (" or set EUSTACE_DEV_MODEL." if DEV_MODE else ", or wait and retry.")
+
+
+def _limit_wait(e: Exception) -> float | None:
+    """Seconds to wait before sending a request again after this failure, or None when waiting is not the answer."""
+    if getattr(e, "status_code", None) != 429:
+        return None
+    kind, seconds = _limit_hit(e)
+    return seconds + LIMIT_WAIT_PAD_SECONDS if kind == "minute" else None
 
 # =====================================================================
 # SECURITY GUARDRAILS, AUDIT LOG, APPROVAL HANDLER
@@ -7742,8 +8039,9 @@ class _ChatRequest:
     refuses the request for it, the same request is sent again without the ask and the answer is remembered in
     config.json (usage_counts), so the extra request happens at most once per model."""
 
-    def __init__(self, messages: list[dict], tool_choice: str = "auto"):
+    def __init__(self, messages: list[dict], tool_choice: str = "auto", status: str = ""):
         self.messages = messages
+        self.status = status   # the line showing while the reply is awaited, put back after a wait took its place
         self.kwargs = dict(model=MODEL, messages=messages, tools=TOOLS, tool_choice=tool_choice, stream=True)
         self.worker = None
         self.reply_chars = 0
@@ -7762,6 +8060,31 @@ class _ChatRequest:
             self.worker.cancel()
 
     def __iter__(self):
+        """The reply's chunks. A per-minute limit met before anything arrived is waited out and the request sent
+        again, where the service says how long that is (see _limit_wait)."""
+        for waits in range(LIMIT_WAITS_PER_REQUEST + 1):
+            arrived = False
+            try:
+                for chunk in self._attempt():
+                    arrived = True
+                    yield chunk
+                return
+            except Exception as e:
+                seconds = None if arrived or waits == LIMIT_WAITS_PER_REQUEST else _limit_wait(e)
+                if seconds is None:
+                    raise
+                self.cancel()
+                _show_status_line(f"A per-minute limit was reached. Waiting {_span(seconds)}, then asking again... "
+                                  "(press ESC or Ctrl+C to stop)")
+                until = time.monotonic() + seconds
+                while time.monotonic() < until:
+                    check_user_abort()
+                    _star_tick()
+                    time.sleep(0.1)
+                if self.status:
+                    _show_status_line(self.status)
+
+    def _attempt(self):
         model = self.kwargs["model"]
         known = _usage_option(model)
         asked = known is not False
@@ -8872,9 +9195,10 @@ def run_agent_turn(messages: list[dict], request: str | None = None):
             check_user_abort()
             progress = task_progress()
             again = "No reply yet, asking again... " if empty_replies else "Thinking..."
-            _show_status_line(f"{again}{' ' + progress if progress else ''} (press ESC or Ctrl+C to stop)")
+            waiting = f"{again}{' ' + progress if progress else ''} (press ESC or Ctrl+C to stop)"
+            _show_status_line(waiting)
 
-            stream = _ChatRequest(messages, tool_choice=tool_choice)
+            stream = _ChatRequest(messages, tool_choice=tool_choice, status=waiting)
 
             full_reply = ""
             tool_calls_buffer = {}
@@ -9068,8 +9392,10 @@ def run_agent_turn(messages: list[dict], request: str | None = None):
         err_line = _format_api_error(e)
         note_api_error(e)
         console.print(f"\n[bold red]System Loop Error:[/bold red] {escape(err_line)}")
-        if API_STATUS["state"] == "locked" and getattr(e, "status_code", None) in (401, 403):
-            console.print(f"  [bold yellow]{escape(API_LOCKED_HELP)}[/bold yellow]")
+        if _model_refused(e):
+            console.print(f"  [bold yellow]{escape(MODEL_REFUSED_HELP)}[/bold yellow]")
+        elif API_STATUS["state"] == "locked" and getattr(e, "status_code", None) in (401, 403):
+            console.print(f"  [bold yellow]{escape(locked_help())}[/bold yellow]")
         if partial_reply:
             console.print(_render_markdown(partial_reply))
             console.print("[dim](partial reply)[/dim]")
@@ -9090,6 +9416,8 @@ def run_agent_turn(messages: list[dict], request: str | None = None):
             if cleared:
                 _detail(f"  [dim]Cleared {cleared:,} characters of old tool results from the conversation (kept in "
                         f"{escape(os.path.basename(_results_path()))}).[/dim]")
+        for notice in service_notices():
+            console.print(f"  [yellow]{escape(notice)}[/yellow]")
         if _TURN["actions"]:   # counted in the full-screen view only
             console.print(f"  [dim]{escape(_turn_summary(_TURN['actions'], time.monotonic() - started))}[/dim]")
         _finalize_checkpoints(turn)
@@ -9115,10 +9443,11 @@ def compact_messages(messages: list[dict]) -> list[dict]:
     if len(messages) <= 1:
         return messages
 
-    _show_status_line("Compacting conversation... (press ESC or Ctrl+C to cancel)")
+    waiting = "Compacting conversation... (press ESC or Ctrl+C to cancel)"
+    _show_status_line(waiting)
     # Same worker as a normal turn, so ESC cancels. The history contains tool calls, so the tool list must
     # accompany it; tool_choice "none" makes the model answer in text.
-    worker = _ChatRequest(messages + [{"role": "user", "content": COMPACT_INSTRUCTION}], tool_choice="none")
+    worker = _ChatRequest(messages + [{"role": "user", "content": COMPACT_INSTRUCTION}], tool_choice="none", status=waiting)
     summary = ""
     try:
         for chunk in worker:
@@ -9327,8 +9656,9 @@ def select_model_interactive(arg: str = "") -> str:
     if not choice and _can_pick():
         options = []
         for m_id, desc in models:
-            mode = "Tools" if (DEV_MODE or m_id.endswith("-withtools")) else "Chat only"
-            options.append((m_id, f"{m_id}{' (active)' if m_id == MODEL else ''}  ·  {mode}  ·  {_clean_line(desc, 60)}"))
+            mode = "Chat only" if is_chat_only(m_id) else "Tools"
+            cost = f"  ·  {weights_label(m_id)}" if weights_label(m_id) else ""
+            options.append((m_id, f"{m_id}{' (active)' if m_id == MODEL else ''}  ·  {mode}{cost}  ·  {_clean_line(desc, 60)}"))
         current = next((i for i, (m_id, _) in enumerate(models) if m_id == MODEL), 0)
         choice = _ask_menu(f"Choose the model ({BACKEND_NAME})", options, index=current) or ""
         if not choice:
@@ -9341,13 +9671,16 @@ def select_model_interactive(arg: str = "") -> str:
         tbl.add_column("#", style="bold yellow", width=3)
         tbl.add_column("Model ID", style="bold white")
         tbl.add_column("Mode", style="green")
+        if any(weights_label(m_id) for m_id, _ in models):
+            tbl.add_column("Credits per token", style="yellow")
         tbl.add_column("Description", style="dim")
 
         for idx, (m_id, desc) in enumerate(models, start=1):
             active = " (active)" if m_id == MODEL else ""
-            mode = "Tools" if (DEV_MODE or m_id.endswith("-withtools")) else "Chat only"
+            mode = "Chat only" if is_chat_only(m_id) else "Tools"
             style = "bold cyan" if m_id == MODEL else None
-            tbl.add_row(str(idx), f"{escape(m_id)}{active}", mode, desc, style=style)
+            cost = [weights_label(m_id)] if len(tbl.columns) == 5 else []
+            tbl.add_row(str(idx), f"{escape(m_id)}{active}", mode, *cost, desc, style=style)
 
         title = f"[bold cyan]Select AI Model ({escape(BACKEND_NAME)})[/bold cyan]"
         console.print(Panel(tbl, title=title, border_style="cyan", box=_panel_box()))
@@ -9365,7 +9698,7 @@ def select_model_interactive(arg: str = "") -> str:
         MODEL = new_id
         _update_config(model=MODEL)
         if is_chat_only(MODEL):
-            console.print(f"  [bold yellow]{escape(MODEL)} {escape(CHAT_ONLY_WARNING)}[/bold yellow]")
+            console.print(f"  [bold yellow]{escape(chat_only_warning(MODEL))}[/bold yellow]")
         label = "✓ Switched to custom model ID:" if note == "custom" else "✓ Switched model to:"
         console.print(f"  [bold {'yellow' if note == 'custom' else 'green'}]{label}[/bold {'yellow' if note == 'custom' else 'green'}] [bold cyan]{escape(MODEL)}[/bold cyan]")
         return MODEL
@@ -9736,6 +10069,8 @@ def _prompt_box(status_left: str, status_right: str) -> str:
         text = flash["text"] or status_left
         if API_STATUS["state"] in ("locked", "unreachable") and not flash["text"]:
             text = f"{API_STATUS_LABELS[API_STATUS['state']]} (/key) · {text}"
+        elif credits_label() and not flash["text"]:
+            text = f"{credits_label(short=True)} · {text}"
         room = max(event_size().columns - cell_len(status_right) - cell_len(badge) - cell_len(admin) - 3, 0)
         left = text if cell_len(text) <= room else "…" + text[-max(room - 1, 0):] if room else ""
         parts = [("class:status", " ")]
@@ -10519,8 +10854,11 @@ class _Screen:
         columns = self._size().columns
         star = (STAR_IDLE + " ") if _STAR["on"] else ""
         state = API_STATUS["state"]
-        api_style = {"ok": "class:ok", "locked": "class:bad", "unreachable": "class:warn"}.get(state, "class:bar")
-        api = ("○ " if state in ("checking", "unknown") else "● ") + API_STATUS_LABELS[state]
+        api_style = {"ok": "class:warn" if key_expiry() else "class:ok", "locked": "class:bad",
+                     "unreachable": "class:warn"}.get(state, "class:bar")
+        api = ("○ " if state in ("checking", "unknown") else "● ") + api_label()
+        percent, low, lower = _credits_percent(), max(CREDIT_WARNING_LEVELS), min(CREDIT_WARNING_LEVELS)
+        credits_style = "class:bar" if percent is None or percent > low else "class:warn" if percent > lower else "class:bad"
         dot = ("class:bar", " · ")
         # Each part with the order it is given up in when the window is narrow (lowest first); the key's state
         # and the badges that warn (ADMIN, DEV, AUTO) stay the longest.
@@ -10529,6 +10867,7 @@ class _Screen:
                  (3, [("class:bar", _short_folder())]),
                  (2, [("class:bar", short_model_label(MODEL))]),
                  (1, [("class:bar", _tokens_label(_TURN['tokens']))] if _TURN["tokens"] else []),
+                 (4, [(credits_style, credits_label(short=True))] if credits_label() else []),
                  (5, [("class:auto", AUTO_BADGE.strip())] if PERMISSION_MODE == "auto" else []),
                  (8, [(api_style, api)])]
         parts = [(rank, part) for rank, part in parts if part]
@@ -10964,6 +11303,26 @@ def _largest_items(messages: list[dict], count: int = 5) -> list[tuple[int, str]
     return sorted(items, key=lambda item: item[0], reverse=True)[:count]
 
 
+def _credit_lines() -> list[str]:
+    """What the service has said about the day's credits and this model's price, for /cost. Empty for a service
+    that says nothing of the kind."""
+    out = []
+    if credits_label():
+        out.append(f"{BACKEND_NAME}: {credits_label()}.")
+    if SERVICE.get("spent"):
+        out.append(f"Your key has used about {_short_count(int(SERVICE['spent']))} credits since Eustace started.")
+    if SERVICE.get("credits_used"):
+        out.append(f"The service priced its last answer at {_short_count(int(SERVICE['credits_used']))} credits.")
+    if weights_label(MODEL):
+        out.append(f"{short_model_label(MODEL)} counts each token against your credits {weights_label(MODEL)}; "
+                   "/model shows the others.")
+    limits = [f"{_short_count(int(SERVICE[key]))} {unit}" for key, unit in (("tokens_limit", "tokens"), ("requests_limit", "requests"))
+              if SERVICE.get(key)]
+    if limits:
+        out.append(f"Per-minute limits: {' and '.join(limits)}.")
+    return out
+
+
 def _cmd_cost(state: dict, arg: str) -> None:
     """/cost: what this session has used, and what is taking up room in the conversation."""
     def line(requests: int, prompt: int, completion: int) -> str:
@@ -10976,6 +11335,7 @@ def _cmd_cost(state: dict, arg: str) -> None:
         f"  [dim]The conversation now:[/dim]  {_tokens_label(_estimate_tokens(state['messages']))}"
         + (" [dim](summarized by itself past the second number)[/dim]" if get_compact_threshold() else "") + "\n"
         f"  [dim]Every request also carries the list of tools, about {_short_count(_tools_tokens())} tokens.[/dim]\n"
+        + "".join(f"  [dim]{escape(line)}[/dim]\n" for line in _credit_lines())
         + ("  [dim]Token counts are the service's own.[/dim]" if exact else
            "  [dim]Token counts are estimates (about four characters each): the service has not sent its own.[/dim]"))
     items = [(size, what) for size, what in _largest_items(state["messages"]) if size]
@@ -10989,7 +11349,8 @@ def _cmd_status(state: dict, arg: str) -> None:
     turns = sum(1 for m in state["messages"] if m.get("role") == "user")
     console.print(
         f"  [dim]Model:[/dim]    {escape(MODEL)} [dim]({escape(BACKEND_NAME)})[/dim]\n"
-        f"  [dim]Endpoint:[/dim] {escape(BACKEND_BASE_URL)} [dim]· {escape(API_STATUS_LABELS[API_STATUS['state']])}[/dim]\n"
+        f"  [dim]Endpoint:[/dim] {escape(BACKEND_BASE_URL)} [dim]· {escape(api_label())}[/dim]\n"
+        + (f"  [dim]Credits:[/dim]  {escape(credits_label())}\n" if credits_label() else "") +
         f"  [dim]Folder:[/dim]   {escape(os.getcwd())}\n"
         f"  [dim]Session:[/dim]  {escape(AUTOSAVE_NAME)} [dim]({turns} turns, {_tokens_label(_estimate_tokens(state['messages']))}; /cost has more)[/dim]\n"
         f"  [dim]Mode:[/dim]     {'auto' if PERMISSION_MODE == 'auto' else 'default (asks before writes and commands)'} "
@@ -11156,13 +11517,15 @@ def _cmd_key(state: dict, arg: str) -> None:
     finally:
         _clear_status_line()
     _set_api_status(found, detail)
-    label = API_STATUS_LABELS[found]
+    label = api_label()
     if found == "ok":
         console.print(f"  [green]✓ {escape(label)}[/green] [dim]({escape(BACKEND_NAME)})[/dim]")
+        if credits_label():
+            console.print(f"  [dim]{escape(credits_label())}[/dim]")
     else:
         console.print(f"  [bold yellow]● {escape(label)}[/bold yellow]" + (f" [dim]({escape(detail)})[/dim]" if detail else ""))
         if found == "locked":
-            console.print(f"  [yellow]{escape(API_LOCKED_HELP)}[/yellow]")
+            console.print(f"  [yellow]{escape(locked_help())}[/yellow]")
 
 
 def _cmd_tasks(state: dict, arg: str) -> None:
@@ -11242,7 +11605,7 @@ COMMANDS: dict[str, tuple[str, typing.Callable[[dict, str], None]]] = {
     "/resume": ("Pick a saved session to restore, or name one: /resume [name or number]", _cmd_resume),
     "/sessions": ("Pick a saved session to restore", _cmd_sessions),
     "/compact": ("Summarize the conversation to free up context", _cmd_compact),
-    "/cost": ("What this session has used, and what takes up room in the conversation", _cmd_cost),
+    "/cost": ("What this session has used, the credits left today, and what takes up room", _cmd_cost),
     "/clear": ("Start over with an empty conversation", _cmd_clear),
     "/model": ("Choose the model: /model [id]", _cmd_model),
     "/auto": ("Switch auto mode (also Shift+Tab): /auto [on|off]", _cmd_auto),
@@ -11383,7 +11746,7 @@ def _check_saved_model() -> None:
         MODEL = better
         _update_config(model=MODEL)
     elif is_chat_only(MODEL):
-        console.print(f"  [bold yellow]{escape(MODEL)} {escape(CHAT_ONLY_WARNING)}[/bold yellow]")
+        console.print(f"  [bold yellow]{escape(chat_only_warning(MODEL))}[/bold yellow]")
 
 
 def _session() -> None:

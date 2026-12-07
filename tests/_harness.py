@@ -124,6 +124,8 @@ def sandbox(client=None, approval=None):
     cli.AGENTS_SKILLS_HOME = os.path.join(home, ".agents", "skills")
     cli.CLASSIC_UI = True  # the scrolling layout; tests of the full-screen view switch it on themselves (test_screen)
     cli.API_STATUS.update(state="unknown", detail="")
+    cli.SERVICE.clear()      # what a service said about credits and the key in an earlier test
+    cli.MODEL_INFO.clear()
     cli.BUILTIN_SKILLS_DIRS = []  # the starter skills beside cli.py would otherwise load in every test
     cli.SKILLS.clear()
     cli._SKILL_SESSION_DENIED.clear()
