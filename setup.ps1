@@ -206,7 +206,16 @@ if ($venvs) {
     }
 }
 Write-Host "[..] Installing eustace from $here (downloads dependencies; can take several minutes) ..." -ForegroundColor Yellow
+# pipx is first told to set up its own pip from the copy inside Python and not to download it again, a download
+# that filtered networks refuse. If that fails (a Python whose own pip is too old for pipx), pipx may download it.
+$mine = $env:PIPX_DISABLE_SHARED_LIBS_AUTO_UPGRADE
+$env:PIPX_DISABLE_SHARED_LIBS_AUTO_UPGRADE = "1"
 & $py -m pipx install "$here" --force --python "$py"
+$env:PIPX_DISABLE_SHARED_LIBS_AUTO_UPGRADE = $mine
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "[..] That did not work. Trying once more..." -ForegroundColor Yellow
+    & $py -m pipx install "$here" --force --python "$py"
+}
 if ($LASTEXITCODE -ne 0) {
     Write-Host "[!!] pipx install failed. See output above." -ForegroundColor Red
     Write-Host "     If the error is a timeout, run this script again: finished downloads are cached, so each run gets further."

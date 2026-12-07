@@ -103,7 +103,7 @@
     $all = $last.said -join "`n"
     if ($all -match "CERTIFICATE_VERIFY_FAILED|SSLError|SSLCertVerificationError") { "certificate" }
     elseif ($last.code -eq "stopped") { "stopped" }
-    elseif ($all -match "timed out|Timeout|Max retries|Connection (reset|aborted|refused)|ProxyError|getaddrinfo|NewConnectionError") { "network" }
+    elseif ($all -match "timed out|ReadTimeout|ConnectTimeout|TimeoutError|Max retries|Connection (reset|aborted|refused)|ProxyError|getaddrinfo|NewConnectionError") { "network" }
     elseif ($all -match "No matching distribution|Could not find a version") { "nothing" }
     elseif ($all -match "Access is denied|PermissionError|WinError 5|WinError 32|being used by another process") { "locked" }
   }
@@ -120,13 +120,27 @@
     }
   }
   function Step($what, $arguments, $minutes) {
-    # One step of the install, run with the Python that was found (-u: its lines arrive as they are written).
-    # A download the network dropped is tried twice more: pip keeps what arrived, so each try gets further.
+    # One step of the install, run with the Python that was found (-u: its lines arrive as they are written),
+    # up to three times: pip keeps what arrived, so each try gets further. On the first try pipx is told to set
+    # up its own pip from the copy inside Python and not to download it again, a download that filtered networks
+    # refuse; if that try fails, the next ones let pipx download it. pipx shows a summary and keeps pip's own
+    # words in its log folder, so after a failure the end of those is added to the log and to what Cause reads.
+    $mine = $env:PIPX_DISABLE_SHARED_LIBS_AUTO_UPGRADE
     foreach ($try in 2, 3, 4) {
       Say "[..] $what" "Yellow"
-      if ((Run $py "-u $arguments" (Limit ($minutes * 60))) -eq 0) { return $true }
-      if ((Cause) -ne "network") { break }
-      $what = "The network dropped a download. Trying again (try $try of 3; what already arrived is kept)..."
+      try {
+        $env:PIPX_DISABLE_SHARED_LIBS_AUTO_UPGRADE = if ($try -eq 2) { "1" } else { $mine }
+        $code = Run $py "-u $arguments" (Limit ($minutes * 60))
+      } finally { $env:PIPX_DISABLE_SHARED_LIBS_AUTO_UPGRADE = $mine }
+      if ($code -eq 0) { return $true }
+      $kept = "$(& $py -m pipx environment --value PIPX_LOG_DIR 2>$null | Select-Object -Last 1)".Trim()
+      if ($arguments -match "-m pipx" -and $kept -and (Test-Path $kept)) {
+        $more = @(Get-ChildItem $kept -File | Sort-Object LastWriteTime | Select-Object -Last 2 |
+          ForEach-Object { "--- $($_.FullName)"; Get-Content $_.FullName -Tail 40 })
+        if ($more) { Add-Content $log $more; $last.said += $more }
+      }
+      if ((Cause) -in "stopped", "nothing", "certificate") { break }
+      $what = "That did not work. Trying again (try $try of 3; downloads that finished are kept)..."
     }
     $false
   }

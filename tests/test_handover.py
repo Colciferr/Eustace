@@ -38,7 +38,7 @@ class BlockTextTests(unittest.TestCase):
         for scope in ("$script:", "$global:", "function global:", "Set-Variable", "Set-Location", "cd "):
             self.assertNotIn(scope, self.code, scope)
         # pip's settings are read (a person's own stand) and never set
-        self.assertIsNone(re.search(r"\$env:PIP\w*\s*=", self.code))
+        self.assertIsNone(re.search(r"\$env:PIP_\w*\s*=", self.code))
 
     def test_it_never_closes_the_window_it_was_pasted_into(self):
         self.assertIsNone(re.search(r"(?<![\w-])exit\b", self.code))
@@ -47,7 +47,9 @@ class BlockTextTests(unittest.TestCase):
 
     def test_the_one_change_to_the_windows_environment_is_the_path_after_installing_python(self):
         assigned = re.findall(r"\$env:(\w+)\s*=", self.code)
-        self.assertEqual(assigned, ["PATH"])
+        # pipx's setting is put back as it was after each step (see the next test)
+        self.assertEqual(assigned, ["PIPX_DISABLE_SHARED_LIBS_AUTO_UPGRADE"] * 2 + ["PATH"])
+        self.assertIn("} finally { $env:PIPX_DISABLE_SHARED_LIBS_AUTO_UPGRADE = $mine }", self.text)
 
     def test_it_ends_with_an_empty_line(self):
         # a console without PSReadLine waits for one before it runs a block typed over several lines
@@ -84,10 +86,15 @@ class BlockTextTests(unittest.TestCase):
         self.assertIn("taskkill.exe", self.text)
         steps = re.findall(r'\bStep "[^\n]*?(?:"|\$install) (\d+)\)?\)?(?: \{| \| Out-Null)?$', self.text, re.M)
         self.assertEqual(steps, ["10", "5", "30", "30"])  # minutes: pipx, the old name's removal, update, install
-        self.assertEqual(self.text.count("& $py -m"), 2)  # the two that only ask pipx a question
+        self.assertEqual(self.text.count("& $py -m"), 3)  # the three that only ask pipx a question
         self.assertIn("It had not finished in the time allowed and was stopped", self.text)
         # a dropped download is tried again without the person pasting anything, and only a dropped download
-        self.assertIn('if ((Cause) -ne "network") { break }', self.text)
+        self.assertIn('if ((Cause) -in "stopped", "nothing", "certificate") { break }', self.text)
+        # the first try does without pipx's download of pip, which a filtered network refused on a real PC; and
+        # the command pipx echoes ("--timeout 180") is not taken for a network that timed out
+        self.assertIn('$env:PIPX_DISABLE_SHARED_LIBS_AUTO_UPGRADE = if ($try -eq 2) { "1" } else { $mine }', self.text)
+        self.assertNotIn("|Timeout|", self.text)
+        self.assertIn("PIPX_LOG_DIR", self.text)
         self.assertIn("foreach ($try in 2, 3, 4)", self.text)
         # what a stopped install leaves behind is cleared before the next try, or pipx refuses to install over it
         self.assertLess(self.text.index('-not (Test-Path (Join-Path $half "pipx_metadata.json"))'), self.text.index("$install 30"))

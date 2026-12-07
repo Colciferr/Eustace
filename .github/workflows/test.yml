@@ -745,6 +745,8 @@ jobs:
           if ((Get-AuthenticodeSignature $exe).Status -ne "Valid") { exit 1 }
           if (Test-Path "$local\Programs\Python\eustace-download") { Write-Host "The download folder was left behind."; exit 1 }
           if ($out -match "through winget") { Write-Host "The installer was tried as well."; exit 1 }
+          # pipx set up its own pip from the copy inside Python: no second download of pip to be refused
+          if ($out -notmatch "creating shared libraries" -or $out -match "upgrading shared libraries|Trying once more") { Write-Host "pipx downloaded pip again."; exit 1 }
           $want = (Select-String -Path cli.py -Pattern '^VERSION = "(.+)"').Matches[0].Groups[1].Value
           $venvs = "$(& $exe -m pipx environment --value PIPX_LOCAL_VENVS | Select-Object -Last 1)".Trim()
           $says = "$(& "$venvs\eustace\Scripts\python.exe" -P -m eustace --version | Select-Object -Last 1)"
