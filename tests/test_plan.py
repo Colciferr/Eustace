@@ -14,12 +14,12 @@ class _TurnState(unittest.TestCase):
 
     def setUp(self):
         self.saved = (cli._TURN["id"], cli._TURN.get("request", ""), list(cli._TASKS), cli._PLAN_GRANT["turn"],
-                      cli.AUTOSAVE_NAME)
+                      cli.RUN_NAME)
         cli.set_tasks([])
         cli._PLAN_GRANT["turn"] = None
 
     def tearDown(self):
-        cli._TURN["id"], cli._TURN["request"], tasks, cli._PLAN_GRANT["turn"], cli.AUTOSAVE_NAME = self.saved
+        cli._TURN["id"], cli._TURN["request"], tasks, cli._PLAN_GRANT["turn"], cli.RUN_NAME = self.saved
         cli.set_tasks(tasks)
         cli._SESSION_WRITTEN_SCRIPTS.clear()
 
@@ -219,7 +219,7 @@ class ChecklistTests(_TurnState):
     def test_clear_empties_the_checklist(self):
         with sandbox(approval=RecordingApproval()):
             cli.set_tasks([{"text": "a", "status": "pending"}])
-            cli._cmd_clear({"messages": []}, "")
+            cli._cmd_new({"messages": []}, "")
         self.assertEqual(cli._TASKS, [])
 
     def test_the_system_prompt_explains_plans_for_office_work(self):
@@ -257,9 +257,9 @@ class UndoAcrossRequestsTests(_TurnState):
 
     def test_undo_reaches_back_into_an_earlier_run(self):
         with sandbox(approval=RecordingApproval(default=True)) as (ws, _):
-            cli.AUTOSAVE_NAME = "auto_20261101_090000"
+            cli.RUN_NAME = "auto_20261101_090000"
             self.turn(lambda: cli.write_file("old.txt", "from yesterday"), "yesterday's request")
-            cli.AUTOSAVE_NAME = "auto_20261102_090000"
+            cli.RUN_NAME = "auto_20261102_090000"
             cli._TURN["id"] = 0  # a new run starts counting again
             self.turn(lambda: cli.write_file("new.txt", "from today"), "today's request")
             labels = [m["request"] for _, m in cli.checkpoint_history()]
