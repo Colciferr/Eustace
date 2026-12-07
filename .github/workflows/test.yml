@@ -721,3 +721,4 @@ jobs:
           if ($code -ne 1) { Write-Host "setup.ps1 ended with $code."; exit 1 }
           if ($out -notmatch "The download did not get through" -or $out -notmatch "Open the Software Center") { exit 1 }
           if (Test-Path "$nothing\Programs\Python") { if (Get-ChildItem "$nothing\Programs\Python") { Write-Host "Something was left behind."; exit 1 } }
+          exit 0  # setup.ps1's own exit code, 1, is the expected one and not this step's
