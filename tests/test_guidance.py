@@ -3,7 +3,7 @@ import os
 import re
 import unittest
 
-from _harness import cli, RecordingApproval, sandbox, typed, output, keys
+from _harness import cli, RecordingApproval, ScriptedClient, sandbox, typed, output, keys, text
 
 ENTER, ESC = "\r", "\x1b"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -125,6 +125,49 @@ class FirstImpressionTests(unittest.TestCase):
             persona = f.read()
         self.assertIn("assistant for office work", persona)
         self.assertNotIn("coding", persona)
+
+
+class ToolRestraintTests(unittest.TestCase):
+    """A plain "okay" used to send Eustace off listing folders and reading the inbox."""
+
+    def _turn(self, said, before=None):
+        client = ScriptedClient([text("Sounds good.")])
+        with sandbox(client=client, approval=RecordingApproval()):
+            messages = [{"role": "system", "content": "s"}] + (before or []) + [{"role": "user", "content": said}]
+            cli.run_agent_turn(messages)
+        return client.requests[0]["tool_choice"]
+
+    def test_an_acknowledgment_gets_no_tools(self):
+        for said in ("okay", "Okay.", "ok thanks!", "Got it, thanks", "thank you!!", "great :)", "k"):
+            with self.subTest(said=said):
+                self.assertEqual(self._turn(said, [{"role": "assistant", "content": "Saved the memo."}]), "none")
+
+    def test_a_request_or_an_approval_keeps_the_tools(self):
+        for said in ("okay do it", "yes", "go ahead", "ok, read the file", "thanks, now list my inbox", "okay?"):
+            with self.subTest(said=said):
+                self.assertEqual(self._turn(said, [{"role": "assistant", "content": "Saved the memo."}]), "auto")
+
+    def test_okay_to_a_question_is_an_answer_and_keeps_the_tools(self):
+        before = [{"role": "assistant", "content": "Want me to open it in Word?"}]
+        self.assertEqual(self._turn("okay", before), "auto")
+
+    def test_the_question_counts_even_when_tool_calls_came_after_it(self):
+        before = [{"role": "assistant", "content": "Should I file these?"},
+                  {"role": "user", "content": "hmm"},
+                  {"role": "assistant", "content": None, "tool_calls": []}]
+        self.assertEqual(self._turn("ok", before), "auto")
+
+    def test_the_instructions_say_when_not_to_use_tools(self):
+        with sandbox():
+            prompt = cli.build_system_prompt()
+        for phrase in ("When to Use Tools", "no tool calls", "did not ask for", "asked a direct question"):
+            self.assertIn(phrase, prompt)
+        self.assertNotIn("Proactively", prompt)
+
+    def test_the_inbox_and_calendar_tools_say_when_to_use_them(self):
+        described = {t["function"]["name"]: t["function"]["description"] for t in cli.TOOLS}
+        self.assertIn("only when the user asks about their email", described["list_inbox"])
+        self.assertIn("only when the user asks about their schedule", described["get_calendar"])
 
 
 if __name__ == "__main__":

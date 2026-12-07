@@ -3,7 +3,7 @@
     "type": "function",
     "function": {
       "name": "list_directory",
-      "description": "List files and folders in a directory on the user's local PC. Defaults to current working directory '.'.",
+      "description": "List files and folders in a directory on the user's local PC. Defaults to current working directory '.'. Use it when the user asks what is in a folder, or to find a file they named.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -154,7 +154,7 @@
     "type": "function",
     "function": {
       "name": "read_clipboard",
-      "description": "Read the text currently copied to the user's Windows clipboard. Ideal when the user copies an email, paragraph, table, or snippet and asks you to summarize, fix, or act on it.",
+      "description": "Read the text currently copied to the user's Windows clipboard. Use it when the user says they copied an email, paragraph, table, or snippet for you to summarize, fix, or act on.",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -185,7 +185,7 @@
     "type": "function",
     "function": {
       "name": "open_file",
-      "description": "Launch/open a document or folder in its default Windows application (e.g., Word, Excel, PDF reader, File Explorer) after creating or updating it so the user can review it immediately.",
+      "description": "Launch/open a document or folder in its default Windows application (e.g., Word, Excel, PDF reader, File Explorer). Use it when the user asks to open or see a document or folder.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -456,7 +456,7 @@
     "type": "function",
     "function": {
       "name": "list_inbox",
-      "description": "List recent emails in the user's Classic Outlook Inbox, or in another mail folder (returns Subject, ReceivedTime, Unread status, Categories, and EntryID). Supports filtering by unread status or subject keywords.",
+      "description": "List recent emails in the user's Classic Outlook Inbox, or in another mail folder (returns Subject, ReceivedTime, Unread status, Categories, and EntryID). Supports filtering by unread status or subject keywords. Use it only when the user asks about their email.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -497,7 +497,7 @@
     "type": "function",
     "function": {
       "name": "get_calendar",
-      "description": "Read appointments and meetings from the user's Classic Outlook calendars for today and upcoming/past days (returns Subject, Start, End, Location, AllDayEvent, and BusyStatus). Reads the user's own calendar unless `calendar` names a shared or additional one.",
+      "description": "Read appointments and meetings from the user's Classic Outlook calendars for today and upcoming/past days (returns Subject, Start, End, Location, AllDayEvent, and BusyStatus). Reads the user's own calendar unless `calendar` names a shared or additional one. Use it only when the user asks about their schedule or a calendar.",
       "parameters": {
         "type": "object",
         "properties": {
