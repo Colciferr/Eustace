@@ -808,6 +808,47 @@
   {
     "type": "function",
     "function": {
+      "name": "update_todo_list",
+      "description": "Change or read the user's own to-do list, which is saved on this PC and shown on their screen. Use it only when the user asks for a to-do list or action items, asks to add, check off, change, or remove something on their list, or asks what is on it. Never change it on your own. Needs no approval. Returns the list.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "add",
+              "done",
+              "reopen",
+              "edit",
+              "remove",
+              "list"
+            ],
+            "description": "add: put items on the list. done: check items off. reopen: uncheck them. edit: reword one item. remove: take items off. list: read the list and change nothing."
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "add: the things to do, one short line each. edit: the one new wording. done, reopen, remove: a few words from each item, when you have no numbers for them."
+          },
+          "numbers": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            },
+            "description": "done, reopen, edit, remove: the items' numbers, as this tool last showed them."
+          }
+        },
+        "required": [
+          "action"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
       "name": "web_search",
       "description": "Look something up on the public web and get a short answer with its sources. Use it for current facts, public guidance and anything newer than your training. The user approves each search and sees the query.",
       "parameters": {

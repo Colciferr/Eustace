@@ -55,7 +55,7 @@ from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
-VERSION = "2.11.0"
+VERSION = "2.12.0"
 
 # When output is redirected to a file or pipe, Windows uses the ANSI code page, which cannot encode the symbols
 # printed here; degrade to "?" instead of crashing mid-turn.
@@ -7797,6 +7797,290 @@ def update_tasks(tasks: list[dict]) -> str:
     return f"Checklist updated: {done} of {len(clean)} done."
 
 
+# =====================================================================
+# YOUR LIST: the user's own to-dos. The checklist above is Eustace's progress on one plan and ends with the
+# conversation; this list is the user's, is kept in the settings folder, and is there after a restart, /new
+# or /resume. It is changed by one tool (when the user asks) and by /todo (with no request to the model).
+# =====================================================================
+
+TODO_FILE = "todo.json"            # in the settings folder: {"items": [{"text", "done"}], "before": the list before the last change}
+MAX_TODO_ITEMS = 100
+MAX_TODO_TEXT = 200
+TODO_PRINT_ROWS = 12               # items shown in the conversation after a change; /todo shows all of them
+TODO_ACTIONS = ("add", "done", "reopen", "edit", "remove", "list")
+# items/before: the list and the one before its last change. stamp: the file as last read or written, so a
+# change made in another Eustace window is picked up. seen: the list as the model was last shown it in this
+# conversation (None: not yet), so a number it sends always means the item it read beside that number.
+_TODO: dict = {"items": [], "before": None, "stamp": None, "seen": None}
+
+TODO_GUIDANCE = (
+    "\n# The user's to-do list\n"
+    "- The user has a to-do list of their own. It is saved on this PC, stays from one conversation to the next, "
+    "and is on their screen. It is not your checklist: `update_tasks` tracks your steps on a plan, "
+    "`update_todo_list` holds what the user has to do.\n"
+    "- When the user asks for a to-do list or action items, or asks to add, check off, change, or remove "
+    "something on their list, call `update_todo_list`. It needs no plan and no approval. Then confirm in one "
+    "short line; the list is already on their screen, so do not write it out again.\n"
+    "- Touch the list only when the user's latest message is about their to-dos. Never add, check off, or remove "
+    "an item on your own, and do not read the list to see what might be relevant.\n"
+)
+
+
+def _todo_path() -> str:
+    return os.path.join(EUSTACE_HOME, TODO_FILE)
+
+
+def _todo_stamp() -> tuple:
+    path = _todo_path()
+    try:
+        found = os.stat(path)
+        return path, found.st_mtime_ns, found.st_size
+    except OSError:
+        return path, None, None
+
+
+def _clean_todos(raw) -> list[dict]:
+    """What a list read from the file is trusted to hold: one line of text and whether it is done, with what
+    is left to do first (the order every change keeps, so an item's number is its row on the screen)."""
+    items = [{"text": _clean_line(t["text"], MAX_TODO_TEXT), "done": t.get("done") is True}
+             for t in (raw if isinstance(raw, list) else []) if isinstance(t, dict) and str(t.get("text") or "").strip()]
+    return sorted(items[:MAX_TODO_ITEMS], key=lambda t: t["done"])
+
+
+def todo_items() -> list[dict]:
+    """The user's list, read again whenever its file is not the one last read or written (first use, another
+    Eustace window, an edit by hand). A file that cannot be read as a list is set aside, never written over."""
+    stamp = _todo_stamp()   # taken before the read: a write that lands in between is picked up by the next call
+    if stamp == _TODO["stamp"]:
+        return _TODO["items"]
+    data: dict = {}
+    if stamp[1] is not None:
+        try:
+            with open(stamp[0], "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+                raise ValueError("not a to-do list")
+        except OSError:
+            return _TODO["items"]   # there but not readable right now: keep what is known and look again next time
+        except ValueError:
+            data = {}
+            try:
+                os.replace(stamp[0], stamp[0] + ".unreadable")
+            except OSError:
+                pass
+            stamp = _todo_stamp()
+    before = data.get("before")
+    _TODO.update(items=_clean_todos(data.get("items")), before=_clean_todos(before) if isinstance(before, list) else None,
+                 stamp=stamp)
+    return _TODO["items"]
+
+
+def todo_open() -> int:
+    return sum(not t["done"] for t in todo_items())
+
+
+def _set_todos(items: list[dict]) -> str | None:
+    """Makes items the list and keeps the one before it for /todo undo. Returns what went wrong, or None."""
+    before = [dict(t) for t in todo_items()]
+    try:
+        _write_json_atomic(_todo_path(), {"items": items, "before": before})
+    except OSError as e:
+        return f"the list could not be saved ({e.strerror or e})"
+    _TODO.update(items=items, before=before, stamp=_todo_stamp())
+    if SCREEN is not None:
+        SCREEN.invalidate()
+    return None
+
+
+def _pick_todos(numbers, words, prefer=None) -> tuple[list[int], str | None]:
+    """The places in the list that numbers (counted from 1) and words (a few words from an item, in any case)
+    point at, in list order; or what is wrong. Words that fit several items choose the one prefer is true
+    for (the one still to do, for checking off) when that settles it."""
+    items, picked = todo_items(), set()
+    for n in numbers:
+        if not 1 <= n <= len(items):
+            return [], f"there is no item {n}" + (f"; the list has {len(items)}" if items else "; the list is empty")
+        picked.add(n - 1)
+    for phrase in words:
+        wanted = " ".join(str(phrase).casefold().split())
+        fits = [i for i, t in enumerate(items) if wanted and wanted in t["text"].casefold()]
+        for narrower in (lambda i: items[i]["text"].casefold() == wanted, lambda i: prefer is not None and prefer(items[i])):
+            fits = [i for i in fits if narrower(i)] or fits
+        if len(fits) != 1:
+            shown = _clean_line(phrase, 60)
+            return [], (f"nothing on the list matches \"{shown}\"" if not fits else
+                        f"\"{shown}\" matches items {', '.join(str(i + 1) for i in fits)}; say which by number")
+        picked.add(fits[0])
+    if not picked:
+        return [], "say which item, by its number or by a few of its words"
+    return sorted(picked), None
+
+
+def _named(items: list[dict], what: str) -> str:
+    """One item by its text, several by their count."""
+    return items[0]["text"] if len(items) == 1 else f"{len(items)} {what}"
+
+
+def change_todos(action: str, texts=(), numbers=(), words=()) -> tuple[bool, str]:
+    """One change to the user's list, for the tool and for /todo alike: (whether it was made, what to say).
+    Nothing is half done: a change that names one wrong item changes none."""
+    current = todo_items()
+    items = [dict(t) for t in current]
+    if action == "add":
+        have = {t["text"].casefold() for t in items if not t["done"]}
+        new = []
+        for raw in texts:
+            line = _clean_line(raw, MAX_TODO_TEXT)
+            if line and line.casefold() not in have:   # asked twice, added once
+                have.add(line.casefold())
+                new.append({"text": line, "done": False})
+        if not new:
+            return False, "that is already on the list" if any(str(t).strip() for t in texts) else "say what to add"
+        if len(items) + len(new) > MAX_TODO_ITEMS:
+            return False, (f"the list holds at most {MAX_TODO_ITEMS} items and has {len(items)}; "
+                           "/todo clear removes the ones checked off")
+        note, items = f"Added: {_named(new, 'items')}", items + new
+    elif action in ("done", "reopen"):
+        done = action == "done"
+        picked, err = _pick_todos(numbers, words, prefer=lambda t: t["done"] != done)
+        if err:
+            return False, err
+        changed = [items[i] for i in picked if items[i]["done"] != done]
+        if not changed:
+            return False, "already checked off" if done else "not checked off"
+        for t in changed:
+            t["done"] = done
+        note = f"{'Checked off' if done else 'Back on the list'}: {_named(changed, 'items')}"
+    elif action == "edit":
+        picked, err = _pick_todos(numbers, words)
+        line = _clean_line(texts[0], MAX_TODO_TEXT) if len(texts) == 1 else ""
+        if err or len(picked) != 1 or not line:
+            return False, err or "an edit takes one item and its new wording"
+        items[picked[0]]["text"] = line
+        note = f"Item {picked[0] + 1} now reads: {line}"
+    elif action == "remove":
+        picked, err = _pick_todos(numbers, words)
+        if err:
+            return False, err
+        note = f"Removed: {_named([items[i] for i in picked], 'items')}"
+        items = [t for i, t in enumerate(items) if i not in picked]
+    elif action == "move":
+        if len(numbers) != 2 or not all(1 <= n <= len(items) for n in numbers):
+            return False, "a move takes the item's number and the place to put it"
+        moved = items.pop(numbers[0] - 1)
+        items.insert(numbers[1] - 1, moved)
+        note = f"Moved to place {numbers[1]}: {moved['text']}"
+    elif action == "clear":
+        gone = [t for t in items if t["done"]]
+        if not gone:
+            return False, "nothing is checked off"
+        note, items = f"Cleared {len(gone)} checked-off item{'' if len(gone) == 1 else 's'}", [t for t in items if not t["done"]]
+    elif action == "undo":
+        if _TODO["before"] is None:
+            return False, "there is no change to take back"
+        note, items = "Took back the last change", [dict(t) for t in _TODO["before"]]
+    else:
+        return False, f"'{action}' is not something the list does"
+    items.sort(key=lambda t: t["done"])   # what is left to do stays on top; a checked-off item drops below it
+    if items == current:
+        return False, "that changes nothing"
+    failed = _set_todos(items)
+    return (False, failed) if failed else (True, note)
+
+
+def _todo_lines(items: list[dict]) -> str:
+    """The list as the model reads it. The numbers are the ones the user sees."""
+    if not items:
+        return "The user's to-do list is empty."
+    left = sum(not t["done"] for t in items)
+    return (f"The user's to-do list ({left} to do, {len(items) - left} done):\n"
+            + "\n".join(f"{n}. {'(done) ' if t['done'] else ''}{t['text']}" for n, t in enumerate(items, 1)))
+
+
+def _render_todos(items: list[dict], limit: int | None = None) -> Text:
+    """The list for the conversation, each item with its number."""
+    width, out = len(str(len(items))), Text()
+    shown = items if limit is None or len(items) <= limit else items[:limit - 1]
+    for n, t in enumerate(shown, 1):
+        out.append(f"{n:>{width}} ", style="green" if t["done"] else "cyan")
+        out.append(("✓ " if t["done"] else "") + t["text"] + "\n", style="dim" if t["done"] else "")
+    if len(shown) < len(items):
+        out.append(f"and {len(items) - len(shown)} more: /todo shows them all\n", style="dim")
+    out.rstrip()
+    return out
+
+
+def _print_todos(limit: int | None = None) -> None:
+    items = todo_items()
+    if not items:
+        console.print("  [dim]Your list is empty. Ask Eustace to add something, or type /todo followed by what you need to do.[/dim]")
+        return
+    left = sum(not t["done"] for t in items)
+    console.print(Panel(_render_todos(items, limit), title=f"[cyan]Your list · {left} to do[/cyan]" if left else "[green]Your list · all done[/green]",
+                        title_align="left", border_style="dim cyan", box=_panel_box(), padding=(0, 1)))
+
+
+def _show_todo_change(note: str, undoable: bool = False) -> None:
+    """One line in the conversation for a change to the list. The side panel shows the list itself; when it is
+    hidden (a narrow window, Ctrl+B, the classic layout) the list follows the line."""
+    console.print(f"  [green]✓[/green] [dim]Your list ·[/dim] {escape(note)}" + (" [dim](/todo undo puts it back)[/dim]" if undoable else ""))
+    if SCREEN is None or not SCREEN.side_shown():
+        _print_todos(TODO_PRINT_ROWS)
+
+
+def _whole_numbers(raw) -> list[int] | None:
+    """Item numbers as a model sends them (3, "3", 3.0), or None when any is something else."""
+    out = []
+    for n in raw if isinstance(raw, list) else [raw]:
+        if isinstance(n, bool) or not re.fullmatch(r"\d{1,6}(\.0)?", str(n).strip()):
+            return None
+        out.append(int(float(n)))
+    return out
+
+
+@tool(
+    "Updating your list",
+    action={"type": "string", "enum": list(TODO_ACTIONS),
+            "description": "add: put items on the list. done: check items off. reopen: uncheck them. edit: reword "
+                           "one item. remove: take items off. list: read the list and change nothing."},
+    items={"type": "array", "items": {"type": "string"},
+           "description": "add: the things to do, one short line each. edit: the one new wording. done, reopen, "
+                          "remove: a few words from each item, when you have no numbers for them."},
+    numbers={"type": "array", "items": {"type": "integer"},
+             "description": "done, reopen, edit, remove: the items' numbers, as this tool last showed them."},
+)
+def update_todo_list(action: str, items: list[str] | None = None, numbers: list[int] | None = None) -> str:
+    """Change or read the user's own to-do list, which is saved on this PC and shown on their screen. Use it only
+    when the user asks for a to-do list or action items, asks to add, check off, change, or remove something on
+    their list, or asks what is on it. Never change it on your own. Needs no approval. Returns the list."""
+    action = str(action).strip().lower()
+    texts = [items] if isinstance(items, str) else items or []
+    picks = _whole_numbers(numbers or [])
+    if action not in TODO_ACTIONS:
+        return f"Error: action must be one of {', '.join(TODO_ACTIONS)}."
+    if picks is None or not isinstance(texts, list) or not all(isinstance(t, str) for t in texts):
+        return "Error: items must be a list of strings and numbers a list of whole numbers. Nothing was changed."
+    current = todo_items()
+    snapshot = [dict(t) for t in current]
+    if action == "list":
+        _TODO["seen"] = snapshot
+        return _todo_lines(current)
+    if picks and action != "add" and _TODO["seen"] != snapshot:
+        # The user changes the list too (/todo, another window), and a resumed conversation may show an old
+        # one. A number is only acted on when it was read from the list as it is now.
+        _TODO["seen"] = snapshot
+        return ("Nothing was changed: the list is not as you last saw it, so those numbers may point at other "
+                f"items. Call again with the numbers below.\n{_todo_lines(current)}")
+    as_words = action in ("done", "reopen", "remove")
+    made, note = change_todos(action, texts=[] if as_words else texts, numbers=picks, words=texts if as_words else [])
+    current = todo_items()
+    _TODO["seen"] = [dict(t) for t in current]
+    if not made:   # not worded as an error: the audit log keeps the start of those, and what is on the list stays out of it
+        return f"Nothing was changed: {note}.\n{_todo_lines(current)}"
+    _show_todo_change(note, undoable=action == "remove")
+    return f"{note}\n{_todo_lines(current)}\nThe user sees the list on their screen. Confirm in one short line; do not repeat the list."
+
+
 
 # ---------------------------------------------------------------------
 # WEB SEARCH: the service's own search grounding, asked in a separate request with no tools and none of the
@@ -8282,6 +8566,7 @@ def build_system_prompt() -> str:
         f"{data_policy}"
         f"{TOOL_USE_GUIDANCE}"
         f"{PLAN_GUIDANCE}"
+        f"{TODO_GUIDANCE}"
         f"{ECONOMY_GUIDANCE}"
     )
 
@@ -8738,7 +9023,7 @@ MAX_TOOL_ROUNDS = 40
 ARG_PREVIEW_CHARS = 120
 
 
-SELF_DESCRIBING_TOOLS = {"ask_user", "propose_plan", "update_tasks"}  # they draw their own question, plan or list
+SELF_DESCRIBING_TOOLS = {"ask_user", "propose_plan", "update_tasks", "update_todo_list"}  # they draw their own question, plan or list
 
 # A message that only acknowledges ("okay", "thanks", "got it, thanks!") is answered with tools switched off, so the
 # model cannot take it as a cue to open folders or the inbox. "Yes", "sure" and "go ahead" are not in the list: they
@@ -9470,6 +9755,7 @@ def compact_messages(messages: list[dict]) -> list[dict]:
     if not summary:
         raise RuntimeError("Model returned an empty summary; history left unchanged.")
     _reset_usage_anchor()
+    _TODO["seen"] = None   # the summary does not carry the user's list
 
     return [
         {"role": "system", "content": build_system_prompt()},
@@ -10266,6 +10552,7 @@ SCREEN = None            # the running _Screen, or None in the classic layout
 MAX_TRANSCRIPT_LINES = 5000
 SIDE_PANEL_WIDTH = 32
 SIDE_PANEL_MIN_COLUMNS = 100
+SIDE_TODO_MIN_ROWS = 6      # blank row, heading, and four rows of the user's list, however long the plan above it is
 CLASSIC_UI = "--classic" in _ARGS
 # The full-screen view's own colors: an off-black ground with off-white text, so nothing is at full contrast,
 # and a second, slightly lighter shade for the bar, the side panel and the input box. Every color is given as
@@ -10953,64 +11240,100 @@ class _Screen:
         self.invalidate()
 
     def side_shown(self) -> bool:
-        """The side panel needs a wide window. It stays off the start screen and appears with the first request."""
+        """The side panel needs a wide window. It stays off the start screen and appears with the first request,
+        unless the user's list has something left to do: that is shown from the start."""
         return self.side and self._size().columns >= SIDE_PANEL_MIN_COLUMNS and \
-            bool(self.started or _TASKS or _ACTIVITY["using"] or _ACTIVITY["changed"])
+            bool(self.started or _TASKS or _ACTIVITY["using"] or _ACTIVITY["changed"] or todo_open())
 
-    def _side_text(self):
+    @staticmethod
+    def _side_entry(mark: str, mark_style: str, text: str, style: str, wrap: bool = True) -> list[tuple[str, str]]:
+        """One entry of a list in the side panel: its mark, then its text over at most two lines (one without
+        wrap), cut with an ellipsis where it does not fit."""
+        lead = cell_len(mark) + 2
+        width = SIDE_PANEL_WIDTH - lead - 1
+        lines, current = [], ""
+        for word in _visible_controls(text).split() if wrap else []:
+            if cell_len(current) + cell_len(word) + 1 > width and current:
+                lines.append(current)
+                current = word
+            else:
+                current = f"{current} {word}".strip()
+        lines.append(current if wrap else _visible_controls(text))
+        if len(lines) > 2:
+            lines = [lines[0], " ".join(lines[1:])]
+        clip = lambda value: value if cell_len(value) <= width else set_cell_size(value, width - 1).rstrip() + "…"
+        return [(mark_style, f" {mark} "), (style, clip(lines[0]) + "\n")] + [(style, " " * lead + clip(extra) + "\n") for extra in lines[1:]]
+
+    def _side_progress(self, hints: bool) -> list[tuple[str, str]]:
         room = SIDE_PANEL_WIDTH - 2
+        if not _TASKS:
+            return [("class:hint", "\n PROGRESS\n Steps show here once you\n approve a plan.\n")] if hints else []
+        done = sum(t["status"] == "done" for t in _TASKS)
+        filled = round(room * done / len(_TASKS))
+        out = [("class:hint", f"\n PROGRESS · {'DONE' if done == len(_TASKS) else f'{done} OF {len(_TASKS)}'}\n"),
+               ("class:ok" if done == len(_TASKS) else "class:prompt", " " + "━" * filled),
+               ("class:bar.rule", "━" * (room - filled) + "\n")]
+        for t in _TASKS:
+            mark, style = {"done": ("✓", "class:ok"), "in_progress": ("❯", "class:prompt")}.get(t["status"], ("·", "class:hint"))
+            out += self._side_entry(mark, style, t["text"], "" if t["status"] == "in_progress" else "class:hint")
+        return out
 
-        def fit(value: str) -> str:
+    def _side_files(self, most: int, hints: bool) -> list[tuple[str, str]]:
+        """What the request has read and changed, the newest `most` of each (none of it at 0)."""
+        def fit(value: str, room: int = SIDE_PANEL_WIDTH - 4) -> str:
             value = _visible_controls(value)
-            return value if cell_len(value) <= room - 2 else set_cell_size(value, max(room - 3, 1)).rstrip() + "…"
+            return value if cell_len(value) <= room else set_cell_size(value, room - 1).rstrip() + "…"
 
         out: list[tuple[str, str]] = []
-
-        def section(title: str) -> None:
-            out.append(("class:hint", ("\n" if out else "") + f" {title}\n"))
-
-        if _TASKS:
-            done = sum(t["status"] == "done" for t in _TASKS)
-            section(f"PROGRESS · {'DONE' if done == len(_TASKS) else f'{done} OF {len(_TASKS)}'}")
-            filled = round(room * done / len(_TASKS))
-            out += [("class:ok" if done == len(_TASKS) else "class:prompt", " " + "━" * filled),
-                    ("class:bar.rule", "━" * (room - filled) + "\n")]
-            for t in _TASKS:
-                mark, style = {"done": ("✓", "class:ok"), "in_progress": ("❯", "class:prompt")}.get(t["status"], ("·", "class:hint"))
-                words, lines, current = t["text"].split(), [], ""
-                for word in words:                       # wrap a step over at most two lines
-                    if cell_len(current) + cell_len(word) + 1 > room - 2 and current:
-                        lines.append(current)
-                        current = word
-                    else:
-                        current = f"{current} {word}".strip()
-                lines.append(current)
-                if len(lines) > 2:
-                    lines = [lines[0], " ".join(lines[1:])]
-                out.append((style, f" {mark} "))
-                out.append(("" if t["status"] == "in_progress" else "class:hint", fit(lines[0]) + "\n"))
-                for extra in lines[1:]:
-                    out.append(("" if t["status"] == "in_progress" else "class:hint",
-                                "   " + (fit(extra) if cell_len(extra) <= room - 5 else set_cell_size(extra, room - 6).rstrip() + "…") + "\n"))
-        else:
-            section("PROGRESS")
-            out.append(("class:hint", " Steps show here once you\n approve a plan.\n"))
-        if not _ACTIVITY["using"] and not _ACTIVITY["changed"]:
-            section("FILES")
-            out.append(("class:hint", " Documents Eustace reads\n and files it changes show\n here.\n"))
+        if not most:
+            return out
+        if hints and not _ACTIVITY["using"] and not _ACTIVITY["changed"]:
+            out.append(("class:hint", "\n FILES\n Documents Eustace reads\n and files it changes show\n here.\n"))
         if _ACTIVITY["using"]:
-            section("USING")
+            out.append(("class:hint", "\n USING\n"))
             names = [os.path.basename(str(u).rstrip("\\/")) or str(u) for u in _ACTIVITY["using"]]
-            for name in names[-8:]:
+            for name in names[-most:]:
                 out.append(("", f" {fit(name)}\n"))
-            if len(names) > 8:
-                out.append(("class:hint", f" and {len(names) - 8} earlier\n"))
+            if len(names) > most:
+                out.append(("class:hint", f" and {len(names) - most} earlier\n"))
         if _ACTIVITY["changed"]:
-            section("CHANGED")
-            for path, existed in _ACTIVITY["changed"][-8:]:
-                out.append(("", f" {fit(os.path.basename(path))}"))
+            out.append(("class:hint", "\n CHANGED\n"))
+            for path, existed in _ACTIVITY["changed"][-most:]:   # a long name leaves room for the word after it
+                out.append(("", f" {fit(os.path.basename(path), SIDE_PANEL_WIDTH - (4 if existed else 8))}"))
                 out.append(("class:hint", "\n" if existed else " new\n"))
         return out
+
+    def _side_todos(self, rows: int) -> list[tuple[str, str]]:
+        """The user's own list in at most `rows` rows, each item still to do with the number /todo takes. A list
+        too long for the room goes to one row an item, and then says how many it left out."""
+        items = todo_items()
+        if not items:
+            return [("class:hint", "\n YOUR LIST\n Ask Eustace to add to your\n to-do list, or type /todo.\n")]
+        left = sum(not t["done"] for t in items)
+        head = [("class:hint", f"\n YOUR LIST · {f'{left} TO DO' if left else 'ALL DONE'}\n")]
+        room = max(rows - 2, 1)
+        for wrap in (True, False):
+            entries = [self._side_entry("✓" if t["done"] else str(n), "class:ok" if t["done"] else "class:prompt", t["text"],
+                                        "class:hint" if t["done"] else "", wrap) for n, t in enumerate(items, 1)]
+            if sum(len(entry) - 1 for entry in entries) <= room:
+                return head + [part for entry in entries for part in entry]
+        shown = entries[:room - 1]
+        return head + [part for entry in shown for part in entry] + [("class:hint", f" and {len(items) - len(shown)} more · /todo\n")]
+
+    def _side_text(self):
+        """Top to bottom: Eustace's progress on the plan, the files of this request, the user's own list. When
+        they do not all fit, the user's list gives up rows first, down to SIDE_TODO_MIN_ROWS. Then the files
+        show fewer names, the notes that say what an empty part is for go, and at last the files do: they are
+        in the conversation and under /open as well, and the plan and the list are nowhere else on the screen."""
+        rows = max(self._size().rows - 3, 1) + 1   # under the bar and its rule, above the key row; the first blank row is dropped
+        lines = lambda parts: sum(text.count("\n") for _, text in parts)
+        floor = min(lines(self._side_todos(rows)), SIDE_TODO_MIN_ROWS)
+        for most, hints in ((8, True), (3, True), (3, False), (1, False), (0, False)):
+            above = self._side_progress(hints) + self._side_files(most, hints)
+            if lines(above) + floor <= rows:
+                break
+        out = above + self._side_todos(max(rows - lines(above), 3))
+        return [(out[0][0], out[0][1][1:])] + out[1:]
 
     def _bar_text(self):
         """The top row: the name at the left; at the right the folder Eustace works in, the model, the size of
@@ -11027,14 +11350,16 @@ class _Screen:
         dot = ("class:bar", " · ")
         # Each part with the order it is given up in when the window is narrow (lowest first); the key's state
         # and the badges that warn (ADMIN, DEV, AUTO) stay the longest.
-        parts = [(6, [("class:warn", "DEV")] if DEV_MODE else []),
-                 (7, [("class:admin", ADMIN_BADGE)] if ELEVATED else []),
+        todo = todo_open() if not self.side_shown() else 0   # the side panel has the list; without it, its count
+        parts = [(7, [("class:warn", "DEV")] if DEV_MODE else []),
+                 (8, [("class:admin", ADMIN_BADGE)] if ELEVATED else []),
                  (3, [("class:bar", _short_folder())]),
                  (2, [("class:bar", short_model_label(MODEL))]),
                  (1, [("class:bar", _tokens_label(_TURN['tokens']))] if _TURN["tokens"] else []),
-                 (4, [(credits_style, credits_label(short=True))] if credits_label() else []),
-                 (5, [("class:auto", AUTO_BADGE.strip())] if PERMISSION_MODE == "auto" else []),
-                 (8, [(api_style, api)])]
+                 (4, [("class:bar", f"{todo} to do")] if todo else []),
+                 (5, [(credits_style, credits_label(short=True))] if credits_label() else []),
+                 (6, [("class:auto", AUTO_BADGE.strip())] if PERMISSION_MODE == "auto" else []),
+                 (9, [(api_style, api)])]
         parts = [(rank, part) for rank, part in parts if part]
         left = [("class:prompt", f" {star}"), ("class:bar.name", "Eustace")]
 
@@ -11644,6 +11969,7 @@ def _open_conversation(state: dict, messages: list[dict]) -> None:
     state["messages"] = messages
     state.pop("pending_note", None)
     set_tasks(tasks_from_messages(messages))
+    _TODO["seen"] = None   # the user's list stays; what the model has read of it belonged to the other conversation
     _TURN["request"] = ""
     _ACTIVITY.update(using=[], changed=[])
 
@@ -11799,6 +12125,73 @@ def _cmd_tasks(state: dict, arg: str) -> None:
                         border_style="dim cyan", box=_panel_box(), padding=(0, 1)))
 
 
+TODO_USAGE = (
+    "/todo                      show your list\n"
+    "/todo call the clinic      add an item (/todo add ... does the same)\n"
+    "/todo done 2               check off item 2; several at once: /todo done 2 4-6\n"
+    "/todo done clinic          the same, by a few of the item's words\n"
+    "/todo reopen 2             uncheck it\n"
+    "/todo edit 2 new wording   reword item 2\n"
+    "/todo remove 2             take it off the list\n"
+    "/todo move 5 1             put item 5 at the top\n"
+    "/todo clear                remove everything checked off\n"
+    "/todo undo                 take back the last change"
+)
+_TODO_WORDS = {"add": "add", "done": "done", "check": "done", "reopen": "reopen", "uncheck": "reopen", "undone": "reopen",
+               "edit": "edit", "remove": "remove", "delete": "remove", "rm": "remove", "move": "move", "clear": "clear",
+               "undo": "undo"}
+
+
+def _number_spans(words: list[str]) -> list[int] | None:
+    """["2", "4-6"] as [2, 4, 5, 6]; None when there are no words or any of them is neither a number nor a span."""
+    out: list[int] = []
+    for word in words:
+        span = re.fullmatch(r"(\d{1,3})(?:-(\d{1,3}))?", word.strip(","))
+        if not span:
+            return None
+        first = int(span.group(1))
+        out += range(first, int(span.group(2) or first) + 1)
+    return out or None
+
+
+def _cmd_todo(state: dict, arg: str) -> None:
+    """/todo: the user's own list, shown and changed without a request to the model."""
+    usage = lambda: console.print("\n".join(f"  [dim]{escape(line)}[/dim]" for line in TODO_USAGE.splitlines()))
+    arg = arg.strip()
+    if not arg:
+        _print_todos()
+        console.print("  [dim]/todo help lists what you can type here.[/dim]")
+        return
+    word, _, rest = arg.partition(" ")
+    rest, action = rest.strip(), _TODO_WORDS.get(word.lower())
+    if action is None:
+        # Anything else is something to do. A lone word, or a word and numbers, is more likely a slip of the
+        # commands above ("/todo dnoe 3"), so it gets the list of them and is not added.
+        if not rest or _number_spans(rest.split()) is not None:
+            usage()
+            return
+        action, rest = "add", arg
+    texts, numbers, words = [], [], []
+    if action == "add":
+        texts = [rest]
+    elif action == "edit":
+        first, _, wording = rest.partition(" ")
+        numbers, texts = _number_spans([first]) or [], [wording]
+    elif action == "move":
+        numbers = _number_spans(rest.split()) or []
+    elif action in ("done", "reopen", "remove"):
+        numbers = _number_spans(rest.split()) or []
+        words = [rest] if rest and not numbers else []
+    elif rest:   # clear and undo take nothing
+        usage()
+        return
+    made, note = change_todos(action, texts=texts, numbers=numbers, words=words)
+    if made:
+        _show_todo_change(note, undoable=action in ("remove", "clear"))
+    else:
+        console.print(f"  [yellow]Your list was not changed: {escape(note)}.[/yellow] [dim]/todo help lists what you can type.[/dim]")
+
+
 def _cmd_permissions(state: dict, arg: str) -> None:
     word, _, rest = arg.strip().partition(" ")
     if word.lower() == "remove":
@@ -11873,6 +12266,7 @@ COMMANDS: dict[str, tuple[str, typing.Callable[[dict, str], None]]] = {
     "/auto": ("Switch auto mode (also Shift+Tab): /auto [on|off]", _cmd_auto),
     "/undo": ("Put back files Eustace changed: /undo [number]", _cmd_undo),
     "/tasks": ("Show the current plan's checklist", _cmd_tasks),
+    "/todo": ("Your own to-do list: /todo [what to do], /todo done 2, /todo remove 2, /todo help", _cmd_todo),
     "/key": ("Check whether the API key works right now", _cmd_key),
     "/open": ("Open a file Eustace just saved: /open [number]", _cmd_open),
     "/show": ("Show a file Eustace just saved in its folder: /show [number]", _cmd_show),
@@ -11900,6 +12294,8 @@ def _print_starter_tips() -> None:
         more = f" [dim](+{len(SKILLS) - len(names)} more: /skills)[/dim]" if len(SKILLS) > len(names) else ""
         console.print("[dim]Shortcuts:[/dim] " + " ".join(f"[cyan]/{escape(n)}[/cyan]" for n in names)
                       + more + " [dim]followed by your request[/dim]")
+    if todo_open():   # the classic layout has no side panel to show the list in
+        console.print(f"[dim]Your list has {todo_open()} to do:[/dim] [cyan]/todo[/cyan] [dim]shows it[/dim]")
 
 
 def _greeting() -> str:
@@ -11984,7 +12380,7 @@ def _print_banner() -> None:
             + f"[dim]Workspace:[/dim] {escape(cwd)}\n"
             f"[dim]Audit Log:[/dim] {escape(AUDIT_LOG_PATH)}\n"
             "[dim]Commands:[/dim] [cyan]/help[/cyan], [cyan]/new[/cyan], [cyan]/save \\[name][/cyan], [cyan]/resume \\[name|#][/cyan], "
-            "[cyan]/compact[/cyan], [cyan]/model[/cyan], [cyan]/auto[/cyan], [cyan]/undo[/cyan], [cyan]/tasks[/cyan], "
+            "[cyan]/compact[/cyan], [cyan]/model[/cyan], [cyan]/auto[/cyan], [cyan]/undo[/cyan], [cyan]/tasks[/cyan], [cyan]/todo[/cyan], "
             "[cyan]/permissions[/cyan], [cyan]/skills[/cyan], [cyan]/key[/cyan], [cyan]/exit[/cyan]\n"
             "[dim]Tip:[/dim] Press [bold]ESC[/bold] or [bold]Ctrl+C[/bold] while generating to stop mid-reply · "
             "[bold]Shift+Tab[/bold] switches auto mode"
