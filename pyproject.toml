@@ -62,6 +62,7 @@ py-modules = ["cli", "eustace"]
 "share/eustace/skills/briefing" = ["skills/briefing/SKILL.md"]
 "share/eustace/skills/draft-email" = ["skills/draft-email/SKILL.md"]
 "share/eustace/skills/memo" = ["skills/memo/SKILL.md"]
+"share/eustace/skills/project-management" = ["skills/project-management/SKILL.md"]
 "share/eustace/skills/summarize" = ["skills/summarize/SKILL.md"]
 
 # Single source of truth: VERSION in cli.py (read statically, without importing the module)
