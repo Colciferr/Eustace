@@ -628,7 +628,9 @@ jobs:
           $env:PIP_INDEX_URL = "http://127.0.0.1:9/simple/"  # nothing listens there: every connection is refused
           $env:PIP_TRUSTED_HOST = "127.0.0.1"
           $env:PIP_NO_CACHE_DIR = "1"
-          $env:PIP_RETRIES = "0"  # pip's own ten tries, each after a longer wait, would take minutes
+          # pip's own ten tries, each after a longer wait, would take minutes; with none at all it says nothing
+          # of the connection and reports only that it found no version
+          $env:PIP_RETRIES = "1"
           $block = (Get-Content "$env:GITHUB_WORKSPACE\install-block.ps1" -Raw) + "`n'STILL-' + 'OPEN'`n"
           $out = ($block | powershell -NoLogo -NoProfile -Command - 2>&1 | ForEach-Object { "$_" }) -join "`n"
           $out

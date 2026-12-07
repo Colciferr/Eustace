@@ -133,9 +133,8 @@
         $code = Run $py "-u $arguments" (Limit ($minutes * 60))
       } finally { $env:PIPX_DISABLE_SHARED_LIBS_AUTO_UPGRADE = $mine }
       if ($code -eq 0) { return $true }
-      $kept = "$(& $py -m pipx environment --value PIPX_LOG_DIR 2>$null | Select-Object -Last 1)".Trim()
-      if ($arguments -match "-m pipx" -and $kept -and (Test-Path $kept)) {
-        $more = @(Get-ChildItem $kept -File | Sort-Object LastWriteTime | Select-Object -Last 2 |
+      if ($pipxLogs -and (Test-Path $pipxLogs)) {
+        $more = @(Get-ChildItem $pipxLogs -File | Sort-Object LastWriteTime | Select-Object -Last 2 |
           ForEach-Object { "--- $($_.FullName)"; Get-Content $_.FullName -Tail 40 })
         if ($more) { Add-Content $log $more; $last.said += $more }
       }
@@ -185,6 +184,7 @@
   }
   $venvs = "$(& $py -m pipx environment --value PIPX_LOCAL_VENVS 2>$null | Select-Object -Last 1)".Trim()
   if (-not $venvs) { Give-Up "pipx is installed but does not answer."; return }
+  $pipxLogs = "$(& $py -m pipx environment --value PIPX_LOG_DIR 2>$null | Select-Object -Last 1)".Trim()  # read by Step
   if (Test-Path (Join-Path $venvs "genai-cli")) {
     Step "Removing an older install of Eustace (your settings are kept)..." "-m pipx uninstall genai-cli" 5 | Out-Null
   }
