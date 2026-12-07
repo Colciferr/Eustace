@@ -1540,6 +1540,33 @@ def _handover_command() -> int:
 
 # --- Command-line flags (read before any path or client is derived from them) ---
 _ARGS = sys.argv[1:]
+_FLAGS = ("--auto", "--classic", "--devmode", "--version", "--update", "--install-font", "--remove-font",
+          "--fix-start", "--handover", "--uninstall", "--yes", "--help", "-h")
+
+
+def _unknown_argument(args: list[str]) -> str:
+    """What to say about the first argument Eustace does not know, or "" when it knows them all. A mistyped
+    flag used to be ignored: "eustace --upadte" simply started Eustace."""
+    if "--post-update" in args:   # the update window's own call; what follows is its data
+        return ""
+    for i, arg in enumerate(args):
+        if arg in _FLAGS:
+            continue
+        before = args[i - 1] if i else ""
+        if not arg.startswith("-") and (before == "--update" or (before == "--install-font" and arg == "auto")):
+            continue   # the release or branch to update to; setup's "--install-font auto"
+        close = difflib.get_close_matches(arg, [f for f in _FLAGS if f != "-h"], n=1, cutoff=0.6)
+        if not arg.startswith("-"):
+            return (f'Eustace does not take "{arg}" on the command line. Start it with: eustace\n'
+                    "Then type what you want inside it. For the flags it knows: eustace --help")
+        return (f"Eustace does not know the flag {arg}." + (f" Did you mean {close[0]}?" if close else "")
+                + "\nFor the flags it knows: eustace --help")
+    return ""
+
+
+if _unknown_argument(_ARGS):
+    print(_unknown_argument(_ARGS), file=sys.stderr)
+    raise SystemExit(2)
 if "--help" in _ARGS or "-h" in _ARGS:
     print(
         "usage: eustace [--auto] [--classic] [--devmode] [--version] [--update [RELEASE|BRANCH|TAG|COMMIT]]\n"
