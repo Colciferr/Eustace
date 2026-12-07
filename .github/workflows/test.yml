@@ -736,6 +736,8 @@ jobs:
           $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
           $env:LOCALAPPDATA = "$local"
           $env:ProgramFiles = "$nothing"
+          # the runner comes with a pipx home; a new PC has none, and pipx must set up its own pip there
+          $env:PIPX_HOME = "$env:RUNNER_TEMP\pipx-new"
           $out = (& $shell -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1 2>&1 | ForEach-Object { "$_" }) -join "`n"
           $code = $LASTEXITCODE
           $out
