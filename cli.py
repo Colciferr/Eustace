@@ -1,5 +1,6 @@
 import atexit
 import contextlib
+import copy
 import ctypes
 from ctypes import wintypes
 from datetime import datetime, timedelta, timezone
@@ -28,6 +29,7 @@ import threading
 import time
 import types
 import typing
+import warnings
 import zipfile
 from urllib.parse import urlsplit
 
@@ -55,7 +57,7 @@ from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
-VERSION = "2.12.1"
+VERSION = "2.14.0"
 
 # When output is redirected to a file or pipe, Windows uses the ANSI code page, which cannot encode the symbols
 # printed here; degrade to "?" instead of crashing mid-turn.
@@ -3358,7 +3360,7 @@ _TURN = {"id": 0, "actions": 0, "tokens": 0}  # id: incremented at the start of 
 # "using" = documents read (paths), "changed" = (path, existed before) for every file a write tool was cleared to change.
 _ACTIVITY: dict = {"using": [], "changed": []}
 READING_TOOLS = {"read_file": ("path",), "fill_docx_template": ("template_path",), "write_pptx": ("template_path",),
-                 "edit_pptx": ("path",), "update_excel": ("path",)}
+                 "edit_pptx": ("path",), "update_excel": ("path",), "insert_tracker_row": ("path",), "update_tracker_row": ("path",)}
 
 
 def _friendly_folder(folder: str) -> str:
@@ -3836,6 +3838,15 @@ def _excel_row(row) -> str:
     return " | ".join("" if cell is None else str(cell).strip() for cell in row)
 
 
+def _excel_sheet_name(wb, sheet: str) -> str:
+    """The workbook's own name for the sheet the model named (case does not count); the first sheet for no name."""
+    name = sheet.strip() or wb.sheetnames[0]
+    match = next((n for n in wb.sheetnames if n == name), None) or next((n for n in wb.sheetnames if n.lower() == name.lower()), None)
+    if match is None:
+        raise ValueError(f"no sheet named '{sheet}'. Sheets: {', '.join(wb.sheetnames)}")
+    return match
+
+
 def _read_excel(target: str, sheet: str = "", cells: str = "") -> str:
     """Sheets and rows of an .xlsx file as Markdown-style tables. With no sheet and no range: every sheet, up to
     EXCEL_OVERVIEW_ROWS rows each. With either: that sheet (default the first) in full or just the range, each row
@@ -3859,10 +3870,7 @@ def _read_excel(target: str, sheet: str = "", cells: str = "") -> str:
                             break
                 out.append("")
             return "\n".join(out)
-        name = sheet.strip() or wb.sheetnames[0]
-        match = next((n for n in wb.sheetnames if n == name), None) or next((n for n in wb.sheetnames if n.lower() == name.lower()), None)
-        if match is None:
-            raise ValueError(f"no sheet named '{sheet}'. Sheets: {', '.join(wb.sheetnames)}")
+        match = _excel_sheet_name(wb, sheet)
         ws = wb[match]
         bounds = {}
         if cells.strip():
@@ -4134,6 +4142,23 @@ def _read_bytes_or_none(path: str) -> bytes | None:
             return f.read()
     except OSError:
         return None
+
+
+def _swap_in(data: bytes, target: str) -> None:
+    """Writes a whole file beside the target, then swaps it in, so a failed write cannot leave half a document."""
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    tmp = f"{target}.{os.getpid()}.tmp"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    _mark_of_the_web(target)
 
 
 def _open_text_lenient(path: str):
@@ -4716,7 +4741,8 @@ def update_excel(
     cell_updates: dict | None = None,
 ) -> str:
     """Create a new Excel (.xlsx) workbook or update an existing one by appending rows to a sheet and/or setting
-    specific cell coordinates (e.g. {'B4': 'Complete', 'C4': 100})."""
+    specific cell coordinates (e.g. {'B4': 'Complete', 'C4': 100}). For a table with a banner, a footer or anything
+    else below it, such as a project tracker, use insert_tracker_row and update_tracker_row instead."""
     try:
         openpyxl = _need("openpyxl", "Excel support")
         target, err = _guard_write(path, ext=(".xlsx", ".xlsm"))
@@ -4730,6 +4756,15 @@ def update_excel(
                 "Error: a new macro-enabled workbook (.xlsm) cannot be created by this tool; use .xlsx. "
                 "Existing .xlsm workbooks can be updated."
             )
+        if exists and append_rows:
+            # Appending puts rows after the last row that holds anything, which on a tracker is the CUI footer.
+            peek = openpyxl.load_workbook(target)
+            last_sheet = peek[sheet_name] if sheet_name in peek.sheetnames else None if sheet_name else peek.active
+            rows = _xl_rows(last_sheet) if last_sheet is not None else {}
+            if rows and _xl_is_banner(rows[max(rows)]):
+                return (f"Error: the sheet ends with a banner row (row {max(rows)}: {_xl_text(next(iter(rows[max(rows)].values())))}), and "
+                        "appended rows would land below it. Use insert_tracker_row, which adds rows to the table above the "
+                        "banner. No changes were made.")
         preview = [f"Workbook: {target} ({'existing' if exists else 'new file'})"]
         if exists:
             preview.append(
@@ -4799,6 +4834,681 @@ def update_excel(
         )
     except Exception as e:
         return f"Error updating Excel file '{path}': {e}"
+
+# =====================================================================
+# EXCEL TABLES INSIDE A LAYOUT: insert_tracker_row, update_tracker_row
+#
+# A project tracker sheet is a table inside a layout: a CUI banner in row 1, a row of column headers, the data
+# rows, a blank spacer row and a merged CUI banner at the bottom, sometimes with a second table under the first.
+# Appending to such a sheet lands below the footer, and a row number counted from a listing that leaves blank
+# rows out lands on the wrong row. These two tools take no row numbers. They find the table by its column
+# headers and a row by what is in it, move whatever is below a new row down intact, and compare the workbook
+# they are about to save with the one they opened before the file on disk is touched.
+# =====================================================================
+
+XL_FEATURE = "Excel support"
+XL_MAX_ROW = 1048576
+XL_MAX_COLUMN = 16384
+XL_MAX_SCAN_ROWS = 20000      # a sheet longer than this is not a tracker; reading every cell of it would take minutes
+XL_MAX_CHANGES = 50           # rows per call
+XL_MAX_CELL_CHARS = 32767     # Excel's limit; the library cuts longer text off without saying so
+_XL_BANNER_RE = re.compile(r"(cui|controlled unclassified information|unclassified|for official use only|fouo)(\s*//.*)?")
+_XL_A1_RE = re.compile(r"\$?[A-Za-z]{1,3}\$?\d{1,7}(:\$?[A-Za-z]{1,3}\$?\d{1,7})?|\$?\d{1,7}:\$?\d{1,7}")
+_XL_RELATIVE_ROW_RE = re.compile(r"(?<![$\w])\$?[A-Za-z]{1,3}\d")
+_XL_FORMULA = object()        # stands for any formula when two versions of a workbook are compared
+_XL_MONTHS = {m: n for n, m in enumerate("jan feb mar apr may jun jul aug sep oct nov dec".split(), start=1)}
+_XL_DATE_RES = [re.compile(p) for p in (
+    r"(?P<y>\d{4})[-/.](?P<m>\d{1,2})[-/.](?P<d>\d{1,2})(?!\d)",                    # 2026-11-05
+    r"(?P<y>\d{4})(?P<m>\d{2})(?P<d>\d{2})(?!\d)",                                  # 20261105
+    r"(?P<d>\d{1,2})[-\s]*(?P<mon>[A-Za-z]{3,9})\.?[-\s,]*(?P<y>\d{4}|\d{2})(?!\d)",  # 5 Nov 2026, 05-Nov-26
+    r"(?P<mon>[A-Za-z]{3,9})\.?\s+(?P<d>\d{1,2})(?:st|nd|rd|th)?,?\s+(?P<y>\d{4})(?!\d)",  # Nov 5, 2026
+    r"(?P<m>\d{1,2})/(?P<d>\d{1,2})/(?P<y>\d{4}|\d{2})(?!\d)",                      # 11/5/2026
+    r"(?P<mon>[A-Za-z]{3,9})\.?,?\s+(?P<y>\d{4})(?!\d)",                            # Nov 2026
+)]
+
+
+class _XlTable(typing.NamedTuple):
+    header: int             # the row of column headers
+    last: int               # the last data row; the header row itself when the table is empty
+    cols: dict              # header text as compared (_xl_norm) -> column number
+    names: dict             # column number -> header text as written
+
+
+def _xl_norm(value) -> str:
+    """Text as these tools compare it: case and spacing do not count."""
+    return " ".join(str(value).split()).casefold()
+
+
+def _xl_text(value) -> str:
+    """A cell value as shown to the model and the user."""
+    if isinstance(value, datetime):
+        return value.strftime("%Y-%m-%d" if (value.hour, value.minute, value.second) == (0, 0, 0) else "%Y-%m-%d %H:%M")
+    return "" if value is None else " ".join(str(value).split())
+
+
+def _xl_date(value) -> datetime | None:
+    """The date a cell or a value from the model stands for, however it is written, or None."""
+    if isinstance(value, datetime):
+        return value
+    if not isinstance(value, str):
+        return None
+    text = re.sub(r"^[A-Za-z]{3,9}\.?,\s*", "", value.strip())     # "Mon, 5 Nov 2026"
+    for pattern in _XL_DATE_RES:
+        m = pattern.match(text)
+        if not m:
+            continue
+        parts = m.groupdict()
+        month = _XL_MONTHS.get(parts["mon"][:3].lower()) if "mon" in parts else int(parts["m"])
+        year = int(parts["y"]) + (2000 if len(parts["y"]) == 2 else 0)
+        clock = re.match(r"[\sT,@]*(\d{1,2}):?(\d{2})(?!\d)", text[m.end():])
+        try:
+            return datetime(year, month, int(parts.get("d") or 1), *(map(int, clock.groups()) if clock else ()))
+        except (TypeError, ValueError):   # not a month name, or the 31st of a short month: try the next way of reading it
+            continue
+    return None
+
+
+def _xl_value(new, like=None):
+    """What to store for a value the model sent, typed like the cell it replaces or sits under: a date where that
+    one holds a date, a number where it holds a number, otherwise text. Empty text is an empty cell."""
+    if new is None or isinstance(new, (bool, int, float)):
+        return new
+    text = new if isinstance(new, str) else json.dumps(new, ensure_ascii=False)
+    text = _need("openpyxl.cell.cell", XL_FEATURE).ILLEGAL_CHARACTERS_RE.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
+    if not text.strip():
+        return None
+    if len(text) > XL_MAX_CELL_CHARS:
+        raise ValueError(f"a cell holds at most {XL_MAX_CELL_CHARS} characters; one value has {len(text)}")
+    if isinstance(like, datetime) and _xl_date(text):
+        return _xl_date(text)
+    if isinstance(like, (int, float)) and not isinstance(like, bool) and re.fullmatch(r"-?\d+(\.\d+)?", text.strip()):
+        return float(text) if "." in text else int(text)
+    return text
+
+
+def _xl_same(held, wanted) -> bool:
+    """Whether a cell holds what the model named, for finding a row: text without regard to case and spacing, a date
+    however it is written, a number by its value."""
+    if _xl_norm(_xl_text(held)) == _xl_norm(wanted):
+        return True
+    if isinstance(held, datetime):
+        return _xl_date(str(wanted)) == held
+    if isinstance(held, (int, float)) and not isinstance(held, bool):
+        try:
+            return float(wanted) == held
+        except (TypeError, ValueError):
+            return False
+    return False
+
+
+def _xl_rows(ws) -> dict:
+    """{row: {column: value}} for every cell of a sheet that holds something."""
+    rows: dict = {}
+    for row in ws.iter_rows():
+        for cell in row:
+            if cell.value is not None and str(cell.value).strip():
+                rows.setdefault(cell.row, {})[cell.column] = cell.value
+    return rows
+
+
+def _xl_banner(rows: dict) -> str:
+    """The text of the sheet's first row when that row holds one thing only (the CUI banner), as compared."""
+    top = rows.get(1, {})
+    return _xl_norm(next(iter(top.values()))) if len(top) == 1 else ""
+
+
+def _xl_is_banner(cells: dict, banner: str = "") -> bool:
+    """A row that holds nothing but a classification marking, or nothing but the text of the sheet's first row."""
+    if len(cells) != 1:
+        return False
+    text = _xl_norm(next(iter(cells.values())))
+    return bool(_XL_BANNER_RE.fullmatch(text)) or (bool(banner) and text == banner)
+
+
+def _xl_line(table: _XlTable, cells: dict) -> str:
+    """One row of a table the way read_file shows it."""
+    return " | ".join(_xl_text(cells.get(c)) for c in range(min(table.names), max(table.names) + 1))
+
+
+def _xl_find_table(rows: dict, wanted: list[str], section: str = "") -> _XlTable:
+    """The table whose header row has every column in `wanted`; below the first cell containing `section` when
+    one is given. ValueError says what the model has to change when there is no such table, or more than one."""
+    start = 0
+    if section.strip():
+        start = next((r for r in sorted(rows) if any(_xl_norm(section) in _xl_norm(v) for v in rows[r].values())), None)
+        if start is None:
+            raise ValueError(f"no cell on this sheet contains the section title '{section}'")
+    keys = {_xl_norm(w): w for w in wanted}
+    found, closest = [], (0, 0)
+    for r in sorted(rows):
+        heads = [_xl_norm(v) for v in rows[r].values()]
+        hits = sum(k in heads for k in keys)
+        if r > start and hits == len(keys):
+            found.append(r)
+        elif r > start:
+            closest = max(closest, (hits, -r))
+    if not found:
+        r = -closest[1]
+        if not closest[0]:
+            raise ValueError("no row of column headers on this sheet has " + ", ".join(f"'{w}'" for w in wanted))
+        heads = [_xl_norm(v) for v in rows[r].values()]
+        missing = ", ".join(f"'{w}'" for k, w in keys.items() if k not in heads)
+        raise ValueError(f"no header row has all of these columns. Row {r} has: {' | '.join(_xl_text(v) for _, v in sorted(rows[r].items()))}; it has no column {missing}")
+    if len(found) > 1 and not section.strip():
+        raise ValueError(f"{len(found)} tables on this sheet have these columns (header rows {', '.join(map(str, found))}). "
+                         "Pass 'section' with the title written above the one you mean")
+    header = found[0]
+    names = {c: _xl_text(v) for c, v in sorted(rows[header].items())}
+    cols: dict = {}
+    for c, name in names.items():
+        if _xl_norm(name) in cols and _xl_norm(name) in keys:
+            raise ValueError(f"the header row ({header}) has two columns named '{name}'")
+        cols.setdefault(_xl_norm(name), c)
+    # The data rows run to the first row that is blank under these headers (a note out to the side of the spacer
+    # row does not make it a data row) or holds a banner.
+    banner, last = _xl_banner(rows), header
+    while (under := {c: v for c, v in rows.get(last + 1, {}).items() if min(names) <= c <= max(names)}) and not _xl_is_banner(under, banner):
+        last += 1
+    return _XlTable(header, last, cols, names)
+
+
+def _xl_layout_notes(rows: dict, table: _XlTable) -> list[str]:
+    """Where the table and the banners now are, and anything about the layout a person should look at."""
+    banner = _xl_banner(rows)
+    banners = [r for r in sorted(rows) if _xl_is_banner(rows[r], banner)]
+    data = f"data rows {table.header + 1} to {table.last}" if table.last > table.header else "no data rows"
+    notes = [f"Table: header row {table.header}, {data}."]
+    footer = next((r for r in banners if r > table.last), None)
+    if footer is None:
+        return notes
+    below = [r for r in rows if r > footer and r not in banners]
+    between = [r for r in rows if table.last < r < footer and any(min(table.names) <= c <= max(table.names) for c in rows[r])]
+    notes.append(f"Footer banner: row {footer}.")
+    if not between and footer - table.last != 2:
+        notes.append(f"Check the layout: {footer - table.last - 1} blank rows between the table and the footer banner (one is usual).")
+    if footer != banners[-1]:
+        notes.append(f"Check the layout: more than one banner row below the table (rows {', '.join(str(r) for r in banners if r > table.last)}).")
+    if below:
+        notes.append(f"Check the layout: rows {min(below)} to {max(below)} hold content below the footer banner.")
+    return notes
+
+
+def _xl_shift_coord(coord: str, idx: int, n: int, grow: int = 0) -> str:
+    """A cell range as it is after n rows are inserted before row idx: moved down when it starts at or below idx,
+    stretched when idx falls inside it. grow is a row next to the new ones, numbered as before the insert; a range
+    that ends or starts on that row stretches over the new rows as well, which is how a new row gets the dropdowns
+    and conditional formats of its neighbor. Whole-column ranges come back as they are."""
+    try:
+        cr = _need("openpyxl.worksheet.cell_range", XL_FEATURE).CellRange(coord)
+    except Exception:
+        return coord
+    first, last = cr.min_row, cr.max_row
+    if first >= idx:
+        first, last = (first if grow == first == idx else first + n), last + n
+    elif last >= idx or grow == last:
+        last += n
+    cr.min_row, cr.max_row = first, min(last, XL_MAX_ROW)
+    return cr.coord
+
+
+def _xl_shift_formula(formula: str, home: bool, title: str, idx: int, n: int) -> str:
+    """A formula with every reference to row idx or below of sheet `title` moved down n rows, which is what Excel
+    does to formulas when rows are inserted. home: the formula sits on that sheet, so a bare A5 means that sheet.
+    ValueError for a formula that cannot be read reliably."""
+    named = title.replace("'", "''").casefold()      # the sheet's name as a formula spells it
+    if not home and named not in formula.casefold():
+        return formula
+    tokenizer = _need("openpyxl.formula.tokenizer", XL_FEATURE)
+    lead = "" if formula.startswith("=") else "="    # validations, conditional formats and names are stored without it
+    try:
+        parsed = tokenizer.Tokenizer(lead + formula)
+    except tokenizer.TokenizerError as e:
+        raise ValueError(f"cannot read the formula {formula!r} ({e})") from None
+
+    def moved(reference: str) -> str:
+        sheet, bang, ref = reference.rpartition("!")
+        if bang:
+            quoted = sheet.startswith("'")
+            if "!" in sheet or (":" in sheet and not quoted):      # Sheet2!A5:Sheet2!A9, Sheet1:Sheet3!A5
+                if named in reference.casefold():
+                    raise ValueError(f"cannot follow the reference {reference} in the formula {formula!r}")
+                return reference
+            if (sheet[1:-1] if quoted else sheet).casefold() != named:
+                return reference
+        elif not home:
+            return reference
+        columns = re.findall(r"[A-Za-z]+", ref)
+        if _XL_A1_RE.fullmatch(ref) and all(_need("openpyxl.utils", XL_FEATURE).column_index_from_string(c) <= XL_MAX_COLUMN for c in columns):
+            ref = re.sub(r"\d+", lambda m: str(min(int(m[0]) + n, XL_MAX_ROW)) if int(m[0]) >= idx else m[0], ref)
+        return sheet + bang + ref
+
+    for token in parsed.items:
+        if token.type == tokenizer.Token.OPERAND and token.subtype == tokenizer.Token.RANGE:
+            token.value = moved(token.value)
+        elif token.type == tokenizer.Token.FUNC and ":" in token.value:      # A5:INDEX( arrives as one token
+            start, colon, call = token.value.rpartition(":")
+            token.value = moved(start) + colon + call
+    return parsed.render()[len(lead):]
+
+
+def _xl_insert_rows(wb, ws, idx: int, n: int, grow: int = 0) -> None:
+    """Inserts n empty rows before row idx of a sheet the way Excel does. The library's own insert_rows moves the
+    cells and nothing else; this also moves or stretches merged cells, row heights, dropdowns, conditional formats,
+    tables, the filter, the print area, page breaks, pictures and hyperlinks, and rewrites the row numbers in
+    every formula and defined name of the workbook that points at a moved row. grow: see _xl_shift_coord.
+    ValueError when a formula cannot be moved reliably; the workbook in memory is then half changed and must be
+    thrown away."""
+    formulas = _need("openpyxl.worksheet.formula", XL_FEATURE)
+    formatting = _need("openpyxl.formatting.formatting", XL_FEATURE)
+    multi = _need("openpyxl.worksheet.cell_range", XL_FEATURE).MultiCellRange
+    title = ws.title
+
+    def formula(text, home=True):
+        return _xl_shift_formula(text, home, title, idx, n) if isinstance(text, str) and text else text
+
+    def coords(ranges, grow_to=grow) -> str:
+        return " ".join(_xl_shift_coord(r.coord, idx, n, grow_to) for r in ranges)
+
+    def grow_for(texts) -> int:
+        # Stretching a range up over new rows moves its first cell, and a formula with a relative row number is read
+        # from that cell: stretched, it would point n rows too low. Such a rule stays off the new rows instead.
+        return 0 if grow == idx and any(_XL_RELATIVE_ROW_RE.search(t) for t in texts if isinstance(t, str)) else grow
+
+    # 1. Formulas and defined names anywhere in the workbook.
+    for sheet in wb.worksheets:
+        for row in sheet.iter_rows():
+            for cell in row:
+                if cell.data_type != "f":
+                    continue
+                value, home = cell.value, sheet is ws
+                try:
+                    if isinstance(value, str):
+                        cell.value = formula(value, home)
+                    elif isinstance(value, formulas.ArrayFormula):
+                        value.text, value.ref = formula(value.text, home), _xl_shift_coord(value.ref, idx, n) if home else value.ref
+                    else:
+                        raise ValueError("it is a data table formula")
+                except ValueError as e:
+                    raise ValueError(f"rows cannot be inserted safely because of the formula in '{sheet.title}'!{cell.coordinate}: {e}. "
+                                     "Add the row in Excel instead") from None
+    for holder in [wb, *wb.worksheets]:
+        for name in holder.defined_names.values():
+            name.attr_text = formula(name.attr_text, False)
+
+    # 2. The cells. Merged ranges are taken apart first and put back where they belong afterwards.
+    merged = [m.coord for m in ws.merged_cells.ranges if m.max_row >= idx]
+    for coord in merged:
+        ws.unmerge_cells(coord)
+    ws.insert_rows(idx, n)
+    for coord in merged:
+        ws.merge_cells(_xl_shift_coord(coord, idx, n))
+    for row in ws.iter_rows(min_row=idx + n):
+        for cell in row:
+            if cell.hyperlink is not None:
+                cell.hyperlink.ref = cell.coordinate
+    for r in sorted((r for r in ws.row_dimensions if r >= idx), reverse=True):
+        dim = ws.row_dimensions.pop(r)
+        dim.index = r + n
+        ws.row_dimensions[r + n] = dim
+
+    # 3. Everything else that names rows of this sheet.
+    for dv in ws.data_validations.dataValidation:
+        dv.sqref = multi(coords(dv.sqref.ranges, grow_for([dv.formula1, dv.formula2])))
+        dv.formula1, dv.formula2 = formula(dv.formula1), formula(dv.formula2)
+    rules = formatting.ConditionalFormattingList()
+    for cf in ws.conditional_formatting:
+        sqref = coords(cf.sqref.ranges, grow_for([f for rule in cf.rules for f in rule.formula]))
+        for rule in cf.rules:
+            rule.formula = [formula(f) for f in rule.formula]
+            rules.add(formatting.ConditionalFormatting(sqref=sqref, pivot=cf.pivot), rule)
+    ws.conditional_formatting = rules
+    for table in ws.tables.values():
+        table.ref = _xl_shift_coord(table.ref, idx, n, grow)
+        if table.autoFilter is not None and table.autoFilter.ref:
+            table.autoFilter.ref = _xl_shift_coord(table.autoFilter.ref, idx, n, grow)
+    if ws.auto_filter.ref:
+        ws.auto_filter.ref = _xl_shift_coord(ws.auto_filter.ref, idx, n, grow)
+    if ws.print_area:
+        ws.print_area = [_xl_shift_coord(r.coord, idx, n, grow) for r in ws._print_area.ranges]
+    for brk in ws.row_breaks.brk:
+        if brk.id >= idx:
+            brk.id += n
+    for drawing in [*ws._images, *ws._charts]:
+        for marker in (getattr(drawing.anchor, "_from", None), getattr(drawing.anchor, "to", None)):
+            if marker is not None and marker.row >= idx - 1:     # anchors count rows from 0
+                marker.row += n
+
+
+def _xl_cell(ws, row: int, col: int):
+    """The cell to write for (row, col): the cell itself, or the first cell of the merge it belongs to when that
+    merge lies inside the row."""
+    cell = ws.cell(row, col)
+    if type(cell).__name__ != "MergedCell":
+        return cell
+    held = next(m for m in ws.merged_cells.ranges if m.min_row <= row <= m.max_row and m.min_col <= col <= m.max_col)
+    if held.min_row != held.max_row:
+        raise ValueError(f"cell {cell.coordinate} is inside {held.coord}, which is merged across rows")
+    return ws.cell(row, held.min_col)
+
+
+def _xl_set(cell, value) -> None:
+    cell.value = value
+    if isinstance(value, str):
+        cell.data_type = "s"    # text that starts with "=" stays text: what a model writes into a tracker is never a formula
+
+
+def _xl_fit_height(ws, row: int, at_least: float = 0.0) -> None:
+    """Sets a row's height to fit its text. Excel fits a row by itself only while the row has no height of its
+    own, and the rows of a formatted tracker all have one, so a new row would otherwise show the first line of a
+    long entry and hide the rest. An estimate from the column widths: generous rather than tight."""
+    widths = {}
+    for dim in ws.column_dimensions.values():
+        if dim.width:
+            first = dim.min or _need("openpyxl.utils", XL_FEATURE).column_index_from_string(dim.index)
+            widths.update({c: dim.width for c in range(first, (dim.max or first) + 1)})
+    spans = {(m.min_row, m.min_col): m.max_col for m in ws.merged_cells.ranges if m.min_row == m.max_row == row}
+    height = max(at_least, ws.sheet_format.defaultRowHeight or 15.0)
+    for cell in next(ws.iter_rows(min_row=row, max_row=row)):
+        if not isinstance(cell.value, str):
+            continue
+        size = cell.font.sz or 11
+        width = sum(widths.get(c, 8.43) for c in range(cell.column, spans.get((row, cell.column), cell.column) + 1))
+        per_line = max(1, int(width * 11 / size)) if cell.alignment.wrap_text else XL_MAX_CELL_CHARS
+        lines = sum(max(1, math.ceil(len(part) / per_line)) for part in cell.value.split("\n"))
+        height = max(height, lines * size * 15 / 11 + 2)
+    ws.row_dimensions[row].height = min(round(height, 2), 409.0)   # Excel's tallest row
+
+
+def _xl_snapshot(wb) -> dict:
+    """{sheet: ({(row, column): value}, {merged ranges})} for a whole workbook. A formula is recorded as being
+    there, not by its text, because inserting rows rewrites the row numbers in it."""
+    return {ws.title: ({(c.row, c.column): _XL_FORMULA if c.data_type == "f" else c.value
+                        for row in ws.iter_rows() for c in row if c.value is not None},
+                       {m.coord for m in ws.merged_cells.ranges})
+            for ws in wb.worksheets}
+
+
+def _xl_sheet_text(cells: dict) -> str:
+    """One sheet of a snapshot as lines of text, blank rows included, for the diff the user approves."""
+    width = max((c for _, c in cells), default=0)
+    return "\n".join(" | ".join("(formula)" if cells.get((r, c)) is _XL_FORMULA else _xl_text(cells.get((r, c)))
+                                for c in range(1, width + 1))
+                     for r in range(1, max((r for r, _ in cells), default=0) + 1))
+
+
+def _xl_problems(old: dict, new: dict, title: str, expect: dict, moved=lambda r: r) -> list[str]:
+    """Every way the workbook about to be saved (new) differs from the one that was opened (old), other than what
+    was asked for: the cells in expect ({(row, column): value}) on sheet `title`, and the old rows of that sheet now
+    being at moved(row). Empty when the change did exactly what it was meant to and nothing else."""
+    cell_range = _need("openpyxl.worksheet.cell_range", XL_FEATURE).CellRange
+    if list(old) != list(new):
+        return ["the list of sheets changed"]
+    problems = []
+    for name, (cells, merges) in old.items():
+        if name == title:
+            cells = {(moved(r), c): v for (r, c), v in cells.items()} | expect
+            merges = {cell_range(min_col=m.min_col, max_col=m.max_col, min_row=moved(m.min_row), max_row=moved(m.max_row)).coord
+                      for m in map(cell_range, merges)}
+        now, now_merges = new[name]
+        wrong = sorted(k for k in cells.keys() | now.keys() if cells.get(k) != now.get(k))
+        if wrong:
+            problems.append(f"sheet '{name}': {len(wrong)} cell(s) are not as expected, the first at row {wrong[0][0]}, column {wrong[0][1]}")
+        if not merges <= now_merges:
+            problems.append(f"sheet '{name}': merged cells lost ({', '.join(sorted(merges - now_merges)[:3])})")
+    return problems
+
+
+def _xl_open(path: str, sheet: str):
+    """Opens an existing workbook for one of the tracker tools: (target, the file's bytes, workbook, worksheet,
+    what the library said it cannot keep), or the error to hand to the model."""
+    openpyxl = _need("openpyxl", XL_FEATURE)
+    target, err = _guard_write(path, ext=(".xlsx", ".xlsm"))
+    if err:
+        return err
+    if not os.path.isfile(target):
+        return f"Error: File not found: {path}"
+    try:
+        with open(target, "r+b") as f:    # Excel holds an open workbook against writing; find out before asking the user anything
+            before = f.read()
+    except PermissionError:
+        return f"Error: '{target}' cannot be written. It is open in Excel or marked read-only: close it there and try again."
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        wb = openpyxl.load_workbook(io.BytesIO(before), keep_vba=target.lower().endswith(".xlsm"))
+    if wb.vba_archive is not None:
+        # The library keeps the macro parts in an archive it leaves open for writing; when Python later discards it,
+        # that prints an error. Finish it and hold the same bytes read-only.
+        held = wb.vba_archive.fp
+        wb.vba_archive.close()
+        wb.vba_archive = zipfile.ZipFile(held)
+    try:
+        ws = wb[_excel_sheet_name(wb, sheet)]
+    except ValueError as e:
+        return f"Error: {e}"
+    if ws.max_row > XL_MAX_SCAN_ROWS:
+        return f"Error: sheet '{ws.title}' has {ws.max_row} rows, more than this tool handles ({XL_MAX_SCAN_ROWS})."
+    return target, before, wb, ws, list(dict.fromkeys(str(w.message) for w in caught))[:5]
+
+
+def _xl_approve_and_save(wb, ws, target: str, before: bytes, old: dict, expect: dict, moved, action: str, detail: list[str],
+                         lost: list[str]) -> str | None:
+    """Shared tail of the tracker tools. Serializes the changed workbook in memory, loads that back and compares it
+    with the workbook that was opened; only when nothing but the requested change differs is the user asked, with
+    a diff of the sheet, and the file swapped in. Returns an error or abort message, or None on success."""
+    openpyxl = _need("openpyxl", XL_FEATURE)
+    buf = io.BytesIO()
+    wb.save(buf)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        new = _xl_snapshot(openpyxl.load_workbook(io.BytesIO(buf.getvalue())))
+    problems = _xl_problems(old, new, ws.title, expect, moved)
+    if problems:
+        return "Error: the changed workbook failed its check, so nothing was saved (" + "; ".join(problems) + "). No changes were made."
+    detail = [f"Workbook: {target}", f"Sheet:    {ws.title}", *detail,
+              "Note:     the whole workbook is rewritten. Content the library does not model (shapes, form controls, "
+              "some formatting) can be lost; keep a copy of anything important.",
+              *(f"Note:     {text}" for text in lost)]
+    err = _approve_and_recheck(target, action, "[cyan]" + escape(_visible_controls("\n".join(detail))) + "[/cyan]",
+                               build_unified_diff(_xl_sheet_text(old[ws.title][0]), _xl_sheet_text(new[ws.title][0]), target))
+    if err:
+        return err
+    if _read_bytes_or_none(target) != before:
+        return "Security Error: file changed between preview and write; nothing was saved. Re-run to see the new diff."
+    _swap_in(buf.getvalue(), target)
+    return None
+
+
+@tool(
+    "Adding tracker rows",
+    path="Path to the existing .xlsx workbook.",
+    sheet="Name of the worksheet, for example 'Timeline & History'.",
+    rows={"type": "array", "items": {"type": "object"},
+          "description": "The rows to add. Each is an object that maps a column header, exactly as written in the sheet, to "
+                         "the value for that column, for example {\"Date\": \"2026-12-07\", \"Milestone / Event\": \"Site survey\"}. "
+                         "Columns left out stay empty."},
+    order_by="Optional header of a date column to keep in order, for example 'Date'. Left empty, a column named 'Date' is "
+             "used when the table has one and its rows are already in date order; otherwise new rows go at the end of the "
+             "table. Pass 'none' to always add at the end.",
+    section="Optional title written above the table, needed only when a sheet has several tables with the same column headers.",
+)
+def insert_tracker_row(path: str, sheet: str, rows: list[dict], order_by: str = "", section: str = "") -> str:
+    """Add one or more rows to a table in an existing Excel workbook, such as a project tracker, without disturbing
+    what is around the table. No row numbers are needed: the table is found by its column headers. New rows go at
+    the end of the table or in date order, above any blank spacer row and CUI footer banner, and take the
+    formatting of the row beside them; everything below moves down intact. The result lists the exact row numbers
+    written. Use this instead of update_excel whenever a sheet has a banner, a footer or anything else below the
+    table."""
+    try:
+        if not isinstance(rows, list) or not rows or not all(isinstance(r, dict) and r for r in rows):
+            return "Error: 'rows' must be a non-empty list of objects that each map a column header to a value."
+        if len(rows) > XL_MAX_CHANGES:
+            return f"Error: more than {XL_MAX_CHANGES} rows in one call."
+        opened = _xl_open(path, sheet)
+        if isinstance(opened, str):
+            return opened
+        target, before, wb, ws, lost = opened
+        try:
+            old, grid = _xl_snapshot(wb), _xl_rows(ws)
+            ordered = _xl_norm(order_by) not in ("", "none")
+            table = _xl_find_table(grid, list(dict.fromkeys([k for r in rows for k in r] + ([order_by] if ordered else []))), section)
+
+            # Where each new row goes: after which existing row, counted before anything moves.
+            key = None if _xl_norm(order_by) == "none" else table.cols.get(_xl_norm(order_by or "date"))
+            dated = [(r, d) for r in range(table.header + 1, table.last + 1) if (d := _xl_date(grid[r].get(key)))] if key else []
+            days = [d for _, d in dated]
+            rising, falling = days == sorted(days), days == sorted(days, reverse=True)
+            if not ordered and not (rising or falling):
+                key = None      # nobody asked for date order and the table is not in it
+            newest_first = falling and not rising
+            plan = []
+            for n, row in enumerate(rows):
+                values = {table.cols[_xl_norm(k)]: v for k, v in row.items()}
+                when = _xl_date(values.get(key)) if key else None
+                if ordered and when is None:
+                    raise ValueError(f"row {n + 1} has no date in '{table.names[key]}', the column to keep in order")
+                after = table.last
+                if when is not None and dated:
+                    before_it = [r for r, d in dated if (d >= when if newest_first else d <= when)]
+                    after = before_it[-1] if before_it else dated[0][0] - 1
+                rank = (when - datetime(2000, 1, 1)).total_seconds() * (-1 if newest_first else 1) if when is not None else math.inf
+                plan.append((after, rank, n, values))
+            plan.sort(key=lambda p: p[:3])
+
+            final = [after + 1 + i for i, (after, *_) in enumerate(plan)]     # where each row ends up
+            translate = _need("openpyxl.formula.translate", XL_FEATURE).Translator
+            # Rows with a height of their own do not grow to fit their text in Excel, so a new row among them is given
+            # one: enough for its text, and no less than the shortest of them.
+            heights = {ws.row_dimensions[r].height for r in range(table.header + 1, table.last + 1)} or {None}
+            floor = 0.0 if None in heights else min(heights)
+            expect = {}
+            for after in sorted({p[0] for p in plan}, reverse=True):          # bottom up: rows above an insert keep their numbers
+                group = [(i, p[3]) for i, p in enumerate(plan) if p[0] == after]
+                like_row = after if after > table.header else (table.header + 1 if table.last > table.header else 0)
+                like = list(next(ws.iter_rows(min_row=like_row, max_row=like_row))) if like_row else []
+                styles = [(c.column, c._style) for c in like if c.has_style]
+                kinds = {c.column: c.value for c in like}
+                computed = [(c.column, c.value, c.coordinate) for c in like if c.data_type == "f" and isinstance(c.value, str)]
+                spans = [(m.min_col, m.max_col) for m in ws.merged_cells.ranges if m.min_row == m.max_row == like_row]
+                _xl_insert_rows(wb, ws, after + 1, len(group), grow=like_row)
+                for r, (i, values) in enumerate(group, start=after + 1):
+                    for col, style in styles:
+                        ws.cell(r, col)._style = copy.copy(style)
+                    for first, last in spans:
+                        ws.merge_cells(start_row=r, end_row=r, start_column=first, end_column=last)
+                    for col, text, origin in computed:      # a computed column carries on down, as when a row is filled down in Excel
+                        ws.cell(r, col).value = translate(text, origin).translate_formula(ws.cell(r, col).coordinate)
+                        expect[(final[i], col)] = _XL_FORMULA
+                    for col, raw in values.items():
+                        cell = _xl_cell(ws, r, col)
+                        _xl_set(cell, _xl_value(raw, kinds.get(col)))
+                        expect[(final[i], cell.column)] = cell.value
+                    if None not in heights:
+                        _xl_fit_height(ws, r, at_least=floor)
+            afters = sorted(p[0] for p in plan)
+            moved = lambda r: r + sum(a < r for a in afters)
+        except ValueError as e:
+            return f"Error: {e}. No changes were made."
+
+        now = _xl_rows(ws)
+        table = table._replace(last=table.last + len(rows))
+        lines = [f"R{r}: {_xl_line(table, now.get(r, {}))}" for r in final]
+        how = f"in date order by '{table.names[key]}'" if key and dated else "at the end of the table"
+        notes = _xl_layout_notes(now, table)
+        if key and dated and not (rising or falling):
+            notes.append(f"The existing rows are not in order by '{table.names[key]}'; each new row went after the last earlier date.")
+        err = _xl_approve_and_save(wb, ws, target, before, old, expect, moved,
+                                   f"Add {len(rows)} row{'s' if len(rows) != 1 else ''} to sheet '{ws.title}': {target}",
+                                   [f"Table:    header row {table.header}: {' | '.join(table.names.values())}",
+                                    f"\nNew rows ({len(rows)}), {how}:", *("  + " + line for line in lines)], lost)
+        if err:
+            return err
+        console.print(f"[bold green]✓ {len(rows)} row{'s' if len(rows) != 1 else ''} added to '{escape(ws.title)}': {escape(target)}[/bold green]\n")
+        return "\n".join([f"Success: added {len(rows)} row(s) to sheet '{ws.title}' of {target}, {how}.", *lines,
+                          *notes,
+                          "Checked before saving: every other row, the merged cells and the other sheets are as they were."])
+    except ToolUnavailable as e:
+        return f"Error: {e}"
+    except Exception as e:
+        return f"Error adding rows to '{path}': {e}"
+
+
+@tool(
+    "Updating tracker rows",
+    path="Path to the existing .xlsx workbook.",
+    sheet="Name of the worksheet, for example 'Action Tracker'.",
+    updates={"type": "array",
+             "items": {"type": "object",
+                       "properties": {"find": {"type": "object", "description": "Column header and the value that identifies the row, for example {\"Action ID\": \"A-07\"}. Give two columns when one is not enough to single out the row."},
+                                      "set": {"type": "object", "description": "Column header and new value for each cell to change in that row, for example {\"Status\": \"Closed\"}. An empty string clears the cell."}},
+                       "required": ["find", "set"]},
+             "description": "The rows to change, each found by what it contains."},
+    section="Optional title written above the table, needed only when a sheet has several tables with the same column headers.",
+)
+def update_tracker_row(path: str, sheet: str, updates: list[dict], section: str = "") -> str:
+    """Change cells in existing rows of a table in an Excel workbook, such as a project tracker, finding each row
+    by what it contains (its Action ID, its Field name, a POC's name) instead of by row number. Column headers
+    are matched as written in the sheet. Exactly one row must match each 'find'; nothing else in the workbook is
+    touched, and the result lists the rows as they now read."""
+    try:
+        if not isinstance(updates, list) or not updates or not all(
+                isinstance(u, dict) and isinstance(u.get("find"), dict) and u["find"] and isinstance(u.get("set"), dict) and u["set"]
+                for u in updates):
+            return "Error: 'updates' must be a non-empty list of objects with a 'find' object and a 'set' object."
+        if len(updates) > XL_MAX_CHANGES:
+            return f"Error: more than {XL_MAX_CHANGES} updates in one call."
+        opened = _xl_open(path, sheet)
+        if isinstance(opened, str):
+            return opened
+        target, before, wb, ws, lost = opened
+        try:
+            old, grid = _xl_snapshot(wb), _xl_rows(ws)
+            table = _xl_find_table(grid, list(dict.fromkeys(k for u in updates for part in ("find", "set") for k in u[part])), section)
+            data = range(table.header + 1, table.last + 1)
+            expect, touched = {}, []
+            for n, update in enumerate(updates, start=1):
+                find = {table.cols[_xl_norm(k)]: v for k, v in update["find"].items()}
+                rows = [r for r in data if all(_xl_same(grid[r].get(col), v) for col, v in find.items())]
+                if len(rows) != 1:
+                    wanted = ", ".join(f"'{table.names[col]}' = '{v}'" for col, v in find.items())
+                    if rows:
+                        raise ValueError(f"update {n}: rows {', '.join(map(str, rows))} all have {wanted}. Add another column to 'find' to single one out")
+                    col = next(iter(find))
+                    held = list(dict.fromkeys(_xl_text(grid[r][col]) for r in data if col in grid[r]))
+                    raise ValueError(f"update {n}: no row has {wanted}. '{table.names[col]}' holds: {'; '.join(held[:40]) or '(nothing)'}")
+                for header, raw in update["set"].items():
+                    cell = _xl_cell(ws, rows[0], table.cols[_xl_norm(header)])
+                    if cell.data_type == "f":
+                        raise ValueError(f"update {n}: '{table.names[cell.column]}' in row {cell.row} holds a formula, which this tool does not replace")
+                    value = _xl_value(raw, cell.value)
+                    if value != cell.value:
+                        expect[(cell.row, cell.column)] = value
+                        _xl_set(cell, value)
+                touched += [r for r in rows if r not in touched]
+            if not expect:
+                raise ValueError("the sheet already holds these values")
+            for r in touched:
+                if ws.row_dimensions[r].height is not None:
+                    _xl_fit_height(ws, r, at_least=ws.row_dimensions[r].height)
+        except ValueError as e:
+            return f"Error: {e}. No changes were made."
+
+        now = _xl_rows(ws)
+        lines = [f"R{r}: {_xl_line(table, now.get(r, {}))}" for r in touched]
+        count = f"{len(touched)} row{'s' if len(touched) != 1 else ''}"
+        err = _xl_approve_and_save(wb, ws, target, before, old, expect, lambda r: r,
+                                   f"Update {count} on sheet '{ws.title}': {target}",
+                                   [f"Table:    header row {table.header}: {' | '.join(table.names.values())}",
+                                    f"\nRows after the change ({len(touched)}, {len(expect)} cells):", *("  ~ " + line for line in lines)], lost)
+        if err:
+            return err
+        console.print(f"[bold green]✓ {count} updated on '{escape(ws.title)}': {escape(target)}[/bold green]\n")
+        return "\n".join([f"Success: updated {count} ({len(expect)} cells) on sheet '{ws.title}' of {target}.", *lines,
+                          "Checked before saving: every other cell, the merged cells and the other sheets are as they were."])
+    except ToolUnavailable as e:
+        return f"Error: {e}"
+    except Exception as e:
+        return f"Error updating rows in '{path}': {e}"
+
 
 # =====================================================================
 # POWERPOINT (.pptx): outline reader, write_pptx, edit_pptx
@@ -5083,22 +5793,10 @@ def _pptx_move_slide(prs, index: int, to: int) -> None:
 
 
 def _pptx_save(prs, target: str) -> None:
-    """Serializes fully in memory first, then swaps the file in, so a failed save cannot leave half a deck."""
+    """Serializes fully in memory first, so a deck the library cannot write never reaches the disk."""
     buf = io.BytesIO()
     prs.save(buf)
-    os.makedirs(os.path.dirname(target), exist_ok=True)
-    tmp = f"{target}.{os.getpid()}.tmp"
-    try:
-        with open(tmp, "wb") as f:
-            f.write(buf.getvalue())
-        os.replace(tmp, target)
-    except BaseException:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
-        raise
-    _mark_of_the_web(target)
+    _swap_in(buf.getvalue(), target)
 
 
 def _pptx_approve_and_save(prs, target: str, before: bytes | None, old_outline: str, action: str, detail: str = "") -> str | None:
@@ -8437,7 +9135,8 @@ REFETCHABLE_TOOLS = {"read_file", "search_files", "list_directory", "list_inbox"
 NEVER_CLEARED_TOOLS = {"load_skill"}   # a skill's instructions are followed for the rest of the conversation
 # Tools whose call carries text that is afterwards in a file the model can read. A drafted email is not one of
 # them: Eustace cannot read a draft back, so its text has to stay in the conversation to be revised.
-WRITES_A_FILE_TOOLS = {"write_file", "edit_file", "write_docx", "fill_docx_template", "update_excel", "write_pptx", "edit_pptx"}
+WRITES_A_FILE_TOOLS = {"write_file", "edit_file", "write_docx", "fill_docx_template", "update_excel", "insert_tracker_row",
+                       "update_tracker_row", "write_pptx", "edit_pptx"}
 CLEARED_MARK = "cleared after request"
 
 
