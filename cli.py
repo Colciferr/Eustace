@@ -10224,6 +10224,7 @@ class _Screen:
         self.started = False        # set by the first message sent
         self.scroll = 0             # lines scrolled up from the newest
         self._rows_seen: tuple[int, bool, int] | None = None   # (rows, details, width) at the last draw
+        self._seen_scrolled = False   # whether that draw was scrolled back
         self.status: str | None = None
         self.frame = 0
         self.preview = ""
@@ -10552,10 +10553,12 @@ class _Screen:
             rows = rows + [[]] + [[("class:preview", "  " + t)] for t in tail[-max(height // 2, 3):]]
         # Scrolled back, the lines being read stay put while new ones arrive below them. A redraw at another
         # width or with details switched has different rows, so it keeps the distance from the newest instead.
+        # Only lines that arrived after a draw that was already scrolled back count: the draw before the first
+        # scroll key may be older than the newest lines, and those must not push the view further back.
         seen = (len(rows), self.details, width)
-        if self.scroll and self._rows_seen and self._rows_seen[1:] == seen[1:] and seen[0] > self._rows_seen[0]:
+        if self.scroll and self._rows_seen and self._rows_seen[1:] == seen[1:] and seen[0] > self._rows_seen[0] and self._seen_scrolled:
             self.scroll += seen[0] - self._rows_seen[0]
-        self._rows_seen = seen
+        self._rows_seen, self._seen_scrolled = seen, bool(self.scroll)
         self.scroll = max(min(self.scroll, len(rows) - height), 0)
         end = len(rows) - self.scroll
         # A few rows more than fit: the window may be taller than it was when its height was last measured.

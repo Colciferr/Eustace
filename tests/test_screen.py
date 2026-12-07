@@ -1395,6 +1395,20 @@ class ScrollingTests(unittest.TestCase):
         with sandbox():
             fullscreen(session, script)
 
+    def test_lines_that_arrived_before_the_first_scroll_key_do_not_push_the_view_back(self):
+        with sandbox(), bare_screen() as screen:
+            for n in range(150):
+                screen.console.print(f"line {n}")
+            body(screen)                       # drawn with 150 lines, at the newest
+            for n in range(150, 200):
+                screen.console.print(f"line {n}")
+            screen.scroll_by(2)                # the key lands before the next draw
+            body(screen)
+            self.assertEqual(screen.scroll, 2)
+            screen.console.print("line 200")   # from here on the lines being read stay put
+            body(screen)
+            self.assertEqual(screen.scroll, 3)
+
     def test_while_eustace_works_plain_arrows_home_and_end_scroll(self):
         go_on = threading.Event()
 
