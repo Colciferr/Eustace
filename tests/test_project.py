@@ -51,6 +51,18 @@ def in_excel(change):
     later(BOOK)
 
 
+def grid_of(data, sheet):
+    """grid() of a workbook held as bytes."""
+    import io
+    ws = openpyxl.load_workbook(io.BytesIO(data))[sheet]
+    return {r: list(row) for r, row in enumerate(ws.iter_rows(values_only=True), 1) if any(v is not None for v in row)}
+
+
+def step(n, name, start, end, done="", after=""):
+    """One change that writes a step of the schedule."""
+    return {"table": "Schedule", "values": {"Step": n, "Name": name, "Start": start, "End": end, "Done": done, "Depends on": after}}
+
+
 def book_bytes():
     with open(BOOK, "rb") as f:
         return f.read()
@@ -130,7 +142,7 @@ class CreateTests(ProjectCase):
         os.makedirs("bare")
         self.assertIn("no _project.md and no tracker workbook", cli.update_project("bare"))
         self.assertIn("no table named 'Schedule'", cli.update_project("bare", [{"table": "Schedule", "values": {"Step": "1"}}]))
-        result = cli.update_project("bare", [{"table": "Schedule", "values": {"Step": "1", "Name": "Survey", "Start": "2026-12-01", "End": "2026-12-12"}}], create=True)
+        result = cli.update_project("bare", [{"table": "Schedule", "values": {"Step": "1", "Name": "Survey", "Start": "2026-12-01", "End": "2026-12-12", "Done": ""}}], create=True)
         self.assertIn("Success", result)
         with open(os.path.join("bare", "_project.md"), encoding="utf-8") as f:
             text = f.read()
@@ -214,19 +226,93 @@ class ChangeTests(ProjectCase):
         before = book_bytes()
         result = cli.update_project("proj", [
             {"table": "Action Tracker", "values": {"Action ID": "A-02", "Opened": "2026-11-16"}},
-            {"table": "Schedule", "values": {"Step": "2", "Name": "Design", "Start": "2026-11-01", "End": "2026-11-20"}},
+            {"table": "Schedule", "values": {"Step": "2", "Name": "Design", "Start": "2026-11-01", "End": "2026-11-20", "Done": ""}},
             {"table": "Schedule", "values": {"Step": "1", "Name": "Survey", "Start": "2026-10-01", "End": "2026-10-20", "Done": "2026-10-18"}},
         ], create=True)
         self.assertIn("Tracker MSL_Project_Tracker.xlsx: not changed.", result)
         self.assertEqual(book_bytes(), before)
         self.assertEqual(section("Action Tracker")["A-02"][-1], "2026-11-16")
         self.assertEqual(section("Schedule"), {"2": ["Design", "2026-11-01", "2026-11-20", ""], "1": ["Survey", "2026-10-01", "2026-10-20", "2026-10-18"]})
+        self.assertIn("Check the schedule: 1 step ended before today and is not marked done: 2.", result)
         # ... and they are still there after the tracker changes around them
         in_excel(lambda wb: wb["Action Tracker"].insert_rows(4) or [wb["Action Tracker"].cell(4, c, v) for c, v in enumerate(["A-00", "CLOSED", "Old", "Low", "2026-01-01", "Done"], 1)])
         cli.update_project("proj", [{"table": "Action Tracker", "values": {"Action ID": "A-03", "Status": "Closed"}}])
         self.assertEqual(section("Action Tracker")["A-02"][-1], "2026-11-16")
         self.assertEqual(section("Action Tracker")["A-00"][-1], "")
         self.assertEqual(len(section("Schedule")), 2)
+
+    def test_a_new_record_keeps_the_day_each_action_was_opened(self):
+        """Waiting time is counted from Opened, so a record made from a tracker has the column from the start (in
+        the record only), and an action added later is opened the day it is added unless the call says when."""
+        self.start()
+        before = book_bytes()
+        self.assertEqual({row[-1] for row in section("Action Tracker").values()}, {""})
+        self.assertIn("| Status | Opened |", record())
+        cli.update_project("proj", [{"table": "Action Tracker", "values": {"Action ID": "A-04", "Ball In Whose Court?": "WAITING ON INTERNAL", "Task": "Dig permit"}},
+                                    {"table": "Action Tracker", "values": {"Action ID": "A-05", "Task": "Old ask", "Opened": "2026-11-02"}},
+                                    {"table": "Action Tracker", "values": {"Action ID": "A-02", "Status": "Chased"}}])
+        self.assertEqual([section("Action Tracker")[k][-1] for k in ("A-04", "A-05", "A-02")], ["2026-12-07", "2026-11-02", ""])
+        self.assertEqual(grid(BOOK, "Action Tracker")[3], grid_of(before, "Action Tracker")[3])       # no Opened column in the workbook
+        in_step(self)
+        result = cli.project_status("proj", "actions")              # A-04 was opened today, A-05 on 2 November
+        self.assertIn("| Dig permit | 0 days | ", result)
+        self.assertIn("| Old ask | 35 days | ", result)
+
+    def test_a_schedule_is_held_to_its_columns(self):
+        """A model that invents its own schedule gets told the columns; nothing is saved until it sends them."""
+        self.start()
+        before = (record(), book_bytes())
+        for wanted, changes in {
+            "lacks Step, Name, Done": [{"table": "Schedule", "values": {"Start": "2027-01-11", "Description": "Install", "End": "2027-01-25"}}],
+            "lacks Done": [{"table": "Schedule", "values": {"Step": "1", "Name": "Install", "Start": "2027-01-11", "End": "2027-01-25"}}],
+            "lacks Start, End": [{"table": "Project Schedule", "values": {"Milestone": "Install", "When": "2027-01-11", "Done": ""}}],
+            "lacks Step": [{"table": "Plan", "values": {"Start": "2027-01-11", "Task": "Install", "End": "2027-01-25", "Done": ""}}],
+            "(columns: End | Name | Start | Done) lacks Step": [{"table": "Schedule", "values": {"End": "2027-01-25", "Name": "Install", "Start": "2027-01-11", "Done": ""}}],
+            "kept in the 'Depends on' column of the Schedule table": [{"table": "Critical Path", "values": {"Task": "Install", "Dependency": "Award"}}],
+            "not in a table named 'Dependencies'": [{"table": "Dependencies", "values": {"Task": "Install", "Needs": "Award"}}],
+        }.items():
+            result = cli.update_project("proj", changes, create=True)
+            self.assertIn(wanted, result)
+            self.assertIn("No changes were made", result)
+            self.assertEqual((record(), book_bytes()), before, wanted)
+        self.assertIn("Success", cli.update_project("proj", [step("1", "Install", "2027-01-11", "2027-01-25")], create=True))
+        self.assertIn("Success", cli.update_project("proj", [{"table": "Lessons", "values": {"Topic": "Dig permits", "Note": "Start early"}}], create=True))
+
+    def test_a_schedule_date_that_cannot_be_right_is_not_saved(self):
+        self.start()                                          # the tracker's first logged event is 2026-10-01
+        self.assertIn("Success", cli.update_project("proj", [step("1", "Survey", "2026-11-02", "2026-11-10", "2026-11-10"),
+                                                             step("2", "Award", "2026-12-10", "2026-12-18", after="1")], create=True))
+        before = record()
+        for wanted, change in {
+            "Step 3 (Install) ends 2026-01-25, before the project's first logged event (2026-10-01), and is not marked done. Check the year":
+                step("3", "Install", "2026-01-11", "2026-01-25"),
+            "Step 3 (Install) ends 2027-01-05, before it starts (2027-01-11)": step("3", "Install", "2027-01-11", "2027-01-05"),
+            "Step 3 (Install): Start 'mid January' is not a date": step("3", "Install", "mid January", "2027-01-25"),
+            "Step 3 (Install) depends on 'Funding', which is not a step. Name steps by their Step: 1; 2; 3": step("3", "Install", "2027-01-11", "2027-01-25", after="2, Funding"),
+            "Step 3 (Install) depends on itself": step("3", "Install", "2027-01-11", "2027-01-25", after="3"),
+            "depend on each other in a circle: 1 > 2 > 1": {"table": "Schedule", "values": {"Step": "1", "Depends on": "2"}},
+        }.items():
+            result = cli.update_project("proj", [change])
+            self.assertIn(wanted, result)
+            self.assertTrue(result.startswith("Error: the schedule cannot be saved like this.") and result.endswith(". No changes were made."), result)
+            self.assertNotIn("..", result)
+            self.assertEqual(record(), before, wanted)
+        # a step that finished before the log began is fine once it says so, and a date left open is fine
+        self.assertIn("Success", cli.update_project("proj", [step("0", "Requirement", "2026-01-11", "2026-01-25", "2026-01-25"), step("4", "Closeout", "", "")]))
+        # what was already wrong does not stop a change elsewhere in the record
+        rewrite("| 2 | Award | 2026-12-10 | 2026-12-18 |", "| 2 | Award | 2025-12-10 | 2025-12-18 |")
+        self.assertIn("Success", cli.update_project("proj", [{"table": "Overview", "values": {"Field": "Blockers", "Value": "Funding"}}]))
+        self.assertIn("Step 2 (Award) ends 2025-12-18, before the project's first logged event", cli.project_status("proj", "schedule"))
+
+    def test_what_a_saved_schedule_still_needs_is_said(self):
+        self.start()
+        result = cli.update_project("proj", [step("1", "Survey", "2026-11-02", "2026-11-10"), step("2", "Circuit", "2026-12-08", "2027-01-15"),
+                                             step("3", "Install", "2027-01-11", "2027-01-25", after="Step 2 and Survey")], create=True)
+        self.assertIn("Success", result)
+        self.assertIn("Check the schedule: Step 3 (Install) starts 2027-01-11, before Step 2 (Circuit), which it depends on, is planned to end (2027-01-15).", result)
+        self.assertIn("Check the schedule: 1 step ended before today and is not marked done: 1. Put the date each finished in Done", result)
+        self.assertIn("Check (2):", self.approval.calls[-1][1])                  # the user sees it before approving
+        self.assertNotIn("Check the schedule", cli.update_project("proj", [{"table": "Overview", "values": {"Field": "Blockers", "Value": "Funding"}}]))
 
     def test_a_cell_written_another_way_is_not_a_change(self):
         """A multi-line cell and a real date read differently in the record; neither is written back."""
@@ -249,13 +335,13 @@ class ChangeTests(ProjectCase):
                 ws.cell(r, 7, f"=E{r}-TODAY()")
         in_excel(add_formula)
         self.start()
-        self.assertEqual(section("Action Tracker")["A-01"][-1], "=E4-TODAY()")
+        self.assertEqual(section("Action Tracker")["A-01"][-2:], ["=E4-TODAY()", ""])       # then Opened, the record's own
         rewrite("=E4-TODAY()", "12")
         result = cli.update_project("proj", [{"table": "Action Tracker", "values": {"Action ID": "A-04", "Task": "New"}}])
         self.assertIn("is a formula in the tracker and was left alone", result)
         ws = openpyxl.load_workbook(BOOK)["Action Tracker"]
         self.assertEqual([ws.cell(r, 7).value for r in (4, 5, 6, 7)], ["=E4-TODAY()", "=E5-TODAY()", "=E6-TODAY()", "=E7-TODAY()"])
-        self.assertEqual(section("Action Tracker")["A-04"][-1], "=E7-TODAY()")
+        self.assertEqual(section("Action Tracker")["A-04"][-2:], ["=E7-TODAY()", "2026-12-07"])
 
     def test_a_record_that_cannot_be_read_is_not_overwritten(self):
         self.start()
@@ -309,7 +395,7 @@ class HandEditTests(ProjectCase):
         self.assertIn("- Action Tracker: A-03 | CLOSED | Site survey | Low | 2026-11-10 | Done (no longer in the tracker)", result)
         self.assertIn("+ Timeline & History: 2026-12-01 | TRB held | SCXP | Approved | Slides", result)
         self.assertNotIn("Both the record and the tracker had changed", result)
-        self.assertEqual(section("Action Tracker")["A-01"][-1], "Sent")
+        self.assertEqual(section("Action Tracker")["A-01"][4], "Sent")
         self.assertNotIn("A-03", section("Action Tracker"))
         self.assertEqual(section("Overview")["Status"], ["At risk"])
         self.assertIn("2026-12-01", section("Timeline & History"))
@@ -320,7 +406,7 @@ class HandEditTests(ProjectCase):
         result = cli.update_project("proj", [{"table": "Action Tracker", "values": {"Action ID": "A-01", "Status": "Sent"}}])
         self.assertIn("~ Action Tracker, A-01, 'Priority': Low", result)
         self.assertEqual(grid(BOOK, "Action Tracker")[4][3:], ["Low", "2026-11-25", "Sent"])
-        self.assertEqual(section("Action Tracker")["A-01"][2:], ["Low", "2026-11-25", "Sent"])
+        self.assertEqual(section("Action Tracker")["A-01"][2:5], ["Low", "2026-11-25", "Sent"])
         in_step(self)
 
     def test_the_call_wins_over_a_hand_edit_of_the_same_cell(self):
@@ -344,7 +430,7 @@ class HandEditTests(ProjectCase):
 
     def test_a_row_deleted_from_the_record_comes_back_with_a_note(self):
         self.start()
-        rewrite("| A-03 | CLOSED | Site survey | Low | 2026-11-10 | Done |\n", "")
+        rewrite("| A-03 | CLOSED | Site survey | Low | 2026-11-10 | Done |  |\n", "")
         before = book_bytes()
         result = cli.update_project("proj")
         self.assertIn("is gone from the record but still in the tracker, so it is back in the record: A-03", result)
@@ -362,7 +448,7 @@ class HandEditTests(ProjectCase):
         self.assertIn("Action Tracker, A-01, 'Priority': kept 'Low' from the tracker; the record had 'Medium'", result)
         self.assertIn("Overview, Status, 'Value': kept 'On track' from the tracker; the record had 'Slipping'", result)
         self.assertEqual(section("Action Tracker")["A-01"][2], "Low")
-        self.assertEqual(section("Action Tracker")["A-02"][-1], "Chased")
+        self.assertEqual(section("Action Tracker")["A-02"][4], "Chased")
         in_step(self)
         # the other way round: the record saved last
         in_excel(lambda wb: wb["Action Tracker"].cell(4, 4, "High"))
@@ -585,6 +671,79 @@ class StatusTests(unittest.TestCase):
         write_record("q", "No schedule", schedule=None)
         self.assertIn("has no schedule", cli.project_status("q", "schedule"))
 
+    def test_what_each_step_waits_on(self):
+        steps = [["1", "Survey", "2026-09-21", "2026-10-02", "2026-10-02", ""], ["2", "Funding", "2026-11-09", "2026-12-09", "", "1"],
+                 ["3", "Test and certify", "2026-11-30", "2026-12-18", "", "none"], ["4", "Award", "2026-12-10", "2026-12-18", "", "Step 2"],
+                 ["5", "Install", "2027-01-11", "2027-01-25", "", "4; Test and certify, 1"], ["6", "Step-down test", "2027-01-26", "2027-01-27", "", "5"],
+                 ["7", "Closeout", "2027-02-01", "2027-02-02", "", "step-down test & step #5."]]
+        os.makedirs("p")
+        with open(os.path.join("p", "_project.md"), "w", encoding="utf-8") as f:
+            f.write(cli._pf_render({"project": "Deps"}, [], [cli._PfTable("Schedule", ["Step", "Name", "Start", "End", "Done", "Depends on"], steps)]))
+        lines = cli.project_status("p", "schedule").splitlines()
+        self.assertEqual(lines[1:6], ["1 | Survey |  | 2026-09-21 | 2026-10-02 | done",
+                                      "2 | Funding |  | 2026-11-09 | 2026-12-09 | in progress",                     # what it waited on is done
+                                      "3 | Test and certify |  | 2026-11-30 | 2026-12-18 | in progress",
+                                      "4 | Award |  | 2026-12-10 | 2026-12-18 | not started, waiting on step 2 (Funding)",
+                                      "5 | Install |  | 2027-01-11 | 2027-01-25 | not started, waiting on step 4 (Award), step 3 (Test and certify)"])
+        self.assertEqual(lines[7], "7 | Closeout |  | 2027-02-01 | 2027-02-02 | not started, waiting on step 6 (Step-down test), step 5 (Install)")
+        self.assertFalse(any(line.startswith("Check the schedule") for line in lines))
+        shown = self.shown()
+        self.assertIn("After", shown)
+        self.assertTrue(any("Install" in line and line.rstrip().endswith("< 4, 3") for line in shown.splitlines()), shown)
+        self.assertIn("< the unfinished steps a step waits on", " ".join(shown.split()))
+        write_record("q", "No links")
+        self.assertNotIn("After", cli.project_status("q", "schedule") + self.shown().split("No links")[-1])
+
+    def test_the_record_is_checked_against_the_folder(self):
+        os.makedirs(os.path.join("p", "01_Key_Docs"))
+        tables = [cli._PfTable("Specs", ["Item", "Detail"], [["Quote amount", "$46,750.00"], ["CE estimate", "about $1,800"], ["Ceiling", "$250K"], ["Fee", "$75.00"]]),
+                  cli._PfTable("Action Tracker", ["Action ID", "Ball In Whose Court?", "Task", "Opened", "Target/Suspense", "Status", "Source"],
+                               [["A-1", "WAITING ON INTERNAL", "Circuit", "", "2026-12-20", "Open", "Email 2026-11-05"],
+                                ["A-2", "MY ACTION", "SOW", "2026-11-03", "2026-12-20", "Open", "logged call.txt"], ["A-3", "CLOSED", "Survey", "", "", "Done", ""]]),
+                  cli._PfTable("Timeline & History", ["Date", "Milestone / Event"], [["2026-09-14", "Kickoff"]]),
+                  cli._PfTable("Schedule", ["Step", "Name", "Start", "End"], [["1", "Install", "2026-01-11", "2026-01-25"]])]
+        with open(os.path.join("p", "_project.md"), "w", encoding="utf-8") as f:
+            f.write(cli._pf_render({"project": "Bldg 1220", "tracker": "T_Tracker.xlsx"}, [], tables))
+        for name, text in {"01_Key_Docs/quote.txt": "TOTAL $48,750.00, fee $75", "email one.txt": "the quote is $48,750 and CE says $1,800.",
+                           "logged call.txt": "nothing", "a.txt": "", "~$lock.txt": "$46,750.00", "T_Tracker.xlsx": "", "medical_record_x.txt": "$46,750.00",
+                           "01_Key_Docs/a/b/c/deep.txt": "$46,750.00"}.items():
+            os.makedirs(os.path.dirname(os.path.join("p", name)), exist_ok=True)
+            with open(os.path.join("p", name), "w") as f:
+                f.write(text)
+        lines = cli.project_status("p", "check").splitlines()
+        self.assertEqual(lines[0], "Bldg 1220: 5 thing(s) to check.")
+        self.assertEqual(lines[1], "Figure: the record has $46,750.00 (Specs, row 'Quote amount'). No document in the folder states that figure. Close to it: "
+                                   "$48,750.00 in " + os.path.join("01_Key_Docs", "quote.txt") + " and 1 more. Read the source, correct the record if it is "
+                                   "wrong, and tell the user either way.")
+        self.assertTrue(lines[2].startswith("Not logged: 3 file(s) in the project root are not named anywhere in the record: a.txt; email one.txt; medical_record_x.txt."), lines[2])
+        self.assertTrue(lines[3].startswith("No opened date: 1 open action(s) have no date in 'Opened', so the days they have waited are not counted: A-1."), lines[3])
+        self.assertTrue(lines[4].startswith("Schedule: it has no 'Done' column"), lines[4])
+        self.assertTrue(lines[5].startswith("Schedule: Step 1 (Install) ends 2026-01-25, before the project's first logged event (2026-09-14)"), lines[5])
+        self.assertEqual(lines[6], "Compared with 4 document(s) in the folder; not read: 1 document(s) that are protected, too large or could not be opened.")
+        self.assertIn("Do not repeat it. Correct what the documents settle", lines[7])
+        self.assertNotIn("$1,800", "\n".join(lines[:6]))              # stated by a document
+        self.assertNotIn("$250", "\n".join(lines))                    # a rounded figure is not compared
+        self.assertIn("5 to check", self.shown())
+        self.assertEqual(self.approval.calls, [])
+        write_record("clean", "Clean", schedule=None)
+        self.assertEqual(cli.project_status("clean", "check").splitlines(), ["Clean: nothing to correct.", "Compared with 0 document(s) in the folder."])
+
+    def test_the_figures_of_saved_emails_need_a_yes_in_dev_mode(self):
+        write_record("p", "P")
+        with open(os.path.join("p", "mail.msg"), "wb") as f:
+            f.write(b"not an email")
+        saved = cli._dev_mode_gate
+        self.addCleanup(setattr, cli, "_dev_mode_gate", saved)
+        cli._dev_mode_gate = lambda what: "Operation aborted"
+        self.assertIn("not read: 1 saved email(s): not approved in dev mode", cli.project_status("p", "check"))
+        cli._dev_mode_gate = lambda what: None
+        self.assertIn("not read: 1 document(s) that are protected, too large or could not be opened", cli.project_status("p", "check"))
+
+    def test_dollar_figures(self):
+        self.assertEqual(cli._pf_money("$48,750.00 and $48,750, $ 75.5 then $1,800. Also $40K, $1.5M, $2 million, 48,750 and $3,20"), {4875000, 180000, 300})
+        for a, b, close in ((4675000, 4875000, True), (4875000, 4857000, True), (4875000, 5000000, True), (4875000, 180000, False), (7500, 4875000, False)):
+            self.assertEqual(cli._pf_money_close(a, b), close, (a, b))
+
     def test_the_flag(self):
         for (idle, overdue), flag in {(0, 0): "GREEN", (13, 0): "GREEN", (14, 0): "AMBER", (0, 1): "AMBER", (29, 13): "AMBER",
                                       (30, 0): "RED", (0, 14): "RED", (None, 0): "GREEN"}.items():
@@ -609,7 +768,7 @@ class StatusTests(unittest.TestCase):
     def test_what_cannot_be_shown(self):
         os.makedirs("empty")
         self.assertIn("has no _project.md, and no folder inside it has one", cli.project_status("empty"))
-        self.assertIn("'view' must be one of: summary, actions, schedule", cli.project_status("empty", "gantt"))
+        self.assertIn("'view' must be one of: summary, actions, schedule, check", cli.project_status("empty", "gantt"))
         self.assertIn("is not a project folder", cli.project_status("nowhere"))
         write_record("thin", "Thin")
         with open(os.path.join("thin", "_project.md"), "w") as f:
