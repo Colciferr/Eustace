@@ -55,7 +55,7 @@ from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
-VERSION = "2.12.2"
+VERSION = "2.12.3"
 
 # When output is redirected to a file or pipe, Windows uses the ANSI code page, which cannot encode the symbols
 # printed here; degrade to "?" instead of crashing mid-turn.
@@ -1717,7 +1717,10 @@ def _endpoint_setting(raw: str | None, default: str = "") -> tuple[str, str]:
 
 
 def _backend_name(url: str) -> str:
-    host = (urlsplit(url).hostname or "").lower() if url else ""
+    try:
+        host = (urlsplit(url).hostname or "").lower() if url else ""
+    except ValueError:   # an address that cannot be read is not GenAI.mil's
+        host = ""
     if host == GENAI_MIL_DOMAIN or host.endswith("." + GENAI_MIL_DOMAIN):
         return "GenAI.mil"
     return host or "the AI service"
@@ -1726,6 +1729,26 @@ def _backend_name(url: str) -> str:
 def _on_genai_mil() -> bool:
     """Whether the endpoint in use is GenAI.mil's, which lists most models twice (see tool_enabled_model)."""
     return not DEV_MODE and _backend_name(BACKEND_BASE_URL) == "GenAI.mil"
+
+
+# The line GenAI.mil's own website carries across its top, on the same green. Eustace shows it only while the
+# endpoint in use is GenAI.mil's: it is that service's authorization, and it would be false of any other one
+# (--devmode's public API, a local model, another address in EUSTACE_API_URL). Plain ASCII, so it draws in any
+# console font. A window too narrow for the whole line gets the longest shorter wording that fits.
+IL5_BANNER = "APPROVED FOR IL5 - CUI AND PII AUTHORIZED - NO PHI"
+IL5_BANNER_SHORTER = ("IL5 - CUI AND PII AUTHORIZED - NO PHI", "IL5 - CUI AND PII - NO PHI", "IL5 - NO PHI", "IL5")
+IL5_BANNER_COLORS = ("#ffffff", "#007a33")   # the text and the bar
+
+
+def il5_banner(columns: int) -> str:
+    """The authorization line for a row of `columns` cells, centered and filling the row, or "" when the
+    endpoint is not GenAI.mil's (or the row has no room for even the shortest wording)."""
+    if not _on_genai_mil():
+        return ""
+    for wording in (IL5_BANNER, *IL5_BANNER_SHORTER):
+        if len(wording) <= columns:
+            return wording.center(columns)
+    return ""
 
 
 if DEV_MODE:
@@ -10583,6 +10606,7 @@ _FS_STYLE = {
     "bar": THEME["dim"], "bar.name": f"bold {THEME['strong']}", "bar.title": THEME["text"], "bar.rule": THEME["line"],
     "ok": THEME["green"], "warn": THEME["yellow"], "bad": f"bold {THEME['red']}", "key": THEME["text"], "hint": THEME["dim"],
     "preview": THEME["dim"], "working": THEME["cyan"],
+    "il5": f"bg:{IL5_BANNER_COLORS[1]} {IL5_BANNER_COLORS[0]} bold",
 }
 
 
@@ -11143,6 +11167,7 @@ class _Screen:
         # it was a dark strip between the input box and the panel.
         self.gap = layout.Window(width=1, char=" " if soft else "│", style=panel or "class:bar.rule")
         root = layout.HSplit([
+            when(text(self._il5_text, height=1, style="class:il5"), filter=filters.Condition(lambda: bool(self._il5_rows()))),
             text(self._bar_text, height=1, style=panel),
             # with its own shade the bar needs no rule under it; on the console's ground the rule separates it
             layout.Window(height=1, char=" " if soft else "─", style="class:bar.rule"),
@@ -11178,13 +11203,13 @@ class _Screen:
         try:
             size = self._size()
             columns = size.columns - (SIDE_PANEL_WIDTH + 1 if self.side_shown() else 0)
-            return max(columns, 20) - 1, max(size.rows - 7, 5)
+            return max(columns, 20) - 1, max(size.rows - 7 - self._il5_rows(), 5)
         except Exception:
             return 99, 30
 
     def _height(self) -> int:
         info = self.body.render_info
-        return info.window_height if info else max(self._size().rows - 7, 3)
+        return info.window_height if info else max(self._size().rows - 7 - self._il5_rows(), 3)
 
     def _reflow_if_resized(self, width: int) -> None:
         now = time.monotonic()
@@ -11325,7 +11350,7 @@ class _Screen:
         they do not all fit, the user's list gives up rows first, down to SIDE_TODO_MIN_ROWS. Then the files
         show fewer names, the notes that say what an empty part is for go, and at last the files do: they are
         in the conversation and under /open as well, and the plan and the list are nowhere else on the screen."""
-        rows = max(self._size().rows - 3, 1) + 1   # under the bar and its rule, above the key row; the first blank row is dropped
+        rows = max(self._size().rows - 3 - self._il5_rows(), 1) + 1   # under the bar and its rule, above the key row; the first blank row is dropped
         lines = lambda parts: sum(text.count("\n") for _, text in parts)
         floor = min(lines(self._side_todos(rows)), SIDE_TODO_MIN_ROWS)
         for most, hints in ((8, True), (3, True), (3, False), (1, False), (0, False)):
@@ -11335,8 +11360,15 @@ class _Screen:
         out = above + self._side_todos(max(rows - lines(above), 3))
         return [(out[0][0], out[0][1][1:])] + out[1:]
 
+    def _il5_rows(self) -> int:
+        """1 while the authorization bar is on the screen (the endpoint is GenAI.mil's), else 0."""
+        return 1 if il5_banner(self._size().columns) else 0
+
+    def _il5_text(self):
+        return [("class:il5", il5_banner(self._size().columns))]
+
     def _bar_text(self):
-        """The top row: the name at the left; at the right the folder Eustace works in, the model, the size of
+        """The row under the authorization bar (the top row when that is not shown): the name at the left; at the right the folder Eustace works in, the model, the size of
         the conversation, the auto-mode badge and the state of the API key. It says where Eustace is and what
         it is set to, never what was last asked: that is in the conversation."""
         columns = self._size().columns
@@ -12374,6 +12406,9 @@ def _print_banner() -> None:
     if ELEVATED:
         title_line += ("[bold red]!  Running as Administrator (elevated)[/bold red]\n"
                        "[red]   Everything Eustace runs gets admin rights. Auto mode is off for this session.[/red]\n")
+    il5 = il5_banner(min(console.width, 80))
+    if il5:
+        console.print(il5, style=f"bold {IL5_BANNER_COLORS[0]} on {IL5_BANNER_COLORS[1]}", markup=False, highlight=False)
     console.print(
         Panel.fit(
             title_line
