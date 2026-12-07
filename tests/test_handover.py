@@ -98,10 +98,32 @@ class BlockTextTests(unittest.TestCase):
         installs = re.search(r'\$InstallPython = "([\d.]+)"', setup).group(1)
         self.assertIn(f"Python.Python.{installs} ", self.text)
 
+    def test_python_is_unpacked_before_any_installer_is_tried_and_both_scripts_agree(self):
+        # locked-down PCs refuse the python.org installer ("Bad Image ... 0xc0e90002") but run a signed python.exe
+        self.assertLess(self.text.index("if (Unpack-Python)"), self.text.index('$wargs = "install -e --id Python.Python.'))
+        self.assertIn("-not $state.blocked -and (Get-Command winget", self.text)  # a refused Python is not installed twice
+        self.assertIn('-notmatch "O=Python Software Foundation"', self.text)
+        with open(os.path.join(REPO, "setup.ps1"), encoding="utf-8") as f:
+            setup = f.read()
+        self.assertLess(setup.index("$python = Install-UnpackedPython"), setup.index("winget install"))
+        series = re.search(r'\$InstallPython = "([\d.]+)"', setup).group(1)
+        pinned = re.search(r'\$InstallPythonRelease = "([\d.]+)"', setup).group(1)
+        self.assertTrue(pinned.startswith(series + "."))
+        for mine in (f'$release = "{pinned}"', f'Python{series.replace(".", "")}-eustace', "^" + series.replace(".", r"\.") + r"\.\d+$",
+                     "https://api.nuget.org/v3-flatcontainer", "$env:EUSTACE_PYTHON_FEED"):
+            self.assertIn(mine, self.text)
+        for shared in ("https://api.nuget.org/v3-flatcontainer", "$env:EUSTACE_PYTHON_FEED", '"NotSigned", "HashMismatch"',
+                       'AMD64 = "python"; ARM64 = "pythonarm64"', "Open the Software Center (Start menu)"):
+            self.assertIn(shared, setup)
+        # the folder is one both scripts already search, so a second run finds the Python and downloads nothing
+        self.assertIn(r"Programs\Python\Python3*\python.exe", self.text)
+        self.assertIn(r"Programs\Python\Python3*\python.exe", setup)
+
     def test_the_failures_it_can_name(self):
         for cause in ("CERTIFICATE_VERIFY_FAILED", "timed out", "No matching distribution", "Access is denied"):
             self.assertIn(cause, self.text)
         self.assertIn("Eustace needs Python 3.11 or newer, and this PC has none", self.text)
+        self.assertIn("This PC's security rules do not let a Python run from your own folders", self.text)
         self.assertIn("install.log", self.text)
         self.assertIn("Set-Clipboard", self.text)
 
