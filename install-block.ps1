@@ -67,17 +67,49 @@
       Remove-Item $target -Recurse -Force -ErrorAction SilentlyContinue
     } catch { Add-Content $log "Could not unpack Python: $_" } finally { Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue }
   }
-  $last = @{ said = @() }
-  function Step($what, $command) {
+  $last = @{ said = @(); code = 0 }
+  function Limit($seconds) { if ("$env:EUSTACE_WAIT_SECONDS" -match "^\d+$") { [int]$env:EUSTACE_WAIT_SECONDS } else { $seconds } }  # tests set it
+  function Run($exe, $arguments, $seconds) {
+    # Starts a program and waits at most this long. What it prints goes to the log; every 20 seconds the window
+    # shows the time so far and the newest line of it, so a slow download does not look like a hang. Returns the
+    # exit code, or "stopped" when the time ran out and the program, with everything it started, was ended.
+    $out = Join-Path $dir "step.log"
+    $code = "not started"
+    Add-Content $log "> $exe $arguments"
+    try {
+      $p = Start-Process $exe -ArgumentList $arguments -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError "$out.err" -ErrorAction Stop
+      $null = $p.Handle  # read now, or Windows PowerShell loses ExitCode
+      $waited = 0
+      while (-not $p.WaitForExit(20000)) {
+        $waited += 20
+        if ($waited -ge $seconds) {
+          & (Join-Path $env:SystemRoot "System32\taskkill.exe") /T /F /PID $p.Id *> $null
+          $null = $p.WaitForExit(5000)
+          $code = "stopped"
+          break
+        }
+        $newest = "$(Get-Content $out, "$out.err" -Tail 1 -ErrorAction SilentlyContinue | Where-Object { "$_".Trim() } | Select-Object -Last 1)".Trim()
+        if ($newest.Length -gt 90) { $newest = $newest.Substring(0, 90) + "..." }
+        Write-Host ("     {0}:{1:00} so far. {2}" -f (($waited - $waited % 60) / 60), ($waited % 60), $newest) -ForegroundColor DarkGray
+      }
+      if ($code -ne "stopped") { $code = $p.ExitCode }
+    } catch { Add-Content $log "It did not start: $_" }
+    $last.said = @(foreach ($f in $out, "$out.err") { if (Test-Path $f) { Get-Content $f; Remove-Item $f -ErrorAction SilentlyContinue } })
+    Add-Content $log (@($last.said) + "ended: $code")
+    $last.code = $code
+    $code
+  }
+  function Step($what, $arguments, $minutes) {
+    # one step of the install, run with the Python that was found (-u: its lines arrive as they are written)
     Say "[..] $what" "Yellow"
-    $last.said = @(& $command 2>&1 | ForEach-Object { "$_" })
-    Add-Content $log $last.said
-    $LASTEXITCODE -eq 0
+    (Run $py "-u $arguments" (Limit ($minutes * 60))) -eq 0
   }
   function Why {
     $all = $last.said -join "`n"
     if ($all -match "CERTIFICATE_VERIFY_FAILED|SSLError|SSLCertVerificationError") {
       "This network checks secure connections with its own certificate, and Python here does not trust it." }
+    elseif ($last.code -eq "stopped") {
+      "It had not finished in the time allowed and was stopped. The network here may be holding downloads back. Paste the lines again: finished downloads are kept, so each try gets further." }
     elseif ($all -match "timed out|Timeout|Max retries|Connection (reset|aborted|refused)|ProxyError|getaddrinfo|NewConnectionError") {
       "The download from the Python package index (pypi.org) did not get through. Paste the lines again in a few minutes: finished downloads are kept, so each try gets further." }
     elseif ($all -match "No matching distribution|Could not find a version") {
@@ -97,22 +129,11 @@
     # The installer is the second try. winget is given 10 minutes: an installer that waits for an administrator
     # prompt that never appears would otherwise hold the window forever. --disable-interactivity stops winget's own questions; an older winget
     # that does not know the flag would refuse the whole command, so it is passed only when winget lists it.
-    $limit = if ("$env:EUSTACE_WINGET_SECONDS" -match "^\d+$") { [int]$env:EUSTACE_WINGET_SECONDS } else { 600 }  # tests set it shorter
     $wargs = "install -e --id Python.Python.3.14 --scope user --accept-package-agreements --accept-source-agreements"
     if ("$(winget install --help 2>&1)" -match "--disable-interactivity") { $wargs += " --disable-interactivity" }
     Say "[..] Trying the Python installer instead (winget, up to 10 minutes)..." "Yellow"
-    $wout = Join-Path $dir "winget.log"
-    Add-Content $log "winget $wargs"
-    try {
-      $w = Start-Process (Get-Command winget).Source -ArgumentList $wargs -NoNewWindow -PassThru -RedirectStandardOutput $wout -RedirectStandardError "$wout.err"
-      $null = $w.Handle  # read now, or Windows PowerShell loses ExitCode
-      if (-not $w.WaitForExit($limit * 1000)) {
-        $stuck = $true
-        & (Join-Path $env:SystemRoot "System32\taskkill.exe") /T /F /PID $w.Id *> $null
-        Add-Content $log "winget was still running after $limit seconds and was stopped."
-      } elseif ($w.ExitCode -ne 0) { Say "[..] winget could not install it (code $($w.ExitCode))." "Gray" }
-    } catch { Add-Content $log "winget did not start: $_" }
-    foreach ($f in $wout, "$wout.err") { if (Test-Path $f) { Add-Content $log (Get-Content $f -Raw); Remove-Item $f -ErrorAction SilentlyContinue } }
+    $w = Run (Get-Command winget).Source $wargs (Limit 600)
+    if ($w -eq "stopped") { $stuck = $true } elseif ($w -ne 0) { Say "[..] winget could not install it ($w)." "Gray" }
     if (-not $stuck) {
       $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
       $python = Find-Python
@@ -129,29 +150,28 @@
   Say "[ok] Python $($python.V)" "Green"
 
   # slow networks that scan downloads need more patience than pip has by itself
-  $net = @("--timeout", "180", "--retries", "10", "--disable-pip-version-check")
+  $net = "--timeout 180 --retries 10"
   & $py -m pipx --version *> $null
   if ($LASTEXITCODE -ne 0) {
-    if (-not (Step "Getting pipx, the installer Eustace uses..." { & $py -m pip install --user --quiet @net pipx })) {
+    if (-not (Step "Getting pipx, the installer Eustace uses (10 minutes at most)..." "-m pip install --user --disable-pip-version-check $net pipx" 10)) {
       Give-Up ("Could not get pipx. " + (Why)); return }
   }
   $venvs = "$(& $py -m pipx environment --value PIPX_LOCAL_VENVS 2>$null | Select-Object -Last 1)".Trim()
   if (-not $venvs) { Give-Up "pipx is installed but does not answer."; return }
   if (Test-Path (Join-Path $venvs "genai-cli")) {
-    Step "Removing an older install of Eustace (your settings are kept)..." { & $py -m pipx uninstall genai-cli } | Out-Null
+    Step "Removing an older install of Eustace (your settings are kept)..." "-m pipx uninstall genai-cli" 5 | Out-Null
   }
   # An Eustace that works is updated in place, so a download that fails leaves it as it was. Anything else
   # (none yet, or one that no longer starts) is installed from nothing.
   $run = Join-Path $venvs "eustace\Scripts\python.exe"
   $have = ""
   if (Test-Path $run) { $have = "$(& $run -P -m cli --version 2>&1 | Select-Object -Last 1)" }
+  $install = "-m pipx install --force --python `"$py`" `"--pip-args=$net`" eustace"
   if ($have -match "^Eustace v") {
-    if (-not (Step "$have is here. Looking for a newer one..." {
-        & $py -m pipx upgrade "--pip-args=--timeout 180 --retries 10" eustace })) {
+    if (-not (Step "$have is here. Looking for a newer one..." "-m pipx upgrade `"--pip-args=$net`" eustace" 30)) {
       Give-Up ("Could not update Eustace. " + (Why) + " $have is still installed and unchanged."); return
     }
-  } elseif (-not (Step "Installing Eustace. This downloads its parts and can take a few minutes..." {
-      & $py -m pipx install --force --python $py "--pip-args=--timeout 180 --retries 10" eustace })) {
+  } elseif (-not (Step "Installing Eustace. This downloads its parts and can take a few minutes (30 at most)..." $install 30)) {
     Give-Up ("Could not install Eustace. " + (Why)); return
   }
   $version = "$(& $run -P -m eustace --version 2>&1 | Select-Object -Last 1)"

@@ -593,6 +593,32 @@ jobs:
           if ($out -match "is installed\. Starting it") { exit 1 }
           $log = Get-Content "$env:USERPROFILE\.eustace\install.log" -Raw
           if ($log -notmatch "No matching distribution" -or $log -notmatch "Could not install Eustace") { Write-Host "The log does not hold pip's own words:"; $log; exit 1 }
+      - name: A download that hangs shows the time passing, is stopped, and is named
+        # What a person saw as "stuck on Getting pipx": a network that takes the request and never answers.
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          $ErrorActionPreference = "Continue"
+          # listens and never answers; pip would wait 180 seconds, ten times over
+          $silent = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Loopback), 0
+          $silent.Start()
+          $env:PIP_INDEX_URL = "http://127.0.0.1:$($silent.LocalEndpoint.Port)/simple/"
+          $env:PIP_TRUSTED_HOST = "127.0.0.1"
+          $env:PIP_NO_CACHE_DIR = "1"
+          $env:EUSTACE_WAIT_SECONDS = "45"
+          $before = @(Get-Process python -ErrorAction SilentlyContinue).Count
+          $block = (Get-Content "$env:GITHUB_WORKSPACE\install-block.ps1" -Raw) + "`n'STILL-' + 'OPEN'`n"
+          $out = ($block | powershell -NoLogo -NoProfile -Command - 2>&1 | ForEach-Object { "$_" }) -join "`n"
+          $silent.Stop()
+          $out
+          "---- install.log"; Get-Content "$env:USERPROFILE\.eustace\install.log"
+          if ($out -notmatch "0:20 so far\.") { Write-Host "No sign of life while it waited."; exit 1 }
+          if ($out -notmatch "\[!!\] Could not install Eustace\. It had not finished in the time allowed and was stopped") { exit 1 }
+          if ($out -notmatch "STILL-OPEN") { Write-Host "PowerShell did not go on after the block."; exit 1 }
+          if ((Get-Content "$env:USERPROFILE\.eustace\install.log" -Raw) -notmatch "ended: stopped") { exit 1 }
+          Start-Sleep 2
+          if (@(Get-Process python -ErrorAction SilentlyContinue).Count -gt $before) { Write-Host "A Python was left running."; exit 1 }
+          if (Test-Path "$env:USERPROFILE\.eustace\step.log*") { Write-Host "The step's output files were left behind."; exit 1 }
       - name: A winget that never finishes is stopped, named, and leaves nothing running
         shell: powershell
         working-directory: ${{ runner.temp }}
@@ -611,7 +637,7 @@ jobs:
           $env:PATH = "$fake;$env:SystemRoot\System32;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
           $env:LOCALAPPDATA = "$nothing"
           $env:ProgramFiles = "$nothing"
-          $env:EUSTACE_WINGET_SECONDS = "15"
+          $env:EUSTACE_WAIT_SECONDS = "15"
           $env:EUSTACE_PYTHON_FEED = "http://127.0.0.1:9"  # nothing listens there: the archive cannot be had either
           $before = @(Get-Process ping -ErrorAction SilentlyContinue).Count
           $block = (Get-Content "$env:GITHUB_WORKSPACE\install-block.ps1" -Raw) + "`n'STILL-' + 'OPEN'`n"

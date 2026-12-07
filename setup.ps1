@@ -174,7 +174,7 @@ if (Test-Quiet { & $py -m pipx --version }) {
     Write-Host "[ok] pipx present"
 } else {
     Write-Host "[..] Installing pipx..." -ForegroundColor Yellow
-    & $py -m pip install --user --quiet pipx
+    & $py -m pip install --user --disable-pip-version-check pipx  # pip shows its downloads: a slow one must not look like a hang
     if ($LASTEXITCODE -ne 0 -or -not (Test-Quiet { & $py -m pipx --version })) {
         Write-Host "[!!] Could not install pipx. See output above." -ForegroundColor Red
         exit 1
