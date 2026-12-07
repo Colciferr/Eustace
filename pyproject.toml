@@ -21,7 +21,8 @@ classifiers = [
     "Topic :: Office/Business",
 ]
 dependencies = [
-    "openai",
+    # No OpenAI SDK: it needs pydantic_core and jiter, compiled parts nobody signs, which application control
+    # refuses to load. cli.py talks to the service itself (ServiceClient), with the standard library.
     "python-dotenv",
     "truststore",
     "rich",
