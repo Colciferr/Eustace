@@ -57,7 +57,7 @@ from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
-VERSION = "2.15.0"
+VERSION = "2.15.1"
 
 # When output is redirected to a file or pipe, Windows uses the ANSI code page, which cannot encode the symbols
 # printed here; degrade to "?" instead of crashing mid-turn.
@@ -5909,7 +5909,14 @@ def update_tracker_row(path: str, sheet: str, updates: list[dict], section: str 
 PF_NAME = "_project.md"
 PF_MAX_TABLE_ROWS = 2000      # a table longer than this is not a tracker table; it is left out of the file
 PF_RED_IDLE, PF_AMBER_IDLE, PF_RED_OVERDUE = 30, 14, 14     # days: see _pf_flag
-PF_VIEWS = ("summary", "actions", "schedule")
+PF_VIEWS = ("summary", "actions", "schedule", "check")
+PF_CHECK_EXTS = (".msg", ".pdf", ".docx", ".txt", ".md", ".eml")   # the documents the check view reads for figures
+PF_CHECK_MAX_FILES, PF_CHECK_MAX_BYTES, PF_CHECK_DEPTH = 200, 20 * 1024 * 1024, 3
+_PF_NOT_DONE = ("", "-", "no", "n")                # what an unfinished step's Done cell holds
+_PF_OPENED = ("opened", "asked", "since", "requested")
+_PF_OWN_TABLE_RE = re.compile(r"\b(critical path|dependenc(?:y|ies)|gantt)\b", re.I)   # tables a model invents for what Schedule holds
+_PF_MONEY_RE = re.compile(r"\$\s?(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{2})(?!\d))?")
+_PF_MONEY_NOT_RE = re.compile(r"\.?\d|\s?(?:[kmb]\b|thousand|million|billion)", re.I)   # $1.5M, $40K: not an exact figure
 _PF_CLOSED_RE = re.compile(r"\b(closed|complete|completed|done|cancell?ed)\b", re.I)
 _PF_MINE_RE = re.compile(r"\b(my|me|mine)\b", re.I)
 _PF_RULE_RE = re.compile(r"\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*")
@@ -6114,11 +6121,12 @@ def _pf_pick(tables: list[_PfTable], name: str) -> _PfTable | None:
     return None
 
 
-def _pf_apply(tables: list[_PfTable], changes: list[dict], create: bool, marks: dict) -> list[str]:
+def _pf_apply(tables: list[_PfTable], changes: list[dict], create: bool, marks: dict, notes: list[str] | None = None) -> list[str]:
     """Makes the changes a call asked for in the record's tables. marks gets, per changed row (by id), the row as
     it was before the call (None for a new row) and the columns the call set. Returns one line per change.
-    ValueError says what the model has to correct."""
-    done = []
+    ValueError says what the model has to correct. notes gets what the call left in the schedule that the user
+    should hear about."""
+    done, started = [], []
     for n, change in enumerate(changes, start=1):
         name, find, values = str(change.get("table") or ""), change.get("find") or {}, change["values"]
         table = _pf_pick(tables, name)
@@ -6126,8 +6134,13 @@ def _pf_apply(tables: list[_PfTable], changes: list[dict], create: bool, marks: 
             if not create or find or not name.strip() or "/" in name:
                 raise ValueError(f"change {n}: no table named '{name}'. Tables: {'; '.join(t.title for t in tables) or '(none)'}"
                                  + ("" if find else ". Pass create=true to start a new table kept in this file only"))
+            if _PF_OWN_TABLE_RE.search(name):
+                raise ValueError(f"change {n}: what a step waits on is kept in the 'Depends on' column of the Schedule table, which the "
+                                 f"schedule view draws, not in a table named '{name}'. Put each step in 'Schedule' with the steps it "
+                                 "depends on (their Step numbers) in 'Depends on'")
             table = _PfTable(" ".join(name.split()), [" ".join(str(k).split()) for k in values])
             tables.append(table)
+            started.append(table)
         for header in [*find, *values]:
             if table.col(header) is None:
                 if not create or header in find or not str(header).strip():
@@ -6158,6 +6171,9 @@ def _pf_apply(tables: list[_PfTable], changes: list[dict], create: bool, marks: 
             row = [new.get(c, "") for c in range(len(table.headers))]
             if not any(row):
                 raise ValueError(f"change {n}: the new row for '{table.title}' is empty")
+            opened = table.find(*_PF_OPENED) if table.find("court") is not None else None
+            if opened is not None and not row[opened]:          # waiting time is counted from the day an action is opened
+                row[opened] = f"{_pf_today():%Y-%m-%d}"
             days = [_pf_day(r[0]) for r in table.rows]
             when = _pf_day(row[0])
             at = len(table.rows)
@@ -6166,6 +6182,23 @@ def _pf_apply(tables: list[_PfTable], changes: list[dict], create: bool, marks: 
             table.rows.insert(at, row)
             marks[id(row)] = (None, set(range(len(row))))
             done.append(f"+ {table.title}: {' | '.join(row)}")
+    schedule, col = _pf_schedule(tables)
+    for table in started:
+        if table is schedule or re.search(r"\bschedule\b", table.title, re.I):
+            lacks = [h for h, i in (("Step", 0 if _PfTable("", table.headers[:1]).find("start", "end", "finish", "date", *_PF_STEP_DONE) is None else None),
+                                    ("Name", table.find(*_PF_STEP_NAME)), ("Start", table.find("start")),
+                                    ("End", table.find("end", "finish")), ("Done", table.find(*_PF_STEP_DONE))) if i is None]
+            if lacks:
+                raise ValueError(f"the new table '{table.title}' (columns: {' | '.join(table.headers)}) lacks {', '.join(lacks)}. A schedule has the "
+                                 "columns Step, Name, Phase, Owner, Start, End, Done and Depends on, with Step first: Step is a short number, "
+                                 "Start and End are dates written like 2027-01-11, Done is the date the step finished (empty until it has), "
+                                 "and Depends on lists the Step numbers that must finish first. Send every step again with those columns")
+    if schedule and any(id(row) in marks for row in schedule.rows):
+        wrong = [text for row, hard, text in _pf_schedule_problems(tables, _pf_today()) if hard and (row is None or id(row) in marks)]
+        if wrong:
+            raise ValueError(f"the schedule cannot be saved like this. {' '.join(wrong).rstrip('.')}")
+        if notes is not None:
+            notes += ["Check the schedule: " + text for row, hard, text in _pf_schedule_problems(tables, _pf_today()) if not hard]
     return done
 
 
@@ -6275,7 +6308,7 @@ def _pf_merge(wb, grids: dict, tables: list[_PfTable], marks: dict, fresh: dict,
             if was is None or touched or file_changed or not book_changed:
                 plan["inserts"].append(row)
             else:
-                took.append(f"- {t.title}: {' | '.join(row)} (no longer in the tracker)")
+                took.append(f"- {t.title}: {' | '.join(row).rstrip(' |')} (no longer in the tracker)")
         for row, (r, texts, formulas) in matched:
             touched = marks.get(id(row), (row, set()))[1]
             plan["pairs"].append((row, r))
@@ -6416,7 +6449,12 @@ def update_project(path: str, changes: list[dict] | None = None, tracker: str = 
                 old, grids = _xl_snapshot(wb), {ws.title: _xl_rows(ws) for ws in wb.worksheets}
                 newer = before is not None and os.path.getmtime(target) >= os.path.getmtime(book_target)
                 file_changed, book_changed, fresh, added = _pf_take_in(wb, grids, tables, stamp, notes)
-                made = _pf_apply(tables, changes, create, marks)
+                actions = _pf_role(tables, ("court",)) if before is None else None
+                if actions and actions.find(*_PF_OPENED) is None:      # kept in the record only; waiting time is counted from it
+                    actions.headers.append("Opened")
+                    for row in actions.rows:
+                        row.append("")
+                made = _pf_apply(tables, changes, create, marks, notes)
                 book_changes, gave, took, conflicts, stamp_now = _pf_merge(wb, grids, tables, marks, fresh, file_changed, book_changed, newer, notes)
                 book = _xl_checked(wb, old, book_changes) if book_changes else None
                 if before is not None:
@@ -6424,7 +6462,7 @@ def update_project(path: str, changes: list[dict] | None = None, tracker: str = 
                 rel = os.path.relpath(book_target, folder)
                 meta["tracker"] = book_target if rel.startswith("..") or os.path.isabs(rel) else rel
             else:
-                made, gave, took, conflicts, stamp_now = _pf_apply(tables, changes, create, marks), [], [], [], ""
+                made, gave, took, conflicts, stamp_now = _pf_apply(tables, changes, create, marks, notes), [], [], [], ""
                 if meta.pop("tracker", None):
                     notes.append("The tracker workbook this record names is no longer in the folder, so only the record was changed.")
         except ValueError as e:
@@ -6449,7 +6487,8 @@ def update_project(path: str, changes: list[dict] | None = None, tracker: str = 
         if book_path:
             detail.append(f"Tracker:  {book_target}" + ("" if book else "  (not changed)"))
         for label, lines in (("Asked for now", made), (f"Taken from {name}, changed there by hand", took),
-                             ("Both had changed; check these", conflicts), (f"Written to {name}", gave if book else [])):
+                             ("Both had changed; check these", conflicts), (f"Written to {name}", gave if book else []),
+                             ("Check", [n for n in notes if n.startswith("Check the schedule")])):
             if lines:
                 detail += [f"\n{label} ({len(lines)}):", *("  " + line for line in lines[:40])] + ([f"  ... and {len(lines) - 40} more"] if len(lines) > 40 else [])
         if book:
@@ -6483,6 +6522,8 @@ def update_project(path: str, changes: list[dict] | None = None, tracker: str = 
                 result += [f"{label}:", *lines[:40]] + ([f"... and {len(lines) - 40} more"] if len(lines) > 40 else [])
         if before is None:
             result.append("Tables: " + "; ".join(f"{t.title} ({len(t.rows)} rows)" for t in tables))
+            result.append("Next: call project_status on this folder with view 'check'. It compares the new record with the documents "
+                          "in the folder and lists what to correct.")
         return "\n".join(result + notes)
     except ToolUnavailable as e:
         return f"Error: {e}"
@@ -6510,6 +6551,117 @@ def _pf_role(tables: list[_PfTable], *groups: tuple) -> _PfTable | None:
     return next((t for t in tables if t.headers and all(t.find(*g) is not None for g in groups)), None)
 
 
+_PF_STEP_NAME, _PF_STEP_DONE = ("name", "task", "milestone", "title"), ("done", "actual", "complete")
+
+
+def _pf_schedule(tables: list[_PfTable]) -> tuple[_PfTable | None, dict]:
+    """(the record's schedule, {what a column holds: where it is}): the first table with a Start and an End column."""
+    t = _pf_role(tables, ("start",), ("end", "finish"))
+    if not t:
+        return None, {}
+    return t, {"name": t.find(*_PF_STEP_NAME), "phase": t.find("phase", "gate"), "owner": t.find("owner", "shop", "office", "poc"),
+               "start": t.find("start"), "end": t.find("end", "finish"), "done": t.find(*_PF_STEP_DONE),
+               "after": t.find("depends", "after", "predecessor", "needs")}
+
+
+def _pf_steps(tables: list[_PfTable], today) -> list[dict]:
+    """The schedule's steps in the order written, each with its dates, whether it is done, how late it is, and the
+    steps it depends on: `after` (all of them), `waits` (the unfinished ones), `early` (the ones planned to end
+    after it starts) and `unknown` (what its Depends on cell names that is not a step)."""
+    t, col = _pf_schedule(tables)
+    if not t:
+        return []
+    cell = lambda row, key: row[col[key]] if col[key] is not None else ""
+    steps = [{"n": row[0], "name": row[col["name"] if col["name"] is not None else min(1, len(row) - 1)], "phase": cell(row, "phase"),
+              "owner": cell(row, "owner"), "start": _pf_day(cell(row, "start")), "end": _pf_day(cell(row, "end")),
+              "done": _xl_norm(cell(row, "done")) not in _PF_NOT_DONE, "row": row} for row in t.rows]
+    named = {}
+    for s in steps:
+        for key in (_xl_norm(s["n"]), _xl_norm(s["name"])):
+            if key:
+                named.setdefault(key, s)
+    key_of = lambda word: _xl_norm(word.strip(" .")) if _xl_norm(word.strip(" .")) in named else _xl_norm(re.sub(r"^\s*steps?\b[\s#:]*", "", word, flags=re.I).strip(" .#"))
+    for s in steps:
+        s["state"] = "done" if s["done"] else "planned" if not s["start"] or s["start"].date() > today else "now"
+        s["late"] = max((today - s["end"].date()).days, 0) if s["end"] and not s["done"] else 0
+        s["after"], s["unknown"] = [], []
+        for part in re.split(r"[,;]", cell(s["row"], "after")):
+            words = [part] if key_of(part) in named else re.split(r"\band\b|&|\+", part)      # "Test and certify" is one step's name
+            for word in words:
+                if key_of(word) in ("", "-", "none", "n/a", "na", "nothing"):
+                    continue
+                hit = named.get(key_of(word))
+                if hit is None:
+                    s["unknown"].append(" ".join(word.split()))
+                elif hit not in s["after"]:
+                    s["after"].append(hit)
+    for s in steps:
+        s["waits"] = [d for d in s["after"] if not d["done"] and d is not s] if not s["done"] else []
+        s["early"] = [d for d in s["waits"] if s["start"] and d["end"] and s["start"] < d["end"]]
+    return steps
+
+
+def _pf_step(s: dict) -> str:
+    return f"Step {s['n']}" + (f" ({s['name']})" if s["name"] and s["name"] != s["n"] else "")
+
+
+def _pf_schedule_problems(tables: list[_PfTable], today) -> list[tuple[list | None, bool, str]]:
+    """What is wrong with the record's schedule, as (the step's row or None for the whole table, whether it has to
+    be corrected before the schedule is saved, the sentence that says so). What only needs pointing out is a
+    step that will show as late or out of order although nothing written is impossible."""
+    t, col = _pf_schedule(tables)
+    if not t:
+        return []
+    steps, out = _pf_steps(tables, today), []
+    log = _pf_role(tables, ("date",), ("milestone", "event", "entry", "what"))
+    logged = [d.date() for row in log.rows if (d := _pf_day(row[log.find("date")]))] if log else []
+    first = min(logged, default=None)
+    if col["done"] is None:
+        out.append((None, False, "it has no 'Done' column, so every step whose End has passed shows as late. Add the column with "
+                                 "update_project (create=true) and put in it the date each finished step finished."))
+    for s in steps:
+        for key in ("start", "end"):
+            raw = s["row"][col[key]]
+            if raw.strip() and not s[key]:
+                out.append((s["row"], True, f"{_pf_step(s)}: {t.headers[col[key]]} '{raw}' is not a date. Write it like 2027-01-11, or leave it empty."))
+        if s["start"] and s["end"] and s["end"] < s["start"]:
+            out.append((s["row"], True, f"{_pf_step(s)} ends {s['end']:%Y-%m-%d}, before it starts ({s['start']:%Y-%m-%d}). Check both dates and their years."))
+        elif s["end"] and first and not s["done"] and s["end"].date() < first:
+            out.append((s["row"], True, f"{_pf_step(s)} ends {s['end']:%Y-%m-%d}, before the project's first logged event ({first:%Y-%m-%d}), and is "
+                                        "not marked done. Check the year against the source. If the step did finish then, put that date in Done."))
+        if s["unknown"]:
+            out.append((s["row"], True, f"{_pf_step(s)} depends on '{'; '.join(s['unknown'])}', which is not a step. Name steps by their "
+                                        f"{t.headers[0]}: {'; '.join(x['n'] for x in steps)}."))
+        if s in s["after"]:
+            out.append((s["row"], True, f"{_pf_step(s)} depends on itself."))
+        for d in s["early"]:
+            out.append((s["row"], False, f"{_pf_step(s)} starts {s['start']:%Y-%m-%d}, before {_pf_step(d)}, which it depends on, is planned to end ({d['end']:%Y-%m-%d})."))
+    seen, loop = {}, None
+
+    def walk(s, path):                                   # a step that, through the steps it depends on, depends on itself
+        nonlocal loop
+        seen[id(s)] = 1
+        for d in s["after"]:
+            if d is s or loop:
+                continue
+            if seen.get(id(d)) == 1:
+                loop = path[[id(x) for x in path].index(id(d)):] + [d]
+            elif not seen.get(id(d)):
+                walk(d, path + [d])
+        seen[id(s)] = 2
+
+    for s in steps:
+        if not seen.get(id(s)) and not loop:
+            walk(s, [s])
+    if loop:
+        out.append((None, True, f"These steps depend on each other in a circle: {' > '.join(x['n'] for x in loop)}."))
+    late = [s for s in steps if s["late"] and col["done"] is not None]
+    if late:
+        out.append((None, False, f"{len(late)} step{'' if len(late) == 1 else 's'} ended before today and {'is' if len(late) == 1 else 'are'} not marked "
+                                 f"done: {'; '.join(s['n'] for s in late[:20])}. Put the date each finished in Done, or leave it when it is truly late."))
+    return out
+
+
 def _pf_facts(meta: dict, tables: list[_PfTable], today) -> dict:
     """What the views show, worked out from a parsed record: its open actions with days waiting and overdue, the
     schedule's steps, the last logged day, and the flag."""
@@ -6520,7 +6672,7 @@ def _pf_facts(meta: dict, tables: list[_PfTable], today) -> dict:
     t = _pf_role(tables, ("court",)) or _pf_role(tables, ("owner", "poc", "who", "assigned"), ("suspense", "due", "target"))
     if t:
         court, who, task = t.find("court"), t.find("poc", "owner", "who", "assigned"), t.find("task", "action item", "what", "description")
-        opened, due, status = t.find("opened", "asked", "since", "requested"), t.find("suspense", "due", "target"), t.find("status")
+        opened, due, status = t.find(*_PF_OPENED), t.find("suspense", "due", "target"), t.find("status")
         for row in t.rows:
             if _PF_CLOSED_RE.search(cell(row, court) + " " + cell(row, status)):
                 continue
@@ -6529,18 +6681,7 @@ def _pf_facts(meta: dict, tables: list[_PfTable], today) -> dict:
                             "who": cell(row, who), "task": cell(row, task if task is not None else (1 if len(row) > 1 else 0)),
                             "due": cell(row, due), "waiting": ago(cell(row, opened)), "overdue": max(late or 0, 0)})
 
-    steps = []
-    t = _pf_role(tables, ("start",), ("end", "finish"))
-    if t:
-        name = t.find("name", "task", "milestone", "title")
-        phase, owner, start, end, done = t.find("phase", "gate"), t.find("owner", "shop", "office", "poc"), t.find("start"), t.find("end", "finish"), t.find("done", "actual", "complete")
-        for row in t.rows:
-            finished = _xl_norm(cell(row, done)) not in ("", "-", "no", "n")
-            steps.append({"n": row[0], "name": cell(row, name if name is not None else min(1, len(row) - 1)), "phase": cell(row, phase), "owner": cell(row, owner),
-                          "start": _pf_day(cell(row, start)), "end": _pf_day(cell(row, end)), "done": finished})
-        for s in steps:
-            s["state"] = "done" if s["done"] else "planned" if not s["start"] or s["start"].date() > today else "now"
-            s["late"] = max((today - s["end"].date()).days, 0) if s["end"] and not s["done"] else 0
+    steps = _pf_steps(tables, today)
 
     last = None
     t = _pf_role(tables, ("date",), ("milestone", "event", "entry", "what"))
@@ -6559,6 +6700,7 @@ def _pf_facts(meta: dict, tables: list[_PfTable], today) -> dict:
     if idle is not None and idle >= PF_AMBER_IDLE:
         why.append(f"nothing logged for {_pf_days(idle)}")
     return {"name": meta.get("project", ""), "flag": flag, "why": "; ".join(why), "actions": actions, "steps": steps, "last": last, "idle": idle,
+            "tables": tables, "problems": [text for _, _, text in _pf_schedule_problems(tables, today)],
             "overview": [(r[0], r[1]) for r in overview.rows if r[0] and r[1]] if overview else []}
 
 
@@ -6655,7 +6797,8 @@ def _pf_show_schedule(f: dict, today) -> list[str]:
     at = lambda day: (day - first).days // 7 // per
     grid = Table(box=box.SIMPLE_HEAD, title=f"{f['name']}: schedule, one character = {per} week{'' if per == 1 else 's'} from {first:%Y-%m-%d}",
                  title_justify="left", title_style="bold cyan")
-    for head in ("#", "Step", "Owner", ""):
+    linked = any(s["after"] for s in steps)
+    for head in ("#", "Step", "Owner", *(["After"] if linked else []), ""):
         grid.add_column(head, no_wrap=head == "")
     lines = ["# | Step | Owner | Start | End | State"]
     for s in steps:
@@ -6667,11 +6810,137 @@ def _pf_show_schedule(f: dict, today) -> list[str]:
         bar.pad_right(max(at(today) + 1 - len(bar), 0))
         if at(today) < len(bar) and bar.plain[at(today)] == " ":
             bar = Text.assemble(bar[:at(today)], ("|", "dim"), bar[at(today) + 1:])
-        grid.add_row(escape(s["n"]), escape(s["name"]), escape(s["owner"]), bar)
+        if s["waits"]:
+            bar.append(" < " + ", ".join(d["n"] for d in s["waits"]), "bold red" if s["early"] or s["state"] == "now" else "dim")
+        after = Text(", ".join(d["n"] for d in s["after"]), "red" if s["waits"] else "green")
+        grid.add_row(escape(s["n"]), escape(s["name"]), escape(s["owner"]), *([after] if linked else []), bar)
         state = "done" if s["done"] else f"{_pf_days(s['late'])} past its planned end" if s["late"] else "in progress" if s["state"] == "now" else "not started"
+        if s["waits"]:
+            state += ", waiting on " + ", ".join(_pf_step(d).replace("Step ", "step ", 1) for d in s["waits"])
         lines.append(f"{s['n']} | {s['name']} | {s['owner']} | {s['start']:%Y-%m-%d} | {s['end']:%Y-%m-%d} | {state}")
     console.print(grid)
-    console.print(f"[dim]█ planned weeks (green done, yellow under way)   ! past the planned end   | today, {today:%Y-%m-%d}[/dim]")
+    console.print(f"[dim]█ planned weeks (green done, yellow under way)   ! past the planned end   | today, {today:%Y-%m-%d}"
+                  + ("   < the unfinished steps a step waits on" if any(s["waits"] for s in steps) else "") + "[/dim]")
+    if f["problems"]:
+        console.print("[yellow]" + escape("\n".join("Check the schedule: " + text for text in f["problems"])) + "[/yellow]")
+        lines += ["Check the schedule: " + text for text in f["problems"]]
+    return lines
+
+
+def _pf_money(text: str) -> set[int]:
+    """The exact dollar figures in a text, in cents. A rounded one ($40K, $1.5M) is not a figure to compare."""
+    return {int(m.group(1).replace(",", "")) * 100 + int(m.group(2) or 0) for m in _PF_MONEY_RE.finditer(text)
+            if not _PF_MONEY_NOT_RE.match(text, m.end())}
+
+
+def _pf_money_close(a: int, b: int) -> bool:
+    """Whether one figure could be a slip of the other: one or two digits apart, or within a tenth."""
+    x, y = str(a), str(b)
+    return (len(x) == len(y) and sum(i != j for i, j in zip(x, y)) <= 2) or abs(a - b) * 10 <= max(a, b)
+
+
+def _pf_documents(folder: str, skip: set[str]) -> tuple[list[str], list[str]]:
+    """(the documents under a project folder that the check reads, the loose files in its root), as paths from
+    the folder. Hidden files, Office lock files, the record and the tracker are neither."""
+    docs, loose = [], []
+    for here, dirs, names in os.walk(folder):
+        rel = os.path.relpath(here, folder)
+        depth = 0 if rel == "." else rel.count(os.sep) + 1
+        dirs[:] = sorted(d for d in dirs if not d.startswith((".", "~"))) if depth < PF_CHECK_DEPTH else []
+        for name in sorted(names):
+            path = name if rel == "." else os.path.join(rel, name)
+            if name.startswith((".", "~$")) or ":" in name or name.lower() in ("desktop.ini", "thumbs.db") or os.path.normcase(path) in skip:
+                continue
+            if depth == 0:
+                loose.append(path)
+            if name.lower().endswith(PF_CHECK_EXTS):
+                docs.append(path)
+    return sorted(docs), loose
+
+
+def _pf_document_money(folder: str, docs: list[str]) -> tuple[dict[int, list[str]], int, list[str]]:
+    """({a dollar figure in cents: the documents that state it}, how many documents were read, what was left
+    unread and why). Only figures leave this function, never a document's text. Every document passes the checks
+    read_file makes: protected paths, links out of the folder, and PHI, by name and by content."""
+    found, read, unread = {}, 0, []
+    emails = [d for d in docs if d.lower().endswith(".msg")]
+    if emails and _dev_mode_gate("the dollar figures in this folder's saved emails"):
+        docs = [d for d in docs if d not in emails]
+        unread.append(f"{len(emails)} saved email(s): not approved in dev mode")
+    if len(docs) > PF_CHECK_MAX_FILES:
+        unread.append(f"{len(docs) - PF_CHECK_MAX_FILES} document(s) past the first {PF_CHECK_MAX_FILES}")
+    blocked = 0
+    for rel in docs[:PF_CHECK_MAX_FILES]:
+        try:
+            target, err = _resolve_model_path(os.path.join(folder, rel))
+            if err or _is_sensitive_canon(target) or not _is_under(target, folder) or _check_phi_guardrail(target) \
+                    or os.path.getsize(target) > PF_CHECK_MAX_BYTES:
+                blocked += 1
+                continue
+            ext = os.path.splitext(target)[1].lower()
+            if ext in _DOC_READERS:
+                text = _DOC_READERS[ext](target)
+            else:
+                with _open_text_lenient(target) as f:
+                    text = f.read()
+            if _check_phi_guardrail(target, text):
+                blocked += 1
+                continue
+        except Exception:
+            blocked += 1
+            continue
+        read += 1
+        for cents in _pf_money(text):
+            found.setdefault(cents, []).append(rel)
+    if blocked:
+        unread.append(f"{blocked} document(s) that are protected, too large or could not be opened")
+    return found, read, unread
+
+
+def _pf_show_check(folder: str, f: dict, tracker: str) -> list[str]:
+    """Compares a record with the folder around it and with itself, prints what to correct, and returns the same
+    as plain lines: dollar figures no document states, loose files the record never names, open actions with no
+    day to count the wait from, and what is wrong with the schedule."""
+    tables, found = f["tables"], []
+    docs, loose = _pf_documents(folder, {os.path.normcase(PF_NAME), os.path.normcase(tracker)})
+    stated, read, unread = _pf_document_money(folder, docs)
+    if stated:
+        held = {}
+        for t in tables:
+            for row in t.rows:
+                for cents in sorted({c for cell in row for c in _pf_money(cell)}):
+                    held.setdefault(cents, f"{t.title}, row '{row[0]}'")
+        for cents, where in held.items():
+            if cents in stated:
+                continue
+            close = sorted((c for c in stated if _pf_money_close(c, cents)), key=lambda c: (-len(stated[c]), abs(c - cents)))[:3]
+            names = lambda c: stated[c][0] + (f" and {len(stated[c]) - 1} more" if len(stated[c]) > 1 else "")
+            found.append(f"Figure: the record has ${cents / 100:,.2f} ({where}). No document in the folder states that figure."
+                         + (" Close to it: " + "; ".join(f"${c / 100:,.2f} in {names(c)}" for c in close) + "." if close else "")
+                         + " Read the source, correct the record if it is wrong, and tell the user either way.")
+    text = _xl_norm(_pf_render({}, [], tables))
+    stem = lambda n: _xl_norm(os.path.splitext(n)[0])
+    unlogged = [n for n in loose if _xl_norm(n) not in text and (len(stem(n)) < 6 or stem(n) not in text)]      # a short name is in any text
+    if unlogged:
+        found.append(f"Not logged: {len(unlogged)} file(s) in the project root are not named anywhere in the record: {'; '.join(unlogged[:20])}"
+                     + (" ..." if len(unlogged) > 20 else "") + ". Read each, log what it changes with update_project (name the file in the "
+                     "source column), then offer to file it.")
+    actions = _pf_role(tables, ("court",))
+    blind = [a["id"] for a in f["actions"] if a["waiting"] is None]
+    if actions and blind:
+        found.append(f"No opened date: {len(blind)} open action(s) have no date in '{actions.headers[actions.find(*_PF_OPENED)] if actions.find(*_PF_OPENED) is not None else 'Opened'}', "
+                     f"so the days they have waited are not counted: {'; '.join(blind[:20])}. Set it to the day each was asked (its source says when)"
+                     + ("" if actions.find(*_PF_OPENED) is not None else ", with create=true, which adds the column to the record only") + ".")
+    found += ["Schedule: " + text for text in f["problems"]]
+    scope = f"Compared with {read} document(s) in the folder" + (f"; not read: {'; '.join(unread)}" if unread else "") + "."
+    lines = [f"{f['name']}: {len(found)} thing(s) to check." if found else f"{f['name']}: nothing to correct.", *found, scope]
+    shown = Text()
+    shown.append(f["name"], "bold cyan").append("   ").append(f"{len(found)} to check" if found else "nothing to correct", "bold yellow" if found else "bold green")
+    for line in found:
+        label, _, rest = line.partition(": ")
+        shown.append("\n").append(label, "yellow").append("  " + rest)
+    shown.append("\n" + scope, "dim")
+    console.print(Panel(shown, box=_panel_box(), border_style="dim", padding=(0, 1), expand=False))
     return lines
 
 
@@ -6718,6 +6987,7 @@ def _pf_read(folder: str, today) -> dict | str:
         return f"Error: {target} cannot be read: {e}."
     meta.setdefault("project", os.path.basename(folder))
     facts = _pf_facts(meta, tables, today)
+    facts["tracker"] = meta.get("tracker", "")
     book = os.path.join(folder, meta["tracker"]) if meta.get("tracker") else ""
     try:
         facts["stale"] = bool(book) and os.path.getmtime(book) > os.path.getmtime(target) + 2
@@ -6730,7 +7000,9 @@ def _pf_read(folder: str, today) -> dict | str:
     "Checking project status",
     path=f"A project folder (or the {PF_NAME} in it) for one project, or the folder that holds the project folders for all of them at once.",
     view="For one project: 'summary' (default: where it stands), 'actions' (open actions by whose court they are in, with days "
-         "waiting and overdue) or 'schedule' (a bar per step). Ignored for a folder of projects, which always gets one row per project.",
+         "waiting and overdue), 'schedule' (a bar per step, with the steps each one waits on) or 'check' (what to correct: dollar "
+         "figures in the record that no document in the folder states, loose files not yet logged, actions with no opened date, "
+         "schedule dates that cannot be right). Ignored for a folder of projects, which always gets one row per project.",
 )
 def project_status(path: str, view: str = "summary") -> str:
     """Answer a question about where a project stands ("where is this project?", "who owes me what?", "what's
@@ -6754,9 +7026,13 @@ def project_status(path: str, view: str = "summary") -> str:
             facts = _pf_read(folder, today)
             if isinstance(facts, str):
                 return facts
-            lines = _pf_show_summary(facts) if view == "summary" else _pf_show_actions(facts) if view == "actions" else _pf_show_schedule(facts, today)
+            lines = (_pf_show_summary(facts) if view == "summary" else _pf_show_actions(facts) if view == "actions"
+                     else _pf_show_schedule(facts, today) if view == "schedule" else _pf_show_check(folder, facts, facts["tracker"]))
             if facts["stale"]:
                 lines.append("The tracker workbook was saved after this record. Call update_project on the folder to take in what changed there.")
+            if view == "check":
+                return "\n".join(lines) + ("\n[The user has been shown this list. Do not repeat it. Correct what the documents settle with update_project, "
+                                           "and ask the user about anything they do not settle.]" if len(lines) > 2 else "")
             return "\n".join(lines) + seen
         inside = sorted(n for n in os.listdir(folder) if os.path.isdir(os.path.join(folder, n)))
         have = [n for n in inside if os.path.isfile(os.path.join(folder, n, PF_NAME))]

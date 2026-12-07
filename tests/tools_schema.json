@@ -450,7 +450,7 @@
           },
           "view": {
             "type": "string",
-            "description": "For one project: 'summary' (default: where it stands), 'actions' (open actions by whose court they are in, with days waiting and overdue) or 'schedule' (a bar per step). Ignored for a folder of projects, which always gets one row per project."
+            "description": "For one project: 'summary' (default: where it stands), 'actions' (open actions by whose court they are in, with days waiting and overdue), 'schedule' (a bar per step, with the steps each one waits on) or 'check' (what to correct: dollar figures in the record that no document in the folder states, loose files not yet logged, actions with no opened date, schedule dates that cannot be right). Ignored for a folder of projects, which always gets one row per project."
           }
         },
         "required": [
