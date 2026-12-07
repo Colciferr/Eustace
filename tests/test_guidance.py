@@ -63,7 +63,7 @@ class StarterSkillTests(unittest.TestCase):
         return sorted(d for d in os.listdir(SKILLS_DIR) if os.path.isfile(os.path.join(SKILLS_DIR, d, "SKILL.md")))
 
     def test_every_starter_skill_is_valid(self):
-        self.assertEqual(self.names(), ["briefing", "draft-email", "memo", "summarize"])
+        self.assertEqual(self.names(), ["briefing", "draft-email", "memo", "project-management", "summarize"])
         for name in self.names():
             skill, why = cli._read_skill(os.path.join(SKILLS_DIR, name), "built-in")
             self.assertIsNone(why, name)

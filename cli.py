@@ -57,7 +57,7 @@ from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
-VERSION = "2.14.0"
+VERSION = "2.15.0"
 
 # When output is redirected to a file or pipe, Windows uses the ANSI code page, which cannot encode the symbols
 # printed here; degrade to "?" instead of crashing mid-turn.
@@ -3710,7 +3710,8 @@ _TURN = {"id": 0, "actions": 0, "tokens": 0}  # id: incremented at the start of 
 # "using" = documents read (paths), "changed" = (path, existed before) for every file a write tool was cleared to change.
 _ACTIVITY: dict = {"using": [], "changed": []}
 READING_TOOLS = {"read_file": ("path",), "fill_docx_template": ("template_path",), "write_pptx": ("template_path",),
-                 "edit_pptx": ("path",), "update_excel": ("path",), "insert_tracker_row": ("path",), "update_tracker_row": ("path",)}
+                 "edit_pptx": ("path",), "update_excel": ("path",), "insert_tracker_row": ("path",), "update_tracker_row": ("path",),
+                 "update_project": ("path",), "project_status": ("path",)}
 
 
 def _friendly_folder(folder: str) -> str:
@@ -5586,16 +5587,18 @@ def _xl_sheet_text(cells: dict) -> str:
                      for r in range(1, max((r for r, _ in cells), default=0) + 1))
 
 
-def _xl_problems(old: dict, new: dict, title: str, expect: dict, moved=lambda r: r) -> list[str]:
+def _xl_problems(old: dict, new: dict, changes: dict) -> list[str]:
     """Every way the workbook about to be saved (new) differs from the one that was opened (old), other than what
-    was asked for: the cells in expect ({(row, column): value}) on sheet `title`, and the old rows of that sheet now
-    being at moved(row). Empty when the change did exactly what it was meant to and nothing else."""
+    was asked for. changes is {sheet title: (expect, moved)}: the cells in expect ({(row, column): value}) on that
+    sheet, and the old rows of that sheet now being at moved(row). Empty when the change did exactly what it was
+    meant to and nothing else."""
     cell_range = _need("openpyxl.worksheet.cell_range", XL_FEATURE).CellRange
     if list(old) != list(new):
         return ["the list of sheets changed"]
     problems = []
     for name, (cells, merges) in old.items():
-        if name == title:
+        if name in changes:
+            expect, moved = changes[name]
             cells = {(moved(r), c): v for (r, c), v in cells.items()} | expect
             merges = {cell_range(min_col=m.min_col, max_col=m.max_col, min_row=moved(m.min_row), max_row=moved(m.max_row)).coord
                       for m in map(cell_range, merges)}
@@ -5608,9 +5611,10 @@ def _xl_problems(old: dict, new: dict, title: str, expect: dict, moved=lambda r:
     return problems
 
 
-def _xl_open(path: str, sheet: str):
+def _xl_open(path: str, sheet: str | None):
     """Opens an existing workbook for one of the tracker tools: (target, the file's bytes, workbook, worksheet,
-    what the library said it cannot keep), or the error to hand to the model."""
+    what the library said it cannot keep), or the error to hand to the model. With sheet None the worksheet is
+    None and every sheet has to pass the size check."""
     openpyxl = _need("openpyxl", XL_FEATURE)
     target, err = _guard_write(path, ext=(".xlsx", ".xlsm"))
     if err:
@@ -5632,28 +5636,39 @@ def _xl_open(path: str, sheet: str):
         wb.vba_archive.close()
         wb.vba_archive = zipfile.ZipFile(held)
     try:
-        ws = wb[_excel_sheet_name(wb, sheet)]
+        ws = None if sheet is None else wb[_excel_sheet_name(wb, sheet)]
     except ValueError as e:
         return f"Error: {e}"
-    if ws.max_row > XL_MAX_SCAN_ROWS:
-        return f"Error: sheet '{ws.title}' has {ws.max_row} rows, more than this tool handles ({XL_MAX_SCAN_ROWS})."
+    for each in wb.worksheets if ws is None else [ws]:
+        if each.max_row > XL_MAX_SCAN_ROWS:
+            return f"Error: sheet '{each.title}' has {each.max_row} rows, more than this tool handles ({XL_MAX_SCAN_ROWS})."
     return target, before, wb, ws, list(dict.fromkeys(str(w.message) for w in caught))[:5]
 
 
-def _xl_approve_and_save(wb, ws, target: str, before: bytes, old: dict, expect: dict, moved, action: str, detail: list[str],
-                         lost: list[str]) -> str | None:
-    """Shared tail of the tracker tools. Serializes the changed workbook in memory, loads that back and compares it
-    with the workbook that was opened; only when nothing but the requested change differs is the user asked, with
-    a diff of the sheet, and the file swapped in. Returns an error or abort message, or None on success."""
-    openpyxl = _need("openpyxl", XL_FEATURE)
+def _xl_checked(wb, old: dict, changes: dict) -> tuple[bytes, dict]:
+    """Serializes a changed workbook in memory, loads that back and compares it with the workbook that was opened
+    (old, a snapshot). Returns (the bytes to save, their snapshot) when nothing but `changes` (see _xl_problems)
+    differs; ValueError otherwise."""
     buf = io.BytesIO()
     wb.save(buf)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        new = _xl_snapshot(openpyxl.load_workbook(io.BytesIO(buf.getvalue())))
-    problems = _xl_problems(old, new, ws.title, expect, moved)
+        new = _xl_snapshot(_need("openpyxl", XL_FEATURE).load_workbook(io.BytesIO(buf.getvalue())))
+    problems = _xl_problems(old, new, changes)
     if problems:
-        return "Error: the changed workbook failed its check, so nothing was saved (" + "; ".join(problems) + "). No changes were made."
+        raise ValueError("the changed workbook failed its check, so nothing was saved (" + "; ".join(problems) + ")")
+    return buf.getvalue(), new
+
+
+def _xl_approve_and_save(wb, ws, target: str, before: bytes, old: dict, expect: dict, moved, action: str, detail: list[str],
+                         lost: list[str]) -> str | None:
+    """Shared tail of the tracker tools: checks the changed workbook (_xl_checked); only when nothing but the
+    requested change differs is the user asked, with a diff of the sheet, and the file swapped in. Returns an
+    error or abort message, or None on success."""
+    try:
+        data, new = _xl_checked(wb, old, {ws.title: (expect, moved)})
+    except ValueError as e:
+        return f"Error: {e}. No changes were made."
     detail = [f"Workbook: {target}", f"Sheet:    {ws.title}", *detail,
               "Note:     the whole workbook is rewritten. Content the library does not model (shapes, form controls, "
               "some formatting) can be lost; keep a copy of anything important.",
@@ -5664,8 +5679,74 @@ def _xl_approve_and_save(wb, ws, target: str, before: bytes, old: dict, expect: 
         return err
     if _read_bytes_or_none(target) != before:
         return "Security Error: file changed between preview and write; nothing was saved. Re-run to see the new diff."
-    _swap_in(buf.getvalue(), target)
+    _swap_in(data, target)
     return None
+
+
+def _xl_add_rows(wb, ws, grid: dict, table: _XlTable, rows: list[dict], order_by: str = ""):
+    """Inserts rows ({column header: value} each) into a table of a sheet: at the end of the table or in date
+    order (order_by as insert_tracker_row documents it), above whatever is below the table, formatted like the
+    row beside them. grid is _xl_rows(ws) from before the insert. Returns (the row number each new row ends up
+    on, in the order given by where they went; the cells written as {(row, column): value}; where an old row
+    number now is; the header of the date column that set the order, or ""; whether that column was out of
+    order to begin with; the row number of each new row in the order the rows were given). ValueError when a row cannot go in; the workbook in memory may then be half changed."""
+    ordered = _xl_norm(order_by) not in ("", "none")
+    # Where each new row goes: after which existing row, counted before anything moves.
+    key = None if _xl_norm(order_by) == "none" else table.cols.get(_xl_norm(order_by or "date"))
+    dated = [(r, d) for r in range(table.header + 1, table.last + 1) if (d := _xl_date(grid[r].get(key)))] if key else []
+    days = [d for _, d in dated]
+    rising, falling = days == sorted(days), days == sorted(days, reverse=True)
+    if not ordered and not (rising or falling):
+        key = None      # nobody asked for date order and the table is not in it
+    newest_first = falling and not rising
+    plan = []
+    for n, row in enumerate(rows):
+        values = {table.cols[_xl_norm(k)]: v for k, v in row.items()}
+        when = _xl_date(values.get(key)) if key else None
+        if ordered and when is None:
+            raise ValueError(f"row {n + 1} has no date in '{table.names[key]}', the column to keep in order")
+        after = table.last
+        if when is not None and dated:
+            before_it = [r for r, d in dated if (d >= when if newest_first else d <= when)]
+            after = before_it[-1] if before_it else dated[0][0] - 1
+        rank = (when - datetime(2000, 1, 1)).total_seconds() * (-1 if newest_first else 1) if when is not None else math.inf
+        plan.append((after, rank, n, values))
+    plan.sort(key=lambda p: p[:3])
+
+    final = [after + 1 + i for i, (after, *_) in enumerate(plan)]     # where each row ends up
+    translate = _need("openpyxl.formula.translate", XL_FEATURE).Translator
+    # Rows with a height of their own do not grow to fit their text in Excel, so a new row among them is given
+    # one: enough for its text, and no less than the shortest of them.
+    heights = {ws.row_dimensions[r].height for r in range(table.header + 1, table.last + 1)} or {None}
+    floor = 0.0 if None in heights else min(heights)
+    expect = {}
+    for after in sorted({p[0] for p in plan}, reverse=True):          # bottom up: rows above an insert keep their numbers
+        group = [(i, p[3]) for i, p in enumerate(plan) if p[0] == after]
+        like_row = after if after > table.header else (table.header + 1 if table.last > table.header else 0)
+        like = list(next(ws.iter_rows(min_row=like_row, max_row=like_row))) if like_row else []
+        styles = [(c.column, c._style) for c in like if c.has_style]
+        kinds = {c.column: c.value for c in like}
+        computed = [(c.column, c.value, c.coordinate) for c in like if c.data_type == "f" and isinstance(c.value, str)]
+        spans = [(m.min_col, m.max_col) for m in ws.merged_cells.ranges if m.min_row == m.max_row == like_row]
+        _xl_insert_rows(wb, ws, after + 1, len(group), grow=like_row)
+        for r, (i, values) in enumerate(group, start=after + 1):
+            for col, style in styles:
+                ws.cell(r, col)._style = copy.copy(style)
+            for first, last in spans:
+                ws.merge_cells(start_row=r, end_row=r, start_column=first, end_column=last)
+            for col, text, origin in computed:      # a computed column carries on down, as when a row is filled down in Excel
+                ws.cell(r, col).value = translate(text, origin).translate_formula(ws.cell(r, col).coordinate)
+                expect[(final[i], col)] = _XL_FORMULA
+            for col, raw in values.items():
+                cell = _xl_cell(ws, r, col)
+                _xl_set(cell, _xl_value(raw, kinds.get(col)))
+                expect[(final[i], cell.column)] = cell.value
+            if None not in heights:
+                _xl_fit_height(ws, r, at_least=floor)
+    afters = sorted(p[0] for p in plan)
+    at = [row for _, row in sorted((p[2], row) for p, row in zip(plan, final))]
+    return (final, expect, (lambda r: r + sum(a < r for a in afters)), table.names[key] if key and dated else "",
+            bool(key and dated and not (rising or falling)), at)
 
 
 @tool(
@@ -5702,70 +5783,17 @@ def insert_tracker_row(path: str, sheet: str, rows: list[dict], order_by: str = 
             ordered = _xl_norm(order_by) not in ("", "none")
             table = _xl_find_table(grid, list(dict.fromkeys([k for r in rows for k in r] + ([order_by] if ordered else []))), section)
 
-            # Where each new row goes: after which existing row, counted before anything moves.
-            key = None if _xl_norm(order_by) == "none" else table.cols.get(_xl_norm(order_by or "date"))
-            dated = [(r, d) for r in range(table.header + 1, table.last + 1) if (d := _xl_date(grid[r].get(key)))] if key else []
-            days = [d for _, d in dated]
-            rising, falling = days == sorted(days), days == sorted(days, reverse=True)
-            if not ordered and not (rising or falling):
-                key = None      # nobody asked for date order and the table is not in it
-            newest_first = falling and not rising
-            plan = []
-            for n, row in enumerate(rows):
-                values = {table.cols[_xl_norm(k)]: v for k, v in row.items()}
-                when = _xl_date(values.get(key)) if key else None
-                if ordered and when is None:
-                    raise ValueError(f"row {n + 1} has no date in '{table.names[key]}', the column to keep in order")
-                after = table.last
-                if when is not None and dated:
-                    before_it = [r for r, d in dated if (d >= when if newest_first else d <= when)]
-                    after = before_it[-1] if before_it else dated[0][0] - 1
-                rank = (when - datetime(2000, 1, 1)).total_seconds() * (-1 if newest_first else 1) if when is not None else math.inf
-                plan.append((after, rank, n, values))
-            plan.sort(key=lambda p: p[:3])
-
-            final = [after + 1 + i for i, (after, *_) in enumerate(plan)]     # where each row ends up
-            translate = _need("openpyxl.formula.translate", XL_FEATURE).Translator
-            # Rows with a height of their own do not grow to fit their text in Excel, so a new row among them is given
-            # one: enough for its text, and no less than the shortest of them.
-            heights = {ws.row_dimensions[r].height for r in range(table.header + 1, table.last + 1)} or {None}
-            floor = 0.0 if None in heights else min(heights)
-            expect = {}
-            for after in sorted({p[0] for p in plan}, reverse=True):          # bottom up: rows above an insert keep their numbers
-                group = [(i, p[3]) for i, p in enumerate(plan) if p[0] == after]
-                like_row = after if after > table.header else (table.header + 1 if table.last > table.header else 0)
-                like = list(next(ws.iter_rows(min_row=like_row, max_row=like_row))) if like_row else []
-                styles = [(c.column, c._style) for c in like if c.has_style]
-                kinds = {c.column: c.value for c in like}
-                computed = [(c.column, c.value, c.coordinate) for c in like if c.data_type == "f" and isinstance(c.value, str)]
-                spans = [(m.min_col, m.max_col) for m in ws.merged_cells.ranges if m.min_row == m.max_row == like_row]
-                _xl_insert_rows(wb, ws, after + 1, len(group), grow=like_row)
-                for r, (i, values) in enumerate(group, start=after + 1):
-                    for col, style in styles:
-                        ws.cell(r, col)._style = copy.copy(style)
-                    for first, last in spans:
-                        ws.merge_cells(start_row=r, end_row=r, start_column=first, end_column=last)
-                    for col, text, origin in computed:      # a computed column carries on down, as when a row is filled down in Excel
-                        ws.cell(r, col).value = translate(text, origin).translate_formula(ws.cell(r, col).coordinate)
-                        expect[(final[i], col)] = _XL_FORMULA
-                    for col, raw in values.items():
-                        cell = _xl_cell(ws, r, col)
-                        _xl_set(cell, _xl_value(raw, kinds.get(col)))
-                        expect[(final[i], cell.column)] = cell.value
-                    if None not in heights:
-                        _xl_fit_height(ws, r, at_least=floor)
-            afters = sorted(p[0] for p in plan)
-            moved = lambda r: r + sum(a < r for a in afters)
+            final, expect, moved, by, unordered, _ = _xl_add_rows(wb, ws, grid, table, rows, order_by)
         except ValueError as e:
             return f"Error: {e}. No changes were made."
 
         now = _xl_rows(ws)
         table = table._replace(last=table.last + len(rows))
         lines = [f"R{r}: {_xl_line(table, now.get(r, {}))}" for r in final]
-        how = f"in date order by '{table.names[key]}'" if key and dated else "at the end of the table"
+        how = f"in date order by '{by}'" if by else "at the end of the table"
         notes = _xl_layout_notes(now, table)
-        if key and dated and not (rising or falling):
-            notes.append(f"The existing rows are not in order by '{table.names[key]}'; each new row went after the last earlier date.")
+        if unordered:
+            notes.append(f"The existing rows are not in order by '{by}'; each new row went after the last earlier date.")
         err = _xl_approve_and_save(wb, ws, target, before, old, expect, moved,
                                    f"Add {len(rows)} row{'s' if len(rows) != 1 else ''} to sheet '{ws.title}': {target}",
                                    [f"Table:    header row {table.header}: {' | '.join(table.names.values())}",
@@ -5858,6 +5886,891 @@ def update_tracker_row(path: str, sheet: str, updates: list[dict], section: str 
         return f"Error: {e}"
     except Exception as e:
         return f"Error updating rows in '{path}': {e}"
+
+
+# =====================================================================
+# PROJECT RECORD (_project.md): update_project, project_status
+#
+# One plain-text file per project folder holds what the project tracker workbook holds: every table of the
+# workbook as a markdown table under "## <sheet>" (or "## <sheet> / <title above the table>" on a sheet with
+# several tables), with the same column headers. A table or a column that the workbook does not have lives in
+# the file only (a schedule, the date an action was opened). Eustace reads and writes this file; the workbook is
+# kept in step with it by update_project, which never deletes a workbook row and never writes a row number the
+# model supplied.
+#
+# Which side changed is known from a hash of the shared cells, stored in the file at the end of every update:
+#   - only the workbook differs from it: the user edited the workbook by hand, and the file takes those edits;
+#   - only the file differs from it: the workbook takes the file's;
+#   - both differ: each differing cell is taken from whichever was saved last, and the result names every one.
+# What a call itself changes always wins. The workbook is saved first and the file second, so a failure between
+# the two leaves the workbook ahead, which the next update reads as a hand edit and folds in.
+# =====================================================================
+
+PF_NAME = "_project.md"
+PF_MAX_TABLE_ROWS = 2000      # a table longer than this is not a tracker table; it is left out of the file
+PF_RED_IDLE, PF_AMBER_IDLE, PF_RED_OVERDUE = 30, 14, 14     # days: see _pf_flag
+PF_VIEWS = ("summary", "actions", "schedule")
+_PF_CLOSED_RE = re.compile(r"\b(closed|complete|completed|done|cancell?ed)\b", re.I)
+_PF_MINE_RE = re.compile(r"\b(my|me|mine)\b", re.I)
+_PF_RULE_RE = re.compile(r"\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*")
+_PF_DATE_ONLY_RES = [re.compile(p.pattern + r"(?:[\sT,@]*\d{1,2}:?\d{2})?") for p in _XL_DATE_RES]
+
+
+class _PfTable:
+    """One "## title" section of a project record: a table, and any lines of text written with it."""
+
+    def __init__(self, title: str, headers: list[str] | None = None, rows: list[list[str]] | None = None):
+        self.title, self.headers, self.rows, self.notes, self.ruled = title, headers or [], rows or [], [], False
+
+    def col(self, header) -> int | None:
+        return next((i for i, h in enumerate(self.headers) if _xl_norm(h) == _xl_norm(header)), None)
+
+    def find(self, *words: str) -> int | None:
+        """The column whose header has a word that starts with one of `words`, the earlier of them first."""
+        for w in words:
+            for i, h in enumerate(self.headers):
+                if any(part.startswith(w) for part in re.findall(r"[a-z0-9]+", _xl_norm(h))) or (" " in w and w in _xl_norm(h)):
+                    return i
+        return None
+
+    @property
+    def sheet(self) -> str:
+        return self.title.partition("/")[0].strip()
+
+    @property
+    def section(self) -> str:
+        return self.title.partition("/")[2].strip()
+
+
+def _pf_today():
+    return datetime.now().date()
+
+
+def _pf_text(value) -> str:
+    """A value from the model or a workbook cell as the file holds it: one line, no pipes to break the table."""
+    if isinstance(value, bool) or value is None:
+        return "" if value is None else str(value)
+    return _xl_text(value if isinstance(value, (str, datetime)) else json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else str(value))
+
+
+def _pf_day(text: str) -> datetime | None:
+    """The date a cell stands for when the cell is a date and nothing else."""
+    text = re.sub(r"^[A-Za-z]{3,9}\.?,\s*", "", text.strip())
+    return _xl_date(text) if text and any(p.fullmatch(text) for p in _PF_DATE_ONLY_RES) else None
+
+
+def _pf_canon(text: str) -> str:
+    """Cell text as rows are matched: a date by the day it names however it is written, other text without
+    regard to case and spacing."""
+    when = _pf_day(text)
+    return _xl_text(when) if when else _xl_norm(text)
+
+
+def _pf_same(a: str, b: str) -> bool:
+    """Whether two cells hold the same thing: the same text, or the same date written two ways."""
+    return a == b or (_pf_day(a) is not None and _pf_day(a) == _pf_day(b))
+
+
+def _pf_parse(text: str) -> tuple[dict, list[str], list[_PfTable]]:
+    """(facts at the top, lines before the first section, sections) of a project record. ValueError names the
+    line that cannot be read."""
+    lines = text.lstrip("﻿").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    meta, start = {}, 0
+    if lines and lines[0].strip() == "---":
+        end = next((n for n in range(1, len(lines)) if lines[n].strip() == "---"), None)
+        if end is None:
+            raise ValueError("the block at the top that starts with --- has no closing --- line")
+        for line in lines[1:end]:
+            key, colon, value = line.partition(":")
+            if colon and key.strip():
+                meta[key.strip()] = value.strip()
+        start = end + 1
+    preamble, tables, current = [], [], None
+    for n, line in enumerate(lines[start:], start=start + 1):
+        if line.startswith("## "):
+            current = _PfTable(" ".join(line[3:].split()))
+            if not current.title or any(_xl_norm(t.title) == _xl_norm(current.title) for t in tables):
+                raise ValueError(f"line {n}: " + (f"a second section is named '{current.title}'" if current.title else "a section has no name"))
+            tables.append(current)
+        elif current is None:
+            preamble.append(line)
+        elif line.lstrip().startswith("|"):
+            body = line.strip()[1:]
+            cells = [" ".join(c.replace("&#124;", "|").replace("&amp;#124;", "&#124;").split()) for c in (body[:-1] if body.endswith("|") else body).split("|")]
+            if not current.headers:
+                if not all(cells) or len({_xl_norm(c) for c in cells}) != len(cells):
+                    raise ValueError(f"line {n}: the column headers of '{current.title}' must all be named, each differently")
+                current.headers = cells
+            elif not current.ruled and not current.rows and _PF_RULE_RE.fullmatch(line):
+                current.ruled = True
+            elif len(cells) > len(current.headers):
+                raise ValueError(f"line {n}: {len(cells)} cells under the {len(current.headers)} column headers of '{current.title}'")
+            elif any(cells):
+                current.rows.append(cells + [""] * (len(current.headers) - len(cells)))
+        else:
+            current.notes.append(line)
+    return meta, preamble, tables
+
+
+def _pf_render(meta: dict, preamble: list[str], tables: list[_PfTable]) -> str:
+    def trimmed(lines):
+        text = "\n".join(lines).strip("\n")
+        return [text, ""] if text.strip() else []
+
+    cell = lambda v: " ".join(str(v).split()).replace("&#124;", "&amp;#124;").replace("|", "&#124;")     # a pipe would end the cell
+    out = ["---", *(f"{k}: {v}" for k, v in meta.items()), "---", "", *trimmed(preamble)]
+    for t in tables:
+        out.append(f"## {t.title}")
+        if t.headers:
+            out.append("| " + " | ".join(map(cell, t.headers)) + " |")
+            out.append("|" + "|".join(" --- " for _ in t.headers) + "|")
+            out += ["| " + " | ".join(map(cell, row)) + " |" for row in t.rows]
+        out += ["", *trimmed(t.notes)]
+    return "\n".join(out).rstrip("\n") + "\n"
+
+
+def _pf_paths(path: str) -> tuple[str | None, str | None, str | None]:
+    """(project folder, path of its record, None) for a path that names either, or (None, None, error)."""
+    target, err = _resolve_model_path(path)
+    if err:
+        return None, None, err
+    if _is_sensitive_canon(target) or _is_sensitive_canon(os.path.join(target, PF_NAME)):
+        return None, None, f"Security Error: '{path}' matches a protected secrets or deny-list pattern and will not be read."
+    if os.path.basename(target).lower() == PF_NAME:
+        return os.path.dirname(target), target, None
+    if os.path.isdir(target):
+        return target, os.path.join(target, PF_NAME), None
+    return None, None, f"Error: '{path}' is not a project folder or a {PF_NAME} file."
+
+
+def _pf_find_tracker(folder: str, named: str) -> str:
+    """The tracker workbook of a project folder: the one named (a path, or a name inside the folder), else the
+    only workbook in the folder with 'tracker' in its name, else the only workbook there. '' when the folder has
+    none; ValueError when it cannot tell which."""
+    if named.strip():
+        inside = os.path.join(folder, named.strip())
+        return inside if os.path.isfile(inside) or not os.path.isabs(os.path.expanduser(named.strip())) else named.strip()
+    books = sorted(n for n in os.listdir(folder) if n.lower().endswith((".xlsx", ".xlsm")) and not n.startswith("~$"))
+    likely = [n for n in books if "tracker" in n.lower()] or books
+    if len(likely) > 1:
+        raise ValueError(f"this folder has {len(likely)} workbooks ({', '.join(likely)}). Pass 'tracker' with the name of the project tracker")
+    return os.path.join(folder, likely[0]) if likely else ""
+
+
+def _pf_sheet_tables(grid: dict) -> list[tuple[str, _XlTable]]:
+    """Every table of a sheet as (the title written above it or '', the table): a row with two or more cells
+    starts a table, which runs to the first blank row or banner; a row with one cell is a title."""
+    banner, found, title, done = _xl_banner(grid), [], "", 0
+    for r in sorted(grid):
+        if r <= done:
+            continue
+        if _xl_is_banner(grid[r], banner):
+            title = ""
+        elif len(grid[r]) < 2:
+            title = _xl_text(next(iter(grid[r].values())))
+        else:
+            names = {c: _xl_text(v) for c, v in sorted(grid[r].items())}
+            cols: dict = {}
+            for c, name in names.items():
+                cols.setdefault(_xl_norm(name), c)
+            done = r
+            while (under := {c: v for c, v in grid.get(done + 1, {}).items() if min(names) <= c <= max(names)}) and not _xl_is_banner(under, banner):
+                done += 1
+            found.append((title, _XlTable(r, done, cols, names)))
+            title = ""
+    return found
+
+
+def _pf_locate(grid: dict, headers: list[str], section: str) -> _XlTable:
+    """The workbook table a section of the record mirrors: the one whose header row shares the most column
+    headers with it. ValueError when the sheet has no such table or more than one."""
+    wanted = {_xl_norm(h) for h in headers}
+    hits, row = max(((len(wanted & {_xl_norm(v) for v in cells.values()}), -r) for r, cells in grid.items()), default=(0, 0))
+    if hits < min(2, len(wanted)):
+        raise ValueError("no row of column headers on the sheet matches its columns")
+    present = {_xl_norm(v) for v in grid[-row].values()}
+    return _xl_find_table(grid, [h for h in headers if _xl_norm(h) in present], section)
+
+
+def _pf_wb_rows(ws, table: _XlTable, cols: list[int]) -> list[tuple[int, list[str], set]]:
+    """(row number, the text of each of `cols`, the positions among them that hold a formula) for each data row."""
+    out = []
+    for r in range(table.header + 1, table.last + 1):
+        cells = [ws.cell(r, c) for c in cols]
+        out.append((r, ["(formula)" if c.data_type == "f" and not isinstance(c.value, str) else _xl_text(c.value) for c in cells],
+                    {i for i, c in enumerate(cells) if c.data_type == "f"}))
+    return out
+
+
+def _pf_pick(tables: list[_PfTable], name: str) -> _PfTable | None:
+    """The section a model means by `name`: its full title, else its sheet name, else the only title containing it."""
+    for same in (lambda t: _xl_norm(t.title) == _xl_norm(name), lambda t: _xl_norm(t.sheet) == _xl_norm(name),
+                 lambda t: _xl_norm(name) in _xl_norm(t.title)):
+        hits = [t for t in tables if same(t)]
+        if len(hits) == 1:
+            return hits[0]
+        if hits:
+            raise ValueError(f"{len(hits)} tables are named like '{name}': {'; '.join(t.title for t in hits)}. Use the full name")
+    return None
+
+
+def _pf_apply(tables: list[_PfTable], changes: list[dict], create: bool, marks: dict) -> list[str]:
+    """Makes the changes a call asked for in the record's tables. marks gets, per changed row (by id), the row as
+    it was before the call (None for a new row) and the columns the call set. Returns one line per change.
+    ValueError says what the model has to correct."""
+    done = []
+    for n, change in enumerate(changes, start=1):
+        name, find, values = str(change.get("table") or ""), change.get("find") or {}, change["values"]
+        table = _pf_pick(tables, name)
+        if table is None:
+            if not create or find or not name.strip() or "/" in name:
+                raise ValueError(f"change {n}: no table named '{name}'. Tables: {'; '.join(t.title for t in tables) or '(none)'}"
+                                 + ("" if find else ". Pass create=true to start a new table kept in this file only"))
+            table = _PfTable(" ".join(name.split()), [" ".join(str(k).split()) for k in values])
+            tables.append(table)
+        for header in [*find, *values]:
+            if table.col(header) is None:
+                if not create or header in find or not str(header).strip():
+                    raise ValueError(f"change {n}: '{table.title}' has no column '{header}'. Its columns: {' | '.join(table.headers)}"
+                                     + ("" if header in find else ". Pass create=true to add a column kept in this file only"))
+                table.headers.append(" ".join(str(header).split()))
+                for row in table.rows:
+                    row.append("")
+        new = {table.col(h): _pf_text(v) for h, v in values.items()}
+        where = {table.col(h): _pf_text(v) for h, v in find.items()} or ({0: new[0]} if new.get(0) else None)
+        rows = [r for r in table.rows if all(_pf_same(r[c], v) or _pf_canon(r[c]) == _pf_canon(v) for c, v in where.items())] if where else []
+        if len(rows) > 1 or (find and not rows):
+            said = ", ".join(f"'{table.headers[c]}' = '{v}'" for c, v in where.items())
+            if rows:
+                raise ValueError(f"change {n}: {len(rows)} rows of '{table.title}' have {said}. " + ("Add another column to 'find'" if find else "Pass 'find' with two columns") + " to single one out")
+            held = list(dict.fromkeys(r[next(iter(where))] for r in table.rows if r[next(iter(where))]))
+            raise ValueError(f"change {n}: no row of '{table.title}' has {said}. '{table.headers[next(iter(where))]}' holds: {'; '.join(held[:40]) or '(nothing)'}")
+        if rows:
+            row = rows[0]
+            if all(row[c] == v for c, v in new.items()):
+                continue
+            was, cols = marks.setdefault(id(row), (list(row), set()))
+            cols.update(c for c, v in new.items() if row[c] != v)
+            for c, v in new.items():
+                row[c] = v
+            done.append(f"~ {table.title}: {' | '.join(row)}")
+        else:
+            row = [new.get(c, "") for c in range(len(table.headers))]
+            if not any(row):
+                raise ValueError(f"change {n}: the new row for '{table.title}' is empty")
+            days = [_pf_day(r[0]) for r in table.rows]
+            when = _pf_day(row[0])
+            at = len(table.rows)
+            if when and days and all(days) and days == sorted(days):      # a dated log stays in date order
+                at = sum(d <= when for d in days)
+            table.rows.insert(at, row)
+            marks[id(row)] = (None, set(range(len(row))))
+            done.append(f"+ {table.title}: {' | '.join(row)}")
+    return done
+
+
+def _pf_links(wb, grids: dict, tables: list[_PfTable], notes: list[str]) -> list[tuple]:
+    """[(section, worksheet, workbook table, [(column of the section, column of the sheet)])] for every section of
+    the record that mirrors a table of the workbook: its name is a sheet's, and its headers are a table's there."""
+    sheets = {_xl_norm(ws.title): ws for ws in wb.worksheets}
+    out = []
+    for t in tables:
+        ws = sheets.get(_xl_norm(t.sheet))
+        if ws is None or not t.headers:
+            continue
+        try:
+            found = _pf_locate(grids[ws.title], t.headers, t.section)
+        except ValueError as e:
+            notes.append(f"'{t.title}' was left as it is: {e}.")
+            continue
+        if any(found.header == f.header and ws is w for _, w, f, _ in out):
+            notes.append(f"'{t.title}' was left as it is: another section already mirrors that table.")
+            continue
+        out.append((t, ws, found, [(i, found.cols[_xl_norm(h)]) for i, h in enumerate(t.headers) if _xl_norm(h) in found.cols]))
+    return out
+
+
+def _pf_digest(links: list[tuple], book: bool) -> str:
+    """A hash of the cells the record and the workbook share, as the workbook (book) or the record holds them."""
+    parts = []
+    for t, ws, found, shared in links:
+        rows = [texts for _, texts, _ in _pf_wb_rows(ws, found, [c for _, c in shared])] if book else \
+               [[r[i] for i, _ in shared] for r in t.rows if any(r)]
+        parts.append([_xl_norm(t.title), [_xl_norm(t.headers[i]) for i, _ in shared], rows])
+    return hashlib.sha256(json.dumps(sorted(parts), ensure_ascii=False).encode("utf-8")).hexdigest()[:12]
+
+
+def _pf_take_in(wb, grids: dict, tables: list[_PfTable], stamp: str, notes: list[str]) -> tuple[bool, bool, dict, list[str]]:
+    """First half of bringing a record and its workbook into step. Works out which side was changed by hand since
+    the last update (stamp is the hash stored then), then adds to the record every table and column the workbook
+    has and the record lacks. Returns (the record changed, the workbook changed, {id of a section: the columns
+    just added to it, which the workbook fills}, the names of the tables just added)."""
+    links = _pf_links(wb, grids, tables, [])
+    file_changed = bool(links) and _pf_digest(links, False) != stamp
+    book_changed = not stamp or _pf_digest(links, True) != stamp
+    mirrored = {(ws.title, found.header) for _, ws, found, _ in links}
+    fresh, added = {}, []
+    for ws in wb.worksheets:
+        on_sheet = _pf_sheet_tables(grids[ws.title])
+        for title, found in on_sheet:
+            if (ws.title, found.header) in mirrored:
+                continue
+            name = f"{ws.title} / {title}" if len(on_sheet) > 1 and title else ws.title
+            long = found.last - found.header > PF_MAX_TABLE_ROWS
+            if long or any(_xl_norm(t.title) == _xl_norm(name) for t in tables):
+                notes.append(f"A table on sheet '{ws.title}' (header row {found.header}) is not in the record: "
+                             + ("it is too long." if long else f"the record already has a section named '{name}' that does not match it."))
+                continue
+            cols = sorted(found.cols.values())
+            tables.append(_PfTable(name, [found.names[c] for c in cols], [texts for _, texts, _ in _pf_wb_rows(ws, found, cols)]))
+            added.append(name)
+    for t, ws, found, shared in links:
+        for c in sorted(found.cols.values()):
+            if t.col(found.names[c]) is None:
+                fresh.setdefault(id(t), set()).add(len(t.headers))
+                t.headers.append(found.names[c])
+                for row in t.rows:
+                    row.append("")
+    return file_changed, book_changed, fresh, added
+
+
+def _pf_merge(wb, grids: dict, tables: list[_PfTable], marks: dict, fresh: dict, file_changed: bool, book_changed: bool,
+              file_newer: bool, notes: list[str]) -> tuple[dict, list[str], list[str], list[str], str]:
+    """Second half: decides cell by cell which side is kept (see the top of this section; marks are the rows this
+    call changed, which always win), changes the workbook in memory, and then makes each mirrored section read
+    what its workbook table reads, row for row, with the record's own columns beside them. Returns (changes for
+    _xl_checked, what the workbook got, what the record took from the workbook, cells where both sides had
+    changed, the new hash). ValueError when a row cannot be written; the workbook in memory is then half changed."""
+    took, conflicts, gave, plans = [], [], [], []
+    for t, ws, found, shared in _pf_links(wb, grids, tables, notes):
+        book = _pf_wb_rows(ws, found, [c for _, c in shared])
+        mine = [(row, [(marks.get(id(row), (row,))[0] or row)[i] for i, _ in shared]) for row in t.rows if any(row)]
+        key = lambda texts, k: tuple(map(_pf_canon, texts[:k]))
+        width = next((k for k in (1, 2) if k < len(shared) and all(len({key(texts, k) for texts in side}) == len(side)
+                                                                   for side in ([b[1] for b in book], [m[1] for m in mine]))), len(shared))
+        waiting: dict = {}
+        for b in book:
+            waiting.setdefault(key(b[1], width), []).append(b)
+        plan = {"t": t, "ws": ws, "found": found, "shared": shared, "updates": {}, "inserts": [], "pairs": []}
+        plans.append(plan)
+        matched, lone = [], []
+        for row, base in mine:
+            match = waiting.get(key(base, width))
+            matched.append((row, match.pop(0))) if match else lone.append((row, base))
+        left = sorted(b for group in waiting.values() for b in group)
+        # A row whose key was retyped on one side matches nothing by key. It is the same row as a leftover on the
+        # other side when nearly all the rest of its text is still there; taken as new it would leave the old one
+        # behind. Rows with little text beside the key are not paired: two of those can agree by chance.
+        rest = slice(width, None) if width < len(shared) else slice(None)
+        for row, base in list(lone):
+            alike = lambda b: sum(len(x) for x, y in zip(base[rest], b[1][rest]) if x and _pf_same(x, y))
+            best = max(left, key=alike, default=None)
+            size = sum(map(len, base[rest]))
+            if best and marks.get(id(row), (row,))[0] is not None and size >= 12 and alike(best) >= 0.8 * size:
+                matched.append((row, best))
+                left.remove(best)
+                lone = [pair for pair in lone if pair[0] is not row]
+        for row, _ in lone:
+            was, touched = marks.get(id(row), (row, set()))
+            if was is None or touched or file_changed or not book_changed:
+                plan["inserts"].append(row)
+            else:
+                took.append(f"- {t.title}: {' | '.join(row)} (no longer in the tracker)")
+        for row, (r, texts, formulas) in matched:
+            touched = marks.get(id(row), (row, set()))[1]
+            plan["pairs"].append((row, r))
+            for j, (i, c) in enumerate(shared):
+                if _pf_same(row[i], texts[j]):
+                    continue
+                keep_file = i in touched or (i not in fresh.get(id(t), ()) and file_changed and (file_newer or not book_changed))
+                if j in formulas:
+                    if keep_file:
+                        notes.append(f"'{t.headers[i]}' of {row[0] or 'a row'} in '{t.title}' is a formula in the tracker and was left alone; change it in Excel.")
+                elif keep_file:
+                    plan["updates"][(r, c)] = row[i]
+                    if i not in touched and book_changed:
+                        conflicts.append(f"{t.title}, {row[0]}, '{t.headers[i]}': kept '{row[i]}' from the record; the tracker had '{texts[j]}'")
+                elif i in fresh.get(id(t), ()):
+                    continue
+                elif file_changed:
+                    conflicts.append(f"{t.title}, {row[0]}, '{t.headers[i]}': kept '{texts[j]}' from the tracker; the record had '{row[i]}'")
+                else:
+                    took.append(f"~ {t.title}, {row[0]}, '{t.headers[i]}': {texts[j]}")
+        for r, texts, _ in left:
+            if file_changed and not book_changed:
+                notes.append(f"A row of '{t.title}' is gone from the record but still in the tracker, so it is back in the record: "
+                             f"{' | '.join(texts)}. Rows are never deleted from a workbook; delete it in Excel if it should go.")
+            elif book_changed:
+                took.append(f"+ {t.title}: {' | '.join(texts)}")
+
+    # Change the workbook, the lowest table of each sheet first so that the row numbers above it stay true.
+    changes: dict = {}
+    for plan in sorted(plans, key=lambda p: -p["found"].header):
+        t, ws, found, shared = plan["t"], plan["ws"], plan["found"], plan["shared"]
+        expect, moved = {}, (lambda r: r)
+        for (r, c), text in plan["updates"].items():
+            cell = _xl_cell(ws, r, c)
+            _xl_set(cell, _xl_value(text, cell.value))
+            expect[(cell.row, cell.column)] = cell.value
+            gave.append(f"~ {t.title}, row {r}, '{found.names[c]}': {text}")
+        for r in sorted({r for r, _ in plan["updates"]}):
+            if ws.row_dimensions[r].height is not None:
+                _xl_fit_height(ws, r, at_least=ws.row_dimensions[r].height)
+        if plan["inserts"]:
+            rows = [{found.names[c]: row[i] for i, c in shared if row[i]} for row in plan["inserts"]]
+            if not all(rows):
+                raise ValueError(f"a new row of '{t.title}' has nothing in the columns the tracker has")
+            _, added, moved, _, _, at = _xl_add_rows(wb, ws, grids[ws.title], found, rows)
+            expect = {(moved(r), c): v for (r, c), v in expect.items()} | added
+            plan["pairs"] = [(row, moved(r)) for row, r in plan["pairs"]] + list(zip(plan["inserts"], at))
+            gave += [f"+ {t.title}: {'; '.join(row.values())}" for row in rows]
+            for below in plans:                  # tables further down the same sheet moved with their rows
+                if below["ws"] is ws and below["found"].header > found.header:
+                    below["pairs"] = [(row, moved(r)) for row, r in below["pairs"]]
+        earlier, before = changes.get(ws.title, ({}, lambda r: r))
+        changes[ws.title] = ({(moved(r), c): v for (r, c), v in earlier.items()} | expect, lambda r, a=before, b=moved: b(a(r)))
+    changes = {title: change for title, change in changes.items() if change[0]}
+
+    for ws in wb.worksheets:
+        if ws.title in changes:
+            grids[ws.title] = _xl_rows(ws)
+    final = []
+    for plan in plans:
+        t, ws, shared = plan["t"], plan["ws"], plan["shared"]
+        found = _pf_locate(grids[ws.title], t.headers, t.section)
+        own = {r: row for row, r in plan["pairs"]}
+        t.rows = []
+        for r, texts, _ in _pf_wb_rows(ws, found, [c for _, c in shared]):
+            row = list(own.get(r) or [""] * len(t.headers))
+            for (i, _), text in zip(shared, texts):
+                row[i] = text
+            t.rows.append(row)
+        final.append((t, ws, found, shared))
+    return changes, gave, took, conflicts, _pf_digest(final, True)
+
+
+_PF_CHANGES_SCHEMA = {
+    "type": "array",
+    "items": {"type": "object",
+              "properties": {"table": {"type": "string", "description": "Name of the table, as its '## ' heading in the record or its sheet in the tracker, for example 'Action Tracker'."},
+                             "find": {"type": "object", "description": "Optional. Column header and the value that identifies an existing row, for example {\"Field\": \"Blockers\"}. Needed to change the value in a table's first column, or when the first column does not single out a row."},
+                             "values": {"type": "object", "description": "Column header and value for each cell to set, for example {\"Action ID\": \"A-07\", \"Status\": \"Closed\"}. An empty string clears a cell."}},
+              "required": ["table", "values"]},
+    "description": "The changes. Without 'find', a change whose value for the table's first column matches an existing row "
+                   "changes that row; otherwise it adds a row. Leave out to only bring the record and the tracker into step.",
+}
+
+
+@tool(
+    "Updating project record",
+    path=f"The project folder, or the {PF_NAME} file in it.",
+    changes=_PF_CHANGES_SCHEMA,
+    tracker="Optional path or file name of the project's tracker workbook. Needed only when the folder has several workbooks.",
+    create="Set true to let this call add a table or a column that does not exist yet. Such a table or column is kept in the record only, not in the tracker.",
+)
+def update_project(path: str, changes: list[dict] | None = None, tracker: str = "", create: bool = False) -> str:
+    """Write to a project's record, the _project.md file in its folder, and keep the project's tracker workbook in
+    step with it in the same call. The record holds every table of the tracker under the same column headers, so
+    this one tool logs a timeline entry, opens, updates or closes an action, corrects a contact or changes an
+    overview field: no row numbers, and no separate tracker call. It first takes in anything the user changed in
+    the tracker by hand and says what. Called on a folder that has a tracker and no record, it creates the record
+    from the tracker. It never deletes a row."""
+    try:
+        changes = changes or []
+        if not isinstance(changes, list) or not all(isinstance(c, dict) and isinstance(c.get("values"), dict) and c["values"]
+                                                    and isinstance(c.get("find") or {}, dict) for c in changes):
+            return "Error: 'changes' must be a list of objects with a 'table' name and a 'values' object."
+        if len(changes) > XL_MAX_CHANGES:
+            return f"Error: more than {XL_MAX_CHANGES} changes in one call."
+        folder, target, err = _pf_paths(path)
+        if not err:
+            target, err = _guard_write(target)
+        if err:
+            return err
+        if not os.path.isdir(folder):
+            return f"Error: Folder not found: {folder}"
+        before = _read_bytes_or_none(target) if os.path.isfile(target) else None
+        decoded = _decode_exact(before) if before is not None else ("", "utf-8")
+        if decoded is None:
+            return f"Error: '{target}' is not a text file."
+        old_text, enc = decoded
+        try:
+            meta, preamble, tables = _pf_parse(old_text)
+            book_path = _pf_find_tracker(folder, str(tracker or "") or meta.get("tracker", ""))
+            if book_path and not os.path.isfile(book_path) and not str(tracker or "").strip():
+                book_path = _pf_find_tracker(folder, "")       # the workbook the record names was renamed or moved
+        except ValueError as e:
+            return f"Error: {e}. No changes were made."
+        if before is None and not book_path and not changes:
+            return f"Error: '{folder}' has no {PF_NAME} and no tracker workbook to make one from. Pass 'changes' to start a record."
+        meta.setdefault("project", os.path.basename(folder.rstrip("\\/")) or folder)
+        stamp = meta.get("synced", "").split()[-1] if meta.get("synced") else ""
+
+        book, book_changes, marks, notes, added = None, {}, {}, [], []
+        try:
+            if book_path:
+                opened = _xl_open(book_path, None)
+                if isinstance(opened, str):
+                    return opened
+                book_target, book_before, wb, _, lost = opened
+                old, grids = _xl_snapshot(wb), {ws.title: _xl_rows(ws) for ws in wb.worksheets}
+                newer = before is not None and os.path.getmtime(target) >= os.path.getmtime(book_target)
+                file_changed, book_changed, fresh, added = _pf_take_in(wb, grids, tables, stamp, notes)
+                made = _pf_apply(tables, changes, create, marks)
+                book_changes, gave, took, conflicts, stamp_now = _pf_merge(wb, grids, tables, marks, fresh, file_changed, book_changed, newer, notes)
+                book = _xl_checked(wb, old, book_changes) if book_changes else None
+                if before is not None:
+                    took = [f"+ table '{name}'" for name in added] + took
+                rel = os.path.relpath(book_target, folder)
+                meta["tracker"] = book_target if rel.startswith("..") or os.path.isabs(rel) else rel
+            else:
+                made, gave, took, conflicts, stamp_now = _pf_apply(tables, changes, create, marks), [], [], [], ""
+                if meta.pop("tracker", None):
+                    notes.append("The tracker workbook this record names is no longer in the folder, so only the record was changed.")
+        except ValueError as e:
+            return f"Error: {e}. No changes were made."
+        notes = list(dict.fromkeys(notes))
+
+        if stamp_now != stamp or not meta.get("synced"):
+            meta.pop("synced", None)
+            if stamp_now:
+                meta["synced"] = f"{datetime.now():%Y-%m-%d %H:%M} {stamp_now}"
+        body = _pf_render(meta, preamble, tables)
+        unstamped = lambda text: re.sub(r"(?m)^synced:.*\n", "", text, count=1)
+        if before is not None and not book and stamp_now == stamp and unstamped(body) == unstamped(old_text.lstrip("\ufeff").replace("\r\n", "\n")):
+            return "\n".join([f"Nothing to change: the record and the tracker already agree ({target}).", *notes])
+        phi_err = _check_phi_guardrail(target, body)
+        if phi_err:
+            return phi_err
+        out = (("﻿" if old_text.startswith("﻿") else "") + body).replace("\n", _dominant_newline(old_text) if old_text else "\n").encode(enc)
+
+        name = os.path.basename(book_path) if book_path else ""
+        detail = [f"Record:   {target}" + ("" if before is not None else "  (new)")]
+        if book_path:
+            detail.append(f"Tracker:  {book_target}" + ("" if book else "  (not changed)"))
+        for label, lines in (("Asked for now", made), (f"Taken from {name}, changed there by hand", took),
+                             ("Both had changed; check these", conflicts), (f"Written to {name}", gave if book else [])):
+            if lines:
+                detail += [f"\n{label} ({len(lines)}):", *("  " + line for line in lines[:40])] + ([f"  ... and {len(lines) - 40} more"] if len(lines) > 40 else [])
+        if book:
+            detail.append("\nNote:     the whole workbook is rewritten. Content the library does not model (shapes, form controls, "
+                          "some formatting) can be lost; keep a copy of anything important.")
+            detail += [f"Note:     {text}" for text in lost]
+        diffs = [build_unified_diff(old_text.lstrip("﻿").replace("\r\n", "\n"), body, target)]
+        if book:
+            diffs += [build_unified_diff(_xl_sheet_text(old[title][0]), _xl_sheet_text(book[1][title][0]), f"{name} [{title}]") for title in book_changes]
+        action = f"{'Update' if before is not None else 'Create'} project record{' and tracker' if book else ''}: {target}"
+        err = _approve_and_recheck(target, action, "[cyan]" + escape(_visible_controls("\n".join(detail))) + "[/cyan]", "\n".join(d for d in diffs if d))
+        if not err and book:
+            err = _recheck_after_approval(book_target, True)
+        if err:
+            return err
+        if (_read_bytes_or_none(target) if os.path.isfile(target) else None) != before or (book and _read_bytes_or_none(book_target) != book_before):
+            return "Security Error: a file changed between preview and write; nothing was saved. Re-run to see the new diff."
+        if book:
+            _checkpoint(book_target)
+            _swap_in(book[0], book_target)
+        _swap_in(out, target)
+
+        console.print(f"[bold green]✓ Project record {'updated' if before is not None else 'created'}: {escape(target)}[/bold green]"
+                      + (f"\n[bold green]✓ Tracker updated: {escape(book_target)}[/bold green]" if book else "") + "\n")
+        result = [f"Success: project record {'updated' if before is not None else 'created'}: {target}"]
+        if book_path:
+            result.append(f"Tracker {name}: " + (f"{len(gave)} change(s) written, checked before saving." if book else "not changed."))
+        for label, lines in (("Done", made), ("Taken from the tracker, where the user had changed it by hand; tell them", took),
+                             ("Both the record and the tracker had changed; tell the user which was kept", conflicts)):
+            if lines:
+                result += [f"{label}:", *lines[:40]] + ([f"... and {len(lines) - 40} more"] if len(lines) > 40 else [])
+        if before is None:
+            result.append("Tables: " + "; ".join(f"{t.title} ({len(t.rows)} rows)" for t in tables))
+        return "\n".join(result + notes)
+    except ToolUnavailable as e:
+        return f"Error: {e}"
+    except Exception as e:
+        return f"Error updating the project record '{path}': {e}"
+
+
+# ---------------------------------------------------------------------
+# Reading a project record: what project_status works out and shows.
+# ---------------------------------------------------------------------
+
+def _pf_flag(idle: int | None, overdue: int) -> str:
+    """RED: nothing logged for PF_RED_IDLE days, or an open action PF_RED_OVERDUE days past its suspense.
+    AMBER: nothing logged for PF_AMBER_IDLE days, or any open action past its suspense. Otherwise GREEN."""
+    idle = idle or 0
+    return "RED" if idle >= PF_RED_IDLE or overdue >= PF_RED_OVERDUE else "AMBER" if idle >= PF_AMBER_IDLE or overdue > 0 else "GREEN"
+
+
+def _pf_days(n: int) -> str:
+    return f"{n} day{'' if n == 1 else 's'}"
+
+
+def _pf_role(tables: list[_PfTable], *groups: tuple) -> _PfTable | None:
+    """The first table that has, for each group of words, a column whose header contains one of them."""
+    return next((t for t in tables if t.headers and all(t.find(*g) is not None for g in groups)), None)
+
+
+def _pf_facts(meta: dict, tables: list[_PfTable], today) -> dict:
+    """What the views show, worked out from a parsed record: its open actions with days waiting and overdue, the
+    schedule's steps, the last logged day, and the flag."""
+    cell = lambda row, i: row[i] if i is not None else ""
+    ago = lambda text: (today - _pf_day(text).date()).days if _pf_day(text) else None
+
+    actions = []
+    t = _pf_role(tables, ("court",)) or _pf_role(tables, ("owner", "poc", "who", "assigned"), ("suspense", "due", "target"))
+    if t:
+        court, who, task = t.find("court"), t.find("poc", "owner", "who", "assigned"), t.find("task", "action item", "what", "description")
+        opened, due, status = t.find("opened", "asked", "since", "requested"), t.find("suspense", "due", "target"), t.find("status")
+        for row in t.rows:
+            if _PF_CLOSED_RE.search(cell(row, court) + " " + cell(row, status)):
+                continue
+            late = ago(cell(row, due))
+            actions.append({"id": row[0], "mine": bool(_PF_MINE_RE.search(cell(row, court))), "court": cell(row, court),
+                            "who": cell(row, who), "task": cell(row, task if task is not None else (1 if len(row) > 1 else 0)),
+                            "due": cell(row, due), "waiting": ago(cell(row, opened)), "overdue": max(late or 0, 0)})
+
+    steps = []
+    t = _pf_role(tables, ("start",), ("end", "finish"))
+    if t:
+        name = t.find("name", "task", "milestone", "title")
+        phase, owner, start, end, done = t.find("phase", "gate"), t.find("owner", "shop", "office", "poc"), t.find("start"), t.find("end", "finish"), t.find("done", "actual", "complete")
+        for row in t.rows:
+            finished = _xl_norm(cell(row, done)) not in ("", "-", "no", "n")
+            steps.append({"n": row[0], "name": cell(row, name if name is not None else min(1, len(row) - 1)), "phase": cell(row, phase), "owner": cell(row, owner),
+                          "start": _pf_day(cell(row, start)), "end": _pf_day(cell(row, end)), "done": finished})
+        for s in steps:
+            s["state"] = "done" if s["done"] else "planned" if not s["start"] or s["start"].date() > today else "now"
+            s["late"] = max((today - s["end"].date()).days, 0) if s["end"] and not s["done"] else 0
+
+    last = None
+    t = _pf_role(tables, ("date",), ("milestone", "event", "entry", "what"))
+    if t:
+        when, what = t.find("date"), t.find("milestone", "event", "entry", "what")
+        dated = [(d.date(), row[what]) for row in t.rows if (d := _pf_day(row[when])) and d.date() <= today]
+        last = max(dated, default=None, key=lambda p: p[0])
+
+    overview = next((t for t in tables if _xl_norm(t.sheet) == "overview" and len(t.headers) >= 2), None) or _pf_role(tables, ("field",), ("value",))
+    idle = (today - last[0]).days if last else None
+    worst = max(actions, key=lambda a: a["overdue"], default=None)
+    flag = _pf_flag(idle, worst["overdue"] if worst else 0)
+    why = []
+    if worst and worst["overdue"]:
+        why.append(f"{worst['id']} is {_pf_days(worst['overdue'])} past suspense")
+    if idle is not None and idle >= PF_AMBER_IDLE:
+        why.append(f"nothing logged for {_pf_days(idle)}")
+    return {"name": meta.get("project", ""), "flag": flag, "why": "; ".join(why), "actions": actions, "steps": steps, "last": last, "idle": idle,
+            "overview": [(r[0], r[1]) for r in overview.rows if r[0] and r[1]] if overview else []}
+
+
+_PF_COLOR = {"RED": "bold red", "AMBER": "bold yellow", "GREEN": "bold green"}
+
+
+def _pf_wait(a: dict) -> str:
+    return _pf_days(a["waiting"]) if a["waiting"] is not None else ""
+
+
+def _pf_due(a: dict) -> str:
+    return f"overdue {_pf_days(a['overdue'])}" if a["overdue"] else a["due"]
+
+
+def _pf_show_summary(f: dict) -> list[str]:
+    """Prints where a project stands and returns the same as plain lines."""
+    lines, shown = [f"{f['name']}: {f['flag']}" + (f" ({f['why']})" if f["why"] else "")], Text()
+    shown.append(f["name"], "bold cyan").append("   ").append(f["flag"], _PF_COLOR[f["flag"]]).append(f"  {f['why']}\n" if f["why"] else "\n")
+
+    def line(label: str, text: str, style: str = ""):
+        lines.append(f"{label}: {text}")
+        shown.append(f"{label:<8} ", "dim").append(text + "\n", style)
+
+    steps = f["steps"]
+    if steps:
+        done, width = sum(s["done"] for s in steps), 28
+        fill = round(width * done / len(steps))
+        lines.append(f"Steps: {done} of {len(steps)} done")
+        shown.append(f"{'Steps':<9}", "dim").append("█" * fill, "green").append("░" * (width - fill), "dim").append(f"  {done} of {len(steps)} done\n")
+        now = next((s for s in steps if not s["done"]), None)
+        phases = list(dict.fromkeys(s["phase"] for s in steps if s["phase"]))
+        if phases:
+            state = {p: "done" if all(s["done"] for s in steps if s["phase"] == p) else "now" if now and now["phase"] == p else "later" for p in phases}
+            lines.append("Phases: " + " > ".join(f"{p} ({state[p]})" for p in phases))
+            shown.append(f"{'Phases':<9}", "dim")
+            for n, p in enumerate(phases):
+                shown.append(" > " if n else "", "dim").append(p, {"done": "green", "now": "bold yellow", "later": "dim"}[state[p]])
+            shown.append("\n")
+        if now:
+            line("Now", f"Step {now['n']}, {now['name']}" + (f" ({now['owner']})" if now["owner"] else "")
+                 + (f", {_pf_days(now['late'])} past its planned end" if now["late"] else f", planned to end {now['end']:%Y-%m-%d}" if now["end"] else ""),
+                 "red" if now["late"] else "")
+    acts = f["actions"]
+    if acts:
+        mine, late = sum(a["mine"] for a in acts), sum(bool(a["overdue"]) for a in acts)
+        text = f"{len(acts)} open: {mine} yours, {len(acts) - mine} with others, {late} overdue"
+        longest = max((a for a in acts if not a["mine"] and a["waiting"] is not None), key=lambda a: a["waiting"], default=None)
+        if longest:
+            text += f". Longest wait: {longest['who'] or longest['court']}, {_pf_days(longest['waiting'])} ({longest['id']})"
+        line("Actions", text)
+    if f["last"]:
+        line("Last log", f"{f['last'][0]:%Y-%m-%d} ({_pf_days(f['idle'])} ago): {f['last'][1]}")
+    for field, value in f["overview"][:8]:
+        line(field[:40], value if len(value) <= 300 else value[:300] + " ...")
+    shown.rstrip()
+    console.print(Panel(shown, box=_panel_box(), border_style="dim", padding=(0, 1), expand=False))
+    return lines
+
+
+def _pf_show_actions(f: dict) -> list[str]:
+    """Prints the open actions by whose court they are in, longest wait first, and returns them as plain lines."""
+    acts = sorted(f["actions"], key=lambda a: (not a["mine"], -(a["waiting"] if a["waiting"] is not None else a["overdue"]), a["id"]))
+    if not acts:
+        console.print(f"[dim]{escape(f['name'])}: no open actions.[/dim]")
+        return [f"{f['name']}: no open actions."]
+    grid = Table(box=box.SIMPLE_HEAD, title=f"{f['name']}: open actions", title_justify="left", title_style="bold cyan")
+    for head in ("ID", "Whose court", "Who", "What", "Waiting", "Suspense"):
+        grid.add_column(head, overflow="fold")
+    lines = ["ID | Whose court | Who | What | Waiting | Suspense"]
+    for n, a in enumerate(acts):
+        if n and a["mine"] != acts[n - 1]["mine"]:
+            grid.add_section()
+        cells = [a["id"], a["court"], a["who"], a["task"], _pf_wait(a), _pf_due(a)]
+        grid.add_row(*map(escape, cells), style="red" if a["overdue"] else "")
+        lines.append(" | ".join(cells))
+    mine, late = sum(a["mine"] for a in acts), sum(bool(a["overdue"]) for a in acts)
+    lines.append(f"{len(acts)} open: {mine} yours, {len(acts) - mine} with others, {late} overdue.")
+    console.print(grid)
+    console.print(f"[dim]{lines[-1]}[/dim]")
+    return lines
+
+
+def _pf_show_schedule(f: dict, today) -> list[str]:
+    """Prints the schedule as one bar per step on a line of weeks and returns the steps as plain lines."""
+    steps = [s for s in f["steps"] if s["start"] and s["end"]]
+    if not steps:
+        text = f"{f['name']}: the record has no schedule (a table with Start and End columns)."
+        console.print(f"[dim]{escape(text)}[/dim]")
+        return [text]
+    first = min(s["start"] for s in steps).date()
+    first -= timedelta(days=first.weekday())
+    span = (max(max(s["end"].date() for s in steps), today) - first).days // 7 + 1
+    per = math.ceil(span / 60)                   # weeks per character, so the longest project still fits a line
+    at = lambda day: (day - first).days // 7 // per
+    grid = Table(box=box.SIMPLE_HEAD, title=f"{f['name']}: schedule, one character = {per} week{'' if per == 1 else 's'} from {first:%Y-%m-%d}",
+                 title_justify="left", title_style="bold cyan")
+    for head in ("#", "Step", "Owner", ""):
+        grid.add_column(head, no_wrap=head == "")
+    lines = ["# | Step | Owner | Start | End | State"]
+    for s in steps:
+        a, b = at(s["start"].date()), at(s["end"].date())
+        bar = Text(" " * a)
+        bar.append("█" * (b - a + 1), {"done": "green", "now": "yellow", "planned": "dim"}[s["state"]])
+        if s["late"]:
+            bar.append("!" * max(at(today) - b, 0), "bold red")
+        bar.pad_right(max(at(today) + 1 - len(bar), 0))
+        if at(today) < len(bar) and bar.plain[at(today)] == " ":
+            bar = Text.assemble(bar[:at(today)], ("|", "dim"), bar[at(today) + 1:])
+        grid.add_row(escape(s["n"]), escape(s["name"]), escape(s["owner"]), bar)
+        state = "done" if s["done"] else f"{_pf_days(s['late'])} past its planned end" if s["late"] else "in progress" if s["state"] == "now" else "not started"
+        lines.append(f"{s['n']} | {s['name']} | {s['owner']} | {s['start']:%Y-%m-%d} | {s['end']:%Y-%m-%d} | {state}")
+    console.print(grid)
+    console.print(f"[dim]█ planned weeks (green done, yellow under way)   ! past the planned end   | today, {today:%Y-%m-%d}[/dim]")
+    return lines
+
+
+def _pf_show_portfolio(folder: str, records: list[dict], missing: list[str]) -> list[str]:
+    """Prints one row per project, the ones that need attention first, and returns them as plain lines."""
+    rank = {"RED": 0, "AMBER": 1, "GREEN": 2}
+    records = sorted(records, key=lambda f: (rank[f["flag"]], -(f["idle"] or 0), f["name"]))
+    grid = Table(box=box.SIMPLE_HEAD, title=f"Projects in {os.path.basename(folder.rstrip(chr(92) + '/')) or folder}", title_justify="left", title_style="bold cyan")
+    for head in ("", "Project", "Last log", "Worst overdue", "Open", "Waiting on", "Why"):
+        grid.add_column(head, overflow="fold")
+    lines = ["Flag | Project | Last log | Worst overdue | Open actions | Waiting on | Why"]
+    for f in records:
+        acts = f["actions"]
+        worst = max((a["overdue"] for a in acts), default=0)
+        oldest = max(acts, key=lambda a: (a["overdue"], a["waiting"] or 0), default=None)
+        cells = [f["name"], f"{_pf_days(f['idle'])} ago" if f["idle"] is not None else "", _pf_days(worst) if worst else "none", str(len(acts)),
+                 ("you" if oldest["mine"] else oldest["who"] or oldest["court"]) if oldest else "", f["why"]]
+        grid.add_row(Text(f["flag"], _PF_COLOR[f["flag"]]), *map(escape, cells))
+        lines.append(" | ".join([f["flag"], *cells]))
+    need = sum(f["flag"] != "GREEN" for f in records)
+    lines.append(f"{need} of {len(records)} projects need attention.")
+    if missing:
+        lines.append(f"No {PF_NAME} yet: {', '.join(missing)}.")
+    console.print(grid)
+    console.print("[dim]" + escape("\n".join(lines[len(records) + 1:])) + "[/dim]")
+    return lines
+
+
+def _pf_read(folder: str, today) -> dict | str:
+    """The facts of the project in `folder`, or the error to hand to the model."""
+    target, err = _resolve_model_path(os.path.join(folder, PF_NAME))
+    if err or _is_sensitive_canon(target) or not _is_under(target, folder):     # a link out of the folder is not followed
+        return err or f"Security Error: '{target}' is protected or is not inside its project folder, and will not be read."
+    raw = _read_bytes_or_none(target)
+    decoded = _decode_exact(raw) if raw is not None else None
+    if decoded is None:
+        return f"Error: '{target}' is not a text file." if raw is not None else f"Error: File not found: {target}"
+    phi_err = _check_phi_guardrail(target, decoded[0])
+    if phi_err:
+        return phi_err
+    try:
+        meta, _, tables = _pf_parse(decoded[0])
+    except ValueError as e:
+        return f"Error: {target} cannot be read: {e}."
+    meta.setdefault("project", os.path.basename(folder))
+    facts = _pf_facts(meta, tables, today)
+    book = os.path.join(folder, meta["tracker"]) if meta.get("tracker") else ""
+    try:
+        facts["stale"] = bool(book) and os.path.getmtime(book) > os.path.getmtime(target) + 2
+    except OSError:
+        facts["stale"] = False
+    return facts
+
+
+@tool(
+    "Checking project status",
+    path=f"A project folder (or the {PF_NAME} in it) for one project, or the folder that holds the project folders for all of them at once.",
+    view="For one project: 'summary' (default: where it stands), 'actions' (open actions by whose court they are in, with days "
+         "waiting and overdue) or 'schedule' (a bar per step). Ignored for a folder of projects, which always gets one row per project.",
+)
+def project_status(path: str, view: str = "summary") -> str:
+    """Answer a question about where a project stands ("where is this project?", "who owes me what?", "what's
+    stalled?") from its record, the _project.md file in the project folder. Shows the user a small table or
+    chart in the conversation and returns the same facts as text, with the day counts already worked out. Use it
+    instead of reading the tracker for status questions. Reads only; saves nothing."""
+    try:
+        view = _xl_norm(view or "summary")
+        if view not in PF_VIEWS:
+            return f"Error: 'view' must be one of: {', '.join(PF_VIEWS)}."
+        folder, target, err = _pf_paths(path)
+        if err:
+            return err
+        if not os.path.isdir(folder):
+            return f"Error: Folder not found: {path}"
+        if not _confirm_outside_workspace(folder, "Read project records"):
+            return "Operation aborted: User did NOT approve reading a folder outside the working directory."
+        today = _pf_today()
+        seen = "\n[The user has been shown this as a table. Do not repeat it: answer in a sentence or two and add only what they asked beyond it.]"
+        if os.path.isfile(target):
+            facts = _pf_read(folder, today)
+            if isinstance(facts, str):
+                return facts
+            lines = _pf_show_summary(facts) if view == "summary" else _pf_show_actions(facts) if view == "actions" else _pf_show_schedule(facts, today)
+            if facts["stale"]:
+                lines.append("The tracker workbook was saved after this record. Call update_project on the folder to take in what changed there.")
+            return "\n".join(lines) + seen
+        inside = sorted(n for n in os.listdir(folder) if os.path.isdir(os.path.join(folder, n)))
+        have = [n for n in inside if os.path.isfile(os.path.join(folder, n, PF_NAME))]
+        if not have:
+            return (f"Error: '{folder}' has no {PF_NAME}, and no folder inside it has one. "
+                    "Call update_project on a project folder to create its record from its tracker.")
+        records, problems = [], []
+        for n in have:
+            facts = _pf_read(os.path.join(folder, n), today)
+            records.append(facts) if isinstance(facts, dict) else problems.append(f"{n}: {facts}")
+        lines = _pf_show_portfolio(folder, records, [n for n in inside if n not in have]) if records else []
+        return "\n".join(lines + problems) + (seen if records else "")
+    except Exception as e:
+        return f"Error reading project status for '{path}': {e}"
 
 
 # =====================================================================
@@ -9481,12 +10394,12 @@ def _tools_tokens() -> int:
 CLEAR_RESULT_CHARS = 2000        # what a tool can fetch again: anything larger is cleared
 CLEAR_ONCE_CHARS = 8000          # what it cannot fetch again (a pasted email, a command's output): only past this size,
 CLEAR_KEEP_HEAD, CLEAR_KEEP_TAIL = 3000, 1000   # ... and then this much of its start and end stays
-REFETCHABLE_TOOLS = {"read_file", "search_files", "list_directory", "list_inbox", "list_calendars", "get_calendar"}
+REFETCHABLE_TOOLS = {"read_file", "search_files", "list_directory", "list_inbox", "list_calendars", "get_calendar", "project_status"}
 NEVER_CLEARED_TOOLS = {"load_skill"}   # a skill's instructions are followed for the rest of the conversation
 # Tools whose call carries text that is afterwards in a file the model can read. A drafted email is not one of
 # them: Eustace cannot read a draft back, so its text has to stay in the conversation to be revised.
 WRITES_A_FILE_TOOLS = {"write_file", "edit_file", "write_docx", "fill_docx_template", "update_excel", "insert_tracker_row",
-                       "update_tracker_row", "write_pptx", "edit_pptx"}
+                       "update_tracker_row", "update_project", "write_pptx", "edit_pptx"}
 CLEARED_MARK = "cleared after request"
 
 
