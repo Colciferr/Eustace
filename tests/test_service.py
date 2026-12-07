@@ -46,7 +46,7 @@ class HeaderTests(Base):
         with sandbox():
             self.assertEqual(cli.credits_label(), "")                       # nothing said, nothing shown
             cli.note_headers(credits(41200))
-            self.assertEqual(cli.credits_left(), (41200.0, 100000.0))
+            self.assertEqual(cli.credits_left(), (41200.0, 100000.0, 41))
             self.assertEqual(cli.credits_label(short=True), "41% credits left")
             self.assertRegex(cli.credits_label(), r"^41\.2k of 100\.0k credits left today \(41%\), starting again at about "
                                                   r"\d{1,2}:\d\d [AP]M")
@@ -72,7 +72,7 @@ class HeaderTests(Base):
 
     def test_headers_that_are_not_numbers_are_ignored(self):
         with sandbox():
-            for bad in ("", "abc", "-5", "nan", "inf", "1e999", "\x1b[2J", "12 34"):
+            for bad in ("", "abc", "-5", "nan", "inf", "1e999", "1e300", "\x1b[2J", "12 34"):
                 cli.note_headers(credits(bad, limit=bad, reset=bad, **{"x-ratelimit-credits-used": bad}))
             self.assertEqual({k: v for k, v in cli.SERVICE.items() if v}, {})
             cli.note_headers(credits(5, limit=0))                           # an allowance of nothing: no percentage
@@ -102,6 +102,25 @@ class HeaderTests(Base):
             cli.API_STATUS.update(state="ok")
             cli.note_headers({})                                            # an answer that says nothing about expiry
             self.assertEqual(cli.api_label(), "API key expires within a week")
+
+    def test_numbers_no_day_or_calendar_holds_break_nothing(self):
+        with sandbox():
+            cli.API_STATUS.update(state="ok")
+            cli.note_headers(credits(1e15, limit=1e15, reset=1e15, **{"x-stark-key-expires-at": "9999-12-31T23:59:59Z"}))
+            self.assertEqual(cli.credits_label(), "1000000000000.0k of 1000000000000.0k credits left today (100%)")
+            self.assertRegex(cli.api_label(), r"^API key expires in \d+ days$")
+            cli.note_headers({"x-stark-key-expires-at": "0001-01-01T00:00:00Z"})
+            self.assertEqual(cli.api_label(), "API key has expired")
+            self.assertEqual(cli.service_notices(), ["Your API key has expired. Renew it on the GenAI.mil site."])
+        for seconds in ("1e15", "999999999999", "31536000000"):
+            line = cli._format_api_error(Refusal(429, headers=credits(0, reset=seconds, **{"retry-after": seconds})))
+            self.assertRegex(line, r"They start again in \d+ days[.,]")
+            self.assertRegex(cli._format_api_error(Refusal(429, headers={"retry-after": seconds})), r"try again in \d+ days\.")
+        self.assertEqual(cli._span(0), "0 seconds")
+        self.assertEqual(cli._span(1), "1 second")
+        self.assertEqual(cli._span(89.2), "90 seconds")
+        self.assertEqual(cli._span(3599), "60 min")
+        self.assertEqual(cli._span(3 * 86400), "3 days")
 
     def test_the_hook_reads_any_answer_and_never_raises(self):
         with sandbox():
@@ -168,12 +187,12 @@ class LimitTests(Base):
         day = line(error={"code": "credit_quota_exhausted", "message": "Daily credit quota exhausted"},
                    headers=credits(0, reset=57840))
         self.assertIn("Daily credit quota exhausted", day)
-        self.assertRegex(day, r"Today's credits are used up\. They start again at about \d{1,2}:\d\d [AP]M.* \(in 16 h 4 min\)")
+        self.assertRegex(day, r"Today's credits are used up\. They start again in 16 h 4 min, at about \d{1,2}:\d\d [AP]M")
         self.assertIn("unlikely to help", day)
         self.assertNotIn("Switch models with /model", day)
         self.assertIn("Today's credits are used up. They start again within a day.", line(error={"code": "credit_quota_exhausted"}))
         self.assertIn("A per-minute limit was reached. Try again in 23 seconds.", line(headers={"retry-after": "23"}))
-        self.assertRegex(line(headers={"retry-after": "7200"}), r"asks you to wait until about .* \(in 2 h 0 min\)\.")
+        self.assertRegex(line(headers={"retry-after": "7200"}), r"asks you to try again in 2 h 0 min, at about \d{1,2}:\d\d [AP]M")
         self.assertIn("Switch models with /model", line())               # a service that says nothing: as before
 
     def test_a_per_minute_limit_is_waited_out_and_the_request_sent_again(self):
@@ -469,7 +488,7 @@ class RealClientTests(Base):
             self.assertEqual(len(Stark.seen) - before, 1)              # asked once: neither the SDK nor Eustace again
             shown = " ".join(output().split())
             self.assertIn("Today's credits are used up", shown)
-            self.assertIn("(in 16 h 4 min)", shown)
+            self.assertIn("They start again in 16 h 4 min, at about", shown)
             self.assertEqual(cli.credits_label(short=True), "0% credits left")
             self.assertNotIn("/compact", shown)                        # the refusal said it; no second notice
 

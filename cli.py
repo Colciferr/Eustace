@@ -2256,12 +2256,12 @@ LIMIT_WAITS_PER_REQUEST = 1
 
 
 def _number(value) -> float | None:
-    """A count the service sent, or None for anything that is not a finite number of zero or more."""
+    """A count the service sent, or None for anything that is not a number from zero to more than any real count."""
     try:
         n = float(value)
     except (TypeError, ValueError):
         return None
-    return n if math.isfinite(n) and n >= 0 else None
+    return n if 0 <= n <= 1e15 else None   # also turns away nan and inf
 
 
 def _headers_of(e: Exception) -> dict:
@@ -2304,35 +2304,35 @@ def note_response(response) -> None:
         pass
 
 
-def credits_left() -> tuple[float, float | None] | None:
-    """(credits left today, the day's allowance or None), or None when the service has not said or what it said
-    is past its own reset time."""
-    left, reset = SERVICE.get("credits_left"), SERVICE.get("credits_reset")
+def credits_left() -> tuple[float, float | None, int | None] | None:
+    """(credits left today, the day's allowance or None, the percentage left or None), or None when the service
+    has not said or what it said is past its own reset time."""
+    left, limit, reset = SERVICE.get("credits_left"), SERVICE.get("credits_limit") or None, SERVICE.get("credits_reset")
     if left is None or (reset is not None and time.time() >= reset):
         return None
-    return left, SERVICE.get("credits_limit") or None
-
-
-def _credits_percent() -> int | None:
-    found = credits_left()
-    return None if not found or not found[1] else min(int(100 * found[0] / found[1]), 100)
+    return left, limit, min(int(100 * left / limit), 100) if limit else None
 
 
 def _clock(when: float) -> str:
-    """'6:12 AM', with 'tomorrow' or the weekday when that is not today."""
-    t, today = datetime.fromtimestamp(when), datetime.now().date()
-    days = (t.date() - today).days
-    day = "" if days == 0 else " tomorrow" if days == 1 else f" on {t:%A}" if 1 < days < 7 else f" on {t:%d %b}"
+    """'6:12 AM', with 'tomorrow', the weekday or the date when that is not today. '' for a time no calendar has."""
+    try:
+        t = datetime.fromtimestamp(when)
+    except (ValueError, OverflowError, OSError):
+        return ""
+    days = (t.date() - datetime.now().date()).days
+    day = "" if days == 0 else " tomorrow" if days == 1 else f" on {t:%A}" if 1 < days < 7 else f" on {t:%d %b %Y}"
     return f"{t:%I:%M %p}".lstrip("0") + day
 
 
 def _span(seconds: float) -> str:
-    """'40 seconds', '23 min', '16 h 4 min'."""
+    """'40 seconds', '23 min', '16 h 4 min', '3 days'."""
     seconds = int(math.ceil(seconds))
     if seconds < 90:
         return f"{seconds} second{'' if seconds == 1 else 's'}"
     minutes = round(seconds / 60)
-    return f"{minutes} min" if minutes < 60 else f"{minutes // 60} h {minutes % 60} min"
+    if minutes < 60:
+        return f"{minutes} min"
+    return f"{minutes // 60} h {minutes % 60} min" if minutes < 48 * 60 else f"{minutes // 1440} days"
 
 
 def credits_label(short: bool = False) -> str:
@@ -2341,15 +2341,14 @@ def credits_label(short: bool = False) -> str:
     found = credits_left()
     if not found:
         return ""
-    left, limit = found
-    percent = _credits_percent()
+    left, limit, percent = found
     if short:
         return f"{percent}% credits left" if percent is not None else f"{_short_count(int(left))} credits left"
     text = f"{_short_count(int(left))} credits left today"
     if limit:
         text = f"{_short_count(int(left))} of {_short_count(int(limit))} credits left today ({percent}%)"
-    reset = SERVICE.get("credits_reset")
-    return text + (f", starting again at about {_clock(reset)}" if reset else "")
+    clock = _clock(SERVICE.get("credits_reset") or math.inf)
+    return text + (f", starting again at about {clock}" if clock else "")
 
 
 def key_expiry() -> str:
@@ -2377,13 +2376,13 @@ def service_notices() -> list[str]:
     """What the user should hear now and has not yet: the day's credits running low (once at each level), and
     the key nearing its expiry (once a run). Called between requests, never while an answer is arriving."""
     out = []
-    percent = _credits_percent()
+    left, _, percent = credits_left() or (None, None, None)
     level = next((n for n in CREDIT_WARNING_LEVELS if percent is not None and percent <= n), None)
     if level is None:
         SERVICE["warned"] = None            # above every level (a new day): each can be said again
     elif SERVICE.get("warned") is None or level < SERVICE["warned"]:
         SERVICE["warned"] = level
-        if credits_left()[0] > 0:           # with none left the refusal has just said so, and when they start again
+        if left > 0:                        # with none left the refusal has just said so, and when they start again
                 out.append(f"{credits_label()}. /compact makes every request smaller, /clear starts a fresh conversation, "
                        "and /model shows what each model costs.")
     if key_expiry() and not SERVICE.get("key_warned"):
@@ -2414,14 +2413,15 @@ def _limit_hit(e: Exception) -> tuple[str | None, float | None]:
 def _limit_advice(e: Exception) -> str:
     """What to do about a 429, in a sentence."""
     kind, seconds = _limit_hit(e)
-    when = f"about {_clock(time.time() + seconds)} (in {_span(seconds)})" if seconds else ""
+    clock = _clock(time.time() + seconds) if seconds else ""
+    wait = f"in {_span(seconds)}" + (f", at about {clock}" if clock else "") if seconds else "within a day"
     if kind == "day":
-        return (f"Today's credits are used up. They start again {'at ' + when if when else 'within a day'}. "
-                "Switching models is unlikely to help: one daily allowance covers them all.")
+        return (f"Today's credits are used up. They start again {wait}. Switching models is unlikely to help: "
+                "one daily allowance covers them all.")
     if kind == "minute":
         return f"A per-minute limit was reached. Try again in {_span(seconds)}."
     if kind == "long":
-        return f"The service asks you to wait until {when}."
+        return f"The service asks you to try again {wait}."
     return "Switch models with /model" + (" or set EUSTACE_DEV_MODEL." if DEV_MODE else ", or wait and retry.")
 
 
@@ -10857,7 +10857,7 @@ class _Screen:
         api_style = {"ok": "class:warn" if key_expiry() else "class:ok", "locked": "class:bad",
                      "unreachable": "class:warn"}.get(state, "class:bar")
         api = ("○ " if state in ("checking", "unknown") else "● ") + api_label()
-        percent, low, lower = _credits_percent(), max(CREDIT_WARNING_LEVELS), min(CREDIT_WARNING_LEVELS)
+        percent, low, lower = (credits_left() or (None,) * 3)[2], max(CREDIT_WARNING_LEVELS), min(CREDIT_WARNING_LEVELS)
         credits_style = "class:bar" if percent is None or percent > low else "class:warn" if percent > lower else "class:bad"
         dot = ("class:bar", " · ")
         # Each part with the order it is given up in when the window is narrow (lowest first); the key's state
