@@ -115,11 +115,12 @@ class HeaderTests(Base):
         for seconds in ("1e15", "999999999999", "31536000000"):
             line = cli._format_api_error(Refusal(429, headers=credits(0, reset=seconds, **{"retry-after": seconds})))
             self.assertRegex(line, r"They start again in \d+ days[.,]")
-            self.assertRegex(cli._format_api_error(Refusal(429, headers={"retry-after": seconds})), r"try again in \d+ days\.")
+            self.assertRegex(cli._format_api_error(Refusal(429, headers={"retry-after": seconds})), r"try again in \d+ days[.,]")
         self.assertEqual(cli._span(0), "0 seconds")
         self.assertEqual(cli._span(1), "1 second")
         self.assertEqual(cli._span(89.2), "90 seconds")
-        self.assertEqual(cli._span(3599), "60 min")
+        self.assertEqual(cli._span(120), "2 min")
+        self.assertEqual(cli._span(3599), "1 h")
         self.assertEqual(cli._span(3 * 86400), "3 days")
 
     def test_the_hook_reads_any_answer_and_never_raises(self):
@@ -192,7 +193,7 @@ class LimitTests(Base):
         self.assertNotIn("Switch models with /model", day)
         self.assertIn("Today's credits are used up. They start again within a day.", line(error={"code": "credit_quota_exhausted"}))
         self.assertIn("A per-minute limit was reached. Try again in 23 seconds.", line(headers={"retry-after": "23"}))
-        self.assertRegex(line(headers={"retry-after": "7200"}), r"asks you to try again in 2 h 0 min, at about \d{1,2}:\d\d [AP]M")
+        self.assertRegex(line(headers={"retry-after": "7200"}), r"asks you to try again in 2 h, at about \d{1,2}:\d\d [AP]M")
         self.assertIn("Switch models with /model", line())               # a service that says nothing: as before
 
     def test_a_per_minute_limit_is_waited_out_and_the_request_sent_again(self):

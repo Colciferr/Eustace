@@ -2244,8 +2244,8 @@ def _live_models() -> list[tuple[str, str]]:
 
 SERVICE: dict = {}   # credits_limit, credits_left, credits_reset (a time.time()), credits_used (the last answer's),
                      # spent (the fall in credits_left seen this run), tokens_limit, requests_limit (per minute),
-                     # key_expires (a time.time(), or None when only "soon" was said), key_expiring, warned (the low-credit level already said),
-                     # key_warned, unlock_url
+                     # key_expiring, key_expires (a time.time(), or None when only "soon" was said), warned (the
+                     # low-credit level already said), key_warned, unlock_url
 _SERVICE_HEADERS = {"x-ratelimit-limit-credits-day": "credits_limit", "x-ratelimit-remaining-credits-day": "credits_left",
                     "x-ratelimit-reset-credits-day": "credits_reset", "x-ratelimit-credits-used": "credits_used",
                     "x-ratelimit-limit-tokens-minute": "tokens_limit", "x-ratelimit-limit-requests-minute": "requests_limit"}
@@ -2264,10 +2264,11 @@ def _number(value) -> float | None:
     return n if 0 <= n <= 1e15 else None   # also turns away nan and inf
 
 
-def _headers_of(e: Exception) -> dict:
-    """The headers of the answer behind a failed request, names in lower case; {} when there was no answer."""
+def _headers_of(answer) -> dict:
+    """The headers of an answer, or of the answer behind a failed request, names in lower case; {} when there
+    are none to read."""
     try:
-        return {str(k).lower(): str(v) for k, v in e.response.headers.items()}
+        return {str(k).lower(): str(v) for k, v in getattr(answer, "response", answer).headers.items()}
     except Exception:
         return {}
 
@@ -2299,7 +2300,7 @@ def note_response(response) -> None:
     """The HTTP client calls this with every answer as its headers arrive, on whichever thread asked. It must
     never raise: a fault here would fail the request it is watching."""
     try:
-        note_headers({str(k).lower(): str(v) for k, v in response.headers.items()})
+        note_headers(_headers_of(response))
     except Exception:
         pass
 
@@ -2325,14 +2326,16 @@ def _clock(when: float) -> str:
 
 
 def _span(seconds: float) -> str:
-    """'40 seconds', '23 min', '16 h 4 min', '3 days'."""
+    """'40 seconds', '23 min', '16 h 4 min', '2 h', '3 days'."""
     seconds = int(math.ceil(seconds))
-    if seconds < 90:
+    if seconds < 120:
         return f"{seconds} second{'' if seconds == 1 else 's'}"
     minutes = round(seconds / 60)
     if minutes < 60:
         return f"{minutes} min"
-    return f"{minutes // 60} h {minutes % 60} min" if minutes < 48 * 60 else f"{minutes // 1440} days"
+    if minutes >= 48 * 60:
+        return f"{minutes // 1440} days"
+    return f"{minutes // 60} h" + (f" {minutes % 60} min" if minutes % 60 else "")
 
 
 def credits_label(short: bool = False) -> str:
@@ -2383,8 +2386,8 @@ def service_notices() -> list[str]:
     elif SERVICE.get("warned") is None or level < SERVICE["warned"]:
         SERVICE["warned"] = level
         if left > 0:                        # with none left the refusal has just said so, and when they start again
-                out.append(f"{credits_label()}. /compact makes every request smaller, /clear starts a fresh conversation, "
-                       "and /model shows what each model costs.")
+                out.append(f"{credits_label()}. /compact makes every request smaller, and /model shows what "
+                       "each model costs.")
     if key_expiry() and not SERVICE.get("key_warned"):
         SERVICE["key_warned"] = True
         out.append(f"Your API key {key_expiry()}. Renew it on the {BACKEND_NAME} site.")
