@@ -129,6 +129,7 @@ def sandbox(client=None, approval=None):
     cli.BUILTIN_SKILLS_DIRS = []  # the starter skills beside cli.py would otherwise load in every test
     cli.SKILLS.clear()
     cli._SKILL_SESSION_DENIED.clear()
+    cli._TODO.update(items=[], before=None, stamp=None, seen=None)   # the user's list is read from this test's home
     if client is not None:
         cli.client = client
     if approval is not None:
@@ -141,6 +142,7 @@ def sandbox(client=None, approval=None):
         for n, v in saved.items():
             setattr(cli, n, v)
         cli.SKILLS.clear()
+        cli._TODO.update(items=[], before=None, stamp=None, seen=None)
         cli._TITLE_BEFORE.clear()
         cli._STAR.update(on=False, text=None, frame=0, drawn=0.0, plain=False)
         # a test that ran main() switched Eustace's log on; it must not outlive the test's home folder

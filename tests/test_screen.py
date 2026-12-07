@@ -625,6 +625,116 @@ class SidePanelTests(unittest.TestCase):
             self.assertIn("❯ Write it", shown)
             self.assertNotIn("Progress 1/2", shown)
 
+    def test_the_users_own_list_sits_under_the_plan_and_the_files(self):
+        with sandbox(), bare_screen() as screen:
+            class Wide: rows, columns = 36, 124
+            screen._size = lambda: Wide
+            cli.set_tasks([])
+            cli._ACTIVITY.update(using=[], changed=[])
+            screen.started = True
+            self.assertIn(" YOUR LIST\n Ask Eustace to add to your\n to-do list, or type /todo.\n", self.side(screen))
+            cli.change_todos("add", texts=["Call the clinic", "Send the trip report to Maj Smith before Friday at noon", "Book travel"])
+            cli.change_todos("done", numbers=[1])
+            cli.set_tasks([{"text": "Read the three reports", "status": "in_progress"}])
+            cli._ACTIVITY.update(using=["notes.docx"], changed=[("/x/" + "a" * 60 + ".docx", False)])
+            shown = self.side(screen)
+            self.assertIn("… new\n", shown)                  # a long name leaves room for the word after it
+            self.assertLess(shown.index("PROGRESS"), shown.index("USING"))
+            self.assertLess(shown.index("USING"), shown.index("YOUR LIST · 2 TO DO"))
+            self.assertIn(" 1 Send the trip report to Maj\n   Smith before Friday at noon\n 2 Book travel\n ✓ Call the clinic\n", shown)
+            self.assertTrue(shown.endswith("Call the clinic\n"))
+            self.assertFalse(shown.startswith("\n"))
+            self.assertTrue(all(cli.cell_len(line) <= cli.SIDE_PANEL_WIDTH for line in shown.splitlines()))
+            cli.change_todos("done", numbers=[1, 2])
+            self.assertIn("YOUR LIST · ALL DONE", self.side(screen))
+
+    def test_a_list_with_something_to_do_shows_the_panel_from_the_start_screen(self):
+        with sandbox(), bare_screen() as screen:
+            class Wide: rows, columns = 36, 124
+            class Narrow: rows, columns = 36, 90
+            screen._size = lambda: Wide
+            cli.set_tasks([])
+            cli._ACTIVITY.update(using=[], changed=[])
+            self.assertFalse(screen.side_shown())
+            cli.change_todos("add", texts=["Call the clinic"])
+            self.assertTrue(screen.side_shown())
+            self.assertNotIn("to do", "".join(t for _, t in screen._bar_text()))
+            screen._size = lambda: Narrow                     # too narrow for the panel: the top row keeps the count
+            self.assertFalse(screen.side_shown())
+            self.assertIn("1 to do", "".join(t for _, t in screen._bar_text()))
+            screen._size = lambda: Wide
+            cli.change_todos("done", numbers=[1])             # nothing left to do: nothing to show before a request
+            self.assertFalse(screen.side_shown())
+
+    def test_a_long_list_or_a_short_window_never_pushes_the_list_off_the_panel(self):
+        with sandbox(), bare_screen() as screen:
+            cli.set_tasks([])
+            cli._ACTIVITY.update(using=[], changed=[])
+            screen.started = True
+            cli.change_todos("add", texts=[f"A thing to do that takes more than one row to say, number {n}" for n in range(1, 41)])
+            class Tall: rows, columns = 60, 124
+            screen._size = lambda: Tall                       # room for every item on a row of its own, not on two
+            shown = self.side(screen)
+            self.assertEqual(shown.split("YOUR LIST")[1].count("\n"), 41)
+            self.assertIn(" 40 A thing to do that takes m…\n", shown)
+            for rows in (36, 24, 14, 8):
+                class Size: columns = 124
+                Size.rows = rows
+                screen._size = lambda: Size
+                shown = self.side(screen)
+                self.assertEqual(shown.count("\n"), rows - 3, rows)          # the panel is full and nothing is under its edge
+                self.assertIn("YOUR LIST · 40 TO DO", shown)
+                last = shown.splitlines()[-1]
+                self.assertRegex(last, r"^ and \d+ more · /todo$")
+                listed = shown.split("YOUR LIST")[1].count("A thing")
+                self.assertEqual(int(last.split()[1]), 40 - listed)
+                self.assertTrue(all(cli.cell_len(line) <= cli.SIDE_PANEL_WIDTH for line in shown.splitlines()))
+            # a plan and a request's files above it: the files give room before the list goes under its few rows
+            class Short: rows, columns = 24, 124
+            screen._size = lambda: Short
+            cli.set_tasks([{"text": f"Step {n}", "status": "pending"} for n in range(1, 7)])
+            cli._ACTIVITY.update(using=[f"file{n}.docx" for n in range(8)], changed=[(f"/x/out{n}.docx", False) for n in range(8)])
+            shown = self.side(screen)
+            self.assertIn("Step 6", shown)
+            self.assertIn("and 7 earlier", shown)
+            self.assertNotIn("out6.docx", shown)
+            self.assertIn("out7.docx", shown)
+            self.assertGreaterEqual(shown.split("YOUR LIST")[1].count("\n"), cli.SIDE_TODO_MIN_ROWS - 1)
+            self.assertTrue(shown.endswith(" 3 A thing to do that takes mo…\n and 37 more · /todo\n"))
+            self.assertEqual(shown.count("\n"), Short.rows - 3)
+            cli.set_tasks([{"text": f"Step {n}", "status": "pending"} for n in range(1, 13)])   # a plan that leaves no room for both
+            shown = self.side(screen)
+            self.assertNotIn("USING", shown)
+            self.assertIn("Step 12", shown)
+            self.assertTrue(shown.endswith(" 4 A thing to do that takes mo…\n and 36 more · /todo\n"))
+            self.assertEqual(shown.count("\n"), Short.rows - 3)
+            cli.set_tasks([{"text": f"Step {n}", "status": "pending"} for n in range(1, 7)])
+            # a list short enough for the room is shown whole, two rows an item, and the files keep theirs
+            cli.change_todos("remove", numbers=list(range(3, 41)))
+            screen._size = lambda: Tall
+            shown = self.side(screen)
+            self.assertIn("out0.docx", shown)
+            self.assertNotIn("more · /todo", shown)
+            self.assertIn(" 2 A thing to do that takes\n   more than one row to say, n…\n", shown)
+
+    def test_a_change_to_the_list_is_one_line_beside_the_panel_and_the_list_itself_without_it(self):
+        for columns, panel in ((124, True), (90, False)):
+            with self.subTest(columns=columns), sandbox(), bare_screen() as screen:
+                class Size: rows = 36
+                Size.columns = columns
+                screen._size = lambda: Size
+                screen.started = True
+                saved, saved_console = cli.SCREEN, cli.console
+                cli.SCREEN, cli.console = screen, screen.console
+                try:
+                    cli.update_todo_list("add", items=["Call the clinic", "Book travel"])
+                finally:
+                    cli.SCREEN, cli.console = saved, saved_console
+                shown = screen.transcript.plain_text()
+                self.assertIn("✓ Your list · Added: 2 items", shown)
+                self.assertEqual("2 Book travel" in shown, not panel)
+                self.assertEqual("Your list · 2 to do" in shown, not panel)
+
 
 class PlainCardTests(unittest.TestCase):
     """Approval and result cards in the full-screen view."""
