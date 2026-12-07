@@ -1,0 +1,8 @@
+data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1765000000,"model":"gemini-4-carbon-withtools","choices":[{"index":0,"delta":{"role":"assistant","content":"Done."},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1765000000,"model":"gemini-4-carbon-withtools","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1765000000,"model":"gemini-4-carbon-withtools","choices":[],"usage":{"prompt_tokens":1200,"completion_tokens":34,"total_tokens":1234}}
+
+data: [DONE]
+

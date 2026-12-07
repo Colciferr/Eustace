@@ -1,4 +1,5 @@
 import atexit
+import base64
 import contextlib
 import copy
 import ctypes
@@ -10,6 +11,7 @@ import email.policy
 import fnmatch
 import hashlib
 from html.parser import HTMLParser
+import http.client
 import importlib
 import inspect
 import io
@@ -21,6 +23,8 @@ import os
 import queue
 import re
 import shutil
+import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -31,18 +35,14 @@ import types
 import typing
 import warnings
 import zipfile
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
+import urllib.request
 
 import truststore
 import winreg
 truststore.inject_into_ssl()
 
 from dotenv import load_dotenv
-from openai import APIConnectionError, OpenAI, Timeout as APITimeout
-try:
-    from openai import DefaultHttpxClient   # the SDK's own HTTP client, which takes a hook; absent from very old SDKs
-except ImportError:
-    DefaultHttpxClient = None
 from rich import box
 from rich.cells import cell_len, set_cell_size
 from rich.console import Console, ConsoleDimensions
@@ -1719,7 +1719,10 @@ def _endpoint_setting(raw: str | None, default: str = "") -> tuple[str, str]:
 
 
 def _backend_name(url: str) -> str:
-    host = (urlsplit(url).hostname or "").lower() if url else ""
+    try:
+        host = (urlsplit(url).hostname or "").lower() if url else ""
+    except ValueError:   # an address that cannot be read is not GenAI.mil's
+        host = ""
     if host == GENAI_MIL_DOMAIN or host.endswith("." + GENAI_MIL_DOMAIN):
         return "GenAI.mil"
     return host or "the AI service"
@@ -1728,6 +1731,26 @@ def _backend_name(url: str) -> str:
 def _on_genai_mil() -> bool:
     """Whether the endpoint in use is GenAI.mil's, which lists most models twice (see tool_enabled_model)."""
     return not DEV_MODE and _backend_name(BACKEND_BASE_URL) == "GenAI.mil"
+
+
+# The line GenAI.mil's own website carries across its top, on the same green. Eustace shows it only while the
+# endpoint in use is GenAI.mil's: it is that service's authorization, and it would be false of any other one
+# (--devmode's public API, a local model, another address in EUSTACE_API_URL). Plain ASCII, so it draws in any
+# console font. A window too narrow for the whole line gets the longest shorter wording that fits.
+IL5_BANNER = "APPROVED FOR IL5 - CUI AND PII AUTHORIZED - NO PHI"
+IL5_BANNER_SHORTER = ("IL5 - CUI AND PII AUTHORIZED - NO PHI", "IL5 - CUI AND PII - NO PHI", "IL5 - NO PHI", "IL5")
+IL5_BANNER_COLORS = ("#ffffff", "#007a33")   # the text and the bar
+
+
+def il5_banner(columns: int) -> str:
+    """The authorization line for a row of `columns` cells, centered and filling the row, or "" when the
+    endpoint is not GenAI.mil's (or the row has no room for even the shortest wording)."""
+    if not _on_genai_mil():
+        return ""
+    for wording in (IL5_BANNER, *IL5_BANNER_SHORTER):
+        if len(wording) <= columns:
+            return wording.center(columns)
+    return ""
 
 
 if DEV_MODE:
@@ -1921,25 +1944,319 @@ def ensure_api_key() -> str:
 client = None
 
 
-# Without an explicit timeout the SDK waits 10 minutes per attempt and retries twice; a stalled connection
-# would then hang the prompt for half an hour, and on Windows a blocking socket read also swallows Ctrl+C.
+# A stalled connection must not hang the prompt for long, and on Windows a blocking socket read also swallows
+# Ctrl+C, so every request has its patience spelled out.
 API_CONNECT_TIMEOUT_SECONDS = 20.0
 API_READ_TIMEOUT_SECONDS = 180.0   # between bytes; "thinking" models can take a while before the first token
 API_MAX_RETRIES = 1
 
 
+# ---------------------------------------------------------------------
+# THE SERVICE CLIENT: plain HTTPS to an OpenAI-compatible service, with the standard library alone.
+# The OpenAI SDK needs two compiled parts (pydantic_core, jiter) that nobody signs, and PCs whose application
+# control loads only signed code refuse them, so Eustace could not start there. This client speaks the same
+# three requests Eustace makes (chat completions, streamed or whole, and the model list) and hands back the
+# same shapes: answers read by attribute, failures that carry status_code, response and body.
+# ---------------------------------------------------------------------
+
+class APIConnectionError(Exception):
+    """No answer came from the service: it could not be reached, or the connection broke."""
+
+
+class APITimeoutError(APIConnectionError):
+    """No answer came in the time allowed."""
+
+
+class APIStatusError(Exception):
+    """The service answered with a failure. status_code is the HTTP status (None for a failure sent inside a
+    stream), response the answer itself (headers, text, url), body its JSON when it was JSON."""
+
+    def __init__(self, message: str, *, response=None, body=None):
+        super().__init__(message)
+        self.response = response
+        self.body = body
+        self.status_code = getattr(response, "status_code", None)
+
+
+class _View(dict):
+    """One JSON object of an answer: a dict that can also be read by attribute, as the SDK's objects were. A
+    field the service did not send reads as None; model_extra is the object itself, for code that looks fields
+    up there by name."""
+    __slots__ = ()
+
+    @property
+    def model_extra(self) -> dict:
+        return self
+
+    def __getattr__(self, name: str):
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return _view(self.get(name))
+
+
+def _view(value):
+    if isinstance(value, dict):
+        return _View(value)
+    if isinstance(value, list):
+        return [_view(v) for v in value]
+    return value
+
+
+class _Answer:
+    """What came back for one request: enough of it for note_response and for describing a failure."""
+
+    def __init__(self, status_code: int, headers: dict, url: str, text: str = ""):
+        self.status_code, self.headers, self.url, self.text = status_code, headers, url, text
+
+
+class _Stream:
+    """A streamed answer: yields each chunk as it arrives (server-sent events). close() may be called from
+    another thread to stop a read that is waiting."""
+
+    def __init__(self, connection, response):
+        self._connection, self._response = connection, response
+        self._closed = False
+
+    def _lines(self):
+        """The answer's lines as they arrive. Read in pieces here, not with the response's own line reading, which
+        ends a chunked answer that was cut short as if it had finished."""
+        held = b""
+        while True:
+            piece = self._response.read1(65536)
+            if not piece:
+                break
+            *lines, held = (held + piece).split(b"\n")
+            yield from lines
+        yield held
+        yield b""   # an answer that ends without its last empty line still gives up its last event
+
+    def __iter__(self):
+        try:
+            data: list[str] = []
+            for raw in self._lines():
+                line = raw.decode("utf-8", "replace").rstrip("\r")
+                if line.startswith("data:"):
+                    data.append(line[5:].lstrip(" "))
+                    continue
+                if line or not data:   # a comment, another field, or an empty line with nothing gathered
+                    continue
+                payload, data = "\n".join(data), []
+                if payload.strip() == "[DONE]":
+                    return
+                try:
+                    event = json.loads(payload)
+                except ValueError:
+                    continue
+                if isinstance(event, dict) and event.get("error"):
+                    err = event["error"]
+                    raise APIStatusError(str(err.get("message") if isinstance(err, dict) else err), body=event)
+                if isinstance(event, dict):
+                    yield _View(event)
+        except (TimeoutError, socket.timeout) as e:
+            raise APITimeoutError(f"the service stopped answering ({e})") from e
+        except (OSError, http.client.HTTPException, AttributeError, ValueError) as e:
+            # a connection closed under a waiting read fails in more than one way, depending on where it was
+            raise APIConnectionError(f"the connection to the service broke ({type(e).__name__}: {e})") from e
+        finally:
+            self.close()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        # A read that another thread is waiting in has to be woken, and nothing here may wait for that thread
+        # (closing the response would: it shares a lock with the read). Shutting the socket down wakes the read
+        # on most systems; on Windows it takes closing the socket itself. The socket is the one _send kept: the
+        # connection lets go of its own when the service says it will close.
+        sock = getattr(self._connection, "stream_socket", None)
+        for end in (lambda: sock.shutdown(socket.SHUT_RDWR), lambda: socket.close(sock.detach())):
+            try:
+                end()
+            except Exception:
+                pass
+
+
+_RETRY_STATUSES = (408, 409, 429)   # and every 5xx: the SDK's own list
+_MAX_RETRY_WAIT_SECONDS = 60.0
+_MAX_REDIRECTS = 3
+
+
+class ServiceClient:
+    """The requests Eustace makes of its AI service. chat.completions.create(**body), models.list() and
+    with_options(timeout=, max_retries=) keep the SDK's names, so the code that calls them (and the tests'
+    stand-ins) did not change."""
+
+    def __init__(self, *, base_url: str, api_key: str, connect_timeout: float, read_timeout: float,
+                 max_retries: int = 0, on_response=None):
+        self.base_url = base_url.rstrip("/")
+        self._api_key = api_key
+        self.connect_timeout, self.read_timeout = connect_timeout, read_timeout
+        self.max_retries = max_retries
+        self._on_response = on_response
+        self.chat = types.SimpleNamespace(completions=types.SimpleNamespace(create=self._chat))
+        self.models = types.SimpleNamespace(list=self._models)
+
+    def with_options(self, *, timeout: float | None = None, max_retries: int | None = None) -> "ServiceClient":
+        """The same client with another patience: timeout covers the connection and each wait for bytes."""
+        return ServiceClient(
+            base_url=self.base_url, api_key=self._api_key,
+            connect_timeout=self.connect_timeout if timeout is None else min(self.connect_timeout, timeout),
+            read_timeout=self.read_timeout if timeout is None else timeout,
+            max_retries=self.max_retries if max_retries is None else max_retries, on_response=self._on_response)
+
+    def close(self) -> None:
+        """Nothing is kept open between requests: each has a connection of its own."""
+
+    def _chat(self, *, extra_body: dict | None = None, **body):
+        body.update(extra_body or {})
+        connection, response = self._request("POST", "/chat/completions", body, stream=bool(body.get("stream")))
+        if body.get("stream"):
+            return _Stream(connection, response)
+        return _View(self._json(connection, response))
+
+    def _models(self):
+        return _View(self._json(*self._request("GET", "/models", None)))
+
+    @staticmethod
+    def _json(connection, response) -> dict:
+        try:
+            data = json.loads(response.read().decode("utf-8", "replace"))
+        except (OSError, http.client.HTTPException) as e:
+            raise APIConnectionError(f"the connection to the service broke ({type(e).__name__}: {e})") from e
+        except ValueError as e:
+            raise APIStatusError(f"the service's answer was not JSON ({e})") from e
+        finally:
+            connection.close()
+        return data if isinstance(data, dict) else {"data": data}
+
+    def _request(self, method: str, path: str, body: dict | None, stream: bool = False, url: str = "", hops: int = 0):
+        """Sends one request, again after a failure that may pass (as many times as max_retries), and returns
+        (connection, response) for an answer that succeeded. Every answer passes on_response on its way in."""
+        url = url or self.base_url + path
+        payload = None if body is None else json.dumps(body).encode("utf-8")
+        headers = {"Authorization": f"Bearer {self._api_key}", "User-Agent": f"Eustace/{VERSION}",
+                   "Accept": "text/event-stream" if stream else "application/json"}
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+        for attempt in range(self.max_retries + 1):
+            last = attempt == self.max_retries
+            try:
+                connection, response = self._send(method, url, payload, headers)
+            except APIConnectionError:
+                if last:
+                    raise
+                time.sleep(min(0.5 * 2 ** attempt, 8.0))
+                continue
+            answer = _Answer(response.status, {k.lower(): v for k, v in response.getheaders()}, url)
+            moved = urljoin(url, answer.headers.get("location") or "")
+            # A gateway may answer from another path. The key goes only to the host it was given for, and only
+            # the two redirects that keep the request as it is are followed.
+            if (response.status in (307, 308) and hops < _MAX_REDIRECTS and moved != url
+                    and urlsplit(moved)[:2] == urlsplit(url)[:2]):
+                connection.close()
+                return self._request(method, path, body, stream=stream, url=moved, hops=hops + 1)
+            if 200 <= response.status < 300:
+                self._note(answer)
+                return connection, response
+            try:
+                answer.text = response.read(1_000_000).decode("utf-8", "replace")
+            except (OSError, http.client.HTTPException):
+                pass
+            connection.close()
+            self._note(answer)
+            wait = _number(answer.headers.get("retry-after"))
+            # a service that says to come back in more than a minute is not asked again here: Eustace tells the user
+            if (not last and (response.status in _RETRY_STATUSES or response.status >= 500)
+                    and (wait is None or wait <= _MAX_RETRY_WAIT_SECONDS)):
+                time.sleep(min(0.5 * 2 ** attempt, 8.0) if wait is None else wait)
+                continue
+            try:
+                parsed = json.loads(answer.text)
+            except ValueError:
+                parsed = None
+            raise APIStatusError(f"Error code: {response.status} - {answer.text[:500]}", response=answer, body=parsed)
+        raise AssertionError("unreachable")
+
+    def _note(self, answer: _Answer) -> None:
+        if self._on_response is not None:
+            self._on_response(answer)
+
+    def _send(self, method: str, url: str, payload: bytes | None, headers: dict):
+        """One request on a connection of its own, through the proxy Windows is set to use for that address (as
+        the SDK's client did). The connection gets connect_timeout; every wait for bytes after it, read_timeout."""
+        parts = urlsplit(url)
+        secure = parts.scheme == "https"
+        host, port = parts.hostname or "", parts.port or (443 if secure else 80)
+        target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+        proxy = None
+        try:
+            if not urllib.request.proxy_bypass(host):
+                proxy = urlsplit(urllib.request.getproxies().get(parts.scheme) or "")
+        except Exception:
+            pass
+        via = proxy if proxy is not None and proxy.hostname else None
+        tunnel_headers = {}
+        if via is not None and via.username:
+            token = base64.b64encode(f"{unquote(via.username)}:{unquote(via.password or '')}".encode()).decode()
+            tunnel_headers["Proxy-Authorization"] = f"Basic {token}"
+        try:
+            if secure:
+                connection = http.client.HTTPSConnection(via.hostname if via else host, (via.port or 8080) if via else port,
+                                                         timeout=self.connect_timeout, context=ssl.create_default_context())
+                if via:
+                    connection.set_tunnel(host, port, headers=tunnel_headers)
+            else:
+                connection = http.client.HTTPConnection(via.hostname if via else host, (via.port or 8080) if via else port,
+                                                        timeout=self.connect_timeout)
+                if via:
+                    target, headers = url, {**headers, **tunnel_headers}
+            connection.connect()
+            connection.sock.settimeout(self.read_timeout)
+            connection.stream_socket = connection.sock   # for _Stream.close
+            connection.request(method, target, body=payload, headers=headers)
+            return connection, connection.getresponse()
+        except (TimeoutError, socket.timeout) as e:
+            raise APITimeoutError(f"no answer from the service in time ({e})") from e
+        except (OSError, http.client.HTTPException) as e:
+            raise APIConnectionError(f"could not reach the service ({type(e).__name__}: {e})") from e
+
+
+SDK_FALLBACK_ENV = "EUSTACE_SDK"
+
+
+def _sdk_client(base_url: str, api_key: str):
+    """The OpenAI SDK's client, as Eustace used it up to 2.12: the way back for one release, on a PC where the
+    client above fails and the SDK still loads. Asked for with EUSTACE_SDK=1; the SDK is no longer installed
+    with Eustace, so it has to be added by hand (pipx inject eustace openai). None when it cannot be loaded."""
+    try:
+        openai = importlib.import_module("openai")
+        timeout = openai.Timeout(API_READ_TIMEOUT_SECONDS, connect=API_CONNECT_TIMEOUT_SECONDS)
+        return openai.OpenAI(
+            base_url=base_url, api_key=api_key, timeout=timeout, max_retries=API_MAX_RETRIES,
+            http_client=openai.DefaultHttpxClient(timeout=timeout, event_hooks={"response": [note_response]}))
+    except Exception as e:
+        console.print(f"[yellow]{SDK_FALLBACK_ENV} is set, but the OpenAI SDK could not be loaded ({escape(str(e))}). "
+                      "Using Eustace's own client.[/yellow]")
+        return None
+
+
 def _init_client() -> None:
     global client
     base_url = ensure_api_url()   # before the key, so the key prompt can name the service
-    timeout = APITimeout(API_READ_TIMEOUT_SECONDS, connect=API_CONNECT_TIMEOUT_SECONDS)
-    client = OpenAI(
-        base_url=base_url,
-        api_key=ensure_api_key(),
-        timeout=timeout,
-        max_retries=API_MAX_RETRIES,
-        # every answer from the service, whichever request it is for, passes note_response on its way in
-        http_client=DefaultHttpxClient(timeout=timeout, event_hooks={"response": [note_response]}) if DefaultHttpxClient else None,
-    )
+    api_key = ensure_api_key()
+    client = None
+    if os.environ.get(SDK_FALLBACK_ENV, "").strip() not in ("", "0"):
+        client = _sdk_client(base_url, api_key)
+    if client is None:
+        client = ServiceClient(
+            base_url=base_url,
+            api_key=api_key,
+            connect_timeout=API_CONNECT_TIMEOUT_SECONDS,
+            read_timeout=API_READ_TIMEOUT_SECONDS,
+            max_retries=API_MAX_RETRIES,
+            # every answer from the service, whichever request it is for, passes note_response on its way in
+            on_response=note_response,
+        )
     # The client holds the key from here on. Drop it from the process environment so nothing this process
     # launches (os.startfile handlers, PowerShell) can inherit it.
     for name in ("STARK_API_KEY", "GEMINI_API_KEY"):
@@ -2123,7 +2440,8 @@ def _api_state_for(e: Exception) -> tuple[str, str] | None:
         return "locked", f"{BACKEND_NAME} answered HTTP {status}"
     if isinstance(status, int):
         return ("unreachable", f"{BACKEND_NAME} answered HTTP {status}") if status >= 500 else ("ok", "")
-    if isinstance(e, (APIConnectionError, ConnectionError, TimeoutError)):
+    # by name as well: with the SDK fallback in use, a failed connection is the SDK's own class of that name
+    if isinstance(e, (APIConnectionError, ConnectionError, TimeoutError)) or type(e).__name__ in ("APIConnectionError", "APITimeoutError"):
         return "unreachable", f"no answer from {BACKEND_NAME} ({type(e).__name__})"
     return None
 
@@ -2178,7 +2496,7 @@ def start_api_key_check() -> threading.Thread:
 
 
 def _extra(obj, name: str):
-    """A field the service adds to an object beyond what the SDK's own type declares."""
+    """A field the service adds to an object beyond the usual ones, wherever the object keeps it."""
     value = getattr(obj, name, None)
     if value is None:
         value = (getattr(obj, "model_extra", None) or {}).get(name)
@@ -8795,7 +9113,7 @@ WEB_SEARCH_SYSTEM = ("Answer the question from current web search results. Be co
 
 
 def _search_sources(message) -> list[tuple[str, str]]:
-    """(title, url) for each distinct page the answer cites. The SDK exposes annotations as an attribute or, in
+    """(title, url) for each distinct page the answer cites. Annotations come as an attribute or, in
     older versions, only among the extra fields; either may be missing."""
     raw = getattr(message, "annotations", None)
     if raw is None:
@@ -11282,6 +11600,7 @@ _FS_STYLE = {
     "bar": THEME["dim"], "bar.name": f"bold {THEME['strong']}", "bar.title": THEME["text"], "bar.rule": THEME["line"],
     "ok": THEME["green"], "warn": THEME["yellow"], "bad": f"bold {THEME['red']}", "key": THEME["text"], "hint": THEME["dim"],
     "preview": THEME["dim"], "working": THEME["cyan"],
+    "il5": f"bg:{IL5_BANNER_COLORS[1]} {IL5_BANNER_COLORS[0]} bold",
 }
 
 
@@ -11842,6 +12161,7 @@ class _Screen:
         # it was a dark strip between the input box and the panel.
         self.gap = layout.Window(width=1, char=" " if soft else "│", style=panel or "class:bar.rule")
         root = layout.HSplit([
+            when(text(self._il5_text, height=1, style="class:il5"), filter=filters.Condition(lambda: bool(self._il5_rows()))),
             text(self._bar_text, height=1, style=panel),
             # with its own shade the bar needs no rule under it; on the console's ground the rule separates it
             layout.Window(height=1, char=" " if soft else "─", style="class:bar.rule"),
@@ -11877,13 +12197,13 @@ class _Screen:
         try:
             size = self._size()
             columns = size.columns - (SIDE_PANEL_WIDTH + 1 if self.side_shown() else 0)
-            return max(columns, 20) - 1, max(size.rows - 7, 5)
+            return max(columns, 20) - 1, max(size.rows - 7 - self._il5_rows(), 5)
         except Exception:
             return 99, 30
 
     def _height(self) -> int:
         info = self.body.render_info
-        return info.window_height if info else max(self._size().rows - 7, 3)
+        return info.window_height if info else max(self._size().rows - 7 - self._il5_rows(), 3)
 
     def _reflow_if_resized(self, width: int) -> None:
         now = time.monotonic()
@@ -12024,7 +12344,7 @@ class _Screen:
         they do not all fit, the user's list gives up rows first, down to SIDE_TODO_MIN_ROWS. Then the files
         show fewer names, the notes that say what an empty part is for go, and at last the files do: they are
         in the conversation and under /open as well, and the plan and the list are nowhere else on the screen."""
-        rows = max(self._size().rows - 3, 1) + 1   # under the bar and its rule, above the key row; the first blank row is dropped
+        rows = max(self._size().rows - 3 - self._il5_rows(), 1) + 1   # under the bar and its rule, above the key row; the first blank row is dropped
         lines = lambda parts: sum(text.count("\n") for _, text in parts)
         floor = min(lines(self._side_todos(rows)), SIDE_TODO_MIN_ROWS)
         for most, hints in ((8, True), (3, True), (3, False), (1, False), (0, False)):
@@ -12034,8 +12354,15 @@ class _Screen:
         out = above + self._side_todos(max(rows - lines(above), 3))
         return [(out[0][0], out[0][1][1:])] + out[1:]
 
+    def _il5_rows(self) -> int:
+        """1 while the authorization bar is on the screen (the endpoint is GenAI.mil's), else 0."""
+        return 1 if il5_banner(self._size().columns) else 0
+
+    def _il5_text(self):
+        return [("class:il5", il5_banner(self._size().columns))]
+
     def _bar_text(self):
-        """The top row: the name at the left; at the right the folder Eustace works in, the model, the size of
+        """The row under the authorization bar (the top row when that is not shown): the name at the left; at the right the folder Eustace works in, the model, the size of
         the conversation, the auto-mode badge and the state of the API key. It says where Eustace is and what
         it is set to, never what was last asked: that is in the conversation."""
         columns = self._size().columns
@@ -13073,6 +13400,9 @@ def _print_banner() -> None:
     if ELEVATED:
         title_line += ("[bold red]!  Running as Administrator (elevated)[/bold red]\n"
                        "[red]   Everything Eustace runs gets admin rights. Auto mode is off for this session.[/red]\n")
+    il5 = il5_banner(min(console.width, 80))
+    if il5:
+        console.print(il5, style=f"bold {IL5_BANNER_COLORS[0]} on {IL5_BANNER_COLORS[1]}", markup=False, highlight=False)
     console.print(
         Panel.fit(
             title_line

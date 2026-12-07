@@ -1,0 +1,6 @@
+data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1765000000,"model":"gemini-4-carbon-withtools","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"id":"function-call-111","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.txt\"}"},"extra_content":{"google":{"thought_signature":"CsQBAdHtim9Zc2lnbmF0dXJl"}}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1765000000,"model":"gemini-4-carbon-withtools","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"id":"function-call-222","type":"function","function":{"name":"list_files","arguments":"{\"path\":\".\"}"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1765000000,"model":"gemini-4-carbon-withtools","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":50,"completion_tokens":9,"total_tokens":59}}
+

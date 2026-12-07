@@ -35,8 +35,10 @@ class BlockTextTests(unittest.TestCase):
         self.assertTrue(self.text.startswith("& {\n"))
         self.assertEqual(self.text.rstrip("\n").splitlines()[-1], "}")
         self.assertEqual(self.code.count("{"), self.code.count("}"))
-        for scope in ("$script:", "$global:", "function global:", "Set-Variable", "$env:PIP", "Set-Location", "cd "):
+        for scope in ("$script:", "$global:", "function global:", "Set-Variable", "Set-Location", "cd "):
             self.assertNotIn(scope, self.code, scope)
+        # pip's settings are read (a person's own stand) and never set
+        self.assertIsNone(re.search(r"\$env:PIP_\w*\s*=", self.code))
 
     def test_it_never_closes_the_window_it_was_pasted_into(self):
         self.assertIsNone(re.search(r"(?<![\w-])exit\b", self.code))
@@ -45,7 +47,9 @@ class BlockTextTests(unittest.TestCase):
 
     def test_the_one_change_to_the_windows_environment_is_the_path_after_installing_python(self):
         assigned = re.findall(r"\$env:(\w+)\s*=", self.code)
-        self.assertEqual(assigned, ["PATH"])
+        # pipx's setting is put back as it was after each step (see the next test)
+        self.assertEqual(assigned, ["PIPX_DISABLE_SHARED_LIBS_AUTO_UPGRADE"] * 2 + ["PATH"])
+        self.assertIn("} finally { $env:PIPX_DISABLE_SHARED_LIBS_AUTO_UPGRADE = $mine }", self.text)
 
     def test_it_ends_with_an_empty_line(self):
         # a console without PSReadLine waits for one before it runs a block typed over several lines
@@ -69,24 +73,48 @@ class BlockTextTests(unittest.TestCase):
         self.assertNotIn("ensurepath", self.text)  # the first start sets up the typed command itself
 
     def test_pips_patience_is_given_as_arguments_to_both_installs(self):
-        self.assertIn('$net = @("--timeout", "180", "--retries", "10"', self.text)
-        self.assertIn("-m pip install --user --quiet @net pipx", self.text)
+        self.assertIn('$net = "--timeout 180 --retries 10"', self.text)
+        self.assertIn('"-m pip install --user --disable-pip-version-check $net pipx" 10', self.text)
         # one argument: a value that starts with -- would otherwise be read as another option
-        self.assertEqual(self.text.count('"--pip-args=--timeout 180 --retries 10" eustace'), 2)  # install, upgrade
+        self.assertEqual(self.text.count('`"--pip-args=$net`" eustace"'), 2)  # install, upgrade
+
+    def test_no_step_is_silent_or_without_an_end(self):
+        # a person watching "Getting pipx..." for five minutes cannot tell a slow network from a hang
+        self.assertNotIn("--quiet", self.text)
+        self.assertIn("so far.", self.text)
+        self.assertIn("WaitForExit(20000)", self.text)
+        self.assertIn("taskkill.exe", self.text)
+        steps = re.findall(r'\bStep "[^\n]*?(?:"|\$install) (\d+)\)?\)?(?: \{| \| Out-Null)?$', self.text, re.M)
+        self.assertEqual(steps, ["10", "5", "30", "30"])  # minutes: pipx, the old name's removal, update, install
+        self.assertEqual(self.text.count("& $py -m"), 3)  # the three that only ask pipx a question
+        self.assertIn("It had not finished in the time allowed and was stopped", self.text)
+        # a dropped download is tried again without the person pasting anything, and only a dropped download
+        self.assertIn('if ((Cause) -in "stopped", "nothing", "certificate") { break }', self.text)
+        # the first try does without pipx's download of pip, which a filtered network refused on a real PC; and
+        # the command pipx echoes ("--timeout 180") is not taken for a network that timed out
+        self.assertIn('$env:PIPX_DISABLE_SHARED_LIBS_AUTO_UPGRADE = if ($try -eq 2) { "1" } else { $mine }', self.text)
+        self.assertNotIn("|Timeout|", self.text)
+        self.assertIn("PIPX_LOG_DIR", self.text)
+        self.assertIn("foreach ($try in 2, 3, 4)", self.text)
+        # what a stopped install leaves behind is cleared before the next try, or pipx refuses to install over it
+        self.assertLess(self.text.index('-not (Test-Path (Join-Path $half "pipx_metadata.json"))'), self.text.index("$install 30"))
+        with open(os.path.join(REPO, "setup.ps1"), encoding="utf-8") as f:
+            self.assertNotIn("--quiet", f.read())
 
     def test_it_installs_for_the_python_it_found_and_with_no_admin_rights(self):
-        self.assertIn("pipx install --force --python $py", self.text)
+        self.assertIn('pipx install --force --python `"$py`"', self.text)
         self.assertIn("--scope user", self.text)
         self.assertNotIn("RunAs", self.text)
 
     def test_a_working_eustace_is_updated_in_place_and_only_a_missing_or_broken_one_is_replaced(self):
         # "pipx install --force" deletes the install before it downloads: on a network that then fails, a
         # person who pasted the lines a second time would be left with nothing
-        update, install = self.text.index("-m pipx upgrade"), self.text.index("-m pipx install --force")
+        self.assertIn('$install = "-m pipx install --force', self.text)
+        update, install = self.text.index("-m pipx upgrade"), self.text.index("} elseif (-not (Step")
         check = self.text.index('if ($have -match "^Eustace v")')
         self.assertLess(check, update)
         self.assertLess(update, install)
-        self.assertIn("} elseif (-not (Step", self.text[update:install])
+        self.assertLess(install, self.text.index("$install 30"))
         # asked through cli: installs from before 2.6.0 have no eustace module
         self.assertIn("& $run -P -m cli --version", self.text)
         self.assertIn("is still installed and unchanged", self.text)

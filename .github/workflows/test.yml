@@ -593,6 +593,52 @@ jobs:
           if ($out -match "is installed\. Starting it") { exit 1 }
           $log = Get-Content "$env:USERPROFILE\.eustace\install.log" -Raw
           if ($log -notmatch "No matching distribution" -or $log -notmatch "Could not install Eustace") { Write-Host "The log does not hold pip's own words:"; $log; exit 1 }
+      - name: A download that hangs shows the time passing, is stopped, and is named
+        # What a person saw as "stuck on Getting pipx": a network that takes the request and never answers.
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          $ErrorActionPreference = "Continue"
+          # listens and never answers; pip would wait 180 seconds, ten times over
+          $silent = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Loopback), 0
+          $silent.Start()
+          $env:PIP_INDEX_URL = "http://127.0.0.1:$($silent.LocalEndpoint.Port)/simple/"
+          $env:PIP_TRUSTED_HOST = "127.0.0.1"
+          $env:PIP_NO_CACHE_DIR = "1"
+          $env:EUSTACE_WAIT_SECONDS = "45"
+          $before = @(Get-Process python -ErrorAction SilentlyContinue).Count
+          $block = (Get-Content "$env:GITHUB_WORKSPACE\install-block.ps1" -Raw) + "`n'STILL-' + 'OPEN'`n"
+          $out = ($block | powershell -NoLogo -NoProfile -Command - 2>&1 | ForEach-Object { "$_" }) -join "`n"
+          $silent.Stop()
+          $out
+          "---- install.log"; Get-Content "$env:USERPROFILE\.eustace\install.log"
+          if ($out -notmatch "0:20 so far\.") { Write-Host "No sign of life while it waited."; exit 1 }
+          if ($out -notmatch "\[!!\] Could not install Eustace\. It had not finished in the time allowed and was stopped") { exit 1 }
+          if ($out -notmatch "STILL-OPEN") { Write-Host "PowerShell did not go on after the block."; exit 1 }
+          if ((Get-Content "$env:USERPROFILE\.eustace\install.log" -Raw) -notmatch "ended: stopped") { exit 1 }
+          Start-Sleep 2
+          if (@(Get-Process python -ErrorAction SilentlyContinue).Count -gt $before) { Write-Host "A Python was left running."; exit 1 }
+          if (Test-Path "$env:USERPROFILE\.eustace\step.log*") { Write-Host "The step's output files were left behind."; exit 1 }
+          # the next steps install over what this one left half made
+      - name: A download the network drops is tried three times before the block gives up
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          $ErrorActionPreference = "Continue"
+          $env:PIP_INDEX_URL = "http://127.0.0.1:9/simple/"  # nothing listens there: every connection is refused
+          $env:PIP_TRUSTED_HOST = "127.0.0.1"
+          $env:PIP_NO_CACHE_DIR = "1"
+          # pip's own ten tries, each after a longer wait, would take minutes; with none at all it says nothing
+          # of the connection and reports only that it found no version
+          $env:PIP_RETRIES = "1"
+          $block = (Get-Content "$env:GITHUB_WORKSPACE\install-block.ps1" -Raw) + "`n'STILL-' + 'OPEN'`n"
+          $out = ($block | powershell -NoLogo -NoProfile -Command - 2>&1 | ForEach-Object { "$_" }) -join "`n"
+          $out
+          "---- install.log"; Get-Content "$env:USERPROFILE\.eustace\install.log"
+          if ($out -notmatch "Trying again \(try 2 of 3" -or $out -notmatch "Trying again \(try 3 of 3") { Write-Host "It was not tried three times."; exit 1 }
+          if ($out -match "try 4 of 3") { exit 1 }
+          if ($out -notmatch "\[!!\] Could not install Eustace\. The download from the Python package index \(pypi\.org\) did not get through in three tries") { exit 1 }
+          if ($out -notmatch "STILL-OPEN") { Write-Host "PowerShell did not go on after the block."; exit 1 }
       - name: A winget that never finishes is stopped, named, and leaves nothing running
         shell: powershell
         working-directory: ${{ runner.temp }}
@@ -611,7 +657,7 @@ jobs:
           $env:PATH = "$fake;$env:SystemRoot\System32;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
           $env:LOCALAPPDATA = "$nothing"
           $env:ProgramFiles = "$nothing"
-          $env:EUSTACE_WINGET_SECONDS = "15"
+          $env:EUSTACE_WAIT_SECONDS = "15"
           $env:EUSTACE_PYTHON_FEED = "http://127.0.0.1:9"  # nothing listens there: the archive cannot be had either
           $before = @(Get-Process ping -ErrorAction SilentlyContinue).Count
           $block = (Get-Content "$env:GITHUB_WORKSPACE\install-block.ps1" -Raw) + "`n'STILL-' + 'OPEN'`n"
@@ -676,6 +722,59 @@ jobs:
           if ($out -match "No Python 3\.11 or newer|\[!!\]") { Write-Host "The unpacked Python was not found again."; exit 1 }
           if ($out -notmatch "is here\. Looking for a newer one") { exit 1 }
 
+  signed-code-only:
+    # A PC whose application control loads only signed compiled files (2.13.0). Python's own are signed by the
+    # Python Software Foundation; the ones inside packages are not, and such a PC refuses each of them with "An
+    # Application Control policy has blocked this file". Here this account is denied every compiled file of every
+    # package, and Eustace still has to start and reach its service.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Install this commit into an environment of its own
+        shell: powershell
+        run: |
+          python -m venv "$env:RUNNER_TEMP\venv"
+          $py = "$env:RUNNER_TEMP\venv\Scripts\python.exe"
+          & $py -m pip install --quiet .
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          "EUSTACE_PY=$py" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $names = (& $py -m pip list --format=freeze) -join "`n"
+          $names
+          foreach ($gone in "openai", "pydantic", "pydantic_core", "jiter") {
+            if ($names -match "(?im)^$gone==") { Write-Host "$gone is installed with Eustace again."; exit 1 }
+          }
+      - name: Deny this account every compiled file inside the packages, and see that Windows now refuses them
+        shell: powershell
+        run: |
+          $files = Get-ChildItem "$env:RUNNER_TEMP\venv\Lib\site-packages" -Recurse -Include *.pyd, *.dll
+          "Compiled files in the packages: $($files.Count)"
+          if ($files.Count -lt 20) { Write-Host "Too few: pywin32, lxml and Pillow alone have more."; exit 1 }
+          foreach ($file in $files) {
+            icacls $file.FullName /deny "${env:USERNAME}:(RX)" | Out-Null
+            if ($LASTEXITCODE -ne 0) { Write-Host "Could not deny $($file.FullName)"; exit 1 }
+          }
+          & $env:EUSTACE_PY -c "import lxml.etree"
+          if ($LASTEXITCODE -eq 0) { Write-Host "lxml still loads; the rest of this job would test nothing."; exit 1 }
+          exit 0
+      - name: Eustace starts, and starting it loads no compiled file from outside Python
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          $want = (Select-String -Path "$env:GITHUB_WORKSPACE\cli.py" -Pattern '^VERSION = "(.+)"').Matches[0].Groups[1].Value
+          $says = (& $env:EUSTACE_PY -P -m eustace --version) -join ""
+          if ($says -ne "Eustace v$want") { Write-Host $says; exit 1 }
+          & $env:EUSTACE_PY -P "$env:GITHUB_WORKSPACE\tests\startup_guard.py"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Its client talks to a stand-in service over TLS, through a proxy, and when things fail
+        shell: powershell
+        working-directory: tests
+        run: |
+          & $env:EUSTACE_PY -m unittest -v test_client
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
   setup-script-no-python:
     # setup.ps1 on a PC with no Python and no winget: it unpacks a signed Python into the account's folder (the
     # route that needs no installer, for PCs that refuse the python.org one) and installs Eustace with it.
@@ -692,6 +791,8 @@ jobs:
           $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
           $env:LOCALAPPDATA = "$local"
           $env:ProgramFiles = "$nothing"
+          # the runner comes with a pipx home; a new PC has none, and pipx must set up its own pip there
+          $env:PIPX_HOME = "$env:RUNNER_TEMP\pipx-new"
           $out = (& $shell -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1 2>&1 | ForEach-Object { "$_" }) -join "`n"
           $code = $LASTEXITCODE
           $out
@@ -701,6 +802,8 @@ jobs:
           if ((Get-AuthenticodeSignature $exe).Status -ne "Valid") { exit 1 }
           if (Test-Path "$local\Programs\Python\eustace-download") { Write-Host "The download folder was left behind."; exit 1 }
           if ($out -match "through winget") { Write-Host "The installer was tried as well."; exit 1 }
+          # pipx set up its own pip from the copy inside Python: no second download of pip to be refused
+          if ($out -notmatch "creating shared libraries" -or $out -match "upgrading shared libraries|Trying once more") { Write-Host "pipx downloaded pip again."; exit 1 }
           $want = (Select-String -Path cli.py -Pattern '^VERSION = "(.+)"').Matches[0].Groups[1].Value
           $venvs = "$(& $exe -m pipx environment --value PIPX_LOCAL_VENVS | Select-Object -Last 1)".Trim()
           $says = "$(& "$venvs\eustace\Scripts\python.exe" -P -m eustace --version | Select-Object -Last 1)"
