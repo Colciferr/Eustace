@@ -1,4 +1,4 @@
-"""2.9.0: what the service says about itself. GenAI.mil's gateway (STARK) reports the day's credits, its
+"""2.11.0: what the service says about itself. GenAI.mil's gateway (STARK) reports the day's credits, its
 per-minute limits and the key's expiry in the headers of every answer, each model's capabilities and credit
 weights in its model list, and which limit was met in a 429. Eustace reads all of it; a service that says none
 of it changes nothing."""
