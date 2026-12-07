@@ -67,24 +67,81 @@
       Remove-Item $target -Recurse -Force -ErrorAction SilentlyContinue
     } catch { Add-Content $log "Could not unpack Python: $_" } finally { Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue }
   }
-  $last = @{ said = @() }
-  function Step($what, $command) {
-    Say "[..] $what" "Yellow"
-    $last.said = @(& $command 2>&1 | ForEach-Object { "$_" })
-    Add-Content $log $last.said
-    $LASTEXITCODE -eq 0
+  $last = @{ said = @(); code = 0 }
+  function Limit($seconds) { if ("$env:EUSTACE_WAIT_SECONDS" -match "^\d+$") { [int]$env:EUSTACE_WAIT_SECONDS } else { $seconds } }  # tests set it
+  function Run($exe, $arguments, $seconds) {
+    # Starts a program and waits at most this long. What it prints goes to the log; every 20 seconds the window
+    # shows the time so far and the newest line of it, so a slow download does not look like a hang. Returns the
+    # exit code, or "stopped" when the time ran out and the program, with everything it started, was ended.
+    $out = Join-Path $dir "step.log"
+    $code = "not started"
+    Add-Content $log "> $exe $arguments"
+    try {
+      $p = Start-Process $exe -ArgumentList $arguments -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError "$out.err" -ErrorAction Stop
+      $null = $p.Handle  # read now, or Windows PowerShell loses ExitCode
+      $waited = 0
+      while (-not $p.WaitForExit(20000)) {
+        $waited += 20
+        if ($waited -ge $seconds) {
+          & (Join-Path $env:SystemRoot "System32\taskkill.exe") /T /F /PID $p.Id *> $null
+          $null = $p.WaitForExit(5000)
+          $code = "stopped"
+          break
+        }
+        $newest = "$(Get-Content $out, "$out.err" -Tail 1 -ErrorAction SilentlyContinue | Where-Object { "$_".Trim() } | Select-Object -Last 1)".Trim()
+        if ($newest.Length -gt 90) { $newest = $newest.Substring(0, 90) + "..." }
+        Write-Host ("     {0}:{1:00} so far. {2}" -f (($waited - $waited % 60) / 60), ($waited % 60), $newest) -ForegroundColor DarkGray
+      }
+      if ($code -ne "stopped") { $code = $p.ExitCode }
+    } catch { Add-Content $log "It did not start: $_" }
+    $last.said = @(foreach ($f in $out, "$out.err") { if (Test-Path $f) { Get-Content $f; Remove-Item $f -ErrorAction SilentlyContinue } })
+    Add-Content $log (@($last.said) + "ended: $code")
+    $last.code = $code
+    $code
+  }
+  function Cause {
+    $all = $last.said -join "`n"
+    if ($all -match "CERTIFICATE_VERIFY_FAILED|SSLError|SSLCertVerificationError") { "certificate" }
+    elseif ($last.code -eq "stopped") { "stopped" }
+    elseif ($all -match "timed out|ReadTimeout|ConnectTimeout|TimeoutError|Max retries|Connection (reset|aborted|refused)|ProxyError|getaddrinfo|NewConnectionError") { "network" }
+    elseif ($all -match "No matching distribution|Could not find a version") { "nothing" }
+    elseif ($all -match "Access is denied|PermissionError|WinError 5|WinError 32|being used by another process") { "locked" }
   }
   function Why {
-    $all = $last.said -join "`n"
-    if ($all -match "CERTIFICATE_VERIFY_FAILED|SSLError|SSLCertVerificationError") {
-      "This network checks secure connections with its own certificate, and Python here does not trust it." }
-    elseif ($all -match "timed out|Timeout|Max retries|Connection (reset|aborted|refused)|ProxyError|getaddrinfo|NewConnectionError") {
-      "The download from the Python package index (pypi.org) did not get through. Paste the lines again in a few minutes: finished downloads are kept, so each try gets further." }
-    elseif ($all -match "No matching distribution|Could not find a version") {
-      "The Python package index was reached but offered nothing that fits. The network here may be filtering it." }
-    elseif ($all -match "Access is denied|PermissionError|WinError 5|WinError 32|being used by another process") {
-      "Windows would not let a file be replaced. Close every Eustace window and paste the lines again." }
-    else { "The step failed for a reason this check does not know." }
+    switch (Cause) {
+      "certificate" { "This network checks secure connections with its own certificate, and Python here does not trust it." }
+      "stopped" { "It had not finished in the time allowed and was stopped. The network here may be holding downloads back. " +
+        "Paste the lines again: finished downloads are kept, so each try gets further." }
+      "network" { "The download from the Python package index (pypi.org) did not get through in three tries. " +
+        "Paste the lines again in a few minutes: finished downloads are kept, so each try gets further." }
+      "nothing" { "The Python package index was reached but offered nothing that fits. The network here may be filtering it." }
+      "locked" { "Windows would not let a file be replaced. Close every Eustace window and paste the lines again." }
+      default { "The step failed for a reason this check does not know." }
+    }
+  }
+  function Step($what, $arguments, $minutes) {
+    # One step of the install, run with the Python that was found (-u: its lines arrive as they are written),
+    # up to three times: pip keeps what arrived, so each try gets further. On the first try pipx is told to set
+    # up its own pip from the copy inside Python and not to download it again, a download that filtered networks
+    # refuse; if that try fails, the next ones let pipx download it. pipx shows a summary and keeps pip's own
+    # words in its log folder, so after a failure the end of those is added to the log and to what Cause reads.
+    $mine = $env:PIPX_DISABLE_SHARED_LIBS_AUTO_UPGRADE
+    foreach ($try in 2, 3, 4) {
+      Say "[..] $what" "Yellow"
+      try {
+        $env:PIPX_DISABLE_SHARED_LIBS_AUTO_UPGRADE = if ($try -eq 2) { "1" } else { $mine }
+        $code = Run $py "-u $arguments" (Limit ($minutes * 60))
+      } finally { $env:PIPX_DISABLE_SHARED_LIBS_AUTO_UPGRADE = $mine }
+      if ($code -eq 0) { return $true }
+      if ($pipxLogs -and (Test-Path $pipxLogs)) {
+        $more = @(Get-ChildItem $pipxLogs -File | Sort-Object LastWriteTime | Select-Object -Last 2 |
+          ForEach-Object { "--- $($_.FullName)"; Get-Content $_.FullName -Tail 40 })
+        if ($more) { Add-Content $log $more; $last.said += $more }
+      }
+      if ((Cause) -in "stopped", "nothing", "certificate") { break }
+      $what = "That did not work. Trying again (try $try of 3; downloads that finished are kept)..."
+    }
+    $false
   }
 
   $python = Find-Python
@@ -97,22 +154,11 @@
     # The installer is the second try. winget is given 10 minutes: an installer that waits for an administrator
     # prompt that never appears would otherwise hold the window forever. --disable-interactivity stops winget's own questions; an older winget
     # that does not know the flag would refuse the whole command, so it is passed only when winget lists it.
-    $limit = if ("$env:EUSTACE_WINGET_SECONDS" -match "^\d+$") { [int]$env:EUSTACE_WINGET_SECONDS } else { 600 }  # tests set it shorter
     $wargs = "install -e --id Python.Python.3.14 --scope user --accept-package-agreements --accept-source-agreements"
     if ("$(winget install --help 2>&1)" -match "--disable-interactivity") { $wargs += " --disable-interactivity" }
     Say "[..] Trying the Python installer instead (winget, up to 10 minutes)..." "Yellow"
-    $wout = Join-Path $dir "winget.log"
-    Add-Content $log "winget $wargs"
-    try {
-      $w = Start-Process (Get-Command winget).Source -ArgumentList $wargs -NoNewWindow -PassThru -RedirectStandardOutput $wout -RedirectStandardError "$wout.err"
-      $null = $w.Handle  # read now, or Windows PowerShell loses ExitCode
-      if (-not $w.WaitForExit($limit * 1000)) {
-        $stuck = $true
-        & (Join-Path $env:SystemRoot "System32\taskkill.exe") /T /F /PID $w.Id *> $null
-        Add-Content $log "winget was still running after $limit seconds and was stopped."
-      } elseif ($w.ExitCode -ne 0) { Say "[..] winget could not install it (code $($w.ExitCode))." "Gray" }
-    } catch { Add-Content $log "winget did not start: $_" }
-    foreach ($f in $wout, "$wout.err") { if (Test-Path $f) { Add-Content $log (Get-Content $f -Raw); Remove-Item $f -ErrorAction SilentlyContinue } }
+    $w = Run (Get-Command winget).Source $wargs (Limit 600)
+    if ($w -eq "stopped") { $stuck = $true } elseif ($w -ne 0) { Say "[..] winget could not install it ($w)." "Gray" }
     if (-not $stuck) {
       $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
       $python = Find-Python
@@ -129,29 +175,36 @@
   Say "[ok] Python $($python.V)" "Green"
 
   # slow networks that scan downloads need more patience than pip has by itself
-  $net = @("--timeout", "180", "--retries", "10", "--disable-pip-version-check")
+  $net = "--timeout 180 --retries 10"
+  if ($env:PIP_DEFAULT_TIMEOUT -or $env:PIP_RETRIES) { $net = "" }  # the person's own pip settings stand, as in setup.ps1
   & $py -m pipx --version *> $null
   if ($LASTEXITCODE -ne 0) {
-    if (-not (Step "Getting pipx, the installer Eustace uses..." { & $py -m pip install --user --quiet @net pipx })) {
+    if (-not (Step "Getting pipx, the installer Eustace uses (10 minutes at most)..." "-m pip install --user --disable-pip-version-check $net pipx" 10)) {
       Give-Up ("Could not get pipx. " + (Why)); return }
   }
   $venvs = "$(& $py -m pipx environment --value PIPX_LOCAL_VENVS 2>$null | Select-Object -Last 1)".Trim()
   if (-not $venvs) { Give-Up "pipx is installed but does not answer."; return }
+  $pipxLogs = "$(& $py -m pipx environment --value PIPX_LOG_DIR 2>$null | Select-Object -Last 1)".Trim()  # read by Step
   if (Test-Path (Join-Path $venvs "genai-cli")) {
-    Step "Removing an older install of Eustace (your settings are kept)..." { & $py -m pipx uninstall genai-cli } | Out-Null
+    Step "Removing an older install of Eustace (your settings are kept)..." "-m pipx uninstall genai-cli" 5 | Out-Null
   }
   # An Eustace that works is updated in place, so a download that fails leaves it as it was. Anything else
   # (none yet, or one that no longer starts) is installed from nothing.
   $run = Join-Path $venvs "eustace\Scripts\python.exe"
   $have = ""
   if (Test-Path $run) { $have = "$(& $run -P -m cli --version 2>&1 | Select-Object -Last 1)" }
+  # An install that was stopped midway leaves a folder pipx does not know, and pipx then refuses to install over it.
+  $half = Join-Path $venvs "eustace"
+  if ((Test-Path $half) -and -not (Test-Path (Join-Path $half "pipx_metadata.json"))) {
+    Add-Content $log "Removing the unfinished install at $half"
+    Remove-Item $half -Recurse -Force -ErrorAction SilentlyContinue
+  }
+  $install = "-m pipx install --force --python `"$py`" `"--pip-args=$net`" eustace"
   if ($have -match "^Eustace v") {
-    if (-not (Step "$have is here. Looking for a newer one..." {
-        & $py -m pipx upgrade "--pip-args=--timeout 180 --retries 10" eustace })) {
+    if (-not (Step "$have is here. Looking for a newer one..." "-m pipx upgrade `"--pip-args=$net`" eustace" 30)) {
       Give-Up ("Could not update Eustace. " + (Why) + " $have is still installed and unchanged."); return
     }
-  } elseif (-not (Step "Installing Eustace. This downloads its parts and can take a few minutes..." {
-      & $py -m pipx install --force --python $py "--pip-args=--timeout 180 --retries 10" eustace })) {
+  } elseif (-not (Step "Installing Eustace. This downloads its parts and can take a few minutes (30 at most)..." $install 30)) {
     Give-Up ("Could not install Eustace. " + (Why)); return
   }
   $version = "$(& $run -P -m eustace --version 2>&1 | Select-Object -Last 1)"

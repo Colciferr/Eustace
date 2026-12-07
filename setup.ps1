@@ -174,7 +174,7 @@ if (Test-Quiet { & $py -m pipx --version }) {
     Write-Host "[ok] pipx present"
 } else {
     Write-Host "[..] Installing pipx..." -ForegroundColor Yellow
-    & $py -m pip install --user --quiet pipx
+    & $py -m pip install --user --disable-pip-version-check pipx  # pip shows its downloads: a slow one must not look like a hang
     if ($LASTEXITCODE -ne 0 -or -not (Test-Quiet { & $py -m pipx --version })) {
         Write-Host "[!!] Could not install pipx. See output above." -ForegroundColor Red
         exit 1
@@ -198,8 +198,24 @@ if ($venvs -and (Test-Path (Join-Path "$venvs".Trim() "genai-cli"))) {
         Write-Host "[..] Could not remove it; carrying on. Afterwards you can run:  pipx uninstall genai-cli"
     }
 }
+# An install that was stopped midway leaves a folder pipx does not know, and pipx then refuses to install over it.
+if ($venvs) {
+    $half = Join-Path "$venvs".Trim() "eustace"
+    if ((Test-Path $half) -and -not (Test-Path (Join-Path $half "pipx_metadata.json"))) {
+        Remove-Item $half -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
 Write-Host "[..] Installing eustace from $here (downloads dependencies; can take several minutes) ..." -ForegroundColor Yellow
+# pipx is first told to set up its own pip from the copy inside Python and not to download it again, a download
+# that filtered networks refuse. If that fails (a Python whose own pip is too old for pipx), pipx may download it.
+$mine = $env:PIPX_DISABLE_SHARED_LIBS_AUTO_UPGRADE
+$env:PIPX_DISABLE_SHARED_LIBS_AUTO_UPGRADE = "1"
 & $py -m pipx install "$here" --force --python "$py"
+$env:PIPX_DISABLE_SHARED_LIBS_AUTO_UPGRADE = $mine
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "[..] That did not work. Trying once more..." -ForegroundColor Yellow
+    & $py -m pipx install "$here" --force --python "$py"
+}
 if ($LASTEXITCODE -ne 0) {
     Write-Host "[!!] pipx install failed. See output above." -ForegroundColor Red
     Write-Host "     If the error is a timeout, run this script again: finished downloads are cached, so each run gets further."
