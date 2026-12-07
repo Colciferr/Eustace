@@ -373,6 +373,7 @@ class IndexUpdateTests(unittest.TestCase):
             self.assertIn("Available: v2.10.0 on the package index (the newest release)", p.out.getvalue())
             argv, kwargs = p.run.calls[0]
             self.assertEqual(argv[:6], [sys.executable, "-m", "pip", "index", "versions", "eustace"])
+            self.assertIn("--no-cache-dir", argv)   # pip's ten-minute memory of the list hid 2.13.0 behind 2.12.1
             self.assertEqual(kwargs["cwd"], cli._UPDATE_HOME)  # not the project folder
 
     def test_the_newest_release_already_installed_from_the_index_installs_nothing(self):

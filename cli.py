@@ -55,7 +55,7 @@ from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
-VERSION = "2.13.0"
+VERSION = "2.13.1"
 
 # When output is redirected to a file or pipe, Windows uses the ANSI code page, which cannot encode the symbols
 # printed here; degrade to "?" instead of crashing mid-turn.
@@ -128,6 +128,9 @@ print("Installing", spec)
 pip = [sys.executable, "-m", "pip", "install", "--disable-pip-version-check"]
 if sys.argv[5:6] == ["user"]:
     pip.append("--user")  # without it pip would put a second copy in Python's own folder, behind the old one
+if "==" in spec:
+    # a release from the index: pip's remembered list of releases may be older than the one being asked for
+    pip.append("--no-cache-dir")
 # 1. anything this version newly depends on, while the working install is still in place
 # 2. Eustace itself. pip leaves a package alone when its version number is unchanged, even for a newer commit,
 #    so the reinstall is forced (and limited to Eustace by --no-deps).
@@ -203,8 +206,10 @@ def _index_releases() -> list[str]:
     """The releases of Eustace on the package index, newest first, as this install's pip sees them (so a pip.ini
     pointing at a mirror is honored). RuntimeError with a message for the user when the index cannot be read."""
     try:
+        # --no-cache-dir: pip keeps the index's list of releases for ten minutes, so an update asked for just
+        # after an earlier look would be offered the release before the newest one
         out = subprocess.run([sys.executable, "-m", "pip", "index", "versions", _DIST_NAME,
-                              "--disable-pip-version-check"],
+                              "--disable-pip-version-check", "--no-cache-dir"],
                              capture_output=True, text=True, timeout=120, cwd=_quiet_cwd(),
                              stdin=subprocess.DEVNULL, env=dict(os.environ, PIP_DEFAULT_TIMEOUT=os.environ.get(
                                  "PIP_DEFAULT_TIMEOUT", "60")))
