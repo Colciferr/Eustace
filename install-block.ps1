@@ -41,14 +41,14 @@
     $package = @{ AMD64 = "python"; ARM64 = "pythonarm64" }["$cpu"]
     if (-not $package) { Add-Content $log "No Python archive for a $cpu PC."; return }
     $feed = if ($env:EUSTACE_PYTHON_FEED) { $env:EUSTACE_PYTHON_FEED } else { "https://api.nuget.org/v3-flatcontainer" }  # tests set it
-    $target = Join-Path $env:LOCALAPPDATA "Programs\Python\Python315-eustace"  # Find-Python looks here
+    $target = Join-Path $env:LOCALAPPDATA "Programs\Python\Python314-eustace"  # Find-Python looks here
     $work = Join-Path $env:LOCALAPPDATA "Programs\Python\eustace-download"
     try {
       Remove-Item $work, $target -Recurse -Force -ErrorAction SilentlyContinue
       New-Item -ItemType Directory -Force $work -ErrorAction Stop | Out-Null
-      $release = "3.15.2"  # used when the list of releases cannot be read; otherwise the newest 3.15
+      $release = "3.14.10"  # used when the list of releases cannot be read; otherwise the newest 3.14
       if (Fetch "$feed/$package/index.json" "$work\index.json") {
-        $newest = (Get-Content "$work\index.json" -Raw | ConvertFrom-Json).versions | Where-Object { $_ -match "^3\.15\.\d+$" } |
+        $newest = (Get-Content "$work\index.json" -Raw | ConvertFrom-Json).versions | Where-Object { $_ -match "^3\.14\.\d+$" } |
           Sort-Object { [version]$_ } | Select-Object -Last 1
         if ($newest) { $release = $newest }
       }
@@ -98,7 +98,7 @@
     # prompt that never appears would otherwise hold the window forever. --disable-interactivity stops winget's own questions; an older winget
     # that does not know the flag would refuse the whole command, so it is passed only when winget lists it.
     $limit = if ("$env:EUSTACE_WINGET_SECONDS" -match "^\d+$") { [int]$env:EUSTACE_WINGET_SECONDS } else { 600 }  # tests set it shorter
-    $wargs = "install -e --id Python.Python.3.15 --scope user --accept-package-agreements --accept-source-agreements"
+    $wargs = "install -e --id Python.Python.3.14 --scope user --accept-package-agreements --accept-source-agreements"
     if ("$(winget install --help 2>&1)" -match "--disable-interactivity") { $wargs += " --disable-interactivity" }
     Say "[..] Trying the Python installer instead (winget, up to 10 minutes)..." "Yellow"
     $wout = Join-Path $dir "winget.log"

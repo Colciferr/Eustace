@@ -13,9 +13,10 @@ function Refresh-Path {
 }
 
 # Any Python 3.11 or later will do. This version is installed only when none is found.
+# 3.14 because it is the version already running on the locked-down PCs Eustace is handed out on.
 $MinPython = [version]"3.11"
-$InstallPython = "3.15"
-$InstallPythonRelease = "3.15.2"  # unpacked when the list of releases cannot be read; otherwise the newest 3.15
+$InstallPython = "3.14"
+$InstallPythonRelease = "3.14.10"  # unpacked when the list of releases cannot be read; otherwise the newest 3.14
 
 function Get-PythonInfo {
     # Runs one candidate interpreter and returns its version and full path, or nothing if it is missing or broken.

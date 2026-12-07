@@ -621,7 +621,7 @@ jobs:
           if ($out -notmatch "\[!!\] Installing Python stopped after 10 minutes") { exit 1 }
           if ($out -notmatch "STILL-OPEN") { Write-Host "PowerShell did not go on after the block."; exit 1 }
           $sent = Get-Content $argsFile -Raw
-          if ($sent -notmatch "install -e --id Python\.Python\.3\.15 .*--disable-interactivity") { Write-Host "winget was not given the flag:"; $sent; exit 1 }
+          if ($sent -notmatch "install -e --id Python\.Python\.3\.14 .*--disable-interactivity") { Write-Host "winget was not given the flag:"; $sent; exit 1 }
           Start-Sleep 2
           if (@(Get-Process ping -ErrorAction SilentlyContinue).Count -gt $before) { Write-Host "The installer's process was left running."; exit 1 }
           if ((Get-Content "$env:USERPROFILE\.eustace\install.log" -Raw) -notmatch "stopped") { exit 1 }
@@ -660,7 +660,7 @@ jobs:
           $out = ($block | & $shell -NoLogo -NoProfile -Command - 2>&1 | ForEach-Object { "$_" }) -join "`n"
           $out
           "---- install.log"; Get-Content "$env:USERPROFILE\.eustace\install.log"
-          $exe = "$local\Programs\Python\Python315-eustace\python.exe"
+          $exe = "$local\Programs\Python\Python314-eustace\python.exe"
           if (-not (Test-Path $exe)) { Write-Host "No Python was unpacked."; exit 1 }
           if ((Get-AuthenticodeSignature $exe).Status -ne "Valid") { Write-Host "The unpacked Python's signature is not valid."; exit 1 }
           if (Test-Path "$local\Programs\Python\eustace-download") { Write-Host "The download folder was left behind."; exit 1 }
@@ -668,7 +668,7 @@ jobs:
           if ($out -notmatch [regex]::Escape("[ok] $env:EUSTACE_WANT is installed. Starting it...")) { exit 1 }
           if ($out -notmatch "needs the address of your AI service") { Write-Host "Eustace itself did not start."; exit 1 }
           $cfg = (Get-Content "$env:USERPROFILE\pipx\venvs\eustace\pyvenv.cfg") -join "`n"
-          if ($cfg -notmatch "Python315-eustace") { Write-Host "Eustace was not installed with the unpacked Python:"; $cfg; exit 1 }
+          if ($cfg -notmatch "Python314-eustace") { Write-Host "Eustace was not installed with the unpacked Python:"; $cfg; exit 1 }
           # pasted again: the Python is found where it was unpacked, and nothing is downloaded
           $env:EUSTACE_PYTHON_FEED = "http://127.0.0.1:9"
           $out = ($block | & $shell -NoLogo -NoProfile -Command - 2>&1 | ForEach-Object { "$_" }) -join "`n"
@@ -696,8 +696,8 @@ jobs:
           $code = $LASTEXITCODE
           $out
           if ($code -ne 0) { Write-Host "setup.ps1 ended with $code."; exit 1 }
-          $exe = "$local\Programs\Python\Python315-eustace\python.exe"
-          if ($out -notmatch [regex]::Escape("[ok] Python 3.15 at $exe")) { Write-Host "The unpacked Python was not the one used."; exit 1 }
+          $exe = "$local\Programs\Python\Python314-eustace\python.exe"
+          if ($out -notmatch [regex]::Escape("[ok] Python 3.14 at $exe")) { Write-Host "The unpacked Python was not the one used."; exit 1 }
           if ((Get-AuthenticodeSignature $exe).Status -ne "Valid") { exit 1 }
           if (Test-Path "$local\Programs\Python\eustace-download") { Write-Host "The download folder was left behind."; exit 1 }
           if ($out -match "through winget") { Write-Host "The installer was tried as well."; exit 1 }
