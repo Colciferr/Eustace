@@ -13,8 +13,10 @@ function Refresh-Path {
 }
 
 # Any Python 3.11 or later will do. This version is installed only when none is found.
+# 3.14 because it is the version already running on the locked-down PCs Eustace is handed out on.
 $MinPython = [version]"3.11"
-$InstallPython = "3.15"
+$InstallPython = "3.14"
+$InstallPythonRelease = "3.14.10"  # unpacked when the list of releases cannot be read; otherwise the newest 3.14
 
 function Get-PythonInfo {
     # Runs one candidate interpreter and returns its version and full path, or nothing if it is missing or broken.
@@ -48,6 +50,73 @@ function Find-Python {
     return $found | Where-Object { $_ -and $_.Version -ge $MinPython } | Sort-Object Version -Descending | Select-Object -First 1
 }
 
+function Get-Download {
+    # Fetches one file; returns $true when it arrived. PowerShell's own download first, then curl.exe, which
+    # ships with Windows and gets through some proxies the first does not.
+    param([string]$Url, [string]$OutFile)
+    $ProgressPreference = "SilentlyContinue"  # the progress bar makes Windows PowerShell downloads many times slower
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072 } catch { }  # TLS 1.2
+    try { Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing; return $true } catch { }
+    $curl = Join-Path $env:SystemRoot "System32\curl.exe"
+    if (-not (Test-Path $curl)) { return $false }
+    return (Test-Quiet { & $curl -fsSL --retry 2 --connect-timeout 20 -o $OutFile $Url })
+}
+
+function Install-UnpackedPython {
+    # Puts a Python in this account's folder without running an installer: python.org publishes each release as
+    # a plain archive on nuget.org, and unpacking it is all it needs. Locked-down PCs often refuse the python.org
+    # installer (its setup window runs from the temporary folder; the "Bad Image ... 0xc0e90002" message is
+    # that refusal) while letting the signed python.exe itself run. Returns the Python, or nothing; sets
+    # $script:PythonBlocked when the PC refused to run what was unpacked.
+    $cpu = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+    $package = @{ AMD64 = "python"; ARM64 = "pythonarm64" }["$cpu"]
+    if (-not $package) { return }
+    $feed = if ($env:EUSTACE_PYTHON_FEED) { $env:EUSTACE_PYTHON_FEED } else { "https://api.nuget.org/v3-flatcontainer" }  # tests set it
+    $home3 = Join-Path $env:LOCALAPPDATA "Programs\Python"
+    $target = Join-Path $home3 ("Python" + $InstallPython.Replace(".", "") + "-eustace")  # Find-Python looks here
+    $work = Join-Path $home3 "eustace-download"
+    $saved = $ErrorActionPreference
+    $ErrorActionPreference = "Stop"
+    try {
+        Remove-Item $work, $target -Recurse -Force -ErrorAction SilentlyContinue
+        New-Item -ItemType Directory -Force -Path $work | Out-Null
+        # the newest release of the wanted series; the pinned one if the list cannot be read
+        $release = $InstallPythonRelease
+        $index = Join-Path $work "index.json"
+        if (Get-Download "$feed/$package/index.json" $index) {
+            $series = "^" + [regex]::Escape($InstallPython) + "\.\d+$"
+            $newest = (Get-Content $index -Raw | ConvertFrom-Json).versions | Where-Object { $_ -match $series } |
+                Sort-Object { [version]$_ } | Select-Object -Last 1
+            if ($newest) { $release = $newest }
+        }
+        $zip = Join-Path $work "python.zip"
+        if (-not (Get-Download "$feed/$package/$release/$package.$release.nupkg" $zip)) {
+            Write-Host "[..] The download did not get through."
+            return
+        }
+        Expand-Archive -Path $zip -DestinationPath (Join-Path $work "x") -Force
+        $tools = Join-Path $work "x\tools"
+        # Only what the Python Software Foundation signed is kept. (A signature Windows cannot trace to a root
+        # it knows still names its signer; whether the PC lets it run is tested next.)
+        $signature = Get-AuthenticodeSignature (Join-Path $tools "python.exe")
+        if ("$($signature.Status)" -in "NotSigned", "HashMismatch" -or
+            "$($signature.SignerCertificate.Subject)" -notmatch "O=Python Software Foundation") {
+            Write-Host "[..] The download is not signed by the Python Software Foundation ($($signature.Status)); not using it."
+            return
+        }
+        Move-Item $tools $target
+        $python = Get-PythonInfo (Join-Path $target "python.exe")
+        if ($python) { return $python }
+        $script:PythonBlocked = $true
+        Remove-Item $target -Recurse -Force -ErrorAction SilentlyContinue
+    } catch {
+        Write-Host "[..] Could not unpack Python: $_"
+    } finally {
+        $ErrorActionPreference = $saved
+        Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Test-Quiet {
     # Runs a native command with its output discarded; returns $true when it exits 0.
     # Windows PowerShell 5.1 wraps redirected stderr in error records, which "Stop" would turn into a
@@ -73,17 +142,28 @@ if (-not $env:PIP_RETRIES) { $env:PIP_RETRIES = "10" }
 Write-Host "== Eustace setup ==" -ForegroundColor Cyan
 Write-Host "Source: $here"
 
-# 1. Python (any 3.11 or later; installed for this user if there is none)
+# 1. Python (any 3.11 or later). When there is none, one is unpacked into this account's folder, which needs no
+# installer and no admin rights; winget's installer is the second try.
+$PythonBlocked = $false
 $python = Find-Python
-if (-not $python -and (Get-Command winget -ErrorAction SilentlyContinue)) {
-    Write-Host "[..] No Python 3.11+ found. Installing Python $InstallPython via winget (user scope)..." -ForegroundColor Yellow
+if (-not $python) {
+    Write-Host "[..] No Python 3.11+ found. Getting Python $InstallPython for your account (a 17 MB download)..." -ForegroundColor Yellow
+    $python = Install-UnpackedPython
+}
+if (-not $python -and -not $PythonBlocked -and (Get-Command winget -ErrorAction SilentlyContinue)) {
+    Write-Host "[..] Trying the Python $InstallPython installer through winget (user scope)..." -ForegroundColor Yellow
     winget install -e --id "Python.Python.$InstallPython" --scope user --accept-package-agreements --accept-source-agreements
     Refresh-Path
     $python = Find-Python
 }
 if (-not $python) {
-    Write-Host "[!!] No Python 3.11+ found and it could not be installed automatically." -ForegroundColor Red
-    Write-Host "     Install Python 3.11 or later from the Software Center or python.org, then re-run this script."
+    if ($PythonBlocked) {
+        Write-Host "[!!] This PC's security rules do not let a Python run from your own folders." -ForegroundColor Red
+    } else {
+        Write-Host "[!!] No Python 3.11+ found and it could not be installed automatically." -ForegroundColor Red
+    }
+    Write-Host "     Open the Software Center (Start menu), install Python 3.11 or later from it, then re-run this script."
+    Write-Host "     If the Software Center has no Python, ask your IT help desk for it."
     exit 1
 }
 $py = $python.Path

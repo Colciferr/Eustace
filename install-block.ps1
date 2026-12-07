@@ -24,6 +24,49 @@
     foreach ($p in $found) { Add-Content $log "Python $($p.V) at $($p.P)" }
     $found | Where-Object { $_.V -ge [version]"3.11" } | Sort-Object V -Descending | Select-Object -First 1
   }
+  function Fetch($url, $file) {
+    $ProgressPreference = "SilentlyContinue"
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072 } catch { }
+    try { Invoke-WebRequest -Uri $url -OutFile $file -UseBasicParsing -ErrorAction Stop; return $true } catch { Add-Content $log "$url : $_" }
+    $curl = Join-Path $env:SystemRoot "System32\curl.exe"
+    if (-not (Test-Path $curl)) { return $false }
+    Add-Content $log ("curl: " + "$(& $curl -fsSL --retry 2 --connect-timeout 20 -o $file $url 2>&1)")
+    $LASTEXITCODE -eq 0
+  }
+  $state = @{ blocked = $false }
+  function Unpack-Python {
+    # Python without an installer: python.org publishes each release as a plain archive on nuget.org. Locked-down
+    # PCs often refuse the python.org installer ("Bad Image ... 0xc0e90002") yet let the signed python.exe run.
+    $cpu = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+    $package = @{ AMD64 = "python"; ARM64 = "pythonarm64" }["$cpu"]
+    if (-not $package) { Add-Content $log "No Python archive for a $cpu PC."; return }
+    $feed = if ($env:EUSTACE_PYTHON_FEED) { $env:EUSTACE_PYTHON_FEED } else { "https://api.nuget.org/v3-flatcontainer" }  # tests set it
+    $target = Join-Path $env:LOCALAPPDATA "Programs\Python\Python314-eustace"  # Find-Python looks here
+    $work = Join-Path $env:LOCALAPPDATA "Programs\Python\eustace-download"
+    try {
+      Remove-Item $work, $target -Recurse -Force -ErrorAction SilentlyContinue
+      New-Item -ItemType Directory -Force $work -ErrorAction Stop | Out-Null
+      $release = "3.14.10"  # used when the list of releases cannot be read; otherwise the newest 3.14
+      if (Fetch "$feed/$package/index.json" "$work\index.json") {
+        $newest = (Get-Content "$work\index.json" -Raw | ConvertFrom-Json).versions | Where-Object { $_ -match "^3\.14\.\d+$" } |
+          Sort-Object { [version]$_ } | Select-Object -Last 1
+        if ($newest) { $release = $newest }
+      }
+      if (-not (Fetch "$feed/$package/$release/$package.$release.nupkg" "$work\python.zip")) { Say "[..] The download did not get through." "Gray"; return }
+      Expand-Archive -Path "$work\python.zip" -DestinationPath "$work\x" -Force -ErrorAction Stop
+      # only what the Python Software Foundation signed is kept; whether this PC lets it run is tested next
+      $signed = Get-AuthenticodeSignature "$work\x\tools\python.exe" -ErrorAction Stop
+      Add-Content $log "Python $release from $feed, signature $($signed.Status), $($signed.SignerCertificate.Subject)"
+      if ("$($signed.Status)" -in "NotSigned", "HashMismatch" -or "$($signed.SignerCertificate.Subject)" -notmatch "O=Python Software Foundation") {
+        Say "[..] The download is not signed by the Python Software Foundation; not using it." "Gray"; return
+      }
+      Move-Item "$work\x\tools" $target -ErrorAction Stop
+      if (Python-At "$target\python.exe" @()) { return $true }
+      $state.blocked = $true
+      Add-Content $log "The unpacked Python would not run: $($Error[0])"
+      Remove-Item $target -Recurse -Force -ErrorAction SilentlyContinue
+    } catch { Add-Content $log "Could not unpack Python: $_" } finally { Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue }
+  }
   $last = @{ said = @() }
   function Step($what, $command) {
     Say "[..] $what" "Yellow"
@@ -46,14 +89,18 @@
 
   $python = Find-Python
   $stuck = $false
-  if (-not $python -and (Get-Command winget -ErrorAction SilentlyContinue)) {
-    # winget is given 10 minutes. An installer that waits for an administrator prompt that never appears would
-    # otherwise hold the window forever. --disable-interactivity stops winget's own questions; an older winget
+  if (-not $python) {
+    Say "[..] No Python 3.11 or newer on this PC. Getting Python for your account (a 17 MB download)..." "Yellow"
+    if (Unpack-Python) { $python = Find-Python }
+  }
+  if (-not $python -and -not $state.blocked -and (Get-Command winget -ErrorAction SilentlyContinue)) {
+    # The installer is the second try. winget is given 10 minutes: an installer that waits for an administrator
+    # prompt that never appears would otherwise hold the window forever. --disable-interactivity stops winget's own questions; an older winget
     # that does not know the flag would refuse the whole command, so it is passed only when winget lists it.
     $limit = if ("$env:EUSTACE_WINGET_SECONDS" -match "^\d+$") { [int]$env:EUSTACE_WINGET_SECONDS } else { 600 }  # tests set it shorter
-    $wargs = "install -e --id Python.Python.3.15 --scope user --accept-package-agreements --accept-source-agreements"
+    $wargs = "install -e --id Python.Python.3.14 --scope user --accept-package-agreements --accept-source-agreements"
     if ("$(winget install --help 2>&1)" -match "--disable-interactivity") { $wargs += " --disable-interactivity" }
-    Say "[..] No Python 3.11 or newer on this PC. Installing Python for your account (winget, up to 10 minutes)..." "Yellow"
+    Say "[..] Trying the Python installer instead (winget, up to 10 minutes)..." "Yellow"
     $wout = Join-Path $dir "winget.log"
     Add-Content $log "winget $wargs"
     try {
@@ -74,7 +121,8 @@
   if (-not $python) {
     $why = "Eustace needs Python 3.11 or newer, and this PC has none."
     if ($stuck) { $why = "Installing Python stopped after 10 minutes, most likely waiting for an administrator prompt that never appeared." }
-    Give-Up "$why Install Python from the Software Center (or python.org), then paste these lines again."
+    if ($state.blocked) { $why = "This PC's security rules do not let a Python run from your own folders." }
+    Give-Up "$why Open the Software Center (Start menu), install Python 3.11 or newer from it, then paste these lines again."
     return
   }
   $py = $python.P

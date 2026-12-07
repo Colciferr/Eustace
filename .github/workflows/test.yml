@@ -612,14 +612,16 @@ jobs:
           $env:LOCALAPPDATA = "$nothing"
           $env:ProgramFiles = "$nothing"
           $env:EUSTACE_WINGET_SECONDS = "15"
+          $env:EUSTACE_PYTHON_FEED = "http://127.0.0.1:9"  # nothing listens there: the archive cannot be had either
           $before = @(Get-Process ping -ErrorAction SilentlyContinue).Count
           $block = (Get-Content "$env:GITHUB_WORKSPACE\install-block.ps1" -Raw) + "`n'STILL-' + 'OPEN'`n"
           $out = ($block | & $shell -NoLogo -NoProfile -Command - 2>&1 | ForEach-Object { "$_" }) -join "`n"
           $out
+          if ($out -notmatch "The download did not get through") { Write-Host "The archive was not tried first."; exit 1 }
           if ($out -notmatch "\[!!\] Installing Python stopped after 10 minutes") { exit 1 }
           if ($out -notmatch "STILL-OPEN") { Write-Host "PowerShell did not go on after the block."; exit 1 }
           $sent = Get-Content $argsFile -Raw
-          if ($sent -notmatch "install -e --id Python\.Python\.3\.15 .*--disable-interactivity") { Write-Host "winget was not given the flag:"; $sent; exit 1 }
+          if ($sent -notmatch "install -e --id Python\.Python\.3\.14 .*--disable-interactivity") { Write-Host "winget was not given the flag:"; $sent; exit 1 }
           Start-Sleep 2
           if (@(Get-Process ping -ErrorAction SilentlyContinue).Count -gt $before) { Write-Host "The installer's process was left running."; exit 1 }
           if ((Get-Content "$env:USERPROFILE\.eustace\install.log" -Raw) -notmatch "stopped") { exit 1 }
@@ -630,10 +632,11 @@ jobs:
           $ErrorActionPreference = "Continue"
           $nothing = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\nothing"
           $shell = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
-          # no python, py or winget anywhere the block looks
+          # no python, py or winget anywhere the block looks, and no archive to unpack
           $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
           $env:LOCALAPPDATA = "$nothing"
           $env:ProgramFiles = "$nothing"
+          $env:EUSTACE_PYTHON_FEED = "http://127.0.0.1:9"
           $block = (Get-Content "$env:GITHUB_WORKSPACE\install-block.ps1" -Raw) + "`n'STILL-' + 'OPEN'`n"
           $out = ($block | & $shell -NoLogo -NoProfile -Command - 2>&1 | ForEach-Object { "$_" }) -join "`n"
           $out
@@ -641,3 +644,81 @@ jobs:
           if ($out -notmatch "install\.log") { exit 1 }
           if ($out -notmatch "STILL-OPEN") { Write-Host "PowerShell did not go on after the block."; exit 1 }
           if ($out -match "Getting pipx|Installing Eustace") { Write-Host "It went on without Python."; exit 1 }
+      - name: A PC without Python and without winget gets a signed Python unpacked, and Eustace installed with it
+        # What a locked-down PC allows when it refuses the python.org installer ("Bad Image ... 0xc0e90002").
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          $ErrorActionPreference = "Continue"
+          $nothing = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\nothing"
+          $local = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\local"
+          $shell = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
+          $env:LOCALAPPDATA = "$local"
+          $env:ProgramFiles = "$nothing"
+          $block = (Get-Content "$env:GITHUB_WORKSPACE\install-block.ps1" -Raw) + "`n'STILL-' + 'OPEN'`n"
+          $out = ($block | & $shell -NoLogo -NoProfile -Command - 2>&1 | ForEach-Object { "$_" }) -join "`n"
+          $out
+          "---- install.log"; Get-Content "$env:USERPROFILE\.eustace\install.log"
+          $exe = "$local\Programs\Python\Python314-eustace\python.exe"
+          if (-not (Test-Path $exe)) { Write-Host "No Python was unpacked."; exit 1 }
+          if ((Get-AuthenticodeSignature $exe).Status -ne "Valid") { Write-Host "The unpacked Python's signature is not valid."; exit 1 }
+          if (Test-Path "$local\Programs\Python\eustace-download") { Write-Host "The download folder was left behind."; exit 1 }
+          if ($out -match "Trying the Python installer|\[!!\]") { Write-Host "Something else was tried, or it failed."; exit 1 }
+          if ($out -notmatch [regex]::Escape("[ok] $env:EUSTACE_WANT is installed. Starting it...")) { exit 1 }
+          if ($out -notmatch "needs the address of your AI service") { Write-Host "Eustace itself did not start."; exit 1 }
+          $cfg = (Get-Content "$env:USERPROFILE\pipx\venvs\eustace\pyvenv.cfg") -join "`n"
+          if ($cfg -notmatch "Python314-eustace") { Write-Host "Eustace was not installed with the unpacked Python:"; $cfg; exit 1 }
+          # pasted again: the Python is found where it was unpacked, and nothing is downloaded
+          $env:EUSTACE_PYTHON_FEED = "http://127.0.0.1:9"
+          $out = ($block | & $shell -NoLogo -NoProfile -Command - 2>&1 | ForEach-Object { "$_" }) -join "`n"
+          $out
+          if ($out -match "No Python 3\.11 or newer|\[!!\]") { Write-Host "The unpacked Python was not found again."; exit 1 }
+          if ($out -notmatch "is here\. Looking for a newer one") { exit 1 }
+
+  setup-script-no-python:
+    # setup.ps1 on a PC with no Python and no winget: it unpacks a signed Python into the account's folder (the
+    # route that needs no installer, for PCs that refuse the python.org one) and installs Eustace with it.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run setup.ps1 where no Python can be found
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Continue"
+          $nothing = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\nothing"
+          $local = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\local"
+          $shell = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
+          $env:LOCALAPPDATA = "$local"
+          $env:ProgramFiles = "$nothing"
+          $out = (& $shell -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1 2>&1 | ForEach-Object { "$_" }) -join "`n"
+          $code = $LASTEXITCODE
+          $out
+          if ($code -ne 0) { Write-Host "setup.ps1 ended with $code."; exit 1 }
+          $exe = "$local\Programs\Python\Python314-eustace\python.exe"
+          if ($out -notmatch [regex]::Escape("[ok] Python 3.14 at $exe")) { Write-Host "The unpacked Python was not the one used."; exit 1 }
+          if ((Get-AuthenticodeSignature $exe).Status -ne "Valid") { exit 1 }
+          if (Test-Path "$local\Programs\Python\eustace-download") { Write-Host "The download folder was left behind."; exit 1 }
+          if ($out -match "through winget") { Write-Host "The installer was tried as well."; exit 1 }
+          $want = (Select-String -Path cli.py -Pattern '^VERSION = "(.+)"').Matches[0].Groups[1].Value
+          $venvs = "$(& $exe -m pipx environment --value PIPX_LOCAL_VENVS | Select-Object -Last 1)".Trim()
+          $says = "$(& "$venvs\eustace\Scripts\python.exe" -P -m eustace --version | Select-Object -Last 1)"
+          if ($says -ne "Eustace v$want") { Write-Host "The install says: $says"; exit 1 }
+      - name: An archive that cannot be reached is said plainly, with the Software Center as the way on
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Continue"
+          $nothing = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\nothing"
+          $shell = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
+          $env:LOCALAPPDATA = "$nothing"
+          $env:ProgramFiles = "$nothing"
+          $env:EUSTACE_PYTHON_FEED = "http://127.0.0.1:9"
+          $out = (& $shell -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1 2>&1 | ForEach-Object { "$_" }) -join "`n"
+          $code = $LASTEXITCODE
+          $out
+          if ($code -ne 1) { Write-Host "setup.ps1 ended with $code."; exit 1 }
+          if ($out -notmatch "The download did not get through" -or $out -notmatch "Open the Software Center") { exit 1 }
+          if (Test-Path "$nothing\Programs\Python") { if (Get-ChildItem "$nothing\Programs\Python") { Write-Host "Something was left behind."; exit 1 } }
+          exit 0  # setup.ps1's own exit code, 1, is the expected one and not this step's
