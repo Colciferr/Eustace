@@ -241,9 +241,10 @@ class StreamTests(Base):
         threading.Event().wait(0.5)
         started = time.monotonic()
         stream.close()
+        self.assertLess(time.monotonic() - started, 1)   # the thread that closes (Esc was pressed) is never held up
         worker.join(5)
         self.assertFalse(worker.is_alive())
-        self.assertLess(time.monotonic() - started, 3)
+        self.assertLess(time.monotonic() - started, 3)   # and the read that was waiting ends, well before its timeout
         self.assertEqual(len(ended), 1)
         stream.close()   # a second close is harmless
 
@@ -254,6 +255,7 @@ class StreamTests(Base):
             threading.Event().wait(0.5)
             started = time.monotonic()
             worker.cancel()
+            self.assertLess(time.monotonic() - started, 1)
             worker._thread.join(5)
             self.assertFalse(worker._thread.is_alive())
             self.assertLess(time.monotonic() - started, 3)
@@ -515,9 +517,10 @@ class SecureTests(Base):
         threading.Event().wait(0.5)
         started = time.monotonic()
         stream.close()
+        self.assertLess(time.monotonic() - started, 1)   # the thread that closes (Esc was pressed) is never held up
         worker.join(5)
         self.assertFalse(worker.is_alive())
-        self.assertLess(time.monotonic() - started, 3)
+        self.assertLess(time.monotonic() - started, 3)   # and the read that was waiting ends, well before its timeout
         self.assertEqual(len(ended), 1)
 
     def test_through_a_proxy_the_tls_runs_end_to_end_inside_the_tunnel(self):

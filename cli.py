@@ -2039,10 +2039,12 @@ class _Stream:
         if self._closed:
             return
         self._closed = True
-        # Shutting the socket down wakes a read that another thread is waiting in; closing alone does not. The
-        # socket is the one _send kept: the connection lets go of its own when the service says it will close.
-        for end in (lambda: self._connection.stream_socket.shutdown(socket.SHUT_RDWR), self._response.close,
-                    self._connection.close):
+        # A read that another thread is waiting in has to be woken, and nothing here may wait for that thread
+        # (closing the response would: it shares a lock with the read). Shutting the socket down wakes the read
+        # on most systems; on Windows it takes closing the socket itself. The socket is the one _send kept: the
+        # connection lets go of its own when the service says it will close.
+        sock = getattr(self._connection, "stream_socket", None)
+        for end in (lambda: sock.shutdown(socket.SHUT_RDWR), lambda: socket.close(sock.detach())):
             try:
                 end()
             except Exception:
