@@ -166,6 +166,12 @@
   $run = Join-Path $venvs "eustace\Scripts\python.exe"
   $have = ""
   if (Test-Path $run) { $have = "$(& $run -P -m cli --version 2>&1 | Select-Object -Last 1)" }
+  # An install that was stopped midway leaves a folder pipx does not know, and pipx then refuses to install over it.
+  $half = Join-Path $venvs "eustace"
+  if ((Test-Path $half) -and -not (Test-Path (Join-Path $half "pipx_metadata.json"))) {
+    Add-Content $log "Removing the unfinished install at $half"
+    Remove-Item $half -Recurse -Force -ErrorAction SilentlyContinue
+  }
   $install = "-m pipx install --force --python `"$py`" `"--pip-args=$net`" eustace"
   if ($have -match "^Eustace v") {
     if (-not (Step "$have is here. Looking for a newer one..." "-m pipx upgrade `"--pip-args=$net`" eustace" 30)) {

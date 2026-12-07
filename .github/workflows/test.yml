@@ -619,6 +619,7 @@ jobs:
           Start-Sleep 2
           if (@(Get-Process python -ErrorAction SilentlyContinue).Count -gt $before) { Write-Host "A Python was left running."; exit 1 }
           if (Test-Path "$env:USERPROFILE\.eustace\step.log*") { Write-Host "The step's output files were left behind."; exit 1 }
+          # the next steps install over what this one left half made
       - name: A winget that never finishes is stopped, named, and leaves nothing running
         shell: powershell
         working-directory: ${{ runner.temp }}

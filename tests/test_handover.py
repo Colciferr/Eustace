@@ -84,6 +84,8 @@ class BlockTextTests(unittest.TestCase):
         self.assertEqual(steps, ["10", "5", "30", "30"])  # minutes: pipx, the old name's removal, update, install
         self.assertEqual(self.text.count("& $py -m"), 2)  # the two that only ask pipx a question
         self.assertIn("It had not finished in the time allowed and was stopped", self.text)
+        # what a stopped install leaves behind is cleared before the next try, or pipx refuses to install over it
+        self.assertLess(self.text.index('-not (Test-Path (Join-Path $half "pipx_metadata.json"))'), self.text.index("$install 30"))
         with open(os.path.join(REPO, "setup.ps1"), encoding="utf-8") as f:
             self.assertNotIn("--quiet", f.read())
 

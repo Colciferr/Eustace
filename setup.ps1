@@ -198,6 +198,13 @@ if ($venvs -and (Test-Path (Join-Path "$venvs".Trim() "genai-cli"))) {
         Write-Host "[..] Could not remove it; carrying on. Afterwards you can run:  pipx uninstall genai-cli"
     }
 }
+# An install that was stopped midway leaves a folder pipx does not know, and pipx then refuses to install over it.
+if ($venvs) {
+    $half = Join-Path "$venvs".Trim() "eustace"
+    if ((Test-Path $half) -and -not (Test-Path (Join-Path $half "pipx_metadata.json"))) {
+        Remove-Item $half -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
 Write-Host "[..] Installing eustace from $here (downloads dependencies; can take several minutes) ..." -ForegroundColor Yellow
 & $py -m pipx install "$here" --force --python "$py"
 if ($LASTEXITCODE -ne 0) {
