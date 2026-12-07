@@ -755,7 +755,8 @@ class StartScreenTests(unittest.TestCase):
                               {"role": "assistant", "content": "ok"}], name="auto_1", quiet=True)
             cli._print_start_screen()
             shown = output()
-        self.assertIn("/resume 1", shown)
+        self.assertIn("type /resume", shown)
+        self.assertNotIn("/resume 1", shown)   # a number says nothing about the conversation; /resume shows the list
         self.assertIn("Today", shown)
         self.assertIn("Leave schedule for December", shown)
         self.assertNotIn("auto_1", shown)
@@ -969,7 +970,7 @@ class SecondLookTests(unittest.TestCase):
             with sandbox():
                 cli._TURN["request"] = "old task"
                 cli._ACTIVITY.update(using=["a.pdf"], changed=[("/x/b.docx", False)])
-                cli._cmd_clear({"messages": []}, "")
+                cli._cmd_new({"messages": []}, "")
                 self.assertEqual((cli._TURN["request"], cli._ACTIVITY), ("", {"using": [], "changed": []}))
         finally:
             cli._ACTIVITY.update(saved[0])
@@ -986,7 +987,7 @@ class SecondLookTests(unittest.TestCase):
                 shown = output()
             self.assertEqual(len(client.requests), 6)                # every bare word went to the model as a message
             self.assertIn("reply 5", shown)
-            self.assertIn("Context cleared", shown)                  # /cls
+            self.assertIn("New conversation", shown)                 # /cls
             self.assertEqual(shown.count("Goodbye"), 1)              # only /quit left
         finally:
             cli._init_client, cli.MODEL, cli.AUTOSAVE_NAME = saved_init, saved_model, saved_name
@@ -1106,7 +1107,7 @@ class PolishTests(unittest.TestCase):
     def test_recent_work_never_wraps_under_its_own_row(self):
         with sandbox():
             cli.list_saved_sessions = lambda: [{"name": "auto_1", "updated_at": "2026-11-30 12:58:00",
-                                                "preview": "Please view the filepath on my clipboard. " * 5}]
+                                                "title": "Please view the filepath on my clipboard. " * 5}]
             for width in (60, 96, 140):
                 cli.console.width = width
                 before = len(output())

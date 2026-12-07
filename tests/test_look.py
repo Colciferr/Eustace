@@ -350,7 +350,7 @@ class TopRowTests(SessionCase):
             seen["after_reply"] = cli._TURN["tokens"]
             self.assertIn(f"~{cli._short_count(seen['after_reply'])} / 100k tokens", self.bar(screen))
             pipe.send_text("/clear" + ENTER)
-            wait_for(lambda: "Context cleared" in screen.transcript.plain_text())
+            wait_for(lambda: "New conversation" in screen.transcript.plain_text())
             mode(screen, "input")
             seen["after_clear"] = cli._TURN["tokens"]
             pipe.send_text(CTRL_D)
@@ -459,18 +459,17 @@ class PickerTests(SessionCase):
             seen["labels"] = [label for _, label in screen._request["options"]]
             seen["start"] = screen._request["index"]
             pipe.send_text(ENTER)
-            wait_for(lambda: "Resumed session" in screen.transcript.plain_text())
+            wait_for(lambda: "Picked up" in screen.transcript.plain_text())
             mode(screen, "input")
             pipe.send_text("/quit" + ENTER)
 
         seen = {}
         shown, screen, box, *_ = self.run_commands(script)
         self.assertEqual(seen["question"], "Resume which conversation?")
-        self.assertEqual(len(seen["labels"]), 4)
-        self.assertIn("this conversation", seen["labels"][0])                    # newest first: this run's own
-        self.assertTrue(seen["labels"][1].startswith("When is everyone on leave in January  ·  1 turn · "))
-        self.assertTrue(seen["labels"][3].startswith("Brief me on the Vultron emails"))
-        self.assertEqual(seen["start"], 1)                                       # not on the conversation already open
+        self.assertEqual(len(seen["labels"]), 3)                                 # the conversation already open is not offered
+        self.assertTrue(seen["labels"][0].startswith("When is everyone on leave in January  ·  1 request · "))
+        self.assertTrue(seen["labels"][2].startswith("Brief me on the Vultron emails"))
+        self.assertEqual(seen["start"], 0)
         self.assertIn("reply about leave", json.dumps(box["messages"]))
 
     def test_the_arrows_choose_another_and_sessions_opens_the_same_list(self):
@@ -479,16 +478,78 @@ class PickerTests(SessionCase):
             pipe.send_text("/sessions" + ENTER)
             mode(screen, "menu")
             pipe.send_text(DOWN)
-            wait_for(lambda: screen._request.get("index") == 2)
+            wait_for(lambda: screen._request.get("index") == 1)
             pipe.send_text(DOWN + UP + DOWN)
-            wait_for(lambda: screen._request.get("index") == 3)
+            wait_for(lambda: screen._request.get("index") == 2)
             pipe.send_text(ENTER)
-            wait_for(lambda: "Resumed session" in screen.transcript.plain_text())
+            wait_for(lambda: "Picked up" in screen.transcript.plain_text())
             mode(screen, "input")
             pipe.send_text("/quit" + ENTER)
 
         shown, screen, box, *_ = self.run_commands(script)
         self.assertIn("reply about vultron", json.dumps(box["messages"]))
+
+    def test_resuming_empties_the_screen_and_draws_the_earlier_conversation_again(self):
+        def script(pipe, screen):
+            mode(screen, "input")
+            seen["start"] = screen.transcript.plain_text()
+            pipe.send_text("/resume" + ENTER)
+            mode(screen, "menu")
+            seen["menu"] = drawn(screen._menu_text())
+            pipe.send_text(DOWN)
+            wait_for(lambda: screen._request.get("index") == 1)
+            seen["menu_moved"] = drawn(screen._menu_text())
+            pipe.send_text(ENTER)
+            wait_for(lambda: "Picked up" in screen.transcript.plain_text())
+            mode(screen, "input")
+            seen["resumed"], seen["started"] = screen.transcript.plain_text(), screen.started
+            pipe.send_text("/new" + ENTER)
+            wait_for(lambda: "New conversation" in screen.transcript.plain_text())
+            mode(screen, "input")
+            seen["new"], seen["started_after_new"] = screen.transcript.plain_text(), screen.started
+            pipe.send_text("/quit" + ENTER)
+
+        seen = {}
+        self.run_commands(script)
+        self.assertIn("ready", seen["start"])
+        # under the list: where the highlighted conversation left off, in the same number of rows for each
+        self.assertIn("Eustace said: reply about leave", seen["menu"])
+        self.assertIn("Eustace said: reply about msl", seen["menu_moved"])
+        self.assertNotIn("reply about leave", seen["menu_moved"])
+        self.assertEqual(seen["menu"].count("\n"), seen["menu_moved"].count("\n"))
+        # the earlier conversation is on screen, and nothing from before it is
+        self.assertNotIn("ready", seen["resumed"])
+        self.assertNotIn("/resume", seen["resumed"].split("Picked up")[0])
+        self.assertIn(" ▌ Draft the MSL-100 removal note", seen["resumed"])
+        self.assertIn("\n  reply about msl", seen["resumed"])
+        self.assertLess(seen["resumed"].index("reply about msl"), seen["resumed"].index("Picked up"))
+        self.assertTrue(seen["started"])
+        # a new conversation starts on the start screen, with none of the one before it
+        self.assertNotIn("reply about msl", seen["new"])
+        self.assertNotIn("Picked up", seen["new"])
+        self.assertIn("What do you need done?", seen["new"])
+        self.assertIn("Draft the MSL-100 removal note", seen["new"])   # ... which lists it under RECENT
+        self.assertFalse(seen["started_after_new"])
+
+    def test_a_new_conversation_scrolled_back_starts_at_its_newest_line(self):
+        from test_screen import bare_screen
+        with sandbox(approval=RecordingApproval()), bare_screen() as screen:
+            saved = cli.SCREEN, cli.console
+            cli.SCREEN, cli.console = screen, screen.console
+            try:
+                for n in range(200):
+                    cli.console.print(f"line {n}")
+                screen.scroll, screen.started = 50, True
+                screen.set_preview("half a reply")
+                cli.console.print("a question without its newline? ", end="")
+                cli._cmd_new({"messages": [{"role": "system", "content": "s"}]}, "")
+                shown = screen.transcript.plain_text()
+            finally:
+                cli.SCREEN, cli.console = saved
+        self.assertEqual((screen.scroll, screen.started, screen.preview), (0, False, ""))
+        self.assertNotIn("line 199", shown)
+        self.assertNotIn("a question without", shown)
+        self.assertLess(len(shown.splitlines()), 40)
 
     def test_escape_resumes_nothing(self):
         def script(pipe, screen):
@@ -502,13 +563,13 @@ class PickerTests(SessionCase):
 
         shown, screen, box, *_ = self.run_commands(script)
         self.assertEqual(box["messages"], [{"role": "system", "content": "s"}])
-        self.assertNotIn("Resumed session", shown)
+        self.assertNotIn("Picked up", shown)
 
     def test_a_typed_name_still_resumes_without_the_list(self):
         def script(pipe, screen):
             mode(screen, "input")
             pipe.send_text("/resume msl" + ENTER)
-            wait_for(lambda: "Resumed session" in screen.transcript.plain_text())
+            wait_for(lambda: "Picked up" in screen.transcript.plain_text())
             self.assertNotEqual(screen.mode, "menu")
             mode(screen, "input")
             pipe.send_text("/quit" + ENTER)
@@ -529,7 +590,7 @@ class PickerTests(SessionCase):
             box = {"messages": [{"role": "system", "content": "s"}]}
             with mock.patch.object(cli, "_ask_menu", side_effect=AssertionError("no arrow keys here")):
                 cli._cmd_sessions(box, "")
-                self.assertIn("Saved Sessions", output())
+                self.assertIn("Saved conversations", output())
                 cli._cmd_resume(box, "")   # as before: the newest one from an earlier run
             self.assertIn("reply about leave", json.dumps(box["messages"]))
 

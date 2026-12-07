@@ -50,7 +50,7 @@ from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
-VERSION = "2.8.1"
+VERSION = "2.10.0"
 
 # When output is redirected to a file or pipe, Windows uses the ANSI code page, which cannot encode the symbols
 # printed here; degrade to "?" instead of crashing mid-turn.
@@ -2518,7 +2518,7 @@ def build_unified_diff(old_text: str, new_text: str, path: str) -> str:
 
 class CLIApprovalHandler:
     """Approval prompt with a diff preview: an arrow-key menu on a real console, a typed letter otherwise.
-    "Approve all" covers further calls of the *same tool* for the rest of the session (until Eustace closes, /clear, or
+    "Approve all" covers further calls of the *same tool* for the rest of the session (until Eustace closes, /new, or
     /resume); requests marked always_ask (shell commands, access outside the working directory, dev-mode data
     warnings, instruction files) are never covered by it. Callers go through _permission(), which decides first
     whether the prompt is needed at all (auto mode, allow rules)."""
@@ -2535,7 +2535,7 @@ class CLIApprovalHandler:
         self.last_decision = "auto"
 
     def reset_session(self):
-        """A new conversation (/clear, /resume) forgets what was approved for the old one."""
+        """A new conversation (/new, /resume) forgets what was approved for the old one."""
         self.approved_tools.clear()
         self.last_decision = "auto"
 
@@ -3091,8 +3091,8 @@ def _checkpoints_base() -> str:
 
 
 def _checkpoints_root() -> str:
-    """This run's checkpoints (one folder per Eustace run, named like its autosave)."""
-    return os.path.join(_checkpoints_base(), AUTOSAVE_NAME)
+    """This run's checkpoints (one folder per Eustace run, named for when it started)."""
+    return os.path.join(_checkpoints_base(), RUN_NAME)
 
 
 def _turn_dir(turn: int) -> str:
@@ -7202,7 +7202,7 @@ def load_skill(name: str, file: str = "") -> str:
     if err or digest != skill["digest"]:
         return (f"Error: the files of skill '{skill['name']}' changed after it was loaded at startup"
                 f"{f' ({err})' if err else ''}, so it was not read. Tell the user; it loads again after they run "
-                "/clear or restart Eustace and approve the new version.")
+                "/new or restart Eustace and approve the new version.")
     rel = str(file or "SKILL.md").strip().replace("\\", "/")
     target = os.path.realpath(os.path.join(skill["dir"], *[p for p in rel.split("/") if p]))
     inside = os.path.normcase(target).startswith(os.path.normcase(skill["dir"]) + os.sep)
@@ -7718,7 +7718,7 @@ def _remember_usage_option(model: str, works: bool) -> None:
 
 
 def _reset_usage_anchor() -> None:
-    """The conversation was replaced (/clear, /resume, compaction): its last measured size no longer applies."""
+    """The conversation was replaced (/new, /resume, compaction): its last measured size no longer applies."""
     _USAGE.update(anchor_tokens=0, anchor_chars=0)
 
 
@@ -8370,6 +8370,28 @@ def _render_markdown(text: str) -> Markdown:
     return Markdown(_sanitize_for_display(text), hyperlinks=False)
 
 
+def _show_reply(reply: str, model: str = "") -> None:
+    """One of Eustace's replies in the conversation. model names what wrote it, when that is known."""
+    console.print()
+    if SCREEN is not None:
+        # In the full-screen view only the user's messages are marked (_UserMessage). Everything
+        # unmarked is Eustace, so a reply has no label and no box.
+        console.print(Padding(_render_markdown(reply), (0, 2, 0, 2)))
+        if model:
+            _detail(f"  [dim]{escape(model)}[/dim]")
+        return
+    console.print(
+        Panel(
+            _render_markdown(reply),
+            title="[bold cyan]Eustace[/bold cyan]" + (f" [dim]({escape(model)})[/dim]" if model else ""),
+            title_align="left",
+            border_style="cyan",
+            box=_panel_box(),
+            padding=(0, 1),
+        )
+    )
+
+
 MAX_TOOL_RESULT_CHARS = 30000
 MAX_TOOL_ROUNDS = 40
 ARG_PREVIEW_CHARS = 120
@@ -8789,8 +8811,7 @@ def _request_label(messages: list[dict]) -> str:
     """The user's latest request, as /undo names it: its first line, without a note Eustace put in front."""
     for m in reversed(messages):
         if m.get("role") == "user":
-            text = re.sub(r"\A\[Note from Eustace:.*?\]\n\n", "", str(m.get("content") or ""), flags=re.S)
-            return next((line for line in text.splitlines() if line.strip()), "")
+            return next((line for line in _typed_request(m).splitlines() if line.strip()), "")
     return ""
 
 
@@ -8919,25 +8940,8 @@ def run_agent_turn(messages: list[dict], request: str | None = None):
                 break
 
             _ROUND["named"] = bool(full_reply)   # classic layout: a reply's box carries Eustace's name
-            if full_reply and SCREEN is not None:
-                # In the full-screen view only the user's messages are marked (_UserMessage). Everything
-                # unmarked is Eustace, so a reply has no label and no box.
-                console.print()
-                console.print(Padding(_render_markdown(full_reply), (0, 2, 0, 2)))
-                _detail(f"  [dim]{escape(short_model_label(MODEL))}{' | DEV' if DEV_MODE else ''}[/dim]")
-                partial_reply = ""
-            elif full_reply:
-                console.print()
-                console.print(
-                    Panel(
-                        _render_markdown(full_reply),
-                        title=f"[bold cyan]Eustace[/bold cyan] [dim]({short_model_label(MODEL)}{' | DEV' if DEV_MODE else ''})[/dim]",
-                        title_align="left",
-                        border_style="cyan",
-                        box=_panel_box(),
-                        padding=(0, 1),
-                    )
-                )
+            if full_reply:
+                _show_reply(full_reply, f"{short_model_label(MODEL)}{' | DEV' if DEV_MODE else ''}")
                 partial_reply = ""
 
             if tool_calls_buffer:
@@ -9101,10 +9105,22 @@ def compact_messages(messages: list[dict]) -> list[dict]:
 
     return [
         {"role": "system", "content": build_system_prompt()},
-        {"role": "user", "content": f"[Context compacted] Summary of our conversation so far:\n\n{summary}"
+        {"role": "user", "content": f"{COMPACTED_MARK} Summary of our conversation so far:\n\n{summary}"
                                     + (f"\n\nCurrent checklist:\n{tasks_summary()}" if _TASKS else "")},
-        {"role": "assistant", "content": "Understood. I have the summary and will continue from here."},
+        {"role": "assistant", "content": COMPACTED_REPLY},
     ]
+
+def _compacted_into_new_file(messages: list[dict], before_summary=lambda: None) -> list[dict]:
+    """The summary that replaces a conversation. The whole conversation is saved first and keeps its file, so
+    /resume can still bring it back; what follows the summary is saved to a new file under the same title."""
+    title, full = _conversation_title(messages), AUTOSAVE_NAME
+    kept = save_session(messages, quiet=True)
+    before_summary()
+    compacted = compact_messages(messages)
+    if kept:
+        start_conversation_file(title=title, continues=full)
+    return compacted
+
 
 def _auto_compact(messages: list[dict]) -> bool:
     """Before a request: when the conversation is past the size set for this model, it is saved and replaced by
@@ -9116,8 +9132,7 @@ def _auto_compact(messages: list[dict]) -> bool:
         return False
     request = messages.pop() if messages[-1].get("role") == "user" else None
     try:
-        save_session(messages, quiet=True)
-        messages[:] = compact_messages(messages)
+        messages[:] = _compacted_into_new_file(messages)
         console.print(f"  [dim cyan]✓ The conversation had grown to about {_short_count(size)} tokens (limit {_short_count(limit)}), so it "
                       "was summarized to keep requests small. The full conversation is saved; /resume lists it.[/dim cyan]")
         return True
@@ -9139,28 +9154,98 @@ def _shrink_after_refusal(messages: list[dict], turn_start: int, turn: int, erro
     console.print("  [dim yellow]The conversation has grown past what the model accepts. Summarizing it and carrying on...[/dim yellow]")
     request = messages[turn_start - 1].get("content") if 0 < turn_start <= len(messages) else ""
     _close_open_tool_calls(messages, turn_start)
-    save_session(messages, quiet=True)
-    clear_old_results(messages, turn)
     try:
-        compacted = compact_messages(messages)
+        compacted = _compacted_into_new_file(messages, before_summary=lambda: clear_old_results(messages, turn))
     except KeyboardInterrupt:
         raise
     except Exception:
         raise error from None
     messages[:] = compacted + [{"role": "user", "content":
-                                "Carry on with this request. The summary above was made partway through it, so do not "
+                                f"{CARRY_ON_MARK} The summary above was made partway through it, so do not "
                                 f"repeat what it says is already done:\n\n{request}"}]
     return len(messages)
 
 
 # =====================================================================
-# PERSISTENT SESSIONS (/save, /resume, /sessions, autosave)
+# PERSISTENT SESSIONS (/save, /resume, /sessions, /new, autosave)
 # =====================================================================
 
 SESSIONS_DIR = os.path.join(EUSTACE_HOME, "sessions")
-MAX_AUTOSAVES = 10
-# Each run autosaves to its own file, so starting a new conversation never overwrites the previous one.
-AUTOSAVE_NAME = datetime.now().strftime("auto_%Y%m%d_%H%M%S")
+MAX_AUTOSAVES = 30
+# Each conversation autosaves to its own file, so starting a new one never overwrites the one before it.
+# AUTOSAVE_NAME is the file of the conversation that is open now: /new moves to a fresh name, /resume takes up the
+# name of the conversation it brings back, and a summarized conversation carries on under a new name beside the
+# full one. RUN_NAME never changes while Eustace runs; /undo's checkpoints are filed under it.
+AUTOSAVE_NAME = RUN_NAME = datetime.now().strftime("auto_%Y%m%d_%H%M%S")
+_AUTOSAVE_FILE = r"auto_\d{8}_\d{6}"
+# What a conversation keeps when it moves to another file or comes back from one: its title (the first thing asked,
+# which a summary no longer contains) and the file that holds its unsummarized version. It applies only while
+# AUTOSAVE_NAME is still the name it was recorded for. "written" is when this window last saw that file change
+# (None: it has no file yet), which is how a save notices that another Eustace window has saved to it since.
+_CARRIED = {"name": AUTOSAVE_NAME, "title": "", "continues": "", "written": None}
+
+COMPACTED_MARK = "[Context compacted]"
+COMPACTED_REPLY = "Understood. I have the summary and will continue from here."
+CARRY_ON_MARK = "Carry on with this request."
+_SKILL_RAN = re.compile(r"\n\n\[The user ran /(\S+)\. Follow the skill above for this request\.\]\n\n")
+
+
+def _typed_request(message: dict) -> str:
+    """What the user typed for a user message, without what Eustace wrapped around it: a note put in front, or a
+    skill's instructions (shown as the /shortcut that loaded them). "" for a message Eustace wrote itself (the
+    summary of a compacted conversation and the line that carries a request on after one)."""
+    text = _message_text(message)
+    if text.startswith((COMPACTED_MARK, CARRY_ON_MARK)):
+        return ""
+    text = re.sub(r"\A\[Note from Eustace:.*?\]\n\n", "", text, flags=re.S)
+    ran = list(_SKILL_RAN.finditer(text)) if text.startswith("[Skill ") else []
+    if ran:   # the last match: nothing in the skill's own text can end the wrapper early
+        ask = text[ran[-1].end():]
+        text = f"/{ran[-1].group(1)}" + ("" if ask.startswith("(no further details") else f" {ask}")
+    return text
+
+
+def _first_asked(messages: list[dict]) -> str:
+    """The first line of the first thing the user typed in messages, as a title; "" when nothing was."""
+    for m in messages:
+        if m.get("role") == "user":
+            first = next((line for line in _typed_request(m).splitlines() if line.strip()), "")
+            if first:
+                return _clean_line(first, 70)
+    return ""
+
+
+def _conversation_title(messages: list[dict]) -> str:
+    """The open conversation named by the first thing asked in it, which after a summary only its record has."""
+    if _CARRIED["title"] and _CARRIED["name"] == AUTOSAVE_NAME:
+        return _CARRIED["title"]
+    return _first_asked(messages)
+
+
+def _fresh_autosave_name() -> str:
+    """An autosave name no conversation has yet: the time now, or the first free second after it."""
+    when = datetime.now()
+    while True:
+        name = when.strftime("auto_%Y%m%d_%H%M%S")
+        if name not in (AUTOSAVE_NAME, RUN_NAME) and not os.path.exists(os.path.join(SESSIONS_DIR, f"{name}.json")):
+            return name
+        when += timedelta(seconds=1)
+
+
+def start_conversation_file(name: str = "", title: str = "", continues: str = "") -> None:
+    """Points the autosave at another file: name (a conversation being resumed) or a fresh one. The conversation
+    saved under the old name stays as it is."""
+    global AUTOSAVE_NAME
+    AUTOSAVE_NAME = name or _fresh_autosave_name()
+    _CARRIED.update(name=AUTOSAVE_NAME, title=title, continues=continues,
+                    written=_modified(os.path.join(SESSIONS_DIR, f"{AUTOSAVE_NAME}.json")))
+
+
+def _modified(path: str) -> float | None:
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return None
 
 
 def _sanitize_session_name(name: str) -> str:
@@ -9169,27 +9254,37 @@ def _sanitize_session_name(name: str) -> str:
 
 
 def save_session(messages: list[dict], name: str = "", quiet: bool = False) -> str:
-    """Saves non-system conversation messages to ~/.eustace/sessions/<name>.json (default: this run's autosave)."""
-    slug = _sanitize_session_name(name or AUTOSAVE_NAME)
-    path = os.path.join(SESSIONS_DIR, f"{slug}.json")
-
+    """Saves non-system conversation messages to ~/.eustace/sessions/<name>.json (default: this conversation's autosave)."""
     non_sys = [m for m in messages if m.get("role") != "system"]
     if not non_sys:
         if not quiet:
             console.print("[dim yellow]Nothing to save yet (conversation is empty).[/dim yellow]")
         return ""
 
-    first_user = next((m.get("content", "") for m in non_sys if m.get("role") == "user"), "")
+    slug = _sanitize_session_name(name or AUTOSAVE_NAME)
+    path = os.path.join(SESSIONS_DIR, f"{slug}.json")
+    autosave = slug == AUTOSAVE_NAME == _CARRIED["name"]
+    if autosave and _modified(path) not in (None, _CARRIED["written"]):
+        # Another Eustace window resumed this conversation and has saved it since. Its copy keeps the file;
+        # this window's carries on in a file of its own, so neither overwrites the other.
+        start_conversation_file(title=_conversation_title(non_sys), continues=_CARRIED["continues"])
+        slug = AUTOSAVE_NAME
+        path = os.path.join(SESSIONS_DIR, f"{slug}.json")
+
     payload = {
         "name": slug,
+        "title": _conversation_title(non_sys),
         "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "backend": BACKEND_NAME,
         "cwd": os.getcwd(),
-        "turn_count": sum(1 for m in non_sys if m.get("role") == "user"),
-        "preview": str(first_user)[:100],
+        "turn_count": sum(1 for m in non_sys if m.get("role") == "user" and _typed_request(m)),
         "messages": non_sys,
     }
+    if autosave and _CARRIED["continues"]:
+        payload["continues"] = _CARRIED["continues"]
     _write_json_atomic(path, payload)
+    if autosave:
+        _CARRIED["written"] = _modified(path)
     if slug == AUTOSAVE_NAME:
         _prune_autosaves()
 
@@ -9199,22 +9294,45 @@ def save_session(messages: list[dict], name: str = "", quiet: bool = False) -> s
 
 
 def _prune_autosaves() -> None:
-    """Keeps the newest MAX_AUTOSAVES per-run autosave files; named sessions are never pruned."""
+    """Keeps the MAX_AUTOSAVES autosaved conversations used most recently (and always the open one); named
+    sessions are never pruned."""
+    def used(fname: str) -> tuple[float, str]:
+        try:
+            return os.path.getmtime(os.path.join(SESSIONS_DIR, fname)), fname
+        except OSError:
+            return 0.0, fname
+
     try:
-        autos = sorted(f for f in os.listdir(SESSIONS_DIR) if re.fullmatch(r"auto_\d{8}_\d{6}\.json", f))
-        for stale in autos[:-MAX_AUTOSAVES]:  # the timestamped names sort chronologically
-            os.remove(os.path.join(SESSIONS_DIR, stale))
+        autos = sorted((f for f in os.listdir(SESSIONS_DIR) if re.fullmatch(_AUTOSAVE_FILE + r"\.json", f)), key=used)
         keep = {f[:-len(".json")] for f in autos[-MAX_AUTOSAVES:]} | {AUTOSAVE_NAME}
         for f in os.listdir(SESSIONS_DIR):   # the cleared tool results kept beside each autosave go with it
-            m = re.fullmatch(r"(auto_\d{8}_\d{6})\.results\.jsonl", f)
+            m = re.fullmatch(rf"({_AUTOSAVE_FILE})(\.results\.jsonl|\.json)", f)
             if m and m.group(1) not in keep:
                 os.remove(os.path.join(SESSIONS_DIR, f))
     except OSError:
         pass
 
 
+def _session_messages(data) -> list[dict]:
+    """The messages of a saved session file's contents; [] when it does not hold a conversation Eustace could
+    carry on (not one it wrote: a message or a tool call in it has the wrong shape)."""
+    messages = data.get("messages") if isinstance(data, dict) else None
+    if not isinstance(messages, list):
+        return []
+    for m in messages:
+        if not isinstance(m, dict) or m.get("role") not in ("user", "assistant", "tool"):
+            return []
+        calls = m.get("tool_calls") or []
+        if not isinstance(calls, list) or not all(
+                isinstance(c, dict) and isinstance(c.get("function"), dict) and isinstance(c["function"].get("name"), str)
+                for c in calls):
+            return []
+    return messages
+
+
 def list_saved_sessions() -> list[dict]:
-    """Returns metadata for all saved sessions in ~/.eustace/sessions/, newest first."""
+    """Returns metadata for all saved sessions in ~/.eustace/sessions/, most recently used first. A file that
+    cannot be read, or holds no conversation, is left out."""
     if not os.path.exists(SESSIONS_DIR):
         return []
     items = []
@@ -9225,59 +9343,75 @@ def list_saved_sessions() -> list[dict]:
         try:
             with open(fpath, "r", encoding="utf-8") as f:
                 data = json.load(f)
+            messages = _session_messages(data)
+            if not messages:
+                continue
+            asked = [t for t in (_typed_request(m) for m in messages if m["role"] == "user") if t.strip()]
+            said = next((_message_text(m) for m in reversed(messages)
+                         if m["role"] == "assistant" and _message_text(m).strip() and _message_text(m) != COMPACTED_REPLY), "")
             items.append({
-                "name": data.get("name", fname[:-5]),
-                "updated_at": data.get("updated_at", ""),
-                "turn_count": data.get("turn_count", 0),
-                "preview": data.get("preview", ""),
+                "name": fname[:-len(".json")],   # the file's own name: what a resumed conversation saves back to
+                "title": (data.get("title") if isinstance(data.get("title"), str) else "") or _first_asked(messages),
+                "updated_at": str(data.get("updated_at", "")),
+                "turn_count": len(asked),
+                "cwd": data.get("cwd") if isinstance(data.get("cwd"), str) else "",
+                "continues": data.get("continues") if isinstance(data.get("continues"), str) else "",
+                "last_request": _clean_line(asked[-1], 300) if asked else "",
+                "last_reply": _clean_line(said[:2000], 300),
                 "mtime": os.path.getmtime(fpath),
                 "path": fpath,
             })
         except Exception:
             continue
-    items.sort(key=lambda x: x["mtime"], reverse=True)
+    items.sort(key=lambda x: (x["mtime"], x["name"]), reverse=True)
+    summarized = {item["continues"] for item in items}
+    for item in items:
+        item["summarized_later"] = item["name"] in summarized   # the full version of one that carried on as a summary
     return items
 
 
-def load_session(target: str = "") -> list[dict] | None:
-    """Loads a saved session by name or 1-based index (default: the most recent one from an earlier run)
-    and prepends the fresh system prompt."""
-    sessions = list_saved_sessions()
-    if not sessions:
-        console.print("[dim yellow]No saved sessions found.[/dim yellow]")
-        return None
+def resumable_sessions() -> list[dict]:
+    """The saved conversations other than the one that is open, most recently used first. /resume's numbers count
+    down this list, so a number means the same conversation before and after the open one is first saved."""
+    return [s for s in list_saved_sessions() if s["name"] != AUTOSAVE_NAME]
 
-    chosen = None
+
+def find_session(target: str = "") -> dict | None:
+    """The saved session with this name or 1-based number (default: the most recently used one that is not open).
+    Says why when there is none."""
+    sessions = resumable_sessions()
     t = target.strip()
-    if not t:
-        chosen = next((s for s in sessions if s["name"] != AUTOSAVE_NAME), None)
-        if chosen is None:
-            console.print("[dim yellow]No earlier session to resume.[/dim yellow]")
-            return None
-    elif t.isdigit():
-        idx = int(t) - 1
-        if 0 <= idx < len(sessions):
-            chosen = sessions[idx]
-    else:
-        slug = _sanitize_session_name(t)
-        for s in sessions:
-            if s["name"].lower() == slug.lower():
-                chosen = s
-                break
-
-    if not chosen:
-        console.print(f"[bold red]Session '{escape(t)}' not found.[/bold red] Use [cyan]/sessions[/cyan] to list available sessions.")
+    if not sessions:
+        console.print("[dim yellow]No earlier session to resume.[/dim yellow]" if list_saved_sessions()
+                      else "[dim yellow]No saved sessions found.[/dim yellow]")
         return None
+    if not t:
+        return sessions[0]
+    slug = _sanitize_session_name(t).lower()
+    chosen = next((s for s in sessions if s["name"].lower() == slug), None)   # a session named "2" beats number 2
+    if chosen is None and t.isdigit() and 1 <= int(t) <= len(sessions):
+        chosen = sessions[int(t) - 1]
+    if chosen is None:
+        console.print(f"[bold red]Session '{escape(_visible_controls(t))}' not found.[/bold red] Use [cyan]/resume[/cyan] to list the saved ones.")
+    return chosen
 
-    with open(chosen["path"], "r", encoding="utf-8") as f:
-        data = json.load(f)
 
-    restored = [{"role": "system", "content": build_system_prompt()}] + data.get("messages", [])
-    console.print(
-        f"[dim cyan]✓ Resumed session '[bold]{escape(chosen['name'])}[/bold]' "
-        f"({chosen['turn_count']} turns, last active {chosen['updated_at']})[/dim cyan]"
-    )
-    return restored
+def load_session(target: "str | dict" = "") -> list[dict] | None:
+    """The conversation of a saved session (a find_session result, or what find_session takes), with the fresh
+    system prompt in front. None, with the reason said, when there is nothing to load."""
+    item = target if isinstance(target, dict) else find_session(target)
+    if item is None:
+        return None
+    try:
+        with open(item["path"], "r", encoding="utf-8") as f:
+            messages = _session_messages(json.load(f))
+    except (OSError, ValueError):
+        messages = []
+    if not messages:
+        console.print(f"[bold red]The saved session '{escape(item['name'])}' could not be read.[/bold red]")
+        return None
+    return [{"role": "system", "content": build_system_prompt()}] + messages
+
 
 def select_model_interactive(arg: str = "") -> str:
     """Interactive /model selector that updates global MODEL and saves to <EUSTACE_HOME>/config.json."""
@@ -9513,14 +9647,30 @@ def _menu_window(count: int, current: int | None, rows: int = MENU_ROWS) -> tupl
     return first, first + rows
 
 
-def _ask_menu(question: str, options: list[tuple[str, str]], allow_view: bool = False, index: int | None = None) -> str | None:
+MENU_NOTE_ROWS = 3   # rows under a list for what is known about the highlighted choice
+
+
+def _menu_note_rows(notes: dict | None, options: list[tuple[str, str]], index: int | None, room: int) -> list[str]:
+    """The rows under a list that describe its highlighted choice: none for a list without notes, else always
+    MENU_NOTE_ROWS of them (blank where there is nothing to say), so the list keeps its place as the highlight
+    moves. A row too long for the window ends in …"""
+    if not notes:
+        return []
+    rows = str(notes.get(options[index][0], "")).split("\n") if index is not None and 0 <= index < len(options) else []
+    rows = [r if cell_len(r) <= room else set_cell_size(r, max(room - 1, 1)).rstrip() + "…" for r in rows[:MENU_NOTE_ROWS]]
+    return rows + [""] * (MENU_NOTE_ROWS - len(rows))
+
+
+def _ask_menu(question: str, options: list[tuple[str, str]], allow_view: bool = False, index: int | None = None,
+              notes: dict[str, str] | None = None) -> str | None:
     """Arrow-key menu. Returns the chosen option's key, "view" (V, when allowed), or None when cancelled.
+    notes gives, for an option's key, up to MENU_NOTE_ROWS lines shown under the list while it is highlighted.
 
     Nothing is highlighted at first and only Enter confirms, so neither a stray key nor text typed before the
     menu appeared can choose an option; pending keystrokes are discarded before it is shown. A list the user
     asked for by name (/resume, /model) passes index to start on a choice: Enter then takes it."""
     if SCREEN is not None:
-        return SCREEN.ask_menu(question, options, allow_view, index)
+        return SCREEN.ask_menu(question, options, allow_view, index, notes)
     kb = _need("prompt_toolkit.key_binding", UI_FEATURE).KeyBindings()
     layout = _need("prompt_toolkit.layout", UI_FEATURE)
     controls = _need("prompt_toolkit.layout.controls", UI_FEATURE)
@@ -9562,6 +9712,9 @@ def _ask_menu(question: str, options: list[tuple[str, str]], allow_view: bool = 
             parts.append((style, f"{mark}{i + 1}. {label}\n"))
         if last < len(options):
             parts.append(("class:status", f"  ↓ {len(options) - last} more\n"))
+        parts += [("class:status", f"\n     {row}") for row in _menu_note_rows(notes, options, chosen["index"], console.width - 6)]
+        if notes:
+            parts.append(("", "\n"))
         hint = "↑↓ to move · Enter to confirm · Esc to cancel" + (" · V to view the full diff" if allow_view else "")
         parts.append(("class:status", "\n" + hint))
         return parts
@@ -9928,6 +10081,12 @@ class _Transcript:
                 del first["rows"][:cut]
                 self._count -= cut
                 break
+
+    def clear(self) -> None:
+        """Forgets everything shown (a new conversation, or another one brought back)."""
+        with self._lock:
+            self.entries, self._pending, self._count, self._open = [], "", 0, None
+        self.on_change()
 
     def stale(self, width: int) -> bool:
         """True if any entry was drawn for a width other than this one."""
@@ -10538,6 +10697,8 @@ class _Screen:
                 parts.append((style, f"{lead if n == 0 else ' ' * cell_len(lead)}{row} \n", click))
         if last < len(options):
             parts.append(("class:hint", f"   ↓ {len(options) - last} more\n"))
+        parts += [("class:hint", f"      {row}\n")
+                  for row in [""] * bool(req.get("notes")) + _menu_note_rows(req.get("notes"), options, req.get("index"), room - 6)]
         return parts[:-1] + [(parts[-1][0], parts[-1][1].rstrip("\n"), *parts[-1][2:])]
 
     def _menu_click(self, i: int):
@@ -10636,8 +10797,9 @@ class _Screen:
         return self._ask("input", self.editor)
 
     def ask_menu(self, question: str, options: list[tuple[str, str]], allow_view: bool = False,
-                 index: int | None = None) -> str | None:
-        return self._ask("menu", self.body, question=question, options=options, index=index, allow_view=allow_view)
+                 index: int | None = None, notes: dict[str, str] | None = None) -> str | None:
+        return self._ask("menu", self.body, question=question, options=options, index=index, allow_view=allow_view,
+                         notes=notes)
 
     def ask_line(self, prompt: str) -> str:
         return self._ask("line", self.line, prompt=prompt)
@@ -10834,9 +10996,7 @@ def _read_user_input(messages: list[dict]) -> str:
     _TURN["tokens"] = _estimate_tokens(messages)   # the top row's size; every change to the conversation ends here
     if SCREEN is not None:
         text = SCREEN.read_input()
-        console.print()
-        console.print(Rule(Text(f" {datetime.now():%H:%M} ", style=THEME["dim"]), align="right", style=THEME["line"]))
-        console.print(_UserMessage(_sanitize_for_display(text)))
+        _show_user_message(text, f"{datetime.now():%H:%M}")
         return text
     if not _ui_enabled():
         badge = ("[bold red]ADMIN[/bold red] " if ELEVATED else "") + ("[bold yellow]AUTO[/bold yellow] " if PERMISSION_MODE == "auto" else "")
@@ -10848,9 +11008,19 @@ def _read_user_input(messages: list[dict]) -> str:
     left = f"{short_model_label(MODEL)}{' · DEV' if DEV_MODE else ''} · {folder}"
     console.print()
     text = _prompt_box(left, _tokens_label(_estimate_tokens(messages)))
-    # The box erases itself; leave the message in the transcript the way a plain prompt would
-    console.print("[bold cyan]>[/bold cyan] " + escape(_sanitize_for_display(text)).replace("\n", "\n  "))
+    _show_user_message(text)   # the box erases itself; the message stays in the transcript
     return text
+
+
+def _show_user_message(text: str, when: str = "") -> None:
+    """Something the user typed, in the conversation: under a rule (with the time, when it is known) and marked
+    in the full-screen view, after a > the way a plain prompt leaves it in the classic layout."""
+    if SCREEN is None:
+        console.print("[bold cyan]>[/bold cyan] " + escape(_sanitize_for_display(text)).replace("\n", "\n  "))
+        return
+    console.print()
+    console.print(Rule(Text(f" {when} ", style=THEME["dim"]) if when else "", align="right", style=THEME["line"]))
+    console.print(_UserMessage(_sanitize_for_display(text)))
 
 
 class _Quit(Exception):
@@ -10955,7 +11125,7 @@ def _cmd_status(state: dict, arg: str) -> None:
         f"  [dim]Model:[/dim]    {escape(MODEL)} [dim]({escape(BACKEND_NAME)})[/dim]\n"
         f"  [dim]Endpoint:[/dim] {escape(BACKEND_BASE_URL)} [dim]· {escape(API_STATUS_LABELS[API_STATUS['state']])}[/dim]\n"
         f"  [dim]Folder:[/dim]   {escape(os.getcwd())}\n"
-        f"  [dim]Session:[/dim]  {escape(AUTOSAVE_NAME)} [dim]({turns} turns, {_tokens_label(_estimate_tokens(state['messages']))}; /cost has more)[/dim]\n"
+        f"  [dim]Session:[/dim]  {escape(_conversation_title(state['messages']) or 'new conversation')} [dim]({escape(AUTOSAVE_NAME)} · {turns} turns, {_tokens_label(_estimate_tokens(state['messages']))}; /cost has more)[/dim]\n"
         f"  [dim]Mode:[/dim]     {'auto' if PERMISSION_MODE == 'auto' else 'default (asks before writes and commands)'} "
         f"[dim]· {len(get_allow_rules())} allow rule(s)[/dim]"
         + (" [bold red]· running as Administrator: auto mode unavailable[/bold red]" if ELEVATED else "") + "\n"
@@ -10974,74 +11144,160 @@ def _can_pick() -> bool:
     return SCREEN is not None or _ui_enabled()
 
 
-def _pick_session() -> str | None:
-    """/resume and /sessions: the saved conversations as a list to choose from with the arrow keys, newest
-    first, starting on the newest one from an earlier run. Returns what load_session takes, or None."""
-    saved = list_saved_sessions()
+def _session_line(item: dict) -> str:
+    """A saved conversation in one line: what was first asked, how much was asked, and when it was last used."""
+    title = _session_title(item)
+    title = title if cell_len(title) <= 48 else set_cell_size(title, 47).rstrip() + "…"
+    turns = item.get("turn_count", 0)
+    return (f"{title}  ·  {turns} request{'' if turns == 1 else 's'} · {_session_when(item)}"
+            + (" · full version, before it was summarized" if item.get("summarized_later") else ""))
+
+
+def _session_note(item: dict) -> str:
+    """What the list says under a highlighted conversation: where it left off, and the folder it was in."""
+    rows = []
+    if item.get("last_request") and item.get("turn_count", 0) > 1:
+        rows.append(f"Last asked:   {item['last_request']}")
+    if item.get("last_reply"):
+        rows.append(f"Eustace said: {item['last_reply']}")
+    if item.get("cwd"):
+        rows.append(f"Folder:       {_visible_controls(item['cwd'])}")
+    return "\n".join(rows)
+
+
+def _pick_session() -> dict | None:
+    """/resume and /sessions: the saved conversations as a list to choose from with the arrow keys, most recently
+    used first, with where the highlighted one left off shown under the list. The conversation that is open is
+    not in it. Returns the chosen one, or None."""
+    saved = resumable_sessions()
     if not saved:
-        console.print("[dim yellow]No saved sessions yet.[/dim yellow]")
+        console.print("[dim yellow]No saved sessions yet.[/dim yellow]" if not list_saved_sessions() else
+                      "[dim yellow]No earlier session to resume.[/dim yellow]")
         return None
-    options = []
-    for number, item in enumerate(saved, start=1):
-        title = _session_title(item)
-        title = title if cell_len(title) <= 48 else set_cell_size(title, 47).rstrip() + "…"
-        turns = item["turn_count"]
-        here = " · this conversation" if item["name"] == AUTOSAVE_NAME else ""
-        options.append((str(number), f"{title}  ·  {turns} turn{'' if turns == 1 else 's'} · {_session_when(item)}{here}"))
-    start = next((i for i, item in enumerate(saved) if item["name"] != AUTOSAVE_NAME), 0)
-    picked = _ask_menu("Resume which conversation?", options, index=start)
+    picked = _ask_menu("Resume which conversation?", [(str(n), _session_line(item)) for n, item in enumerate(saved)],
+                       index=0, notes={str(n): _session_note(item) for n, item in enumerate(saved)})
     if picked is None:
         console.print("  [dim]Nothing resumed.[/dim]")
-    return picked
+        return None
+    return saved[int(picked)]
+
+
+REPLAY_REQUESTS = 30   # how many of a resumed conversation's requests are drawn again (the model gets all of them)
+
+
+def _clear_view(started: bool) -> None:
+    """Empties the window for another conversation. started: whether that conversation has anything in it yet
+    (the full-screen view keeps its side panel off the start screen)."""
+    if SCREEN is not None:
+        SCREEN.transcript.clear()
+        SCREEN.scroll, SCREEN.started = 0, started
+        SCREEN.set_preview("")
+    else:
+        console.clear()
+
+
+def _replay_conversation(messages: list[dict]) -> None:
+    """Draws a saved conversation the way it looked when it was held: what was asked, what Eustace answered, and
+    one line for each thing it did (under Ctrl+O in the full-screen view). The results of what it did are not
+    drawn, and neither are messages Eustace wrote to itself."""
+    asked = [i for i, m in enumerate(messages) if m.get("role") == "user" and _typed_request(m)]
+    first = asked[-REPLAY_REQUESTS] if len(asked) > REPLAY_REQUESTS else 0
+    if first:
+        earlier = len(asked) - REPLAY_REQUESTS
+        console.print(f"  [dim]{earlier} earlier request{'' if earlier == 1 else 's'} in this conversation "
+                      f"{'is' if earlier == 1 else 'are'} not shown. Eustace still has {'it' if earlier == 1 else 'them'}.[/dim]")
+    for m in messages[first:]:
+        role, text = m.get("role"), _message_text(m)
+        if role == "user":
+            typed = _typed_request(m)
+            if typed:
+                _show_user_message(typed)
+            elif text.startswith(COMPACTED_MARK):
+                console.print("  [dim]Everything before this point was summarized to keep the conversation small. "
+                              "Eustace is working from the summary.[/dim]")
+        elif role == "assistant":
+            if text.strip() and text != COMPACTED_REPLY:
+                _show_reply(text)
+            for call in m.get("tool_calls") or []:
+                name = call["function"]["name"]
+                try:
+                    args = json.loads(call["function"].get("arguments") or "{}")
+                except (TypeError, ValueError):
+                    args = {}
+                if name in SELF_DESCRIBING_TOOLS:
+                    continue
+                args = args if isinstance(args, dict) else {}
+                if SCREEN is None:
+                    console.print(f"  [yellow]●[/yellow] {_summarize_args(name, args)}")
+                else:
+                    _detail(f"  [yellow]●[/yellow] {_summarize_args(name, args, plain=True)}")
+
+
+def _open_conversation(state: dict, messages: list[dict]) -> None:
+    """Makes messages the conversation Eustace is in: what was approved, measured, listed and noted for the one
+    before does not apply to it."""
+    APPROVAL_HANDLER.reset_session()
+    _reset_usage_anchor()
+    state["messages"] = messages
+    state.pop("pending_note", None)
+    set_tasks(tasks_from_messages(messages))
+    _TURN["request"] = ""
+    _ACTIVITY.update(using=[], changed=[])
 
 
 def _cmd_resume(state: dict, arg: str) -> None:
-    if not arg.strip() and _can_pick():
-        arg = _pick_session()
-        if arg is None:
-            return
-    restored = load_session(arg)
-    if restored is not None:
-        state["messages"] = restored
-        APPROVAL_HANDLER.reset_session()
-        _reset_usage_anchor()
-        set_tasks(tasks_from_messages(restored))
+    item = _pick_session() if not arg.strip() and _can_pick() else find_session(arg)
+    restored = load_session(item) if item else None
+    if restored is None:
+        return
+    if re.fullmatch(_AUTOSAVE_FILE, item["name"]):
+        # an autosaved conversation carries on in its own file, so it stays one entry in the list
+        start_conversation_file(item["name"], title=item["title"], continues=item["continues"])
+    else:
+        start_conversation_file(title=item["title"])   # a session saved by name stays as it was saved
+    _open_conversation(state, restored)
+    _clear_view(started=True)
+    _replay_conversation(restored)
+    console.print()
+    console.print(Rule(Text(" resumed ", style="dim"), align="right", style="dim"))
+    console.print(f"  [dim cyan]✓ Picked up \"{escape(_session_title(item))}\" (last used {escape(_session_when(item))}). "
+                  "Everything above is from before.[/dim cyan]")
 
 
 def _cmd_sessions(state: dict, arg: str) -> None:
     if _can_pick():
         return _cmd_resume(state, "")
-    saved = list_saved_sessions()
+    saved = resumable_sessions()
     if not saved:
         console.print("[dim yellow]No saved sessions yet.[/dim yellow]")
         return
-    console.print("[bold cyan]Saved Sessions (~/.eustace/sessions/):[/bold cyan]")
-    for idx, s in enumerate(saved, start=1):
-        prev = escape(s["preview"].replace("\n", " "))
-        console.print(
-            f"  [bold]{idx}.[/bold] [cyan]{escape(s['name'])}[/cyan] "
-            f"[dim]({s['turn_count']} turns | {s['updated_at']})[/dim] — \"{prev}\""
-        )
+    console.print("[bold cyan]Saved conversations[/bold cyan] [dim](type /resume and a number)[/dim]")
+    for idx, item in enumerate(saved, start=1):
+        console.print(f"  [bold]{idx}.[/bold] {escape(_session_line(item))}", no_wrap=True, overflow="ellipsis")
+        for row in _session_note(item).splitlines()[:2]:
+            console.print(f"       [dim]{escape(row)}[/dim]", no_wrap=True, overflow="ellipsis")
 
 
 def _cmd_compact(state: dict, arg: str) -> None:
     try:
-        state["messages"] = compact_messages(state["messages"])
-        save_session(state["messages"], quiet=True)
-        console.print("[dim cyan]✓ Context compacted into a summary[/dim cyan]")
+        state["messages"] = _compacted_into_new_file(state["messages"])   # the summary is saved with the next reply
+        console.print("[dim cyan]✓ Context compacted into a summary. The full conversation is saved; /resume lists it.[/dim cyan]")
     except Exception as e:
         console.print(f"[bold red]Compact failed:[/bold red] {escape(str(e))}")
 
 
-def _cmd_clear(state: dict, arg: str) -> None:
-    APPROVAL_HANDLER.reset_session()
-    _reset_usage_anchor()
-    state["messages"] = [{"role": "system", "content": build_system_prompt()}]
-    state.pop("pending_note", None)
-    set_tasks([])
-    _TURN["request"] = ""
-    _ACTIVITY.update(using=[], changed=[])
-    console.print("[dim cyan]✓ Context cleared & system_prompt.md reloaded[/dim cyan]")
+def _cmd_new(state: dict, arg: str) -> None:
+    """/new (and /clear): an empty conversation on an empty screen. The one before it keeps its file."""
+    had = any(m.get("role") != "system" for m in state["messages"])
+    start_conversation_file()
+    _open_conversation(state, [{"role": "system", "content": build_system_prompt()}])
+    _clear_view(started=False)
+    if SCREEN is None:
+        _print_starter_tips()
+    else:
+        _print_start_screen()
+    console.print("  [dim cyan]✓ New conversation." + (" The one before is saved: type /resume to go back to it." if had else "")
+                  + "[/dim cyan]")
 
 
 def _cmd_model(state: dict, arg: str) -> None:
@@ -11158,7 +11414,7 @@ def _cmd_permissions(state: dict, arg: str) -> None:
     console.print(f"  [dim]Mode:[/dim] {'[bold yellow]auto[/bold yellow]' if PERMISSION_MODE == 'auto' else 'default'}{switch}")
     session = sorted(getattr(APPROVAL_HANDLER, "approved_tools", ()))
     if session:
-        console.print("  [dim]Allowed for this session (until Eustace closes, /clear, or /resume):[/dim] "
+        console.print("  [dim]Allowed for this session (until Eustace closes, /new, or /resume):[/dim] "
                       + ", ".join(f"[cyan]{escape(t)}[/cyan]" for t in session))
     rules = _config_list("allow")
     if not rules:
@@ -11202,12 +11458,12 @@ def _skill_invocation(name: str, request: str) -> str | None:
 COMMANDS: dict[str, tuple[str, typing.Callable[[dict, str], None]]] = {
     "/help": ("Show commands and keys", _cmd_help),
     "/status": ("Model, folder, session and token estimate", _cmd_status),
-    "/save": ("Save this session: /save [name]", _cmd_save),
-    "/resume": ("Pick a saved session to restore, or name one: /resume [name or number]", _cmd_resume),
-    "/sessions": ("Pick a saved session to restore", _cmd_sessions),
+    "/new": ("Start a new conversation on a clean screen (this one stays saved)", _cmd_new),
+    "/save": ("Save this conversation under a name: /save [name]", _cmd_save),
+    "/resume": ("Go back to an earlier conversation: pick from the list, or /resume [name or number]", _cmd_resume),
+    "/sessions": ("The same list of earlier conversations", _cmd_sessions),
     "/compact": ("Summarize the conversation to free up context", _cmd_compact),
     "/cost": ("What this session has used, and what takes up room in the conversation", _cmd_cost),
-    "/clear": ("Start over with an empty conversation", _cmd_clear),
     "/model": ("Choose the model: /model [id]", _cmd_model),
     "/auto": ("Switch auto mode (also Shift+Tab): /auto [on|off]", _cmd_auto),
     "/undo": ("Put back files Eustace changed: /undo [number]", _cmd_undo),
@@ -11221,7 +11477,7 @@ COMMANDS: dict[str, tuple[str, typing.Callable[[dict, str], None]]] = {
     "/exit": ("Quit Eustace", _cmd_exit),
 }
 # Every command starts with a slash. A bare word ("exit", "clear") is always a message for Eustace.
-_COMMAND_ALIASES = {"/quit": "/exit", "/cls": "/clear"}
+_COMMAND_ALIASES = {"/quit": "/exit", "/clear": "/new", "/cls": "/new"}
 
 
 STARTER_EXAMPLES = (
@@ -11248,9 +11504,7 @@ def _greeting() -> str:
 
 def _session_title(item: dict) -> str:
     """A saved conversation named by what was first asked, not by its file name."""
-    first = re.sub(r"\A\[Note from Eustace:.*?\]\s*", "", str(item.get("preview") or ""), flags=re.S)
-    first = next((line for line in first.splitlines() if line.strip()), "")
-    return _clean_line(first, 70) or str(item.get("name", ""))
+    return _clean_line(item.get("title") or "", 70) or str(item.get("name", ""))
 
 
 def _session_when(item: dict) -> str:
@@ -11279,13 +11533,16 @@ def _print_start_screen() -> None:
         for name, skill in list(SKILLS.items())[:8]:
             console.print(f"    [cyan]{escape(('/' + name).ljust(width + 1))}[/cyan] [dim]{escape(_clean_line(skill.get('description', ''), 200))}[/dim]",
                           no_wrap=True, overflow="ellipsis")
-    sessions = list_saved_sessions()[:3]
+    sessions = resumable_sessions()
     if sessions:
         console.print()
-        console.print("  [dim]RECENT (type /resume and its number to pick one up)[/dim]")
-        for n, item in enumerate(sessions, 1):
-            console.print(f"    [cyan]/resume {n}[/cyan]  [dim]{escape(_session_when(item))}[/dim]  {escape(_session_title(item))}",
+        console.print("  [dim]RECENT (type /resume to look through them and pick one up)[/dim]")
+        when = [_session_when(item) for item in sessions[:3]]
+        for item, at in zip(sessions, when):
+            console.print(f"    [dim]{escape(at.ljust(max(map(len, when))))}[/dim]  {escape(_session_title(item))}",
                           no_wrap=True, overflow="ellipsis")
+        if len(sessions) > 3:
+            console.print(f"    [dim]and {len(sessions) - 3} more[/dim]")
     if ELEVATED:
         console.print()
         console.print("  [bold red]Running as Administrator.[/bold red] [red]Everything Eustace runs gets admin rights, "
@@ -11299,14 +11556,11 @@ def _print_start_screen() -> None:
 def _print_banner() -> None:
     """The classic layout's startup panel."""
     cwd = os.getcwd()
-    sessions = list_saved_sessions()
+    sessions = resumable_sessions()
     session_hint = ""
     if sessions:
-        latest = sessions[0]
-        session_hint = (
-            f"\n[dim]Recent Session:[/dim] [bold]{escape(latest['name'])}[/bold] "
-            f"({latest['turn_count']} turns, {latest['updated_at']}) — type [cyan]/resume[/cyan] to restore"
-        )
+        session_hint = (f"\n[dim]Last conversation:[/dim] [bold]{escape(_session_title(sessions[0]))}[/bold] "
+                        f"[dim]({escape(_session_when(sessions[0]))})[/dim] · type [cyan]/resume[/cyan] to go back to it or pick another")
 
     if DEV_MODE:
         title_line = (
@@ -11324,8 +11578,8 @@ def _print_banner() -> None:
             title_line
             + f"[dim]Workspace:[/dim] {escape(cwd)}\n"
             f"[dim]Audit Log:[/dim] {escape(AUDIT_LOG_PATH)}\n"
-            "[dim]Commands:[/dim] [cyan]/help[/cyan], [cyan]/save [name][/cyan], [cyan]/resume [name|#][/cyan], [cyan]/sessions[/cyan], "
-            "[cyan]/compact[/cyan], [cyan]/clear[/cyan], [cyan]/model[/cyan], [cyan]/auto[/cyan], [cyan]/undo[/cyan], [cyan]/tasks[/cyan], "
+            "[dim]Commands:[/dim] [cyan]/help[/cyan], [cyan]/new[/cyan], [cyan]/save \\[name][/cyan], [cyan]/resume \\[name|#][/cyan], "
+            "[cyan]/compact[/cyan], [cyan]/model[/cyan], [cyan]/auto[/cyan], [cyan]/undo[/cyan], [cyan]/tasks[/cyan], "
             "[cyan]/permissions[/cyan], [cyan]/skills[/cyan], [cyan]/key[/cyan], [cyan]/exit[/cyan]\n"
             "[dim]Tip:[/dim] Press [bold]ESC[/bold] or [bold]Ctrl+C[/bold] while generating to stop mid-reply · "
             "[bold]Shift+Tab[/bold] switches auto mode"
