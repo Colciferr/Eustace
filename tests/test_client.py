@@ -534,7 +534,7 @@ class SecureTests(Base):
         chunks = list(self.stream(fixture("stark_usage_chunk.sse"), client=self.client(base_url=self.url)))
         self.assertEqual(self.text(chunks), "Done.")
         asked = proxy.asked[0]
-        self.assertEqual(asked[0], f"CONNECT localhost:{self.port} HTTP/1.1")
+        self.assertRegex(asked[0], rf"^CONNECT localhost:{self.port} HTTP/1\.[01]$")   # 1.0 from Python 3.11
         self.assertIn("Proxy-Authorization: Basic bWU6cHc=", asked)   # me:pw, for the proxy
         self.assertFalse([line for line in asked if "KEY-123" in line or line.lower().startswith("authorization")])
         self.assertEqual(Gateway.seen[0]["path"], "/v1/chat/completions")   # the service sees an ordinary request
