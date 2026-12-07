@@ -23,7 +23,7 @@ Ask with `ask_user` the first time one of these matters, and never fill one in f
 - Their office's own rules: forms, dollar thresholds, approval steps, required reviews, and who the POCs are. If the user has a guide, checklist, or cheat sheet for these, ask for the file and read it. If they have none, say that the answer depends on their office's guidance. Do not invent a form number, a threshold, or a process step.
 - A working copy of any form or document that needs filling in.
 
-Record project facts you learn (POCs, sites, contract details) in the tracker, so they are asked only once.
+Record project facts you learn (POCs, sites, contract details) with `update_project`, so they are asked only once.
 
 A user who wants their office's specifics built in can keep their own skill named `project-management` in `~\.eustace\skills\project-management\`, with their guides in a `references\` folder beside it. Theirs is used in place of this one.
 
@@ -31,20 +31,29 @@ A user who wants their office's specifics built in can keep their own skill name
 
 Inside an organized project folder:
 
-- `<ProjectName>_Project_Tracker.xlsx`: the user's record of the project.
-- `_project.md`, when the folder has one: Eustace's own plain-text record of the same project. Read it first. Do not create one by hand or change its layout.
+- `_project.md`: the project's record, and what you read and write. It is a plain-text file that holds every table of the tracker under the same column headers, plus anything kept for you alone (a schedule, the date an action was opened).
+- `<ProjectName>_Project_Tracker.xlsx`: the same project as a workbook, for the user to read, sort, print, and edit. `update_project` keeps it in step with the record.
 - `01_Key_Docs_and_Designs\`: contracts, agreements, PWS, designs, briefing slides, screenshots, AI digests.
 - `02_Email_Traffic_PDFs\`: PDFs of email threads (`YYYY-MM-DD HHMM - Subject.pdf`). Made only when the user asks for one.
 - `03_Originals_and_Archive\`: original `.msg` files, scratch notes, and superseded documents.
-- Loose files in the project root: recent, unprocessed traffic or quick notes that may not be in the tracker yet.
+- Loose files in the project root: recent, unprocessed traffic or quick notes that may not be in the record yet.
 
 If the user's folders are laid out differently, follow what is there and ask before reorganizing. If a project has no tracker yet, ask before making one.
 
+## Quick questions about status
+
+For "where is this project?", "who owes me what?", "what's on my plate?", "what's stalled?", or "anything overdue?", call `project_status`. It reads the record, works out the day counts, and shows the user a small table or chart in the conversation, so reply in a sentence or two and do not repeat the table.
+
+- One project: pass its folder. `view` is `summary` (where it stands), `actions` (open actions by whose court they are in), or `schedule` (a bar per step).
+- All projects at once: pass the folder that holds the project folders. Each project gets a row and a flag: red when nothing has been logged for 30 days or an action is 14 days past its suspense, amber at 14 days without a log entry or any overdue action.
+- If it says a folder has no `_project.md`, call `update_project` on that folder once to create the record from its tracker, then ask again.
+- Questions that need the user's office rules (a dollar threshold, an approval step) are not in the record. See "What to ask, never guess".
+
 ## Picking up or reviewing a project (start here)
 
-1. **Read the project's record first, and only what you need.** Read `_project.md` when the folder has one. Then read the `Overview` and `Action Tracker` tabs of the tracker (`read_file` with `sheet`). Read `Timeline & History` or `Specs & Contacts` only when the question needs history, specs, or a POC.
+1. **Bring the record up to date, then read it.** Call `update_project` on the project folder with no `changes`. It takes in anything the user changed in the tracker by hand and tells you what; pass that on in a line. Then read `_project.md` with `read_file`. Do not read the tracker workbook as well: the record holds the same tables.
 2. **Check loose root files.** List the project folder and read any loose `.txt` notes or `.msg` emails in the project root.
-3. **Leave Outlook alone unless asked.** Search Outlook only when the user asks whether anything new has come in on the project ("anything new on this?", "check my email for this"). Then search the inbox and Sent Items with `list_inbox` by project keywords, flag any thread that is newer than the tracker, and offer to open it with `open_email` or have the user drag it into the project folder as a `.msg`.
+3. **Leave Outlook alone unless asked.** Search Outlook only when the user asks whether anything new has come in on the project ("anything new on this?", "check my email for this"). Then search the inbox and Sent Items with `list_inbox` by project keywords, flag any thread that is newer than the record, and offer to open it with `open_email` or have the user drag it into the project folder as a `.msg`.
 4. **Inspect subfolders selectively.** List `01_Key_Docs_and_Designs\` and `02_Email_Traffic_PDFs\` by filename first, and read only what the current blocker or decision needs. Pictures and screenshots can't be seen: say so, and ask the user what the picture shows when it matters.
 5. **Give a crisp handoff brief:**
    - **Snapshot:** goal, current fork or decision point, and critical blockers.
@@ -60,42 +69,42 @@ A project tracker has four tabs. Each has a marking banner in row 1 (for example
 3. **`Timeline & History`**: chronological log (Date, Milestone / Event, Key Parties, Details / Impact, Source).
 4. **`Specs & Contacts`**: Section A (site, technical, and contracting or governance facts) and Section B (POCs with organization, email or phone, and role or notes).
 
-If the user's tracker has different tabs or headers, use the names in the workbook, not the names here.
+If the user's tracker has different tabs or headers, use the names in the record, which are the workbook's own, not the names here.
 
 ## The drop zone
 
-- **The user works in the trackers:** each project's tracker, and the portfolio workbook if there is one.
+- **The user works in the trackers:** each project's tracker, and the portfolio workbook if there is one. They may edit a tracker by hand at any time; `update_project` finds those edits and takes them into the record.
 - **The project root is the user's drop zone.** New `.msg` emails, PDFs, drafts, and scratch notes get dropped there for you to read, log, and file.
 - **Everything else in the folder is your workspace,** arranged so a later session can find context quickly.
 
 Processing a drop zone:
 
-1. **Read and log.** Read every newly dropped file, then update the project tracker, and the portfolio workbook if there is one, with the two tracker tools below.
+1. **Read and log.** Read every newly dropped file, then log what it changes with one `update_project` call. Name the file in the row's source column, so the original is one step away later.
 2. **Write an AI digest for long documents.** For a long PDF or document, save `<name>_AI_Digest.md` in `01_Key_Docs_and_Designs\` so a later session can get the substance in one read.
    - If a security block (such as the PHI block) kept part of a document from being read, the digest covers only the parts that were read. Never restate, paraphrase, or reconstruct blocked content. State at the top of the digest which pages or sections were left out and why, so the user knows to read those in the original.
 3. **File everything out of the root.**
    - Move `.msg` files, scratch `.txt` notes, and superseded drafts into `03_Originals_and_Archive\`. Do not convert emails to PDF unless the user asks for a PDF.
    - Move contracts, agreements, PWS, designs, and schematics into `01_Key_Docs_and_Designs\`.
-   - End state: only the tracker, and `_project.md` when the folder has one, remain in the project root.
+   - End state: only `_project.md` and the tracker remain in the project root.
 
-## Changing a tracker
+## Changing a project
 
-Use the two tracker tools. They find the table by its column headers and a row by what is in it, so never work out or pass row numbers, and never unmerge, re-merge, or reformat anything yourself.
+Every change to a project goes through `update_project`, which writes the record and the tracker together and asks the user once. Do not edit `_project.md` with `write_file` or `edit_file`, and do not write a project tracker with `insert_tracker_row`, `update_tracker_row`, or `update_excel`: the record would no longer match it.
 
-- **New row** (a `Timeline & History` entry, a new Action ID, a new POC, a new `Overview` field): `insert_tracker_row`.
-  - `rows` is a list of objects that map a column header, as written in the sheet, to its value. Put several rows in one call.
-  - On `Timeline & History` the tool keeps the rows in date order by itself. Everywhere else the row goes at the end of its table. It always lands above the spacer row and the marking footer, formatted like the row beside it.
-  - Write a date the way the column already writes its dates.
-- **Change to an existing row** (close an action, move a suspense, update `Latest Update`, correct a POC): `update_tracker_row`.
-  - Each update has `find` (what identifies the row, such as `{"Action ID": "A-07"}`, `{"Field": "Blockers"}`, or `{"Name": "Ms. Example"}`) and `set` (header and new value for each cell to change). Put several updates in one call.
-  - To rename a field that carries a date, find it by its current text and set the new text: `find {"Field": "Latest Update (2026-01-05)"}`, `set {"Field": "Latest Update (2026-01-12)", "Value": "..."}`.
-  - If the tool says no row or several rows matched, it lists what the column holds. Correct `find` from that list; do not guess.
-- **Never use `update_excel` with `append_rows` on a tracker.** It adds rows below the marking footer. Use `update_excel` with `cell_updates` only for a cell that is not in any table (a title, a note), and only after reading that sheet with `read_file` and `sheet`, which shows real row numbers (`R12:`).
-- **Trust the tool's result.** Both tools check the whole workbook before saving and report the exact rows written, so do not read the file back to verify. If the result has a line that starts with `Check the layout`, tell the user what it says and do not try to repair the layout yourself.
-- If a tool says the workbook is open in Excel, ask the user to close it, then try again.
+- `changes` is a list. Each change names a `table` (a heading of the record, such as `Action Tracker` or `Timeline & History`) and gives `values`: column header and value for each cell. Put everything from one email or one request in one call.
+- **New row** (a timeline entry, a new action, a new POC, a new overview field): give the `values` for the row. A dated log keeps its date order by itself.
+- **Change to an existing row** (close an action, move a suspense, correct a POC): include the row's first column in `values` so the row is found, such as `{"Action ID": "A-07", "Status": "Closed"}`.
+- **When the first column is what changes, or does not single out a row,** add `find`: `find {"Field": "Latest Update (2026-01-05)"}`, `values {"Field": "Latest Update (2026-01-12)", "Value": "..."}`.
+- **Something the tracker has no column or tab for** goes in the record alone: pass `create` as true. Keep an `Opened` column on the action table this way (the date each action was opened or the question was asked), because waiting times are counted from it. Keep the project's steps in a table named `Schedule` with `Step`, `Name`, `Phase`, `Owner`, `Start`, `End`, and `Done` columns when the user wants a timeline; take the steps from the user's own process guide, not from memory.
+- Write column headers and fixed values (such as the ones in `Ball In Whose Court?`) exactly as the record already writes them.
+- If the tool says no row or several rows matched, it lists what the column holds. Correct the change from that list; do not guess.
+- **Rows are never deleted.** Close an action instead. If a row has to go, the user deletes it in Excel and the next `update_project` drops it from the record.
+- **Read the result.** It says what was taken from the tracker because the user had changed it by hand, and names every cell where both the record and the tracker had changed and which one was kept. Tell the user both in plain words. If it has a line that starts with `Check the layout`, tell the user what it says and do not try to repair the layout yourself.
+- If the tool says the workbook is open in Excel, ask the user to close it, then try again. Nothing was written.
+- A portfolio workbook, or any workbook that is not a project's tracker, is still changed with `insert_tracker_row` and `update_tracker_row`. Never use `update_excel` with `append_rows` on a sheet that has a marking footer.
 
 ## Before wrapping up
 
-- Bring the active project's tracker up to date, so the next session starts with nothing lost.
-- When root `.msg` emails have been logged into the tracker, offer to move them into `03_Originals_and_Archive\` so the project root stays clean.
+- Log anything from this session that is not yet in the record with `update_project`, so the next session starts with nothing lost.
+- When root `.msg` emails have been logged, offer to move them into `03_Originals_and_Archive\` so the project root stays clean.
 - If the user writes a weekly activity report, point out completed milestones that are good candidates for it.

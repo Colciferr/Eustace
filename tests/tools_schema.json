@@ -387,6 +387,81 @@
   {
     "type": "function",
     "function": {
+      "name": "update_project",
+      "description": "Write to a project's record, the _project.md file in its folder, and keep the project's tracker workbook in step with it in the same call. The record holds every table of the tracker under the same column headers, so this one tool logs a timeline entry, opens, updates or closes an action, corrects a contact or changes an overview field: no row numbers, and no separate tracker call. It first takes in anything the user changed in the tracker by hand and says what. Called on a folder that has a tracker and no record, it creates the record from the tracker. It never deletes a row.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "The project folder, or the _project.md file in it."
+          },
+          "changes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "table": {
+                  "type": "string",
+                  "description": "Name of the table, as its '## ' heading in the record or its sheet in the tracker, for example 'Action Tracker'."
+                },
+                "find": {
+                  "type": "object",
+                  "description": "Optional. Column header and the value that identifies an existing row, for example {\"Field\": \"Blockers\"}. Needed to change the value in a table's first column, or when the first column does not single out a row."
+                },
+                "values": {
+                  "type": "object",
+                  "description": "Column header and value for each cell to set, for example {\"Action ID\": \"A-07\", \"Status\": \"Closed\"}. An empty string clears a cell."
+                }
+              },
+              "required": [
+                "table",
+                "values"
+              ]
+            },
+            "description": "The changes. Without 'find', a change whose value for the table's first column matches an existing row changes that row; otherwise it adds a row. Leave out to only bring the record and the tracker into step."
+          },
+          "tracker": {
+            "type": "string",
+            "description": "Optional path or file name of the project's tracker workbook. Needed only when the folder has several workbooks."
+          },
+          "create": {
+            "type": "boolean",
+            "description": "Set true to let this call add a table or a column that does not exist yet. Such a table or column is kept in the record only, not in the tracker."
+          }
+        },
+        "required": [
+          "path"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "project_status",
+      "description": "Answer a question about where a project stands (\"where is this project?\", \"who owes me what?\", \"what's stalled?\") from its record, the _project.md file in the project folder. Shows the user a small table or chart in the conversation and returns the same facts as text, with the day counts already worked out. Use it instead of reading the tracker for status questions. Reads only; saves nothing.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "A project folder (or the _project.md in it) for one project, or the folder that holds the project folders for all of them at once."
+          },
+          "view": {
+            "type": "string",
+            "description": "For one project: 'summary' (default: where it stands), 'actions' (open actions by whose court they are in, with days waiting and overdue) or 'schedule' (a bar per step). Ignored for a folder of projects, which always gets one row per project."
+          }
+        },
+        "required": [
+          "path"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
       "name": "write_pptx",
       "description": "Create or overwrite a PowerPoint (.pptx) presentation from a list of slides. Each slide can have a title, subtitle, bullets, speaker notes, a table, and an image. Pass template_path to build on an existing deck or template so the result uses its theme and layouts. To change an existing deck, use edit_pptx instead.",
       "parameters": {
