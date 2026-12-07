@@ -620,6 +620,23 @@ jobs:
           if (@(Get-Process python -ErrorAction SilentlyContinue).Count -gt $before) { Write-Host "A Python was left running."; exit 1 }
           if (Test-Path "$env:USERPROFILE\.eustace\step.log*") { Write-Host "The step's output files were left behind."; exit 1 }
           # the next steps install over what this one left half made
+      - name: A download the network drops is tried three times before the block gives up
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          $ErrorActionPreference = "Continue"
+          $env:PIP_INDEX_URL = "http://127.0.0.1:9/simple/"  # nothing listens there: every connection is refused
+          $env:PIP_TRUSTED_HOST = "127.0.0.1"
+          $env:PIP_NO_CACHE_DIR = "1"
+          $env:PIP_RETRIES = "0"  # pip's own ten tries, each after a longer wait, would take minutes
+          $block = (Get-Content "$env:GITHUB_WORKSPACE\install-block.ps1" -Raw) + "`n'STILL-' + 'OPEN'`n"
+          $out = ($block | powershell -NoLogo -NoProfile -Command - 2>&1 | ForEach-Object { "$_" }) -join "`n"
+          $out
+          "---- install.log"; Get-Content "$env:USERPROFILE\.eustace\install.log"
+          if ($out -notmatch "Trying again \(try 2 of 3" -or $out -notmatch "Trying again \(try 3 of 3") { Write-Host "It was not tried three times."; exit 1 }
+          if ($out -match "try 4 of 3") { exit 1 }
+          if ($out -notmatch "\[!!\] Could not install Eustace\. The download from the Python package index \(pypi\.org\) did not get through in three tries") { exit 1 }
+          if ($out -notmatch "STILL-OPEN") { Write-Host "PowerShell did not go on after the block."; exit 1 }
       - name: A winget that never finishes is stopped, named, and leaves nothing running
         shell: powershell
         working-directory: ${{ runner.temp }}

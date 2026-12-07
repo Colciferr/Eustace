@@ -99,24 +99,36 @@
     $last.code = $code
     $code
   }
-  function Step($what, $arguments, $minutes) {
-    # one step of the install, run with the Python that was found (-u: its lines arrive as they are written)
-    Say "[..] $what" "Yellow"
-    (Run $py "-u $arguments" (Limit ($minutes * 60))) -eq 0
+  function Cause {
+    $all = $last.said -join "`n"
+    if ($all -match "CERTIFICATE_VERIFY_FAILED|SSLError|SSLCertVerificationError") { "certificate" }
+    elseif ($last.code -eq "stopped") { "stopped" }
+    elseif ($all -match "timed out|Timeout|Max retries|Connection (reset|aborted|refused)|ProxyError|getaddrinfo|NewConnectionError") { "network" }
+    elseif ($all -match "No matching distribution|Could not find a version") { "nothing" }
+    elseif ($all -match "Access is denied|PermissionError|WinError 5|WinError 32|being used by another process") { "locked" }
   }
   function Why {
-    $all = $last.said -join "`n"
-    if ($all -match "CERTIFICATE_VERIFY_FAILED|SSLError|SSLCertVerificationError") {
-      "This network checks secure connections with its own certificate, and Python here does not trust it." }
-    elseif ($last.code -eq "stopped") {
-      "It had not finished in the time allowed and was stopped. The network here may be holding downloads back. Paste the lines again: finished downloads are kept, so each try gets further." }
-    elseif ($all -match "timed out|Timeout|Max retries|Connection (reset|aborted|refused)|ProxyError|getaddrinfo|NewConnectionError") {
-      "The download from the Python package index (pypi.org) did not get through. Paste the lines again in a few minutes: finished downloads are kept, so each try gets further." }
-    elseif ($all -match "No matching distribution|Could not find a version") {
-      "The Python package index was reached but offered nothing that fits. The network here may be filtering it." }
-    elseif ($all -match "Access is denied|PermissionError|WinError 5|WinError 32|being used by another process") {
-      "Windows would not let a file be replaced. Close every Eustace window and paste the lines again." }
-    else { "The step failed for a reason this check does not know." }
+    switch (Cause) {
+      "certificate" { "This network checks secure connections with its own certificate, and Python here does not trust it." }
+      "stopped" { "It had not finished in the time allowed and was stopped. The network here may be holding downloads back. " +
+        "Paste the lines again: finished downloads are kept, so each try gets further." }
+      "network" { "The download from the Python package index (pypi.org) did not get through in three tries. " +
+        "Paste the lines again in a few minutes: finished downloads are kept, so each try gets further." }
+      "nothing" { "The Python package index was reached but offered nothing that fits. The network here may be filtering it." }
+      "locked" { "Windows would not let a file be replaced. Close every Eustace window and paste the lines again." }
+      default { "The step failed for a reason this check does not know." }
+    }
+  }
+  function Step($what, $arguments, $minutes) {
+    # One step of the install, run with the Python that was found (-u: its lines arrive as they are written).
+    # A download the network dropped is tried twice more: pip keeps what arrived, so each try gets further.
+    foreach ($try in 2, 3, 4) {
+      Say "[..] $what" "Yellow"
+      if ((Run $py "-u $arguments" (Limit ($minutes * 60))) -eq 0) { return $true }
+      if ((Cause) -ne "network") { break }
+      $what = "The network dropped a download. Trying again (try $try of 3; what already arrived is kept)..."
+    }
+    $false
   }
 
   $python = Find-Python
@@ -151,6 +163,7 @@
 
   # slow networks that scan downloads need more patience than pip has by itself
   $net = "--timeout 180 --retries 10"
+  if ($env:PIP_DEFAULT_TIMEOUT -or $env:PIP_RETRIES) { $net = "" }  # the person's own pip settings stand, as in setup.ps1
   & $py -m pipx --version *> $null
   if ($LASTEXITCODE -ne 0) {
     if (-not (Step "Getting pipx, the installer Eustace uses (10 minutes at most)..." "-m pip install --user --disable-pip-version-check $net pipx" 10)) {

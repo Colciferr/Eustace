@@ -35,8 +35,10 @@ class BlockTextTests(unittest.TestCase):
         self.assertTrue(self.text.startswith("& {\n"))
         self.assertEqual(self.text.rstrip("\n").splitlines()[-1], "}")
         self.assertEqual(self.code.count("{"), self.code.count("}"))
-        for scope in ("$script:", "$global:", "function global:", "Set-Variable", "$env:PIP", "Set-Location", "cd "):
+        for scope in ("$script:", "$global:", "function global:", "Set-Variable", "Set-Location", "cd "):
             self.assertNotIn(scope, self.code, scope)
+        # pip's settings are read (a person's own stand) and never set
+        self.assertIsNone(re.search(r"\$env:PIP\w*\s*=", self.code))
 
     def test_it_never_closes_the_window_it_was_pasted_into(self):
         self.assertIsNone(re.search(r"(?<![\w-])exit\b", self.code))
@@ -84,6 +86,9 @@ class BlockTextTests(unittest.TestCase):
         self.assertEqual(steps, ["10", "5", "30", "30"])  # minutes: pipx, the old name's removal, update, install
         self.assertEqual(self.text.count("& $py -m"), 2)  # the two that only ask pipx a question
         self.assertIn("It had not finished in the time allowed and was stopped", self.text)
+        # a dropped download is tried again without the person pasting anything, and only a dropped download
+        self.assertIn('if ((Cause) -ne "network") { break }', self.text)
+        self.assertIn("foreach ($try in 2, 3, 4)", self.text)
         # what a stopped install leaves behind is cleared before the next try, or pipx refuses to install over it
         self.assertLess(self.text.index('-not (Test-Path (Join-Path $half "pipx_metadata.json"))'), self.text.index("$install 30"))
         with open(os.path.join(REPO, "setup.ps1"), encoding="utf-8") as f:
