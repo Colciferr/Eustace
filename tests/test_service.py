@@ -395,7 +395,7 @@ class ShownTests(Base):
 
 
 class Stark(http.server.BaseHTTPRequestHandler):
-    """A stand-in for the gateway on this machine, so the real SDK and its HTTP client are what is tested."""
+    """A stand-in for the gateway on this machine, so the real client is what is tested."""
     protocol_version = "HTTP/1.1"
     script: list = []
     seen: list = []
@@ -432,8 +432,8 @@ class Stark(http.server.BaseHTTPRequestHandler):
 
 
 class RealClientTests(Base):
-    """The whole path with nothing stood in for but the service: the SDK Eustace ships with, its HTTP client,
-    the hook on it, a streamed reply, and the SDK's own error types."""
+    """The whole path with nothing stood in for but the service: Eustace's own client, the hook on it, a streamed
+    reply, and its error types."""
 
     def setUp(self):
         super().setUp()
@@ -455,7 +455,6 @@ class RealClientTests(Base):
         self.addCleanup(cli.client.close)
         cli.BACKEND_NAME = "GenAI.mil"
 
-    @unittest.skipIf(cli.DefaultHttpxClient is None, "this SDK is too old to take a hook")
     def test_headers_models_and_limits_through_the_real_client(self):
         with sandbox():
             self.connect()
@@ -472,9 +471,9 @@ class RealClientTests(Base):
             self.assertEqual(cli.credits_label(short=True), "41% credits left")
             self.assertRegex(cli.api_label(), r"^API key expires in \d+ days$")   # still said after an answer without it
 
-            # a per-minute limit the SDK does not wait out by itself (the wait is in the body): Eustace does
+            # a per-minute limit the client does not wait out by itself (the wait is in the body): Eustace does
             minute = (429, {}, {"error": {"type": "rate_limited", "message": "Slow down", "retry_after_seconds": 0}})
-            Stark.script = [minute, minute, (200, credits(41000), "After the wait.")]   # the SDK asks twice by itself
+            Stark.script = [minute, minute, (200, credits(41000), "After the wait.")]   # the client asks twice by itself
             messages = TURN()
             cli.run_agent_turn(messages)
             self.assertEqual(messages[-1]["content"], "After the wait.")
@@ -486,7 +485,7 @@ class RealClientTests(Base):
             Stark.script = [used_up]
             before = len(Stark.seen)
             cli.run_agent_turn(TURN())
-            self.assertEqual(len(Stark.seen) - before, 1)              # asked once: neither the SDK nor Eustace again
+            self.assertEqual(len(Stark.seen) - before, 1)              # asked once: neither the client nor Eustace again
             shown = " ".join(output().split())
             self.assertIn("Today's credits are used up", shown)
             self.assertIn("They start again in 16 h 4 min, at about", shown)

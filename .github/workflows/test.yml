@@ -722,6 +722,59 @@ jobs:
           if ($out -match "No Python 3\.11 or newer|\[!!\]") { Write-Host "The unpacked Python was not found again."; exit 1 }
           if ($out -notmatch "is here\. Looking for a newer one") { exit 1 }
 
+  signed-code-only:
+    # A PC whose application control loads only signed compiled files (2.13.0). Python's own are signed by the
+    # Python Software Foundation; the ones inside packages are not, and such a PC refuses each of them with "An
+    # Application Control policy has blocked this file". Here this account is denied every compiled file of every
+    # package, and Eustace still has to start and reach its service.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Install this commit into an environment of its own
+        shell: powershell
+        run: |
+          python -m venv "$env:RUNNER_TEMP\venv"
+          $py = "$env:RUNNER_TEMP\venv\Scripts\python.exe"
+          & $py -m pip install --quiet .
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          "EUSTACE_PY=$py" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $names = (& $py -m pip list --format=freeze) -join "`n"
+          $names
+          foreach ($gone in "openai", "pydantic", "pydantic_core", "jiter") {
+            if ($names -match "(?im)^$gone==") { Write-Host "$gone is installed with Eustace again."; exit 1 }
+          }
+      - name: Deny this account every compiled file inside the packages, and see that Windows now refuses them
+        shell: powershell
+        run: |
+          $files = Get-ChildItem "$env:RUNNER_TEMP\venv\Lib\site-packages" -Recurse -Include *.pyd, *.dll
+          "Compiled files in the packages: $($files.Count)"
+          if ($files.Count -lt 20) { Write-Host "Too few: pywin32, lxml and Pillow alone have more."; exit 1 }
+          foreach ($file in $files) {
+            icacls $file.FullName /deny "${env:USERNAME}:(RX)" | Out-Null
+            if ($LASTEXITCODE -ne 0) { Write-Host "Could not deny $($file.FullName)"; exit 1 }
+          }
+          & $env:EUSTACE_PY -c "import lxml.etree"
+          if ($LASTEXITCODE -eq 0) { Write-Host "lxml still loads; the rest of this job would test nothing."; exit 1 }
+          exit 0
+      - name: Eustace starts, and starting it loads no compiled file from outside Python
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          $want = (Select-String -Path "$env:GITHUB_WORKSPACE\cli.py" -Pattern '^VERSION = "(.+)"').Matches[0].Groups[1].Value
+          $says = (& $env:EUSTACE_PY -P -m eustace --version) -join ""
+          if ($says -ne "Eustace v$want") { Write-Host $says; exit 1 }
+          & $env:EUSTACE_PY -P "$env:GITHUB_WORKSPACE\tests\startup_guard.py"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Its client talks to a stand-in service over TLS, through a proxy, and when things fail
+        shell: powershell
+        working-directory: tests
+        run: |
+          & $env:EUSTACE_PY -m unittest -v test_client
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
   setup-script-no-python:
     # setup.ps1 on a PC with no Python and no winget: it unpacks a signed Python into the account's folder (the
     # route that needs no installer, for PCs that refuse the python.org one) and installs Eustace with it.
