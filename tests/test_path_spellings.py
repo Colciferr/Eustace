@@ -83,6 +83,8 @@ class ProtectedPathSpellingTests(unittest.TestCase):
             "open_file": lambda p: cli.open_file(p),
             "write_pptx": lambda p: cli.write_pptx(p, [{"title": "x"}]),
             "edit_pptx": lambda p: cli.edit_pptx(p, [{"op": "delete_slide", "slide": 1}]),
+            "insert_tracker_row": lambda p: cli.insert_tracker_row(p, "", [{"a": "b"}]),
+            "update_tracker_row": lambda p: cli.update_tracker_row(p, "", [{"find": {"a": "b"}, "set": {"a": "c"}}]),
             "write_pptx(template)": lambda p: cli.write_pptx(os.path.join(self.ws, "o.pptx"), [{"title": "x"}], template_path=p),
             "write_pptx(image)": lambda p: cli.write_pptx(os.path.join(self.ws, "o.pptx"), [{"image_path": p}]),
             "fill_docx_template(template)": lambda p: cli.fill_docx_template(p, os.path.join(self.ws, "out.docx"), {}),
@@ -101,6 +103,8 @@ class ProtectedPathSpellingTests(unittest.TestCase):
         tools = {
             "write_docx": lambda p: cli.write_docx(p, "body"),
             "update_excel": lambda p: cli.update_excel(p, append_rows=[["a"]]),
+            "insert_tracker_row": lambda p: cli.insert_tracker_row(p, "", [{"a": "b"}]),
+            "update_tracker_row": lambda p: cli.update_tracker_row(p, "", [{"find": {"a": "b"}, "set": {"a": "c"}}]),
             "write_pptx": lambda p: cli.write_pptx(p, [{"title": "x"}]),
             "edit_pptx": lambda p: cli.edit_pptx(p, [{"op": "delete_slide", "slide": 1}]),
             "fill_docx_template(output)": lambda p: cli.fill_docx_template(os.path.join(self.ws, "t.docx"), p, {}),

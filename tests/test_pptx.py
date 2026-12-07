@@ -430,6 +430,8 @@ class BlockedLibraryTests(unittest.TestCase):
                                  lambda: cli.fill_docx_template("memo.docx", "out.docx", {"hello": "bye"}),
                                  lambda: cli.read_file("memo.docx")],
                 "Excel support": [lambda: cli.update_excel("book.xlsx", append_rows=[["b"]]),
+                                  lambda: cli.insert_tracker_row("book.xlsx", "", [{"a": "b"}]),
+                                  lambda: cli.update_tracker_row("book.xlsx", "", [{"find": {"a": "b"}, "set": {"a": "c"}}]),
                                   lambda: cli.read_file("book.xlsx")],
                 "Outlook support": [cli.list_inbox, cli.get_calendar, cli.list_calendars,
                                     lambda: cli.get_calendar(calendar="all")],

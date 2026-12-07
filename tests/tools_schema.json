@@ -261,7 +261,7 @@
     "type": "function",
     "function": {
       "name": "update_excel",
-      "description": "Create a new Excel (.xlsx) workbook or update an existing one by appending rows to a sheet and/or setting specific cell coordinates (e.g. {'B4': 'Complete', 'C4': 100}).",
+      "description": "Create a new Excel (.xlsx) workbook or update an existing one by appending rows to a sheet and/or setting specific cell coordinates (e.g. {'B4': 'Complete', 'C4': 100}). For a table with a banner, a footer or anything else below it, such as a project tracker, use insert_tracker_row and update_tracker_row instead.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -290,6 +290,96 @@
         },
         "required": [
           "path"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "insert_tracker_row",
+      "description": "Add one or more rows to a table in an existing Excel workbook, such as a project tracker, without disturbing what is around the table. No row numbers are needed: the table is found by its column headers. New rows go at the end of the table or in date order, above any blank spacer row and CUI footer banner, and take the formatting of the row beside them; everything below moves down intact. The result lists the exact row numbers written. Use this instead of update_excel whenever a sheet has a banner, a footer or anything else below the table.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Path to the existing .xlsx workbook."
+          },
+          "sheet": {
+            "type": "string",
+            "description": "Name of the worksheet, for example 'Timeline & History'."
+          },
+          "rows": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "The rows to add. Each is an object that maps a column header, exactly as written in the sheet, to the value for that column, for example {\"Date\": \"2026-12-07\", \"Milestone / Event\": \"Site survey\"}. Columns left out stay empty."
+          },
+          "order_by": {
+            "type": "string",
+            "description": "Optional header of a date column to keep in order, for example 'Date'. Left empty, a column named 'Date' is used when the table has one and its rows are already in date order; otherwise new rows go at the end of the table. Pass 'none' to always add at the end."
+          },
+          "section": {
+            "type": "string",
+            "description": "Optional title written above the table, needed only when a sheet has several tables with the same column headers."
+          }
+        },
+        "required": [
+          "path",
+          "sheet",
+          "rows"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "update_tracker_row",
+      "description": "Change cells in existing rows of a table in an Excel workbook, such as a project tracker, finding each row by what it contains (its Action ID, its Field name, a POC's name) instead of by row number. Column headers are matched as written in the sheet. Exactly one row must match each 'find'; nothing else in the workbook is touched, and the result lists the rows as they now read.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Path to the existing .xlsx workbook."
+          },
+          "sheet": {
+            "type": "string",
+            "description": "Name of the worksheet, for example 'Action Tracker'."
+          },
+          "updates": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "find": {
+                  "type": "object",
+                  "description": "Column header and the value that identifies the row, for example {\"Action ID\": \"A-07\"}. Give two columns when one is not enough to single out the row."
+                },
+                "set": {
+                  "type": "object",
+                  "description": "Column header and new value for each cell to change in that row, for example {\"Status\": \"Closed\"}. An empty string clears the cell."
+                }
+              },
+              "required": [
+                "find",
+                "set"
+              ]
+            },
+            "description": "The rows to change, each found by what it contains."
+          },
+          "section": {
+            "type": "string",
+            "description": "Optional title written above the table, needed only when a sheet has several tables with the same column headers."
+          }
+        },
+        "required": [
+          "path",
+          "sheet",
+          "updates"
         ]
       }
     }
