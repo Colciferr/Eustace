@@ -373,6 +373,7 @@ class IndexUpdateTests(unittest.TestCase):
             self.assertIn("Available: v2.10.0 on the package index (the newest release)", p.out.getvalue())
             argv, kwargs = p.run.calls[0]
             self.assertEqual(argv[:6], [sys.executable, "-m", "pip", "index", "versions", "eustace"])
+            self.assertIn("--no-cache-dir", argv)   # pip's ten-minute memory of the list hid 2.13.0 behind 2.12.1
             self.assertEqual(kwargs["cwd"], cli._UPDATE_HOME)  # not the project folder
 
     def test_the_newest_release_already_installed_from_the_index_installs_nothing(self):
@@ -591,6 +592,45 @@ class ShippedPersonaTests(unittest.TestCase):
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with open(os.path.join(root, "pyproject.toml"), encoding="utf-8") as f:
             self.assertIn(f'name = "{cli._DIST_NAME}"', f.read())
+
+
+class UnknownArgumentTests(unittest.TestCase):
+    """A mistyped flag used to be ignored: "eustace --upadte" simply started Eustace."""
+
+    def test_every_flag_in_the_help_and_every_way_eustace_calls_itself_is_known(self):
+        for args in ([], ["--auto"], ["--classic", "--devmode"], ["--version"], ["--help"], ["-h"], ["--update"],
+                     ["--update", "2.13.0"], ["--update", "main"], ["--update", "feat/no-compiled-core"],
+                     ["--install-font"], ["--install-font", "auto"], ["--remove-font"], ["--fix-start"],
+                     ["--handover"], ["--uninstall"], ["--uninstall", "--yes"], ["--auto", "--update", "main"],
+                     ["--post-update", "2.12.1", "abc", "anything", "--at-all"]):
+            self.assertEqual(cli._unknown_argument(args), "", args)
+
+    def test_a_mistyped_flag_is_named_with_the_one_that_was_meant(self):
+        for typed, meant in (("--upadte", "--update"), ("--udpate", "--update"), ("--verison", "--version"),
+                             ("--unistall", "--uninstall"), ("--Auto", "--auto"), ("-update", "--update"),
+                             ("--hand-over", "--handover"), ("--install-fonts", "--install-font")):
+            said = cli._unknown_argument([typed])
+            self.assertIn(f"does not know the flag {typed}. Did you mean {meant}?", said)
+            self.assertIn("eustace --help", said)
+
+    def test_a_flag_like_nothing_eustace_has_gets_no_guess(self):
+        said = cli._unknown_argument(["--auto", "--frobnicate"])
+        self.assertIn("does not know the flag --frobnicate.\n", said)
+        self.assertNotIn("Did you mean", said)
+
+    def test_a_bare_word_is_refused_too_except_where_a_flag_takes_one(self):
+        self.assertIn('does not take "update"', cli._unknown_argument(["update"]))
+        self.assertIn('does not take "extra"', cli._unknown_argument(["--update", "main", "extra"]))
+        self.assertIn('does not take "auto"', cli._unknown_argument(["--remove-font", "auto"]))
+        self.assertIn("--upadte", cli._unknown_argument(["--upadte", "main"]))   # the flag, not the word after it
+
+    def test_typed_for_real_it_exits_with_the_message_and_starts_nothing(self):
+        repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        done = subprocess.run([sys.executable, os.path.join(repo, "cli.py"), "--upadte"], capture_output=True, text=True,
+                              timeout=120, stdin=subprocess.DEVNULL)
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("Did you mean --update?", done.stderr)
+        self.assertEqual(done.stdout, "")
 
 
 if __name__ == "__main__":
