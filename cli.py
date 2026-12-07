@@ -55,7 +55,7 @@ from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
-VERSION = "2.13.0"
+VERSION = "2.13.1"
 
 # When output is redirected to a file or pipe, Windows uses the ANSI code page, which cannot encode the symbols
 # printed here; degrade to "?" instead of crashing mid-turn.
@@ -128,6 +128,9 @@ print("Installing", spec)
 pip = [sys.executable, "-m", "pip", "install", "--disable-pip-version-check"]
 if sys.argv[5:6] == ["user"]:
     pip.append("--user")  # without it pip would put a second copy in Python's own folder, behind the old one
+if "==" in spec:
+    # a release from the index: pip's remembered list of releases may be older than the one being asked for
+    pip.append("--no-cache-dir")
 # 1. anything this version newly depends on, while the working install is still in place
 # 2. Eustace itself. pip leaves a package alone when its version number is unchanged, even for a newer commit,
 #    so the reinstall is forced (and limited to Eustace by --no-deps).
@@ -203,8 +206,10 @@ def _index_releases() -> list[str]:
     """The releases of Eustace on the package index, newest first, as this install's pip sees them (so a pip.ini
     pointing at a mirror is honored). RuntimeError with a message for the user when the index cannot be read."""
     try:
+        # --no-cache-dir: pip keeps the index's list of releases for ten minutes, so an update asked for just
+        # after an earlier look would be offered the release before the newest one
         out = subprocess.run([sys.executable, "-m", "pip", "index", "versions", _DIST_NAME,
-                              "--disable-pip-version-check"],
+                              "--disable-pip-version-check", "--no-cache-dir"],
                              capture_output=True, text=True, timeout=120, cwd=_quiet_cwd(),
                              stdin=subprocess.DEVNULL, env=dict(os.environ, PIP_DEFAULT_TIMEOUT=os.environ.get(
                                  "PIP_DEFAULT_TIMEOUT", "60")))
@@ -1535,6 +1540,33 @@ def _handover_command() -> int:
 
 # --- Command-line flags (read before any path or client is derived from them) ---
 _ARGS = sys.argv[1:]
+_FLAGS = ("--auto", "--classic", "--devmode", "--version", "--update", "--install-font", "--remove-font",
+          "--fix-start", "--handover", "--uninstall", "--yes", "--help", "-h")
+
+
+def _unknown_argument(args: list[str]) -> str:
+    """What to say about the first argument Eustace does not know, or "" when it knows them all. A mistyped
+    flag used to be ignored: "eustace --upadte" simply started Eustace."""
+    if "--post-update" in args:   # the update window's own call; what follows is its data
+        return ""
+    for i, arg in enumerate(args):
+        if arg in _FLAGS:
+            continue
+        before = args[i - 1] if i else ""
+        if not arg.startswith("-") and (before == "--update" or (before == "--install-font" and arg == "auto")):
+            continue   # the release or branch to update to; setup's "--install-font auto"
+        close = difflib.get_close_matches(arg, [f for f in _FLAGS if f != "-h"], n=1, cutoff=0.6)
+        if not arg.startswith("-"):
+            return (f'Eustace does not take "{arg}" on the command line. Start it with: eustace\n'
+                    "Then type what you want inside it. For the flags it knows: eustace --help")
+        return (f"Eustace does not know the flag {arg}." + (f" Did you mean {close[0]}?" if close else "")
+                + "\nFor the flags it knows: eustace --help")
+    return ""
+
+
+if _unknown_argument(_ARGS):
+    print(_unknown_argument(_ARGS), file=sys.stderr)
+    raise SystemExit(2)
 if "--help" in _ARGS or "-h" in _ARGS:
     print(
         "usage: eustace [--auto] [--classic] [--devmode] [--version] [--update [RELEASE|BRANCH|TAG|COMMIT]]\n"
