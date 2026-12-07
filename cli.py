@@ -50,7 +50,7 @@ from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
-VERSION = "2.8.1"
+VERSION = "2.8.2"
 
 # When output is redirected to a file or pipe, Windows uses the ANSI code page, which cannot encode the symbols
 # printed here; degrade to "?" instead of crashing mid-turn.
@@ -3478,7 +3478,8 @@ def tool(label: str, **param_docs):
 
 @tool("Listing folder", path="Relative or absolute directory path to list (default is '.').")
 def list_directory(path: str = ".") -> str:
-    """List files and folders in a directory on the user's local PC. Defaults to current working directory '.'."""
+    """List files and folders in a directory on the user's local PC. Defaults to current working directory '.'.
+    Use it when the user asks what is in a folder, or to find a file they named."""
     try:
         target, err = _resolve_model_path(path)
         if err:
@@ -4112,8 +4113,8 @@ def _clipboard_text_raw() -> str | None:
 
 @tool("Reading clipboard")
 def read_clipboard(max_chars: int = 30000) -> str:
-    """Read the text currently copied to the user's Windows clipboard. Ideal when the user copies an email,
-    paragraph, table, or snippet and asks you to summarize, fix, or act on it."""
+    """Read the text currently copied to the user's Windows clipboard. Use it when the user says they
+    copied an email, paragraph, table, or snippet for you to summarize, fix, or act on."""
     text = _clipboard_text_raw()
     if text is None:
         return "Error: Could not read the Windows clipboard (it may be locked by another application)."
@@ -4202,7 +4203,7 @@ ALLOWED_OPEN_EXTENSIONS = {
 @tool("Opening file", path="Relative or absolute path to the document or folder to open.")
 def open_file(path: str) -> str:
     """Launch/open a document or folder in its default Windows application (e.g., Word, Excel, PDF reader, File
-    Explorer) after creating or updating it so the user can review it immediately."""
+    Explorer). Use it when the user asks to open or see a document or folder."""
     try:
         target, err = _resolve_model_path(path)
         if err:
@@ -5300,7 +5301,8 @@ def list_inbox(
     folder: str = "",
 ) -> str:
     """List recent emails in the user's Classic Outlook Inbox, or in another mail folder (returns Subject,
-    ReceivedTime, Unread status, Categories, and EntryID). Supports filtering by unread status or subject keywords."""
+    ReceivedTime, Unread status, Categories, and EntryID). Supports filtering by unread status or subject keywords.
+    Use it only when the user asks about their email."""
     where = "Inbox"
     try:
         gate = _dev_mode_gate("inbox subject lines" if not str(folder or "").strip() else "email subject lines")
@@ -5630,7 +5632,7 @@ def list_calendars() -> str:
 def get_calendar(days_ahead: int = 7, days_back: int = 0, calendar: str = "") -> str:
     """Read appointments and meetings from the user's Classic Outlook calendars for today and upcoming/past days
     (returns Subject, Start, End, Location, AllDayEvent, and BusyStatus). Reads the user's own calendar unless
-    `calendar` names a shared or additional one."""
+    `calendar` names a shared or additional one. Use it only when the user asks about their schedule or a calendar."""
     try:
         gate = _dev_mode_gate("calendar entries")
         if gate:
@@ -7263,10 +7265,22 @@ ECONOMY_GUIDANCE = (
     "- Keep replies short unless the user asks for detail.\n"
 )
 
+# Kept in code with the guidance below, so an edited or older persona file still gets it. Gemini models read a
+# tool list plus "use your tools" as a standing invitation, so this says when not to call one.
+TOOL_USE_GUIDANCE = (
+    "\n# When to Use Tools\n"
+    "- Use a tool only when the user's latest message asks for something that needs one.\n"
+    "- Acknowledgments and small talk (\"okay\", \"thanks\", \"got it\", \"sounds good\") get a short reply and no tool calls.\n"
+    "- Do not look around for context the user did not ask for: no listing folders, opening the inbox, or reading "
+    "the calendar to see what might be relevant.\n"
+    "- \"Okay\" or \"yes\" approves an action only when your previous reply asked a direct question about it.\n"
+    "- If you are unsure whether the user wants you to act, reply in text and ask in one short line.\n"
+)
+
 PLAN_GUIDANCE = (
     "\n# Working with the user\n"
-    "Most users are office staff, not programmers. Many have not used an AI assistant before, so you carry the "
-    "work of understanding what they need.\n"
+    "Most users are office staff, not programmers. Many have not used an AI assistant before, so when a request "
+    "is unclear, ask a short question rather than expecting them to phrase it precisely.\n"
     "- Ask before guessing. When a request is missing something that changes the result (which document, who it "
     "is for, how long, what format, by when), call `ask_user` with a few likely answers as options. Ask one "
     "question at a time and at most two before starting. When a sensible default exists, use it instead of asking "
@@ -7290,8 +7304,8 @@ PLAN_GUIDANCE = (
     "you used.\n"
     "\n# Plans and progress\n"
     "- Before work with three or more steps, or any work that saves files, drafts emails, or creates calendar "
-    "events, call `propose_plan` first and wait for the answer. Do the reading needed to make a concrete plan "
-    "before proposing it, but change nothing until it is approved.\n"
+    "events, call `propose_plan` first and wait for the answer. Read only what the request points to before "
+    "proposing it, and change nothing until it is approved.\n"
     "- Write plans for someone who is not technical: name the documents, emails, and folders involved, say what "
     "the user will have at the end, and leave out tool names, code, and file formats they did not mention.\n"
     "- When the user asks for a change, propose the revised plan. When they cancel, stop and ask what they want.\n"
@@ -7654,8 +7668,8 @@ GLOBAL_PROMPT_PATH = os.path.join(EUSTACE_HOME, "system_prompt.md")
 BUNDLED_PROMPT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "system_prompt.md")
 FALLBACK_SYSTEM_PROMPT = (
     "You are Eustace, a CLI assistant running locally on the user's Windows workstation. Be clear and direct. "
-    "Use your tools to inspect local files yourself instead of asking the user to paste them, and say what you "
-    "are about to change before writing files or running commands."
+    "When the user asks about a local file, look at it yourself instead of asking them to paste it, and say what "
+    "you are about to change before writing files or running commands."
 )
 
 
@@ -7940,6 +7954,7 @@ def build_system_prompt() -> str:
         f"\n\n# {heading}\n"
         f"- Current Working Directory: `{cwd}`\n"
         f"{data_policy}"
+        f"{TOOL_USE_GUIDANCE}"
         f"{PLAN_GUIDANCE}"
         f"{ECONOMY_GUIDANCE}"
     )
@@ -8376,6 +8391,26 @@ ARG_PREVIEW_CHARS = 120
 
 
 SELF_DESCRIBING_TOOLS = {"ask_user", "propose_plan", "update_tasks"}  # they draw their own question, plan or list
+
+# A message that only acknowledges ("okay", "thanks", "got it, thanks!") is answered with tools switched off, so the
+# model cannot take it as a cue to open folders or the inbox. "Yes", "sure" and "go ahead" are not in the list: they
+# approve something. An acknowledgment of a question Eustace just asked is an answer, so it keeps the tools.
+_ACK_WORDS = (r"ok(?:ay)?|kk?|cool|nice|great|perfect|awesome|excellent|good|all good|got it|gotcha|noted|understood|"
+              r"sounds good|makes sense|thanks?|thank you|thx|ty|cheers|lol|haha")
+_ACKNOWLEDGMENT = re.compile(rf"\W*(?:{_ACK_WORDS})(?:[\s,.!]+(?:{_ACK_WORDS}))*[\s.!:)]*", re.IGNORECASE)
+
+
+def _is_acknowledgment_turn(messages: list[dict]) -> bool:
+    """True when the latest message only acknowledges and Eustace's last words to the user were not a question."""
+    if not messages or messages[-1].get("role") != "user":
+        return False
+    latest = messages[-1].get("content")
+    if not isinstance(latest, str) or not _ACKNOWLEDGMENT.fullmatch(latest.strip()):
+        return False
+    for m in reversed(messages[:-1]):
+        if m.get("role") == "assistant" and isinstance(m.get("content"), str) and m["content"].strip():
+            return not m["content"].rstrip().endswith("?")
+    return True
 
 
 def _summarize_args(fn_name: str, fn_args: dict, plain: bool = False) -> str:
@@ -8825,6 +8860,7 @@ def run_agent_turn(messages: list[dict], request: str | None = None):
     started = time.monotonic()
 
     empty_replies = 0
+    tool_choice = "none" if _is_acknowledgment_turn(messages) else "auto"
     try:
         for round_no in range(MAX_TOOL_ROUNDS + 1):
             if round_no == MAX_TOOL_ROUNDS:
@@ -8838,7 +8874,7 @@ def run_agent_turn(messages: list[dict], request: str | None = None):
             again = "No reply yet, asking again... " if empty_replies else "Thinking..."
             _show_status_line(f"{again}{' ' + progress if progress else ''} (press ESC or Ctrl+C to stop)")
 
-            stream = _ChatRequest(messages)
+            stream = _ChatRequest(messages, tool_choice=tool_choice)
 
             full_reply = ""
             tool_calls_buffer = {}
