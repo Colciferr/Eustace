@@ -13705,8 +13705,12 @@ class _Screen:
 
         Point = _need("prompt_toolkit.data_structures", UI_FEATURE).Point
         def body_text():
+            # The cursor row is counted from the very text handed back, on this thread: a count kept by
+            # _body_text could be changed by another thread between this draw and the cursor being placed.
             try:
-                return self._body_text()
+                out = self._body_text()
+                self._last_row = sum(t.count("\n") for _, t, *_ in out)
+                return out
             except Exception as e:
                 self._last_row = 0
                 return [("class:bad", f" (the conversation could not be drawn: {type(e).__name__}) ")]
@@ -13851,7 +13855,6 @@ class _Screen:
         # The cursor sits on the last row, so the window always scrolls to show the newest line.
         shown = rows[max(end - height - 12, 0):end]
         shown = [[]] * (height - len(shown)) + shown   # short conversations sit at the bottom, by the input
-        self._last_row = len(shown) - 1
         out: list[tuple[str, str]] = []
         for row in shown:
             out.extend(row)
