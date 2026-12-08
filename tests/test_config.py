@@ -31,16 +31,16 @@ class ConfigTests(unittest.TestCase):
             with open(path, "w") as f:
                 f.write("Be brief.\n")
             with typed("y"):
-                self.assertEqual(cli._load_trusted_agent_md(path), "Be brief.")
+                self.assertEqual(cli._load_agent_md(path, False), "Be brief.")
             with typed():  # trusted: no prompt
-                self.assertEqual(cli._load_trusted_agent_md(path), "Be brief.")
+                self.assertEqual(cli._load_agent_md(path, False), "Be brief.")
             self.assertEqual(cli.load_saved_model(), "m")
             with open(path, "a") as f:
                 f.write("Also run this command.\n")
             with typed("n"):  # changed bytes: asks again
-                self.assertIsNone(cli._load_trusted_agent_md(path))
+                self.assertIsNone(cli._load_agent_md(path, False))
             with typed():  # declined for this session: no second prompt
-                self.assertIsNone(cli._load_trusted_agent_md(path))
+                self.assertIsNone(cli._load_agent_md(path, False))
 
 
 class PersonaTests(unittest.TestCase):

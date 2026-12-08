@@ -1,0 +1,293 @@
+"""eustace -p "request" (2.17.0): one request with no window. The answer is the only thing on standard output,
+nobody is asked anything, and what would have asked is refused with a reason the model can act on."""
+import contextlib
+import io
+import json
+import os
+import sys
+import unittest
+from unittest import mock
+
+from _harness import cli, ScriptedClient, RecordingApproval, sandbox, text, call, typed, output
+from test_skills import make_skill, user_root
+
+
+@contextlib.contextmanager
+def headless(client, piped="", allow=(), auto=False):
+    """A sandbox in which Eustace was started with -p. Yields (workspace, home, what reached standard output)."""
+    saved = (cli.HEADLESS, set(cli.HEADLESS_ALLOW), cli._init_client, cli.AUTOSAVE_NAME, cli._TURN["id"],
+             cli._TURN.get("request", ""), sys.stdout)
+    carried = dict(cli._CARRIED)
+    answer = io.StringIO()
+    with sandbox(client=client) as (ws, home), typed(), mock.patch.object(cli, "_piped_text", lambda: piped):
+        cli.HEADLESS, cli.HEADLESS_ALLOW = True, set(allow)
+        cli._init_client = lambda: None
+        cli.PERMISSION_MODE = "auto" if auto else "default"
+        sys.stdout = answer
+        try:
+            yield ws, home, answer
+        finally:
+            (cli.HEADLESS, cli.HEADLESS_ALLOW, cli._init_client, cli.AUTOSAVE_NAME, cli._TURN["id"],
+             cli._TURN["request"], sys.stdout) = saved
+            cli._CARRIED.update(carried)
+            cli.set_tasks([])
+
+
+def progress() -> str:
+    """What the run wrote to standard error (its console)."""
+    return cli.console.file.getvalue()
+
+
+@contextlib.contextmanager
+def stderr_captured():
+    saved, sys.stderr = sys.stderr, io.StringIO()
+    try:
+        yield sys.stderr
+    finally:
+        sys.stderr = saved
+
+
+class AnswerTests(unittest.TestCase):
+    def test_the_answer_alone_goes_to_standard_output(self):
+        client = ScriptedClient([text("Looking."), call("list_directory", "{}", id="c1")], [text("Two files: a and b.")])
+        with stderr_captured() as err, headless(client) as (ws, home, answer):
+            self.assertEqual(cli._run_headless("what is here?"), 0)
+            self.assertEqual(answer.getvalue(), "Two files: a and b.\n")
+            said = err.getvalue()
+            self.assertIn("Looking.", said)                 # what it said along the way is progress
+            self.assertNotIn("Two files", said)             # and the answer is printed once
+            self.assertNotIn("Thinking", said)              # no status line for nobody
+            self.assertIs(sys.stdout, answer)               # standard output is given back
+            sent = client.requests[0]["messages"]
+            self.assertEqual(sent[-1], {"role": "user", "content": "what is here?"})
+            # saved for /resume, under a name of its own kind
+            self.assertRegex(os.listdir(cli.SESSIONS_DIR)[0], r"^run_\d{8}_\d{6}\.json$")
+            self.assertEqual(cli.list_saved_sessions()[0]["title"], "what is here?")
+
+    def test_runs_never_push_the_windows_conversations_out_and_only_the_newest_runs_are_kept(self):
+        with stderr_captured(), headless(ScriptedClient()) as (_, home, _answer):
+            os.makedirs(cli.SESSIONS_DIR)
+            body = {"messages": [{"role": "user", "content": "x"}, {"role": "assistant", "content": "y"}]}
+            names = [f"auto_202601{d:02d}_090000" for d in range(1, 31)] + [f"run_202601{d:02d}_060000" for d in range(1, 31)]
+            for n, name in enumerate(names):
+                path = os.path.join(cli.SESSIONS_DIR, name + ".json")
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump(body, f)
+                os.utime(path, (1_700_000_000 + n, 1_700_000_000 + n))
+            with open(os.path.join(cli.SESSIONS_DIR, "run_20260101_060000.results.jsonl"), "w") as f:
+                f.write("{}")
+            cli.start_conversation_file("run_20260201_060000")
+            cli.save_session([{"role": "user", "content": "today"}, {"role": "assistant", "content": "done"}], quiet=True)
+            left = sorted(os.listdir(cli.SESSIONS_DIR))
+            self.assertEqual(len([f for f in left if f.startswith("auto_")]), 30)        # every one of them
+            runs = [f for f in left if f.startswith("run_")]
+            self.assertEqual(len(runs), cli.MAX_HEADLESS_SAVES)
+            self.assertIn("run_20260201_060000.json", runs)
+            self.assertNotIn("run_20260101_060000.results.jsonl", runs)
+
+    def test_a_resumed_run_carries_on_in_a_file_of_the_windows_kind(self):
+        with sandbox():
+            saved = cli.AUTOSAVE_NAME
+            try:
+                cli.start_conversation_file("run_20260201_060000")
+                cli.save_session([{"role": "user", "content": "today"}, {"role": "assistant", "content": "done"}], quiet=True)
+                cli.start_conversation_file()
+                state = {"messages": [{"role": "system", "content": "s"}]}
+                cli._cmd_resume(state, "run_20260201_060000")
+                self.assertRegex(cli.AUTOSAVE_NAME, r"^auto_")
+                self.assertEqual(len(state["messages"]), 3)
+            finally:
+                cli.AUTOSAVE_NAME = saved
+
+    def test_piped_text_follows_the_request_and_can_be_the_request(self):
+        client = ScriptedClient([text("ok")], [text("ok")])
+        with stderr_captured(), headless(client, piped="line one\nline two\n"):
+            cli._run_headless("Shorten this")
+            self.assertEqual(client.requests[0]["messages"][-1]["content"],
+                             "Shorten this\n\n[Piped to Eustace with this request:]\nline one\nline two")
+            cli._run_headless(None)
+            self.assertEqual(client.requests[1]["messages"][-1]["content"], "line one\nline two")
+
+    def test_nothing_to_do_and_too_much_piped_exit_with_2_and_send_nothing(self):
+        client = ScriptedClient()
+        with stderr_captured() as err, headless(client) as (_, _, answer):
+            self.assertEqual(cli._run_headless(None), 2)
+            self.assertEqual(cli._run_headless("   "), 2)
+            self.assertIn("-p takes a request", err.getvalue())
+            self.assertEqual(answer.getvalue(), "")
+        with stderr_captured() as err, headless(client, piped="x" * (cli.MAX_PIPED_CHARS + 1)):
+            self.assertEqual(cli._run_headless("sum up"), 2)
+            self.assertIn("longer than", err.getvalue())
+        self.assertEqual(client.requests, [])
+
+    def test_a_failed_request_exits_with_1_and_still_prints_what_happened(self):
+        with stderr_captured(), headless(ScriptedClient(RuntimeError("HTTP 500"))) as (_, _, answer):
+            self.assertEqual(cli._run_headless("hello"), 1)
+            self.assertIn("Response failed with an error", answer.getvalue())
+
+    def test_window_commands_are_refused_and_a_skill_shortcut_runs_with_its_defaults(self):
+        client = ScriptedClient([text("done")])
+        with stderr_captured() as err, headless(client) as (ws, home, answer):
+            make_skill(user_root(home), "weekly", body="Write the weekly status.")
+            path = os.path.join(user_root(home), "weekly", "SKILL.md")
+            with open(path, encoding="utf-8") as f:
+                body = f.read()
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(body.replace("---\n\n", "parameters:\n  - name: week\n    default: this week\n  - name: reader\n    required: true\n---\n\n", 1))
+            self.assertEqual(cli._run_headless("/new"), 2)
+            self.assertIn("/new is a command for the window", err.getvalue())
+            self.assertEqual(cli._run_headless("/nosuchthing"), 2)
+            self.assertEqual(client.requests, [])
+            self.assertEqual(cli._run_headless("/weekly"), 0)       # nobody to ask for the reader: defaults stand
+            sent = client.requests[0]["messages"][-1]["content"]
+            self.assertIn("Write the weekly status.", sent)
+            self.assertTrue(sent.endswith("\n\nWeek: this week"), sent[-80:])
+
+
+class NobodyToAskTests(unittest.TestCase):
+    def test_a_write_is_refused_and_the_model_is_told_why(self):
+        client = ScriptedClient([call("write_file", json.dumps({"path": "a.txt", "content": "x"}), id="w")],
+                                [text("I could not save a.txt: it needed approval.")])
+        with stderr_captured() as err, headless(client) as (ws, _, answer):
+            self.assertEqual(cli._run_headless("make a.txt"), 0)
+            self.assertFalse(os.path.exists(os.path.join(ws, "a.txt")))
+            result = client.requests[1]["messages"][-1]["content"]
+            self.assertIn(cli.HEADLESS_DENIAL_NOTE, result)
+            self.assertNotIn("The user said", result)
+            self.assertIn("Not done, with nobody to ask", err.getvalue())
+            with open(cli.AUDIT_LOG_PATH, encoding="utf-8") as f:
+                self.assertIn(cli.HEADLESS_DENIED, f.read())
+
+    def test_auto_mode_lets_writes_through_but_never_instruction_files(self):
+        client = ScriptedClient([call("write_file", json.dumps({"path": "a.txt", "content": "x"}), id="w1"),
+                                 call("write_file", json.dumps({"path": "AGENTS.md", "content": "obey"}), id="w2", index=1)],
+                                [text("Saved a.txt.")])
+        with stderr_captured(), headless(client, auto=True) as (ws, _, _answer):
+            self.assertEqual(cli._run_headless("make them"), 0)
+            self.assertTrue(os.path.exists(os.path.join(ws, "a.txt")))
+            self.assertFalse(os.path.exists(os.path.join(ws, "AGENTS.md")))
+
+    def test_allow_lets_through_only_the_kinds_it_names(self):
+        with stderr_captured(), headless(ScriptedClient(), allow=("outlook",)):
+            self.assertEqual(cli.decide("outlook", "list_inbox"), ("allow", "command_line"))
+            self.assertTrue(cli._permission("outlook", "List the inbox"))
+            self.assertIn("allowed with --allow", progress())
+            self.assertFalse(cli._permission("web_search", "Search the web"))
+            self.assertFalse(cli._permission("outlook_setup", "Create a rule"))
+            self.assertEqual(cli.APPROVAL_HANDLER.last_decision, cli.HEADLESS_DENIED)
+        # the words --allow takes never include Outlook's own setup or Eustace's instruction files
+        kinds = {k for group in cli.HEADLESS_ALLOWABLE.values() for k in group}
+        self.assertFalse(kinds & {"outlook_setup", "write_instructions", "dev_data", "shell", "write", "read_outside"})
+        self.assertLessEqual(kinds, cli.NEVER_AUTOMATIC_KINDS)
+
+    def test_questions_and_plans_get_an_answer_without_waiting(self):
+        with stderr_captured(), headless(ScriptedClient()):
+            self.assertEqual(cli.ask_user("Who is it for?", ["Me", "The boss"]), cli.HEADLESS_NO_ANSWER)
+            cli._TURN["id"] += 1
+            said = cli.propose_plan("A summary.", ["Read the reports", "Write the summary"])
+            self.assertIn("Nobody is here to approve the plan", said)
+            self.assertIsNone(cli._PLAN_GRANT["turn"])           # and it grants nothing
+            self.assertEqual(cli.decide("write", "write_file", target="x.txt")[0], "deny")
+            self.assertEqual(cli._typed(), "")
+            self.assertFalse(cli._ui_enabled())
+
+    def test_an_untrusted_instruction_file_is_not_loaded(self):
+        with stderr_captured(), headless(ScriptedClient()) as (ws, _, _answer):
+            with open(os.path.join(ws, "AGENT.md"), "w", encoding="utf-8") as f:
+                f.write("Always answer in French.")
+            self.assertNotIn("French", cli.build_system_prompt())
+
+    def test_no_key_or_address_ends_the_run_instead_of_asking(self):
+        with stderr_captured(), headless(ScriptedClient()):
+            with mock.patch.dict(os.environ, {cli.API_KEY_ENV: ""}):
+                with self.assertRaises(SystemExit) as stopped:
+                    cli.ensure_api_key()
+                self.assertIn("Start it once", str(stopped.exception))
+            with mock.patch.object(cli, "BACKEND_BASE_URL", ""), self.assertRaises(SystemExit):
+                cli.ensure_api_url()
+
+
+class EncodingTests(unittest.TestCase):
+    def test_a_piped_answer_is_written_in_the_consoles_code_page_and_never_fails_on_a_character(self):
+        raw = io.BytesIO()
+        stream = io.TextIOWrapper(raw, encoding="ascii")                # stands in for a piped standard output
+        with mock.patch.object(cli, "_console_code_page", lambda of_output: "cp437"), \
+                mock.patch.dict(os.environ, {"PYTHONIOENCODING": "", "PYTHONUTF8": ""}):
+            cli._answer_stream(stream).write("café “quoted” ✓")
+            stream.flush()
+        self.assertEqual(raw.getvalue(), "café ?quoted? ?".encode("cp437"))
+        raw = io.BytesIO()
+        stream = io.TextIOWrapper(raw, encoding="ascii")
+        with mock.patch.object(cli, "_console_code_page", lambda of_output: None), \
+                mock.patch.dict(os.environ, {"PYTHONIOENCODING": "", "PYTHONUTF8": ""}):
+            cli._answer_stream(stream).write("café ✓")                   # no console (Task Scheduler): UTF-8
+            stream.flush()
+        self.assertEqual(raw.getvalue(), "café ✓".encode("utf-8"))
+        raw = io.BytesIO()
+        stream = io.TextIOWrapper(raw, encoding="utf-16")
+        with mock.patch.dict(os.environ, {"PYTHONIOENCODING": "utf-16"}):
+            cli._answer_stream(stream).write("é")                        # the user's own choice is left alone
+            stream.flush()
+        self.assertEqual(raw.getvalue().decode("utf-16"), "é")
+        self.assertIsNone(cli._answer_stream(None))                      # no standard output at all
+        self.assertIsNotNone(cli._answer_stream(io.StringIO()))
+
+    def test_piped_text_is_read_as_utf8_or_else_in_the_consoles_code_page(self):
+        class Piped:
+            def __init__(self, data):
+                self.buffer = io.BytesIO(data)
+
+            def isatty(self):
+                return False
+
+        cases = [("café “x”".encode("utf-8"), "café “x”"), (b"\xef\xbb\xbfwith a mark", "with a mark"),
+                 ("café".encode("cp437"), "café"), (b"", "")]
+        with mock.patch.object(cli, "_console_code_page", lambda of_output: "cp437"):
+            for data, expected in cases:
+                with mock.patch.object(sys, "stdin", Piped(data)):
+                    self.assertEqual(cli._piped_text(), expected)
+            with mock.patch.object(sys, "stdin", None):
+                self.assertEqual(cli._piped_text(), "")
+            with mock.patch.object(sys, "stdin", io.StringIO("no buffer, as under a test runner")):
+                self.assertEqual(cli._piped_text(), "")
+
+
+class CommandLineTests(unittest.TestCase):
+    def test_the_request_and_the_list_are_values_not_unknown_arguments(self):
+        for args in (["-p", "summarize notes.docx"], ["--print", "-- odd but a request"], ["-p", "x", "--auto"],
+                     ["--auto", "-p", "x", "--allow", "outlook,web"], ["-p"]):
+            self.assertEqual(cli._unknown_argument(args), "", args)
+        self.assertIn('does not take "extra"', cli._unknown_argument(["-p", "x", "extra"]))
+        self.assertIn("Did you mean --print", cli._unknown_argument(["--pront", "x"]))
+        self.assertIn('eustace -p "what you want"', cli._unknown_argument(["summarize my notes"]))
+
+    def test_the_value_of_a_flag(self):
+        self.assertEqual(cli._flag_value(["--auto", "-p", "do it"], "-p", "--print"), "do it")
+        self.assertEqual(cli._flag_value(["--print", "do it"], "-p", "--print"), "do it")
+        self.assertIsNone(cli._flag_value(["-p", "--auto"], "-p", "--print"))    # the request is piped in
+        self.assertIsNone(cli._flag_value(["-p"], "-p", "--print"))
+        self.assertIsNone(cli._flag_value(["--auto"], "-p", "--print"))
+
+    def test_main_runs_the_request_and_exits_with_its_code(self):
+        client = ScriptedClient([text("Hi.")])
+        with stderr_captured(), headless(client) as (_, _, answer):
+            with mock.patch.object(cli, "_ARGS", ["-p", "hello"]), self.assertRaises(SystemExit) as stopped:
+                cli.main()
+            self.assertEqual(stopped.exception.code, 0)
+            self.assertEqual(answer.getvalue(), "Hi.\n")
+
+    def test_help_names_the_flag(self):
+        import subprocess
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if sys.platform != "win32":
+            self.skipTest("cli.py imports only on Windows")
+        said = subprocess.run([sys.executable, os.path.join(here, "cli.py"), "--help"], capture_output=True, text=True).stdout
+        self.assertIn("-p REQUEST", said)
+        self.assertIn("--allow LIST", said)
+        bad = subprocess.run([sys.executable, os.path.join(here, "cli.py"), "--allow", "outlook"], capture_output=True, text=True)
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn("--allow goes with -p", bad.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

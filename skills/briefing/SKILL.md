@@ -1,6 +1,16 @@
 ---
 name: briefing
 description: Build a short PowerPoint briefing from documents or notes, with a bottom-line slide first and speaker notes.
+parameters:
+  - name: source
+    ask: Which documents or notes is the briefing built from?
+    required: true
+  - name: audience
+    ask: Who is the audience?
+    options: [Flight leadership, Squadron commander, Working group]
+  - name: time
+    ask: How long do they have?
+    options: [5 minutes, 15 minutes, "Read-ahead, no talking"]
 ---
 # Build a briefing
 

@@ -1,5 +1,6 @@
 import atexit
 import base64
+import collections
 import contextlib
 import copy
 import ctypes
@@ -57,7 +58,7 @@ from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
-VERSION = "2.16.0"
+VERSION = "2.17.0"
 
 # When output is redirected to a file or pipe, Windows uses the ANSI code page, which cannot encode the symbols
 # printed here; degrade to "?" instead of crashing mid-turn.
@@ -1543,7 +1544,21 @@ def _handover_command() -> int:
 # --- Command-line flags (read before any path or client is derived from them) ---
 _ARGS = sys.argv[1:]
 _FLAGS = ("--auto", "--classic", "--devmode", "--version", "--update", "--install-font", "--remove-font",
-          "--fix-start", "--handover", "--uninstall", "--yes", "--help", "-h")
+          "--fix-start", "--handover", "--uninstall", "--yes", "--help", "-h", "-p", "--print", "--allow")
+_PRINT_FLAGS = ("-p", "--print")
+# What "--allow" may name for a run with -p, and the kinds of request (see PERMISSIONS) each word lets through.
+# Changes to Outlook's own setup and to Eustace's instruction files are not on the list: those always ask a person.
+HEADLESS_ALLOWABLE = {"outlook": ("outlook",), "web": ("web_search",), "clipboard": ("clipboard_read", "clipboard_write"),
+                      "open": ("open_file",)}
+
+
+def _flag_value(args: list[str], *names: str) -> str | None:
+    """What follows the first of these flags on the command line; None when the flag is not there, or nothing
+    follows it but another flag."""
+    at = next((i for i, arg in enumerate(args) if arg in names), None)
+    if at is None or at + 1 >= len(args) or args[at + 1] in _FLAGS:
+        return None
+    return args[at + 1]
 
 
 def _unknown_argument(args: list[str]) -> str:
@@ -1557,10 +1572,14 @@ def _unknown_argument(args: list[str]) -> str:
         before = args[i - 1] if i else ""
         if not arg.startswith("-") and (before == "--update" or (before == "--install-font" and arg == "auto")):
             continue   # the release or branch to update to; setup's "--install-font auto"
+        if before in _PRINT_FLAGS + ("--allow",):
+            continue   # the request for -p, whatever it starts with; the list for --allow
         close = difflib.get_close_matches(arg, [f for f in _FLAGS if f != "-h"], n=1, cutoff=0.6)
         if not arg.startswith("-"):
             return (f'Eustace does not take "{arg}" on the command line. Start it with: eustace\n'
-                    "Then type what you want inside it. For the flags it knows: eustace --help")
+                    "Then type what you want inside it. To have one request answered without the window:\n"
+                    '  eustace -p "what you want"\n'
+                    "For the flags it knows: eustace --help")
         return (f"Eustace does not know the flag {arg}." + (f" Did you mean {close[0]}?" if close else "")
                 + "\nFor the flags it knows: eustace --help")
     return ""
@@ -1574,7 +1593,20 @@ if "--help" in _ARGS or "-h" in _ARGS:
         "usage: eustace [--auto] [--classic] [--devmode] [--version] [--update [RELEASE|BRANCH|TAG|COMMIT]]\n"
         "               [--install-font | --remove-font] [--fix-start] [--handover]\n"
         "               [--uninstall [--yes]]\n"
+        "       eustace -p \"REQUEST\" [--auto] [--allow outlook,web,clipboard,open]\n"
         "       python -m eustace [the same flags]   starts Eustace on a PC that will not run eustace.exe\n\n"
+        "  -p REQUEST  Carry out one request without the window and exit, for scripts and Task Scheduler\n"
+        "              (also --print). The answer goes to standard output and everything else (what Eustace\n"
+        "              did along the way) to standard error. REQUEST may start with a skill's shortcut, such\n"
+        "              as \"/summarize report.pdf\". Text piped in is added to the request:\n"
+        "              Get-Content notes.txt | eustace -p \"Turn these notes into five bullets\"\n"
+        "              Nobody is there to ask, so anything that would ask is refused and Eustace says so in\n"
+        "              its answer. --auto lets file writes and shell commands through as it does in the\n"
+        "              window; --allow lets through the kinds it names. Exit code: 0 answered, 1 stopped or\n"
+        "              failed, 2 nothing to do.\n"
+        "  --allow LIST  With -p only: kinds of action to carry out without asking, separated by commas.\n"
+        "              outlook (list the inbox and calendars, make drafts and PDFs of emails), web (web\n"
+        "              searches), clipboard (read and write it), open (open documents).\n"
         "  --auto      Start in auto mode: file reads, file writes and shell commands run without asking,\n"
         "              except shell commands on the deny-list. Shift+Tab or /auto switches it off.\n"
         "              Ignored when Eustace runs as Administrator (elevated).\n"
@@ -1621,6 +1653,18 @@ if "--uninstall" in _ARGS:
     raise SystemExit(_uninstall(_ARGS))
 DEV_MODE = "--devmode" in _ARGS
 START_IN_AUTO_MODE = "--auto" in _ARGS
+# -p: one request with no window and nobody to ask (see HEADLESS, near the end). HEADLESS_ALLOW holds the kinds
+# of request --allow lets through for that run.
+HEADLESS = any(flag in _ARGS for flag in _PRINT_FLAGS)
+HEADLESS_ALLOW: set[str] = set()
+if "--allow" in _ARGS:
+    _words = [w.strip().lower() for w in (_flag_value(_ARGS, "--allow") or "").split(",") if w.strip()]
+    _bad = [w for w in _words if w not in HEADLESS_ALLOWABLE]
+    if not HEADLESS or not _words or _bad:
+        print("--allow goes with -p and takes a list such as outlook,web: any of " + ", ".join(HEADLESS_ALLOWABLE) + "."
+              + (f' It does not know "{_bad[0]}".' if _bad else ""), file=sys.stderr)
+        raise SystemExit(2)
+    HEADLESS_ALLOW = {kind for word in _words for kind in HEADLESS_ALLOWABLE[word]}
 
 # Look for .env in C:\Users\<Username>\.eustace\.env  (dev mode: ~\.eustace-dev\.env)
 EUSTACE_HOME = os.path.join(os.path.expanduser("~"), ".eustace-dev" if DEV_MODE else ".eustace")
@@ -1937,6 +1981,8 @@ def ensure_api_url() -> str:
     global BACKEND_BASE_URL, BACKEND_NAME, API_URL_WARNING
     if BACKEND_BASE_URL:
         return BACKEND_BASE_URL
+    if HEADLESS:
+        raise SystemExit("Eustace has no AI service set up yet. Start it once with: eustace")
     if API_URL_WARNING:
         console.print(f"[yellow]{escape(API_URL_WARNING)}[/yellow]")
         API_URL_WARNING = ""
@@ -1968,6 +2014,8 @@ def ensure_api_key() -> str:
     stored = (os.environ.get(API_KEY_ENV) or "").strip()
     if stored and _clean_api_key(stored) == stored:
         return stored
+    if HEADLESS:
+        raise SystemExit("Eustace has no valid API key saved. Start it once with: eustace")
 
     console.print(f"[bold yellow]No valid API key found.[/bold yellow] Paste your {BACKEND_NAME} key ({API_KEY_ENV}, input hidden):")
     key = ""
@@ -3401,6 +3449,16 @@ class CLIApprovalHandler:
 
 
 DIFF_PREVIEW_LINES = 100
+# A run with -p has nobody to ask. What would have asked is refused, and the model is told why, so it finishes
+# what it can and says what it left undone instead of trying another way in.
+HEADLESS_DENIED = "denied_nobody_to_ask"
+HEADLESS_DENIAL_NOTE = (
+    "Nobody is here to approve this: Eustace is carrying out one request by itself, with no window. Do not try "
+    "it again or look for another way to do the same thing. Finish what needs no approval, and say in your "
+    "answer what was left undone and that it needed approval.")
+HEADLESS_NO_ANSWER = (
+    "Nobody is here to answer: Eustace is carrying out one request by itself, with no window. Use your best "
+    "judgment, and say in your answer what you assumed.")
 
 APPROVAL_HANDLER = CLIApprovalHandler()
 
@@ -3465,7 +3523,10 @@ def set_permission_mode(mode: str) -> bool:
 
 # Files that change Eustace's own instructions, or that run automatically later (git hooks, CI workflows), are
 # always shown and asked about, in every mode.
-_INSTRUCTION_FILE_NAMES = {"agent.md", "system_prompt.md"}
+# The instruction files Eustace reads from a folder, in the order they are loaded: AGENTS.md is the name other
+# agents share, AGENT.md is Eustace's own and has the last word.
+AGENT_MD_NAMES = ("AGENTS.md", "AGENT.md")
+_INSTRUCTION_FILE_NAMES = {name.lower() for name in AGENT_MD_NAMES} | {"system_prompt.md"}
 _INSTRUCTION_DIRS = {".eustace", ".eustace-dev", ".git", ".github", ".agents"}  # .agents holds skills
 
 
@@ -3517,7 +3578,7 @@ SHELL_DENY_PATTERNS: tuple[tuple[str, str], ...] = (
      r"gettypefromprogid|getactiveobject|activator\]|createobject|getobject\(", "drives another program through COM"),
     (r"startup|\$profile|currentversion\\run", "touches startup locations"),
     (r"git\s+(push|clean)|git\s+reset\s+--hard|git\s+checkout\s+--\s|git\s+branch\s+-d", "changes git history or remotes"),
-    (r"agent\.md|system_prompt\.md|\.git[\\/]|\.github|\.eustace|\.agents[\\/]",
+    (r"agents?\.md|system_prompt\.md|\.git[\\/]|\.github|\.eustace|\.agents[\\/]",
      "touches Eustace's instruction files, skills or git internals"),
     (r"[\w-]\.(ps1|psm1|bat|cmd|vbs|vbe|wsf|hta)(?![\w.-])", "runs or writes a script file"),
 )
@@ -3667,7 +3728,15 @@ def rule_candidate(kind: str, tool_name: str, target: str | None = None, command
 
 
 def decide(kind: str, tool_name: str = "", target: str | None = None, command: str | None = None) -> tuple[str, str]:
-    """("allow", reason) when the request may go ahead without a prompt, else ("ask", note). Unknown kinds ask."""
+    """("allow", reason) when the request may go ahead without a prompt, else ("ask", note). Unknown kinds ask.
+    A run with -p has nobody to ask: there it is ("deny", note) in place of every "ask"."""
+    verdict, note = _allowed(kind, tool_name, target, command)
+    return ("deny" if HEADLESS and verdict == "ask" else verdict), note
+
+
+def _allowed(kind: str, tool_name: str, target: str | None, command: str | None) -> tuple[str, str]:
+    if kind in HEADLESS_ALLOW:
+        return "allow", "command_line"
     if kind in NEVER_AUTOMATIC_KINDS or kind not in AUTO_KINDS:
         return "ask", ""
     if kind == "shell":
@@ -3695,12 +3764,16 @@ def _permission(kind: str, title: str, detail: str = "", diff: str = "", target:
     verdict, reason = decide(kind, tool_name, target, command)
     if verdict == "allow":
         handler.last_decision = reason
-        how = {"auto_mode": "auto", "plan_approved": "approved with the plan"}.get(reason) or \
+        how = {"auto_mode": "auto", "plan_approved": "approved with the plan", "command_line": "allowed with --allow"}.get(reason) or \
             f"allowed by rule {reason.split(':', 1)[-1]}"
         what = f"{title}: {command}" if command else title if not target or target in title else f"{title} ({target})"
         admin = " [bold red]\\[admin][/bold red]" if ELEVATED else ""
         console.print(f"  [dim green]✓ {escape(_visible_controls(how))}: {escape(_visible_controls(what))}[/dim green]{admin}")
         return True
+    if verdict == "deny":
+        handler.last_decision = HEADLESS_DENIED
+        console.print(f"  [yellow]× Not done, with nobody to ask: {escape(_visible_controls(title))}[/yellow]")
+        return False
     if reason:
         note = f"[bold yellow]Always asks: matches the shell {escape(_visible_controls(reason))}[/bold yellow]"
         detail = f"{detail}\n{note}" if detail else note
@@ -3890,7 +3963,30 @@ def undo_changes(count: int, history: list[tuple[str, dict]] | None = None) -> s
         console.print("[dim yellow]Nothing to undo: Eustace has no file changes on record from the last "
                       f"{CHECKPOINT_MAX_AGE_DAYS} days.[/dim yellow]")
         return None
-    chosen = history[:max(1, min(count, len(history)))]   # newest first
+    outcome = revert_turns(history[:max(1, min(count, len(history)))])
+    if outcome is None:
+        console.print("[dim]Undo cancelled.[/dim]")
+        return None
+    _print_reverted(*outcome)
+    if not outcome[0]:
+        return None
+    return "The user ran /undo, which reverted these file changes: " + "; ".join(outcome[0]) + "."
+
+
+def _print_reverted(done: list[str], failed: list[str]) -> None:
+    for line in done:
+        verb, _, path = line.partition(" ")
+        shown = ("put back " if verb == "restored" else "removed ") + path
+        console.print(f"  [green]✓ {escape(_visible_controls(shown))}[/green]")
+    for line in failed:
+        console.print(f"  [bold red]× {escape(_visible_controls(line))}[/bold red]")
+
+
+def revert_turns(chosen: list[tuple[str, dict]]) -> tuple[list[str], list[str]] | None:
+    """Reverts the file changes of these requests (checkpoint_history entries, newest first) together, after
+    one confirmation. Each file returns to how it was before the oldest of them touched it. Returns what was
+    done ("restored <path>", "deleted <path>") and what could not be ("<path>: why"), or None when the user
+    said no."""
 
     # Per file: the oldest chosen entry says what to restore; the newest says what Eustace last left there.
     # A file that differs from what Eustace left, or that changed between two requests, was edited by someone else.
@@ -3927,7 +4023,6 @@ def undo_changes(count: int, history: list[tuple[str, dict]] | None = None) -> s
     finally:
         APPROVAL_HANDLER.current_tool = previous_tool
     if not ok:
-        console.print("[dim]Undo cancelled.[/dim]")
         return None
 
     blob_dirs = {id(e): d for d, m in chosen for e in m["files"]}
@@ -3964,15 +4059,7 @@ def undo_changes(count: int, history: list[tuple[str, dict]] | None = None) -> s
                 pass
         else:
             shutil.rmtree(turn_dir, ignore_errors=True)
-    for line in done:
-        verb, _, path = line.partition(" ")
-        shown = ("put back " if verb == "restored" else "removed ") + path
-        console.print(f"  [green]✓ {escape(_visible_controls(shown))}[/green]")
-    for line in failed:
-        console.print(f"  [bold red]× {escape(_visible_controls(line))}[/bold red]")
-    if not done:
-        return None
-    return "The user ran /undo, which reverted these file changes: " + "; ".join(done) + "."
+    return done, failed
 
 
 def changed_files_note(turn: int) -> str | None:
@@ -9787,6 +9874,11 @@ def load_skill(name: str, file: str = "") -> str:
         text = (_parse_frontmatter(text) or ({}, text))[1]
         header = (f"[Skill '{skill['name']}' from {skill['dir']}. Relative paths in it are relative to that folder: "
                   f"read files with load_skill(name, file=...); run scripts by their full path.]\n\n")
+        if skill.get("parameters"):
+            rows = "\n".join(f"- {p['label']}: {p['ask']}" + (" (needed before starting)" if p["required"] else "")
+                             + (f" Usually: {p['default']}." if p["default"] else "") for p in skill["parameters"])
+            text += ("\n\n## Details this skill works from\nTake each from the request when it is there. Ask with "
+                     f"`ask_user` only for one that is needed before starting and missing.\n{rows}")
     else:
         header = f"[File '{rel}' of skill '{skill['name']}']\n\n"
     if len(text) > MAX_SKILL_FILE_CHARS:
@@ -10007,6 +10099,10 @@ def propose_plan(summary: str, steps: list[str]) -> str:
         return (f"{PLAN_APPROVED} (auto mode is on). Carry it out, and keep the checklist current with update_tasks; "
                 "it starts with every step pending.")
 
+    if HEADLESS:
+        set_tasks(pending)
+        return ("Nobody is here to approve the plan: Eustace is carrying out one request by itself, with no window. "
+                "Carry out the steps that need no approval, and say in your answer which ones were left undone.")
     choice, feedback = _ask_plan(can_skip_prompts=not ELEVATED)
     if choice == "change":
         APPROVAL_HANDLER.last_decision = "denied_user"
@@ -10475,6 +10571,9 @@ def ask_user(question: str, options: list[str] | None = None) -> str:
     if options is not None and not isinstance(options, list):
         return "Error: options must be a list of short answers."
     opts = [_clean_line(o, 100) for o in options or [] if str(o).strip()][:MAX_QUESTION_OPTIONS]
+    if HEADLESS:
+        console.print(f"  [dim]? {escape(q)} (nobody to ask)[/dim]")
+        return HEADLESS_NO_ANSWER
     console.print()
     if not _ROUND["named"] and SCREEN is None:
         # The model asked without saying anything first, so nothing on screen says who is asking. (The
@@ -10695,6 +10794,17 @@ def _reset_usage_anchor() -> None:
     _USAGE.update(anchor_tokens=0, anchor_chars=0)
 
 
+# A message's own notes, kept with it in the conversation and its saved file and never sent to the service:
+# "turn" names the request's checkpoint folder (run/turn), which is how /undo finds the files a request changed;
+# "steer" marks a message typed while Eustace worked, which belongs to the request it was sent into.
+MARK = "eustace"
+
+
+def _wire(messages: list[dict]) -> list[dict]:
+    """messages as the service gets them: without Eustace's own notes."""
+    return [{k: v for k, v in m.items() if k != MARK} if MARK in m else m for m in messages]
+
+
 class _ChatRequest:
     """One request to the model, streamed. Counts it, asks for the service's token counts where that works, and
     keeps what comes back in _USAGE. A model that has not been asked for counts yet is asked once: if the service
@@ -10704,7 +10814,7 @@ class _ChatRequest:
     def __init__(self, messages: list[dict], tool_choice: str = "auto", status: str = "", tools: list[dict] | None = None):
         self.messages = messages
         self.status = status   # the line showing while the reply is awaited, put back after a wait took its place
-        self.kwargs = dict(model=MODEL, messages=messages, tools=tools_for(messages) if tools is None else tools,
+        self.kwargs = dict(model=MODEL, messages=_wire(messages), tools=tools_for(messages) if tools is None else tools,
                            tool_choice=tool_choice, stream=True)
         self.worker = None
         self.reply_chars = 0
@@ -10947,26 +11057,12 @@ def build_system_prompt() -> str:
         f"{ECONOMY_GUIDANCE}"
     )
 
-    # Instruction files: ~/.eustace/AGENT.md loads silently (it lives in the protected home). Project AGENT.md
-    # files from cwd up to the enclosing git root load only after an explicit, displayed trust decision that is
-    # pinned to the file's hash, so a swapped or appended file prompts again.
-    global_agent_md = os.path.join(EUSTACE_HOME, "AGENT.md")
-    if os.path.isfile(global_agent_md):
-        try:
-            with open(global_agent_md, "rb") as f:
-                raw = f.read(MAX_AGENT_MD_BYTES + 1)
-            if len(raw) > MAX_AGENT_MD_BYTES:
-                console.print(f"[bold yellow]Skipped oversized instruction file (> {MAX_AGENT_MD_BYTES // 1024} KiB): {escape(global_agent_md)}[/bold yellow]")
-            else:
-                text = raw.decode("utf-8", errors="replace").strip()
-                if text:
-                    env_context += f"\n# Office / Project Instructions ({global_agent_md})\n{text}\n"
-                    console.print(f"  [dim]Loaded instructions: {escape(global_agent_md)}[/dim]")
-        except OSError:
-            pass
-
-    for p in _agent_md_candidates(cwd):
-        text = _load_trusted_agent_md(p)
+    # Instruction files (AGENTS.md and AGENT.md): the ones in ~/.eustace load silently (it is the protected
+    # home). A project's, from cwd up to the enclosing git root, load only after an explicit, displayed trust
+    # decision that is pinned to the file's hash, so a swapped or appended file prompts again.
+    own = [os.path.join(EUSTACE_HOME, name) for name in AGENT_MD_NAMES]
+    for p, trusted in [(p, True) for p in own if os.path.isfile(p)] + [(p, False) for p in _agent_md_candidates(cwd)]:
+        text = _load_agent_md(p, trusted)
         if text:
             env_context += f"\n# Office / Project Instructions ({p})\n{text}\n"
             console.print(f"  [dim]Loaded instructions: {escape(p)}[/dim]")
@@ -10997,14 +11093,16 @@ def _git_root(start: str) -> str | None:
 
 
 def _agent_md_candidates(cwd: str) -> list[str]:
-    """AGENT.md in cwd plus ancestors up to the enclosing git root (broadest first); never up to a drive or share root."""
+    """The instruction files (AGENT_MD_NAMES) in cwd and its ancestors up to the enclosing git root, broadest
+    folder first; never up to a drive or share root."""
     curr = os.path.realpath(cwd)
     root = _git_root(curr)
     chain = []
     while True:
-        candidate = os.path.join(curr, "AGENT.md")
-        if os.path.isfile(candidate) and not _is_link_or_junction(candidate):
-            chain.append(candidate)
+        for name in reversed(AGENT_MD_NAMES):   # the chain is turned around at the end
+            candidate = os.path.join(curr, name)
+            if os.path.isfile(candidate) and not _is_link_or_junction(candidate):
+                chain.append(candidate)
         if root is None or os.path.normcase(curr) == os.path.normcase(root):
             break
         parent = os.path.dirname(curr)
@@ -11014,8 +11112,9 @@ def _agent_md_candidates(cwd: str) -> list[str]:
     return list(reversed(chain))
 
 
-def _load_trusted_agent_md(path: str) -> str | None:
-    """Reads an instruction file once (bounded) and returns its text only if the user trusts these exact bytes."""
+def _load_agent_md(path: str, trusted: bool) -> str | None:
+    """Reads an instruction file once (bounded) and returns its text. One that is not trusted for where it is
+    (trusted: it is in Eustace's own folder) is returned only if the user trusts these exact bytes."""
     try:
         with open(path, "rb") as f:
             raw = f.read(MAX_AGENT_MD_BYTES + 1)
@@ -11026,14 +11125,14 @@ def _load_trusted_agent_md(path: str) -> str | None:
         return None
     digest = hashlib.sha256(raw).hexdigest()
     text = raw.decode("utf-8", errors="replace").strip()
-    if not text:
-        return None
+    if not text or trusted:
+        return text or None
     key = os.path.normcase(os.path.realpath(path))
 
-    trusted = _read_config().get("trusted_agent_md")
-    if not isinstance(trusted, dict):
-        trusted = {}
-    if trusted.get(key) == digest:
+    pinned = _read_config().get("trusted_agent_md")
+    if not isinstance(pinned, dict):
+        pinned = {}
+    if pinned.get(key) == digest:
         return text
     if _AGENT_MD_SESSION_DENIED.get(key) == digest:
         return None
@@ -11056,7 +11155,7 @@ def _load_trusted_agent_md(path: str) -> str | None:
     console.print("  [bold yellow]Trust this file and load it as instructions? (y/N):[/bold yellow] ", end="")
     choice = _typed().strip().lower()
     if choice in ("y", "yes"):
-        _update_config(trusted_agent_md={**trusted, key: digest})
+        _update_config(trusted_agent_md={**pinned, key: digest})
         return text
     _AGENT_MD_SESSION_DENIED[key] = digest
     console.print(f"  [dim]Skipped {escape(path)} for this session.[/dim]")
@@ -11107,12 +11206,53 @@ def _parse_frontmatter(text: str) -> tuple[dict, str] | None:
             continue
         k, v = m.group(1).lower(), (m.group(2) or "").strip()
         if v in ("", "|", "|-", "|+", ">", ">-", ">+"):
-            key, block, sep = k, [], "\n" if v.startswith("|") else " "
+            # the lines under "parameters:" are a list, read by _skill_parameters: they stay one to a line
+            key, block, sep = k, [], "\n" if v.startswith("|") or k == "parameters" else " "
             continue
         if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
             v = v[1:-1]
         meta[k] = v
     return meta, "\n".join(lines[end + 1:]).strip()
+
+
+MAX_SKILL_PARAMETERS = 8
+
+
+def _skill_parameters(block: str) -> list[dict]:
+    """The details a skill asks for when its shortcut is typed with nothing after it, from the "parameters:"
+    list in its frontmatter. Each entry starts with "- name: ..." and may give:
+      ask       the question put to the user (default: the name, as words)
+      options   likely answers to choose from, as [a, b, c] or a, b, c (the user can still type another)
+      default   the answer when the user gives none
+      required  true when the skill cannot start without it (default: false; Enter skips an optional one)
+    "key", "description" and "requirement: required", the words Goose recipes use, are read as name, ask and
+    required. An entry with no usable name is left out."""
+    entries: list[dict] = []
+    for line in block.splitlines():
+        line = line.strip()
+        if line.startswith("-"):
+            entries.append({})
+            line = line[1:].strip()
+        m = re.match(r"([A-Za-z_]+):\s*(.*)$", line)
+        if not m or not entries:
+            continue
+        key, value = m.group(1).lower(), m.group(2).strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        entries[-1][{"key": "name", "description": "ask", "prompt": "ask", "choices": "options"}.get(key, key)] = value
+    found = []
+    for entry in entries:
+        name = re.sub(r"[^a-z0-9]+", "_", entry.get("name", "").lower()).strip("_")
+        if not name or any(p["name"] == name for p in found):
+            continue
+        # separated by commas; one that has a comma of its own is in quotes
+        options = [a or b or c.strip() for a, b, c in re.findall(r'\s*(?:"([^"]*)"|\'([^\']*)\'|([^,]+)),?', entry.get("options", "").strip("[]"))]
+        required = entry.get("required", "").lower() in ("true", "yes") or entry.get("requirement", "").lower() == "required"
+        label = name.replace("_", " ").capitalize()
+        found.append({"name": name, "label": label, "ask": _clean_line(entry.get("ask") or label, 200),
+                      "options": [_clean_line(o, 100) for o in options if o][:MAX_QUESTION_OPTIONS],
+                      "default": _clean_line(entry.get("default", ""), 200), "required": required})
+    return found[:MAX_SKILL_PARAMETERS]
 
 
 def _skill_digest(folder: str) -> tuple[str | None, str | None]:
@@ -11177,7 +11317,8 @@ def _read_skill(folder: str, source: str) -> tuple[dict | None, str | None]:
     if err:
         return None, err
     return {"name": name, "description": _visible_controls(description[:MAX_SKILL_DESCRIPTION]),
-            "dir": os.path.realpath(folder), "source": source, "digest": digest}, None
+            "dir": os.path.realpath(folder), "source": source, "digest": digest,
+            "parameters": _skill_parameters(meta.get("parameters", ""))}, None
 
 
 # Starter skills that ship with Eustace: under the install's share folder, or beside cli.py in a source checkout.
@@ -11775,6 +11916,8 @@ def _sym(text: str) -> str:
 def _show_status_line(text: str) -> None:
     """The transient line shown while waiting for the model. With the star it is redrawn by _star_tick and the
     cursor is hidden so it does not sit beside the star; _clear_status_line undoes both."""
+    if HEADLESS:
+        return   # nobody is watching, and the line would end up in whatever file collects the run's messages
     if SCREEN is not None:
         SCREEN.set_status(text.replace(" (press ESC or Ctrl+C to stop)", ""))  # the key hints already say so
         return
@@ -11806,6 +11949,8 @@ def _star_tick() -> None:
 
 def _clear_status_line() -> None:
     """Blanks the transient status line written with a carriage return and gives the cursor back."""
+    if HEADLESS:
+        return
     if SCREEN is not None:
         SCREEN.set_status(None)
         return
@@ -11850,16 +11995,38 @@ def _turn_summary(actions: int, seconds: float) -> str:
     return "▸ " + " · ".join(parts + [took])
 
 
-def run_agent_turn(messages: list[dict], request: str | None = None):
+STEERING_NOTE = ("[Note from Eustace: the user sent this while you were working on their request. Take it into "
+                 "account and carry on, unless it says to stop or to do something else.]\n\n")
+
+
+def _take_steering(messages: list[dict]) -> None:
+    """Between two steps of a request: what the user sent while Eustace worked (the full-screen view's box takes
+    it) joins the conversation, so the next step is taken with it in mind. The model sees it as the user's, with
+    a note saying when it came."""
+    for text in SCREEN.take_steering() if SCREEN is not None else []:
+        _show_user_message(text.strip(), f"{datetime.now():%H:%M} · while Eustace worked")
+        messages.append({"role": "user", "content": STEERING_NOTE + text.strip(), MARK: {"steer": True}})
+
+
+def _unsend() -> None:
+    """After anything that was stopped or went wrong: what the user sent while Eustace worked goes back in the
+    box. Nothing is sent by itself once the user has said stop."""
+    if SCREEN is not None:
+        SCREEN.unsend()
+
+
+def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
     """Streams responses & tool calls with instant ESC or Ctrl+C cancellation. `request` is what the user typed,
-    used to name this turn's file changes in /undo (default: the latest user message). Returns True when the
-    request was answered in full."""
+    used to name this turn's file changes in /undo (default: the latest user message). Returns whether the
+    request was answered in full (not paused, stopped, or failed)."""
     partial_reply = ""
     APPROVAL_HANDLER.reset_turn()
     _TURN["id"] += 1
     turn = _TURN["id"]
     _USAGE.update(turn_requests=0, turn_prompt=0, turn_completion=0)
     _auto_compact(messages)
+    if messages and messages[-1].get("role") == "user":
+        messages[-1][MARK] = {**messages[-1].get(MARK, {}), "turn": f"{RUN_NAME}/{os.path.basename(_turn_dir(turn))}"}
     turn_start_len = len(messages)
     finished = False        # the request was answered in full (not paused, stopped, or failed)
     shrunk = False          # the conversation was already made smaller once after the model refused its size
@@ -11880,6 +12047,8 @@ def run_agent_turn(messages: list[dict], request: str | None = None):
                 messages.append({"role": "assistant", "content": note})
                 break
             check_user_abort()
+            if round_no:
+                _take_steering(messages)
             progress = task_progress()
             again = "No reply yet, asking again... " if empty_replies else "Thinking..."
             waiting = f"{again}{' ' + progress if progress else ''} (press ESC or Ctrl+C to stop)"
@@ -11914,7 +12083,7 @@ def run_agent_turn(messages: list[dict], request: str | None = None):
                         stream.reply_chars += len(delta.content)
                         if SCREEN is not None:
                             SCREEN.set_preview(_sanitize_for_display(full_reply))
-                        else:
+                        elif not HEADLESS:
                             preview = Text(_tail_lines(_sanitize_for_display(full_reply), max(console.size.height - 4, 5)))
                             if live is None:
                                 print()
@@ -11967,7 +12136,8 @@ def run_agent_turn(messages: list[dict], request: str | None = None):
 
             _ROUND["named"] = bool(full_reply)   # classic layout: a reply's box carries Eustace's name
             if full_reply:
-                _show_reply(full_reply, f"{short_model_label(MODEL)}{' | DEV' if DEV_MODE else ''}")
+                if not HEADLESS or tool_calls_buffer:   # -p prints its answer itself, once, where it was asked to
+                    _show_reply(full_reply, f"{short_model_label(MODEL)}{' | DEV' if DEV_MODE else ''}")
                 partial_reply = ""
 
             if tool_calls_buffer:
@@ -12024,6 +12194,8 @@ def run_agent_turn(messages: list[dict], request: str | None = None):
                             result = f"Error: Tool execution failed: {fe}"
 
                     _note_reading(fn_name, fn_args or {}, result)
+                    if APPROVAL_HANDLER.last_decision == HEADLESS_DENIED:
+                        result = f"{result}\n{HEADLESS_DENIAL_NOTE}"
                     note_feature_use(fn_name, fn_args)
                     feedback = getattr(APPROVAL_HANDLER, "last_feedback", "")
                     if feedback:
@@ -12073,10 +12245,13 @@ def run_agent_turn(messages: list[dict], request: str | None = None):
         # Roll the turn back so a request the API rejected cannot poison every later one, but carry a plain-text
         # record of the tool calls that did run.
         ran = _ran_tool_calls(messages, turn_start_len)
+        added = [_typed_request(m) for m in messages[turn_start_len:] if m.get("role") == "user"]
         del messages[turn_start_len:]
         note = f"(Response failed with an error: {err_line})"
         if ran:
             note += "\nTool calls that completed before the failure:\n" + "\n".join(ran)
+        if added:
+            note += "\nThe user added while it ran:\n" + "\n".join(f"- {text}" for text in added)
         messages.append({"role": "assistant", "content": note})
     finally:
         _abandon_status_line()
@@ -12089,6 +12264,8 @@ def run_agent_turn(messages: list[dict], request: str | None = None):
                         f"{escape(os.path.basename(_results_path()))}).[/dim]")
         for notice in service_notices():
             console.print(f"  [yellow]{escape(notice)}[/yellow]")
+        if not finished:
+            _unsend()
         if _TURN["actions"]:   # counted in the full-screen view only
             console.print(f"  [dim]{escape(_turn_summary(_TURN['actions'], time.monotonic() - started))}[/dim]")
         _finalize_checkpoints(turn)
@@ -12251,12 +12428,17 @@ MAX_AUTOSAVES = 30
 # full one. RUN_NAME never changes while Eustace runs; /undo's checkpoints are filed under it.
 AUTOSAVE_NAME = RUN_NAME = datetime.now().strftime("auto_%Y%m%d_%H%M%S")
 _AUTOSAVE_FILE = r"auto_\d{8}_\d{6}"
+# A request answered with -p is saved under a name of its own kind, so that a task that runs every morning never
+# pushes the conversations held in the window out of the MAX_AUTOSAVES that are kept.
+_HEADLESS_FILE = r"run_\d{8}_\d{6}"
+MAX_HEADLESS_SAVES = 10
 # What a conversation keeps when it moves to another file or comes back from one: its title (the first thing asked,
 # which a summary no longer contains) and the file that holds its unsummarized version. It applies only while
 # AUTOSAVE_NAME is still the name it was recorded for. "written" is when this window last saw that file change
 # (None: it has no file yet), which is how a save notices that another Eustace window has saved to it since.
 _CARRIED = {"name": AUTOSAVE_NAME, "title": "", "continues": "", "written": None}
 
+FORK_SUFFIX = " (fork)"   # ends the title of a conversation that /fork split off
 COMPACTED_MARK = "[Context compacted]"
 COMPACTED_REPLY = "Understood. I have the summary and will continue from here."
 CARRY_ON_MARK = "Carry on with this request."
@@ -12293,6 +12475,11 @@ def _conversation_title(messages: list[dict]) -> str:
     if _CARRIED["title"] and _CARRIED["name"] == AUTOSAVE_NAME:
         return _CARRIED["title"]
     return _first_asked(messages)
+
+
+def _carried_continues() -> str:
+    """The file that holds the open conversation's unsummarized version; "" when it was never summarized."""
+    return _CARRIED["continues"] if _CARRIED["name"] == AUTOSAVE_NAME else ""
 
 
 def _fresh_autosave_name() -> str:
@@ -12340,7 +12527,7 @@ def save_session(messages: list[dict], name: str = "", quiet: bool = False) -> s
     if autosave and _modified(path) not in (None, _CARRIED["written"]):
         # Another Eustace window resumed this conversation and has saved it since. Its copy keeps the file;
         # this window's carries on in a file of its own, so neither overwrites the other.
-        start_conversation_file(title=_conversation_title(non_sys), continues=_CARRIED["continues"])
+        start_conversation_file(title=_conversation_title(non_sys), continues=_carried_continues())
         slug = AUTOSAVE_NAME
         path = os.path.join(SESSIONS_DIR, f"{slug}.json")
 
@@ -12367,8 +12554,8 @@ def save_session(messages: list[dict], name: str = "", quiet: bool = False) -> s
 
 
 def _prune_autosaves() -> None:
-    """Keeps the MAX_AUTOSAVES autosaved conversations used most recently (and always the open one); named
-    sessions are never pruned."""
+    """Keeps the MAX_AUTOSAVES autosaved conversations used most recently and the MAX_HEADLESS_SAVES newest runs
+    with -p (and always the open one); named sessions are never pruned."""
     def used(fname: str) -> tuple[float, str]:
         try:
             return os.path.getmtime(os.path.join(SESSIONS_DIR, fname)), fname
@@ -12376,12 +12563,13 @@ def _prune_autosaves() -> None:
             return 0.0, fname
 
     try:
-        autos = sorted((f for f in os.listdir(SESSIONS_DIR) if re.fullmatch(_AUTOSAVE_FILE + r"\.json", f)), key=used)
-        keep = {f[:-len(".json")] for f in autos[-MAX_AUTOSAVES:]} | {AUTOSAVE_NAME}
-        for f in os.listdir(SESSIONS_DIR):   # the cleared tool results kept beside each autosave go with it
-            m = re.fullmatch(rf"({_AUTOSAVE_FILE})(\.results\.jsonl|\.json)", f)
-            if m and m.group(1) not in keep:
-                os.remove(os.path.join(SESSIONS_DIR, f))
+        for pattern, most in ((_AUTOSAVE_FILE, MAX_AUTOSAVES), (_HEADLESS_FILE, MAX_HEADLESS_SAVES)):
+            saved = sorted((f for f in os.listdir(SESSIONS_DIR) if re.fullmatch(pattern + r"\.json", f)), key=used)
+            keep = {f[:-len(".json")] for f in saved[-most:]} | {AUTOSAVE_NAME}
+            for f in os.listdir(SESSIONS_DIR):   # the cleared tool results kept beside each one go with it
+                m = re.fullmatch(rf"({pattern})(\.results\.jsonl|\.json)", f)
+                if m and m.group(1) not in keep:
+                    os.remove(os.path.join(SESSIONS_DIR, f))
     except OSError:
         pass
 
@@ -12587,7 +12775,7 @@ AUTO_BADGE = ">> AUTO "  # plain characters: the arrows used before are in neith
 def _ui_enabled() -> bool:
     """True when the input box and arrow-key menus can be used: a real console on both ends, not switched off
     with EUSTACE_PLAIN=1, and prompt_toolkit loadable. Otherwise Eustace uses plain typed prompts."""
-    if os.environ.get("EUSTACE_PLAIN", "").strip() not in ("", "0"):
+    if HEADLESS or os.environ.get("EUSTACE_PLAIN", "").strip() not in ("", "0"):
         return False
     try:
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
@@ -12855,9 +13043,9 @@ def _completions_for(text: str) -> list[tuple[str, int, str]]:
     return []
 
 
-def _prompt_box(status_left: str, status_right: str) -> str:
-    """The boxed, multi-line input with a status line (or the completion list) beneath it.
-    Returns the submitted text. Raises KeyboardInterrupt for Ctrl+C on an empty box, EOFError for Ctrl+D."""
+def _prompt_box(status_left: str, status_right: str, prefill: str = "") -> str:
+    """The boxed, multi-line input with a status line (or the completion list) beneath it, holding prefill to
+    start with. Returns the submitted text. Raises KeyboardInterrupt for Ctrl+C on an empty box, EOFError for Ctrl+D."""
     layout = _need("prompt_toolkit.layout", UI_FEATURE)
     controls = _need("prompt_toolkit.layout.controls", UI_FEATURE)
     completion = _need("prompt_toolkit.completion", UI_FEATURE)
@@ -12875,6 +13063,7 @@ def _prompt_box(status_left: str, status_right: str) -> str:
     os.makedirs(EUSTACE_HOME, exist_ok=True)
     buf = Buffer(multiline=True, completer=Completer(), complete_while_typing=True,
                  history=FileHistory(os.path.join(EUSTACE_HOME, "history")))
+    buf.text, buf.cursor_position = prefill, len(prefill)
     flash = {"text": ""}
     buf.on_text_changed += lambda _: flash.update(text="")
 
@@ -13058,7 +13247,12 @@ def _fullscreen_wanted() -> bool:
 
 
 def _typed() -> str:
-    """One typed line for the plain yes/no questions: input() in the classic layout, the docked line otherwise."""
+    """One typed line for the plain yes/no questions: input() in the classic layout, the docked line otherwise.
+    A run with -p has nobody to type one, and what is piped in is the request, never an answer: every question
+    gets the empty line, which each of them takes as no."""
+    if HEADLESS:
+        console.print()
+        return ""
     if SCREEN is None:
         return input()
     answer = SCREEN.ask_line("")
@@ -13315,6 +13509,7 @@ class _Screen:
         self._flash = ""
         self._request: dict = {}
         self._result = None
+        self.queued: collections.deque[str] = collections.deque()   # sent while Eustace worked, not yet taken
         self._answered = threading.Event()
         self._drawn = 0.0
         self._animating = False
@@ -13347,13 +13542,17 @@ class _Screen:
         self.line_buf.on_text_changed += lambda _: setattr(self, "_flash", "")
 
         in_input = filters.Condition(lambda: self.mode == "input")
+        # The box is there while Eustace works too: what is sent from it then joins the request under way
+        # (see take_steering). Esc must stop at once, so no key that starts with Esc is bound while it works.
+        typing = filters.Condition(lambda: self.mode in ("input", "busy"))
         in_menu = filters.Condition(lambda: self.mode == "menu")
         in_line = filters.Condition(lambda: self.mode == "line")
         in_busy = filters.Condition(lambda: self.mode == "busy")
+        idle_box = filters.Condition(lambda: self.mode == "busy" and not buf.text)
         has_suggestions = filters.Condition(lambda: bool(buf.complete_state and buf.complete_state.completions))
 
         # -- the input box
-        @kb.add("enter", filter=in_input)
+        @kb.add("enter", filter=typing)
         def _(event):
             state = buf.complete_state
             if state and state.current_completion:
@@ -13366,15 +13565,18 @@ class _Screen:
                 text = buf.text
                 buf.reset()
                 self.scroll = 0
+                if self.mode == "busy":
+                    self.queued.append(text)
+                    return
                 self.started = self.started or not text.lstrip().startswith("/")
                 self._ui_finish(text)
 
         @kb.add("escape", "enter", filter=in_input)
-        @kb.add("c-j", filter=in_input)
+        @kb.add("c-j", filter=typing)
         def _(event):
             buf.insert_text("\n")
 
-        @kb.add("tab", filter=in_input)
+        @kb.add("tab", filter=typing)
         def _(event):
             buf.complete_next() if buf.complete_state else buf.start_completion(select_first=True)
 
@@ -13394,7 +13596,9 @@ class _Screen:
             buf.delete() if buf.text else self._ui_finish(EOFError())
 
         # -- while Eustace works
-        @kb.add("escape", filter=in_busy)
+        # eager: with the box in focus Esc also starts every Alt+key, and stopping must not wait to see whether
+        # one follows
+        @kb.add("escape", filter=in_busy, eager=True)
         @kb.add("c-c", filter=in_busy)
         def _(event):
             self._abort = True
@@ -13431,7 +13635,7 @@ class _Screen:
             if self._request.get("allow_view"):
                 self._ui_finish("view")
 
-        @kb.add("c-v", filter=in_input)
+        @kb.add("c-v", filter=typing)
         def _(event):
             note = _paste_clipboard(buf)
             self._flash = note   # after the insert: any change to the box clears the note
@@ -13463,7 +13667,7 @@ class _Screen:
             self.side = not self.side
 
         # -- scrolling the conversation. Up/Down and Home/End belong to the input box and the choices, so they
-        # scroll only while Eustace works; with Ctrl held they scroll in every mode.
+        # scroll only while Eustace works and nothing is typed in the box; with Ctrl held they always scroll.
         page = lambda: max(self._height() - 2, 1)
 
         @kb.add("pageup")
@@ -13475,22 +13679,22 @@ class _Screen:
             self.scroll_by(-page())
 
         @kb.add("c-up")
-        @kb.add("up", filter=in_busy)
+        @kb.add("up", filter=idle_box)
         def _(event):
             self.scroll_by(1)
 
         @kb.add("c-down")
-        @kb.add("down", filter=in_busy)
+        @kb.add("down", filter=idle_box)
         def _(event):
             self.scroll_by(-1)
 
         @kb.add("c-home")
-        @kb.add("home", filter=in_busy)
+        @kb.add("home", filter=idle_box)
         def _(event):
             self.scroll_by(MAX_TRANSCRIPT_LINES * 4)   # clamped to the oldest line when drawn
 
         @kb.add("c-end")
-        @kb.add("end", filter=in_busy)
+        @kb.add("end", filter=idle_box)
         def _(event):
             self.scroll = 0
 
@@ -13502,8 +13706,12 @@ class _Screen:
 
         Point = _need("prompt_toolkit.data_structures", UI_FEATURE).Point
         def body_text():
+            # The cursor row is counted from the very text handed back, on this thread: a count kept by
+            # _body_text could be changed by another thread between this draw and the cursor being placed.
             try:
-                return self._body_text()
+                out = self._body_text()
+                self._last_row = sum(t.count("\n") for _, t, *_ in out)
+                return out
             except Exception as e:
                 self._last_row = 0
                 return [("class:bad", f" (the conversation could not be drawn: {type(e).__name__}) ")]
@@ -13573,8 +13781,9 @@ class _Screen:
                 layout.HSplit([
                     self.body,
                     self.status_row,
-                    when(rounded(self.editor), filter=in_input),
-                    when(text(lambda: _suggestion_rows(buf)), filter=in_input & has_suggestions),
+                    when(text(self._queued_text), filter=filters.Condition(lambda: bool(self.queued))),
+                    when(rounded(self.editor), filter=typing),
+                    when(text(lambda: _suggestion_rows(buf)), filter=typing & has_suggestions),
                     when(text(self._menu_text), filter=in_menu),
                     when(rounded(self.line), filter=in_line),
                 ]),
@@ -13585,7 +13794,7 @@ class _Screen:
             text(self._hint_text, height=1),
         ], style="class:screen" if soft else "")
         style = _need("prompt_toolkit.styles", UI_FEATURE).Style.from_dict(_FS_STYLE)
-        self.app = pt.Application(layout=layout.Layout(root, focused_element=self.body), key_bindings=kb, style=style,
+        self.app = pt.Application(layout=layout.Layout(root, focused_element=self.editor), key_bindings=kb, style=style,
                                   full_screen=True, mouse_support=self.mouse, input=_UI_IO["input"], output=_UI_IO["output"])
         self.app.ttimeoutlen = 0.05
 
@@ -13647,7 +13856,6 @@ class _Screen:
         # The cursor sits on the last row, so the window always scrolls to show the newest line.
         shown = rows[max(end - height - 12, 0):end]
         shown = [[]] * (height - len(shown)) + shown   # short conversations sit at the bottom, by the input
-        self._last_row = len(shown) - 1
         out: list[tuple[str, str]] = []
         for row in shown:
             out.extend(row)
@@ -13813,6 +14021,15 @@ class _Screen:
         # a colon, which looked like a drawing fault.)
         return [("class:prompt" if self.frame // 5 % 2 == 0 else "class:hint", "  · "), ("class:working", self.status or "")]
 
+    def _queued_text(self):
+        """What was sent while Eustace worked and has not been taken yet, a row each above the box."""
+        room = self.body_size()[0] - 28
+        clip = lambda value: value if cell_len(value) <= room else set_cell_size(value, max(room - 1, 1)).rstrip() + "…"
+        out: list[tuple[str, str]] = []
+        for text in list(self.queued)[:3]:
+            out += [("class:hint", "  Sending at the next step: "), ("", clip(_clean_line(text, 400)) + "\n")]
+        return out[:-1] + [("", out[-1][1].rstrip("\n"))] if out else []
+
     def _menu_text(self):
         """A question and its choices, wrapped to the conversation's width: a long one takes more rows, it is
         never cut off and never runs under the side panel."""
@@ -13885,11 +14102,13 @@ class _Screen:
                          *([("V", "see every change")] if self._request.get("allow_view") else []), details)
         elif self.mode == "line":
             parts = keys(("Enter", "confirm"), ("Esc", "cancel"), ("Ctrl+V", "paste"))
-        else:
-            parts = keys(("Esc", "stop"), details, (scroll_key, "scroll back"))
+        elif self.input_buf.text:
+            parts = keys(("Enter", "send to Eustace now"), ("Esc", "stop"), details)
+        else:   # the one place that says the box works while Eustace does
+            parts = keys(("Esc", "stop"), ("Type", "to add to this request"), details, (scroll_key, "scroll back"))
         if self.scroll:
             return keys(("Ctrl+End", "newest"), ("PgDn", "down a page"),
-                        ("Up/Down" if self.mode == "busy" else "Ctrl+Up/Down", "a line"),
+                        ("Up/Down" if self.mode == "busy" and not self.input_buf.text else "Ctrl+Up/Down", "a line"),
                         lead=("class:flash", " Scrolled back. "))
         return parts
 
@@ -13910,6 +14129,9 @@ class _Screen:
         def begin():
             self._request = request
             self._abort = False
+            if request.get("prefill") and not self.input_buf.text:
+                self.input_buf.text = request["prefill"]
+                self.input_buf.cursor_position = len(request["prefill"])
             self.mode = mode
             self.app.layout.focus(focus)
             self.app.invalidate()
@@ -13923,12 +14145,46 @@ class _Screen:
     def _ui_finish(self, result) -> None:
         self.mode = "busy"
         self._request = {}
-        self.app.layout.focus(self.body)
+        self.app.layout.focus(self.editor)
         self._result = result
         self._answered.set()
 
-    def read_input(self) -> str:
-        return self._ask("input", self.editor)
+    def read_input(self, prefill: str = "") -> str:
+        """What the user sends next: the oldest message sent while Eustace worked that no request took, or else
+        what is typed now. prefill is put in the box first, unless something is typed there already."""
+        if self.queued and not self.closed:
+            self.started = self.started or not self.queued[0].lstrip().startswith("/")
+            return self.queued.popleft()
+        return self._ask("input", self.editor, prefill=prefill)
+
+    def take_steering(self) -> list[str]:
+        """The messages sent while Eustace worked, for the request under way to take in. A command (/...) cannot
+        join a request: it and whatever was sent after it wait until the request is done."""
+        taken = []
+        while self.queued and not self.queued[0].lstrip().startswith("/"):
+            taken.append(self.queued.popleft())
+        if taken:
+            self.invalidate()
+        return taken
+
+    def unsend(self) -> None:
+        """Puts what was sent while Eustace worked back in the box, ahead of what is typed there: the request
+        was stopped or failed, and nothing may be sent by itself after that."""
+        back = []
+        while self.queued:
+            back.append(self.queued.popleft())
+        if not back:
+            return
+
+        def restore():
+            text = "\n".join(back + ([self.input_buf.text] if self.input_buf.text else []))
+            self.input_buf.text, self.input_buf.cursor_position = text, len(text)
+            self.app.invalidate()
+
+        try:
+            self.app.loop.call_soon_threadsafe(restore)
+        except Exception:
+            pass   # the view is not running: there is no box to put it back in
 
     def ask_menu(self, question: str, options: list[tuple[str, str]], allow_view: bool = False,
                  index: int | None = None, notes: dict[str, str] | None = None) -> str | None:
@@ -14124,12 +14380,13 @@ def _short_count(n: int) -> str:
     return f"{n / 1000:.1f}k" if n >= 1000 else str(n)
 
 
-def _read_user_input(messages: list[dict]) -> str:
-    """One message from the user: the input box on a real console, a plain prompt otherwise."""
+def _read_user_input(messages: list[dict], prefill: str = "") -> str:
+    """One message from the user: the input box on a real console, a plain prompt otherwise. prefill is put in
+    the box to change or send as it is (a request /undo took back); the plain prompt has no way to offer it."""
     _refresh_star()
     _TURN["tokens"] = _estimate_tokens(messages)   # the top row's size; every change to the conversation ends here
     if SCREEN is not None:
-        text = SCREEN.read_input()
+        text = SCREEN.read_input(prefill)
         _show_user_message(text, f"{datetime.now():%H:%M}")
         return text
     if not _ui_enabled():
@@ -14141,7 +14398,7 @@ def _read_user_input(messages: list[dict]) -> str:
     folder = "~" + cwd[len(home):] if os.path.normcase(cwd).startswith(os.path.normcase(home)) else cwd
     left = f"{short_model_label(MODEL)}{' · DEV' if DEV_MODE else ''} · {folder}"
     console.print()
-    text = _prompt_box(left, _tokens_label(_estimate_tokens(messages)))
+    text = _prompt_box(left, _tokens_label(_estimate_tokens(messages)), prefill)
     _show_user_message(text)   # the box erases itself; the message stays in the transcript
     return text
 
@@ -14167,6 +14424,7 @@ HELP_KEYS = (
     ("Up, Down", "Earlier requests"),
     ("@", "Complete a file path"),
     ("ESC or Ctrl+C", "Stop a reply"),
+    ("Typing while Eustace works", "Enter sends it into the request under way"),
     ("Shift+Tab", "Switch auto mode"),
     ("Ctrl+O", "Show or hide details"),
     ("Ctrl+B", "Show or hide the side panel"),
@@ -14195,7 +14453,9 @@ def _cmd_help(state: dict, arg: str) -> None:
     console.print(table)
     console.print()
     console.print(Padding(
-        "[dim]/undo covers files Eustace changed in the last 7 days, newest first; changes made by shell commands are not covered.\n"
+        "[dim]/undo takes back a request: the conversation goes back to before it and the files it changed are put back.\n"
+        "It also lists files changed in other conversations in the last 7 days; changes made by shell commands are not covered.\n"
+        "A skill's shortcut typed by itself asks for what it needs. eustace -p \"request\" answers one request without the window.\n"
         "eustace --classic starts the layout from before 2.0, and EUSTACE_PLAIN=1 the plain prompt.\n"
         "\"mouse\": false in .eustace\\config.json gives drag-selecting back to the classic console and turns off the wheel.\n"
         f"{AI_NOTICE}[/dim]", (0, 2)))
@@ -14475,10 +14735,7 @@ def _cmd_new(state: dict, arg: str) -> None:
     start_conversation_file()
     _open_conversation(state, [{"role": "system", "content": build_system_prompt()}])
     _clear_view(started=False)
-    if SCREEN is None:
-        _print_where_things_stand()
-    else:
-        _print_start_screen()
+    _print_opening()
     console.print("  [dim cyan]✓ New conversation." + (" The one before is saved: type /resume to go back to it." if had else "")
                   + "[/dim cyan]")
 
@@ -14495,7 +14752,7 @@ def _cmd_exit(state: dict, arg: str) -> None:
 AUTO_MODE_SUMMARY = (
     "Runs without asking: file reads anywhere, file writes, and shell commands.\n"
     "  Still asks: shell commands on the deny-list (deleting, registry, downloads, and similar), writes to\n"
-    "  AGENT.md, system_prompt.md, .git, .github and .eustace, Outlook, clipboard, opening files, and dev-mode data.\n"
+    "  AGENT.md, AGENTS.md, system_prompt.md, .git, .github and .eustace, Outlook, clipboard, opening files, and dev-mode data.\n"
     "  Never allowed in any mode: protected folders, secrets files, PHI."
 )
 
@@ -14517,37 +14774,130 @@ def _cmd_auto(state: dict, arg: str) -> None:
         console.print("[dim cyan]Auto mode off: Eustace asks before writes and commands again.[/dim cyan]")
 
 
+_TURN_KEY = re.compile(r"auto_\d{8}_\d{6}/turn_\d{5}")
+
+
+def _undo_points(messages: list[dict]) -> list[dict]:
+    """The requests of the open conversation that /undo can go back to before, newest first: where each starts
+    in messages, what was typed, and the record of the files it changed (its checkpoint folder and manifest;
+    None when it changed none, or the record is gone). A message typed while Eustace worked is part of the
+    request it was sent into, and what a summary replaced can no longer be gone back to."""
+    points = []
+    for i, m in enumerate(messages):
+        mark = m.get(MARK) if isinstance(m.get(MARK), dict) else {}
+        if m.get("role") != "user" or mark.get("steer") or not _typed_request(m).strip():
+            continue
+        key = mark.get("turn") if isinstance(mark.get("turn"), str) else ""
+        # the key comes from a saved file: it is used as a folder's name only in the shape Eustace gives it
+        turn_dir = os.path.join(_checkpoints_base(), *key.split("/")) if _TURN_KEY.fullmatch(key) else None
+        manifest = _load_manifest(turn_dir) if turn_dir else None
+        points.append({"index": i, "request": _typed_request(m), "turn_dir": turn_dir if manifest else None,
+                       "manifest": manifest if manifest and manifest["files"] else None})
+    return points[::-1]
+
+
+def _point_label(point: dict) -> str:
+    request = _clean_line(next((line for line in point["request"].splitlines() if line.strip()), ""), 60)
+    n = len(point["manifest"]["files"]) if point["manifest"] else 0
+    return f"\u201c{request}\u201d  ({f'{n} file' + ('s' if n != 1 else '') if n else 'no files changed'})"
+
+
+def _rewind(state: dict, points: list[dict]) -> None:
+    """Takes back these requests of the open conversation (the newest ones, newest first): the files they
+    changed are put back after one confirmation, the conversation goes back to before the oldest of them, and
+    what was typed for that one is put in the input box. The conversation as it was keeps its file."""
+    messages, outcome = state["messages"], ([], [])
+    turns = [(p["turn_dir"], p["manifest"]) for p in points if p["manifest"]]
+    if turns:
+        outcome = revert_turns(turns)
+        if outcome is None:
+            console.print("[dim]Undo cancelled.[/dim]")
+            return
+    title, continues = _conversation_title(messages), _carried_continues()
+    kept = messages[:points[-1]["index"]]
+    still_about = any(m.get("role") == "user" for m in kept)   # a request, or the summary of earlier ones
+    if save_session(messages, quiet=True):
+        start_conversation_file(title=title if still_about else "", continues=continues if still_about else "")
+    state["messages"] = kept
+    state.pop("pending_note", None)
+    state["prefill"] = points[-1]["request"]
+    set_tasks(tasks_from_messages(kept))
+    _reset_usage_anchor()
+    _TODO["seen"] = None
+    _ACTIVITY.update(using=[], changed=[])
+    _clear_view(started=still_about)
+    _replay_conversation(kept) if still_about else _print_opening()
+    _print_reverted(*outcome)
+    n = len(points)
+    console.print(f"  [dim cyan]✓ Took back {'your last request' if n == 1 else f'your last {n} requests'}: Eustace no "
+                  f"longer remembers {'it' if n == 1 else 'them'}. "
+                  + ("What you typed is back in the box to change or send again. " if _can_pick() else "")
+                  + "The conversation as it was is saved: /resume lists it.[/dim cyan]")
+
+
 def _cmd_undo(state: dict, arg: str) -> None:
-    """/undo: the latest request's file changes, or a list to go further back when there is more than one.
-    /undo N goes back to before the N-th most recent request that changed files."""
+    """/undo: takes back the latest request, or offers a list to go further back when there is more than one
+    thing to take back. Taking back a request of the open conversation puts back the files it changed and
+    rewinds the conversation to before it. File changes from other conversations (the last 7 days) are listed
+    after those; undoing one of them only puts files back. /undo N goes back to before the N-th on the list."""
     a = arg.strip()
     if a and not a.isdigit():
         console.print("[dim yellow]Usage: /undo \\[number][/dim yellow]")
         return
+    points = _undo_points(state.get("messages") or [])
+    own = {os.path.normcase(p["turn_dir"]) for p in points if p["turn_dir"]}
+    points = points[:9]
     history = checkpoint_history()
+    # (number in history, entry) of each change on record that is not one of this conversation's requests
+    others = [(n, entry) for n, entry in enumerate(history, 1) if os.path.normcase(entry[0]) not in own]
+    options = [_point_label(p) for p in points] + \
+              [_change_label(m) + ("  · another conversation" if points else "") for _, (_, m) in others]
+    if not options:
+        console.print("[dim yellow]Nothing to undo: this conversation has no request to take back, and Eustace has "
+                      f"no file changes on record from the last {CHECKPOINT_MAX_AGE_DAYS} days.[/dim yellow]")
+        return
     count = int(a) if a else 1
-    if not a and len(history) > 1:
-        options = [(str(i), _change_label(m)) for i, (_, m) in enumerate(history, 1)]
+    if not a and len(options) > 1:
+        numbered = [(str(i), label) for i, label in enumerate(options, 1)]
         if _ui_enabled():
-            picked = _ask_menu("Go back to before which request? Newer changes are undone with it.", options)
+            picked = _ask_menu("Go back to before which request? Newer ones are undone with it.", numbered)
         else:
-            console.print("[bold cyan]Recent changes, newest first:[/bold cyan]")
-            for key, label in options:
+            console.print("[bold cyan]What can be taken back, newest first:[/bold cyan]")
+            for key, label in numbered:
                 console.print(f"  [bold]{key}.[/bold] {escape(label)}")
-            console.print("  [bold yellow]Go back to before which one? Newer changes are undone with it. "
+            console.print("  [bold yellow]Go back to before which one? Newer ones are undone with it. "
                           "(Enter = 1, 0 = cancel):[/bold yellow] ", end="")
             answer = _typed().strip()
             picked = None if answer == "0" else answer or "1"
-        if not picked or not picked.isdigit() or not 1 <= int(picked) <= len(history):
+        if not picked or not picked.isdigit() or not 1 <= int(picked) <= len(options):
             console.print("[dim]Undo cancelled.[/dim]")
             return
         count = int(picked)
-    if count < 1 or (history and count > len(history)):
-        console.print(f"[dim yellow]There are {len(history)} change(s) on record; /undo with no number lists them.[/dim yellow]")
+    if not 1 <= count <= len(options):
+        console.print(f"[dim yellow]There are {len(options)} change(s) on record; /undo with no number lists them.[/dim yellow]")
         return
-    note = undo_changes(count, history)
+    if count <= len(points):
+        _rewind(state, points[:count])
+        return
+    # A change from another conversation: it and every newer change on record are put back, and the open
+    # conversation stays as it is, so the model is told what happened to the files.
+    note = undo_changes(others[count - len(points) - 1][0], history)
     if note:
         state["pending_note"] = (state.get("pending_note", "") + "\n" + note).strip()
+
+
+def _cmd_fork(state: dict, arg: str) -> None:
+    """/fork: the conversation up to here keeps its file, and it carries on in a copy. A side question can then
+    run without filling the main line: /resume goes back to where the fork was made."""
+    title, continues = _conversation_title(state["messages"]), _carried_continues()
+    if not save_session(state["messages"], quiet=True):
+        console.print("[dim yellow]Nothing to fork yet: the conversation is empty.[/dim yellow]")
+        return
+    start_conversation_file(title=title if title.endswith(FORK_SUFFIX) else _clean_line(title, 70 - len(FORK_SUFFIX)) + FORK_SUFFIX,
+                            continues=continues)
+    save_session(state["messages"], quiet=True)
+    console.print("  [dim cyan]✓ Forked. You are in a copy now; the conversation up to here is saved under the same "
+                  "name, and /resume goes back to it.[/dim cyan]")
 
 
 def _cmd_key(state: dict, arg: str) -> None:
@@ -14740,7 +15090,12 @@ FEATURES = (
             "Look up the current per diem rate for Tokyo", r"look(ing)? (it |that |this )?up|websites?", ("web_search",)),
     Feature("resume", "Working with Eustace", "pick an earlier conversation back up",
             "/resume", r"last time|earlier (conversation|chat)|where (we|i) left off", ("/resume",)),
-    Feature("undo", "Working with Eustace", "put back any file it changed", "/undo", uses=("/undo",)),
+    Feature("undo", "Working with Eustace", "take back a request, and put back the files it changed", "/undo", uses=("/undo",)),
+    Feature("fork", "Working with Eustace", "try another direction in a copy of the conversation", "/fork", uses=("/fork",)),
+    Feature("steer", "Working with Eustace", "act on what you type while it works",
+            "Type and press Enter while it works"),
+    Feature("init", "Working with Eustace", "write down how this folder works, for every start",
+            "/init", r"from now on|every time|always (use|do|write|name|put)|remember (that|this)", ("/init",)),
     Feature("auto", "Working with Eustace", "stop asking before each change (auto mode)", "Shift+Tab, or /auto", uses=("/auto",)),
     Feature("at_file", "Working with Eustace", "find a file for you as you type its name", "@ and the first letters"),
     Feature("copy", "Working with Eustace", "copy its last reply to the clipboard", "/copy", uses=("/copy",)),
@@ -14880,19 +15235,100 @@ def _cmd_skills(state: dict, arg: str) -> None:
     console.print(table)
 
 
+def _skill_run(name: str, instructions: str, request: str) -> str:
+    """The user message for a shortcut: the instructions it stands for (they start with "[Skill "), then the
+    request. _typed_request turns it back into what was typed."""
+    ask = request or "(no further details; follow the skill)"
+    return f"{instructions}\n\n[The user ran /{name}. Follow the skill above for this request.]\n\n{ask}"
+
+
+def _ask_skill_details(skill: dict) -> str | None:
+    """Asks for each detail a skill declares, in order, and returns them as the request ("Audience: the
+    commander", one to a line). Enter takes a detail's default, or skips it when it has none and is not
+    required. None when the user backs out of one that is required: the skill is then not run."""
+    lines = []
+    for p in skill["parameters"]:
+        question = p["ask"] + (f" (Enter: {p['default']})" if p["default"] else "" if p["required"] else " (Enter skips)")
+        if p["options"] and _ui_enabled():
+            picked = _ask_menu(question, [(str(i), o) for i, o in enumerate(p["options"])] + [("other", "Something else (type it)")])
+            answer = "" if picked is None else _ask_line("Your answer: ") if picked == "other" else p["options"][int(picked)]
+        elif _ui_enabled():
+            answer = _ask_line(question + " ")
+        else:
+            console.print(f"  [bold cyan]?[/bold cyan] {escape(question)}"
+                          + (f" [dim]({escape(', '.join(p['options']))})[/dim]" if p["options"] else "") + " ", end="")
+            answer = _typed()
+        answer = _clean_line(answer, 500) or p["default"]
+        if not answer and p["required"]:
+            console.print(f"  [dim]/{escape(skill['name'])} was not started: it needs that answer.[/dim]")
+            return None
+        if answer:
+            console.print(f"  [dim]{escape(p['ask'])}[/dim] {escape(_sanitize_for_display(answer))}")
+            lines.append(f"{p['label']}: {answer}")
+    return "\n".join(lines)
+
+
 def _skill_invocation(name: str, request: str) -> str | None:
-    """The user message for /<skill> [request]: the skill's instructions, then the request."""
+    """The user message for /<skill> [request]: the skill's instructions, then the request. A shortcut typed
+    with nothing after it asks for the details the skill declares (its parameters), so the user fills in
+    blanks instead of having to know what to write. With -p nobody is there to ask, and defaults stand."""
     loaded = load_skill(name)
     if not loaded.startswith("[Skill "):
         console.print(f"[bold red]{escape(loaded)}[/bold red]")
         return None
     console.print(f"  [dim]Loaded skill {escape(name)}[/dim]")
-    ask = request or "(no further details; follow the skill)"
-    return f"{loaded}\n\n[The user ran /{name}. Follow the skill above for this request.]\n\n{ask}"
+    skill = SKILLS[name]
+    if not request and skill.get("parameters"):
+        if HEADLESS:
+            request = "\n".join(f"{p['label']}: {p['default']}" for p in skill["parameters"] if p["default"])
+        else:
+            request = _ask_skill_details(skill)
+            if request is None:
+                return None
+    return _skill_run(name, loaded, request)
+
+
+INIT_INSTRUCTIONS = (
+    "[Skill 'init', built into Eustace.]\n\n"
+    "# Write this folder's instruction file\n\n"
+    "Eustace reads the file `{target}` every time it starts in this folder, before the first request. Write it so "
+    "that it holds what a new teammate would have to be told once about working here. {existing}\n\n"
+    "1. Look at the folder with `list_directory` and `search_files`, then read the few files that say the most "
+    "about the work (a project record, a tracker, a template, a recent document). Do not read everything.\n"
+    "2. If something that changes the file cannot be seen from the folder (who the work is for, a house style), "
+    "ask with `ask_user`, at most two questions.\n"
+    "3. Write at most 40 lines of plain Markdown under short headings: what this folder is for; where things "
+    "are (the files and subfolders that matter, and any templates); the conventions the files follow (how they "
+    "are named, date formats, how documents are laid out); how the user wants the work done; what to leave "
+    "alone. Write only what you saw in the files or the user told you. Never invent names, people, dates or "
+    "rules, and put no passwords or keys in it.\n"
+    "4. Save it to `{target}` with `write_file`. The user is shown the file and asked before it is saved.\n"
+    "5. Then say in two sentences what the file covers, and that they can change it by hand at any time."
+)
+
+
+def _cmd_init(state: dict, arg: str) -> str:
+    """/init: has the model look over the working folder and write its instruction file (AGENT.md, or the
+    AGENTS.md that is already there). The request it returns is sent like any other."""
+    cwd = os.getcwd()
+    found = [os.path.join(cwd, name) for name in reversed(AGENT_MD_NAMES) if os.path.isfile(os.path.join(cwd, name))]
+    target = found[0] if found else os.path.join(cwd, AGENT_MD_NAMES[-1])
+    existing = ("It is there already: read it first, keep what is still true, and improve it." if found
+                else "It does not exist yet.")
+    return _skill_run("init", INIT_INSTRUCTIONS.format(target=target, existing=existing), arg)
+
+
+def _reload_instructions(state: dict) -> None:
+    """After a request that changed one of the working folder's instruction files: they are read again now, so
+    the change applies to this conversation too. A changed file is shown and asked about, as it is at a start."""
+    names = {name.lower() for name in AGENT_MD_NAMES}
+    if not HEADLESS and any(os.path.basename(path).lower() in names for path, _ in _ACTIVITY["changed"]):
+        state["messages"][0]["content"] = build_system_prompt()
 
 
 # The one list of slash commands: the main loop dispatches from it and the input box's "/" menu shows it.
-COMMANDS: dict[str, tuple[str, typing.Callable[[dict, str], None]]] = {
+# A command that returns text has made a request of the model: the main loop sends it like one that was typed.
+COMMANDS: dict[str, tuple[str, typing.Callable[[dict, str], str | None]]] = {
     "/help": ("Show commands and keys", _cmd_help),
     "/tips": ("What Eustace can do, with an example of each: /tips [off|on]", _cmd_tips),
     "/status": ("Model, folder, session and token estimate", _cmd_status),
@@ -14904,7 +15340,8 @@ COMMANDS: dict[str, tuple[str, typing.Callable[[dict, str], None]]] = {
     "/cost": ("What this session has used, the credits left today, and what takes up room", _cmd_cost),
     "/model": ("Choose the model: /model [id]", _cmd_model),
     "/auto": ("Switch auto mode (also Shift+Tab): /auto [on|off]", _cmd_auto),
-    "/undo": ("Put back files Eustace changed: /undo [number]", _cmd_undo),
+    "/undo": ("Take back your last request, and the files it changed: /undo [number]", _cmd_undo),
+    "/fork": ("Carry on in a copy of this conversation; /resume goes back to this point", _cmd_fork),
     "/tasks": ("Show the current plan's checklist", _cmd_tasks),
     "/todo": ("Your own to-do list: /todo [what to do], /todo done 2, /todo remove 2, /todo help", _cmd_todo),
     "/key": ("Check whether the API key works right now", _cmd_key),
@@ -14913,6 +15350,7 @@ COMMANDS: dict[str, tuple[str, typing.Callable[[dict, str], None]]] = {
     "/copy": ("Copy the last reply to the clipboard: /copy [all]", _cmd_copy),
     "/permissions": ("List allow rules: /permissions [remove N]", _cmd_permissions),
     "/skills": ("List the skills loaded for this folder", _cmd_skills),
+    "/init": ("Have Eustace look over this folder and write its instruction file (AGENT.md)", _cmd_init),
     "/exit": ("Quit Eustace", _cmd_exit),
 }
 # Every command starts with a slash. A bare word ("exit", "clear") is always a message for Eustace.
@@ -14921,6 +15359,11 @@ _COMMAND_ALIASES = {"/quit": "/exit", "/clear": "/new", "/cls": "/new"}
 
 AI_NOTICE = "Eustace is an AI. AI can make mistakes. Double check any important information."
 START_POINTERS = "[cyan]/tips[/cyan] [dim]shows what Eustace can do ·[/dim] [cyan]/help[/cyan] [dim]lists commands and keys[/dim]"
+
+
+def _print_opening() -> None:
+    """What an empty conversation shows: the start screen, or the classic layout's few lines."""
+    _print_where_things_stand() if SCREEN is None else _print_start_screen()
 
 
 def _last_conversation_line() -> str:
@@ -15024,16 +15467,40 @@ def _check_saved_model() -> None:
         console.print(f"  [bold yellow]{escape(chat_only_warning(MODEL))}[/bold yellow]")
 
 
+def _submit(state: dict, user_input: str) -> bool | None:
+    """Carries out one thing the user typed: a command, a skill's shortcut, or a request of the model. Returns
+    whether a request was answered in full; None when nothing was sent to the model."""
+    raw_input = user_input.splitlines()[0]
+    word, _, arg = user_input.partition(" ")
+    name = _COMMAND_ALIASES.get(word.lower(), word.lower())
+    if name in COMMANDS:
+        note_feature_use(name)
+        user_input = COMMANDS[name][1](state, arg.strip())
+    elif name.startswith("/") and name[1:] in SKILLS:
+        note_feature_use(name)
+        user_input = _skill_invocation(name[1:], arg.strip())
+    elif re.fullmatch(r"/[a-z]+", name) and "\n" not in user_input:
+        console.print(f"[dim yellow]Unknown command {escape(word)}. Type /help for the list.[/dim yellow]")
+        return None
+    if user_input is None:
+        return None
+
+    note = state.pop("pending_note", "")
+    content = f"[Note from Eustace: {note}]\n\n{user_input}" if note else user_input
+    state["messages"].append({"role": "user", "content": content})
+    finished = run_agent_turn(state["messages"], request=raw_input)
+    save_session(state["messages"], quiet=True)   # every request ends in this conversation's autosave file
+    _reload_instructions(state)
+    return finished
+
+
 def _session() -> None:
     """One sitting: the opening screen, then requests until the user leaves. Runs on the worker thread in the
     full-screen view and on the main thread in the classic layout."""
     if SCREEN is None:
         _print_banner()
     state = {"messages": [{"role": "system", "content": build_system_prompt()}]}  # also loads skills, which may ask
-    if SCREEN is None:
-        _print_where_things_stand()
-    else:
-        _print_start_screen()
+    _print_opening()
     if API_URL_WARNING:
         console.print(f"[yellow]{escape(API_URL_WARNING)}[/yellow]")
     _check_saved_model()
@@ -15044,54 +15511,124 @@ def _session() -> None:
 
     while True:
         try:
-            user_input = _read_user_input(state["messages"]).strip()
-            if not user_input:
-                continue
-            raw_input = user_input.splitlines()[0]
-
-            word, _, arg = user_input.partition(" ")
-            name = _COMMAND_ALIASES.get(word.lower(), word.lower())
-            if name in COMMANDS:
-                note_feature_use(name)
-                COMMANDS[name][1](state, arg.strip())
-                continue
-            typed = user_input
-            if name.startswith("/") and name[1:] in SKILLS and "\n" not in word:
-                note_feature_use(name)
-                user_input = _skill_invocation(name[1:], arg.strip())
-                if user_input is None:
-                    continue
-            if re.fullmatch(r"/[a-z]+", name) and "\n" not in user_input:
-                console.print(f"[dim yellow]Unknown command {escape(word)}. Type /help for the list.[/dim yellow]")
-                continue
-
-            note = state.pop("pending_note", "")
-            content = f"[Note from Eustace: {note}]\n\n{user_input}" if note else user_input
-            state["messages"].append({"role": "user", "content": content})
-            finished = run_agent_turn(state["messages"], request=raw_input)
-            # Checkpoint every completed turn to this run's autosave file
-            save_session(state["messages"], quiet=True)
-            if finished:
-                offer_tip(state, typed)
-
+            user_input = _read_user_input(state["messages"], state.pop("prefill", "")).strip()
+            if user_input and _submit(state, user_input):
+                offer_tip(state, user_input)
         except _Quit:
             console.print("[dim]Goodbye![/dim]")
             break
         except KeyboardInterrupt:
+            _unsend()
             console.print("\n[dim yellow]Interrupted. Type /exit to quit, or enter your next prompt.[/dim yellow]")
             continue
         except EOFError:
             console.print("\n[dim]Goodbye![/dim]")
             break
         except Exception as e:
+            _unsend()
             console.print(f"\n[bold red]Error:[/bold red] {escape(str(e))}")
             if state["messages"] and state["messages"][-1].get("role") == "user":
                 state["messages"].pop()
 
 
 
+# ---------------------------------------------------------------------
+# HEADLESS (eustace -p "request"): one request with no window, for scripts and Task Scheduler. The answer is the
+# only thing written to standard output. Nobody is there to ask, so every question Eustace has is answered no
+# (see HEADLESS_DENIED), and the conversation is saved like any other: /resume in the window picks it up.
+# ---------------------------------------------------------------------
+
+MAX_PIPED_CHARS = 200_000
+
+
+def _console_code_page(of_output: bool) -> str | None:
+    """The code page of the console Eustace was started from ("cp437"), or None when there is none. It is what
+    PowerShell reads a program's piped output as, whatever Python would have written by default."""
+    try:
+        number = _kernel32.GetConsoleOutputCP() if of_output else _kernel32.GetConsoleCP()
+        return f"cp{number}" if isinstance(number, int) and number > 0 else None
+    except Exception:
+        return None
+
+
+def _piped_text() -> str:
+    """What was piped to Eustace, or "" when its input is the keyboard or there is none (Task Scheduler). Read as
+    UTF-8 when it is that, and else in the console's code page."""
+    try:
+        if sys.stdin is None or sys.stdin.isatty():
+            return ""
+        raw = sys.stdin.buffer.read(MAX_PIPED_CHARS * 4 + 1)
+    except (OSError, ValueError, AttributeError):
+        return ""
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        try:
+            return raw.decode(_console_code_page(of_output=False) or "mbcs", errors="replace")
+        except LookupError:
+            return raw.decode("latin-1")
+
+
+def _headless_request(asked: str | None, piped: str) -> tuple[str, str]:
+    """(the request to send, why there is none). What was piped in follows what was asked, marked as piped."""
+    asked, piped = (asked or "").strip(), piped.strip()
+    if len(piped) > MAX_PIPED_CHARS:
+        return "", f"What was piped in is longer than {MAX_PIPED_CHARS:,} characters. Save it to a file and name the file in the request."
+    if not asked and not piped:
+        return "", 'Nothing to do: -p takes a request, such as  eustace -p "Summarize notes.docx"'
+    if asked and piped:
+        return f"{asked}\n\n[Piped to Eustace with this request:]\n{piped}", ""
+    return asked or piped, ""
+
+
+def _answer_stream(stream):
+    """Standard output set up for the answer. Piped, it is written in the console's code page (UTF-8 with no
+    console, or when PYTHONIOENCODING or PYTHONUTF8 says so), and a character that page lacks becomes a question
+    mark instead of ending the run with an encoding error."""
+    try:
+        chosen = os.environ.get("PYTHONIOENCODING") or os.environ.get("PYTHONUTF8")
+        if stream.isatty() or chosen:
+            stream.reconfigure(errors="replace")
+        else:
+            stream.reconfigure(encoding=_console_code_page(of_output=True) or "utf-8", errors="replace")
+    except (AttributeError, LookupError, OSError, ValueError):
+        pass   # not a text stream that can be set up (a test's, or none at all): it is used as it is
+    return stream
+
+
+def _run_headless(asked: str | None) -> int:
+    """Carries out one request and prints the answer. Returns the exit code: 0 answered, 1 stopped or failed,
+    2 nothing to do."""
+    global console
+    answer_to, sys.stdout = _answer_stream(sys.stdout), sys.stderr   # nothing but the answer may reach standard output
+    console = Console(file=sys.stderr)
+    try:
+        request, problem = _headless_request(asked, _piped_text())
+        if not problem and request.startswith("/") and request.split()[0].lower() in set(COMMANDS) | set(_COMMAND_ALIASES):
+            problem = f"-p takes a request or a skill's shortcut; {request.split()[0]} is a command for the window."
+        if problem:
+            console.print(problem, markup=False, highlight=False)
+            return 2
+        _init_client()
+        start_conversation_file(datetime.now().strftime("run_%Y%m%d_%H%M%S"))
+        state = {"messages": [{"role": "system", "content": build_system_prompt()}]}
+        _check_saved_model()
+        prune_checkpoints()
+        finished = _submit(state, request)
+        if finished is None:   # a shortcut that could not be loaded, or a /word Eustace does not know
+            return 2
+        if answer_to is not None:
+            answer_to.write(_message_text(state["messages"][-1]).strip() + "\n")
+            answer_to.flush()
+        return 0 if finished else 1
+    finally:
+        sys.stdout = answer_to
+
+
 def main():
     _setup_logging()  # first, so nothing a library reports is ever written to the console
+    if HEADLESS:
+        raise SystemExit(_run_headless(_flag_value(_ARGS, *_PRINT_FLAGS)))
     _check_start_command()  # before the screen is taken over: it may have something to say, once
     _adopt_window_title()  # the tab reads "Eustace" with a star until Eustace exits
     _ensure_star_font()  # before the window's font is chosen, so the first start already shows the star

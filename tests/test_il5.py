@@ -1,6 +1,7 @@
 """The authorization bar: a green bar across the top of the screen that reads "IL5 - CUI AND PII ONLY - NO PHI".
 Eustace shows it while the endpoint in use is https://api.genai.mil/v1, and only then (2.15.2): of any other
 address, GenAI.mil's other ones included, the line is not shown."""
+import asyncio
 import unittest
 from unittest import mock
 
@@ -33,9 +34,12 @@ def painted(screen, columns, rows=30):
     screen._size = lambda: Size(rows=rows, columns=columns)
     canvas = Screen()
     screen.app.render_counter += 1   # as each real paint does; the parts keep what they drew for one paint
-    with set_app(screen.app):
-        screen.app.layout.container.write_to_screen(
-            canvas, MouseHandlers(), WritePosition(xpos=0, ypos=0, width=columns, height=rows), "", True, None)
+    async def paint():   # the input box reads its history on the view's loop, so painting it needs one running
+        with set_app(screen.app):
+            screen.app.layout.container.write_to_screen(
+                canvas, MouseHandlers(), WritePosition(xpos=0, ypos=0, width=columns, height=rows), "", True, None)
+
+    asyncio.run(paint())
     cells = [[canvas.data_buffer[y][x] for x in range(columns)] for y in range(rows)]
     return ["".join(c.char for c in row) for row in cells], [[c.style for c in row] for row in cells]
 
