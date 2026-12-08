@@ -57,7 +57,7 @@ from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
-VERSION = "2.15.1"
+VERSION = "2.15.2"
 
 # When output is redirected to a file or pipe, Windows uses the ANSI code page, which cannot encode the symbols
 # printed here; degrade to "?" instead of crashing mid-turn.
@@ -1765,19 +1765,40 @@ def _on_genai_mil() -> bool:
     return not DEV_MODE and _backend_name(BACKEND_BASE_URL) == "GenAI.mil"
 
 
-# The line GenAI.mil's own website carries across its top, on the same green. Eustace shows it only while the
-# endpoint in use is GenAI.mil's: it is that service's authorization, and it would be false of any other one
-# (--devmode's public API, a local model, another address in EUSTACE_API_URL). Plain ASCII, so it draws in any
-# console font. A window too narrow for the whole line gets the longest shorter wording that fits.
-IL5_BANNER = "APPROVED FOR IL5 - CUI AND PII AUTHORIZED - NO PHI"
-IL5_BANNER_SHORTER = ("IL5 - CUI AND PII AUTHORIZED - NO PHI", "IL5 - CUI AND PII - NO PHI", "IL5 - NO PHI", "IL5")
+# The green bar across the top of the screen. Eustace shows it only while the endpoint in use is exactly
+# GenAI.mil's API (IL5_ENDPOINT): the line is that service's authorization, and it would be false of any other
+# address (--devmode's public API, a local model, another host or path under genai.mil, anything else in
+# EUSTACE_API_URL). Plain ASCII, so it draws in any console font. A window too narrow for the whole line gets
+# the longest shorter wording that fits.
+IL5_ENDPOINT = ("api.genai.mil", "/v1")   # the host and the path
+IL5_BANNER = "IL5 - CUI AND PII ONLY - NO PHI"
+IL5_BANNER_SHORTER = ("IL5 - NO PHI", "IL5")
 IL5_BANNER_COLORS = ("#ffffff", "#007a33")   # the text and the bar
+
+
+def _on_il5_endpoint() -> bool:
+    """Whether the endpoint in use is IL5_ENDPOINT over https and nothing else. Letter case, a trailing slash,
+    a spelled-out :443 and a left-out https:// make no difference; any other scheme, host, port or path does,
+    and so does a user name, a query or a fragment."""
+    if DEV_MODE:
+        return False
+    url = (BACKEND_BASE_URL or "").strip()
+    if any(ord(c) <= 32 or ord(c) == 127 for c in url):   # urlsplit would drop a tab or a line break and read on
+        return False
+    try:
+        parts = urlsplit(url if "://" in url else "https://" + url)
+        host, port = (parts.hostname or "").lower(), parts.port
+    except ValueError:
+        return False
+    return (parts.scheme == "https" and (host, parts.path.rstrip("/").lower()) == IL5_ENDPOINT
+            and port in (None, 443) and "@" not in parts.netloc and not parts.query and not parts.fragment
+            and "?" not in url and "#" not in url)
 
 
 def il5_banner(columns: int) -> str:
     """The authorization line for a row of `columns` cells, centered and filling the row, or "" when the
-    endpoint is not GenAI.mil's (or the row has no room for even the shortest wording)."""
-    if not _on_genai_mil():
+    endpoint is not GenAI.mil's API (or the row has no room for even the shortest wording)."""
+    if not _on_il5_endpoint():
         return ""
     for wording in (IL5_BANNER, *IL5_BANNER_SHORTER):
         if len(wording) <= columns:
