@@ -102,8 +102,15 @@ jobs:
           $version = (eustace --version) -join ""
           $version
           if ($version -ne "Eustace v${{ needs.build.outputs.version }}") { exit 1 }
-          $update = (eustace --update) -join "`n"
-          $update
+          # The install above proves one index server has the release, not all of them: for 2.15.2 the install
+          # succeeded and --update, two seconds later, was still told 2.15.1 was the newest. Only that one
+          # answer is waited out (same 25 minutes as the install); any other answer fails at once.
+          for ($i = 0; $i -lt 50; $i++) {
+            $update = (eustace --update) -join "`n"
+            $update
+            if ($update -notmatch "This install is newer than the newest release") { break }
+            Start-Sleep -Seconds 30
+          }
           if ($update -notmatch "Already up to date") { exit 1 }
           if ($update -notmatch "a release from the package index") { exit 1 }
           eustace --install-font
