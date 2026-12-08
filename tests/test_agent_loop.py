@@ -224,7 +224,7 @@ class CompactTests(unittest.TestCase):
             out = cli.compact_messages(list(self.HISTORY))
         req = client.requests[0]
         self.assertEqual(req["tool_choice"], "none")
-        self.assertEqual(req["tools"], cli.TOOLS)
+        self.assertEqual(req["tools"], cli.tools_for(self.HISTORY))
         self.assertTrue(req["stream"])
         self.assertEqual(req["messages"][-1]["content"], cli.COMPACT_INSTRUCTION)
         self.assertEqual([m["role"] for m in out], ["system", "user", "assistant"])

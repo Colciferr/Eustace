@@ -57,7 +57,7 @@ from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
-VERSION = "2.15.2"
+VERSION = "2.16.0"
 
 # When output is redirected to a file or pipe, Windows uses the ANSI code page, which cannot encode the symbols
 # printed here; degrade to "?" instead of crashing mid-turn.
@@ -9833,6 +9833,9 @@ TOOL_USE_GUIDANCE = (
     "the calendar to see what might be relevant.\n"
     "- \"Okay\" or \"yes\" approves an action only when your previous reply asked a direct question about it.\n"
     "- If you are unsure whether the user wants you to act, reply in text and ask in one short line.\n"
+    "- Your tool list starts with the everyday tools. The rest come in groups (Word, Excel and PowerPoint files; "
+    "Outlook; Outlook rules; projects) that `load_tools` adds. When a request needs a tool that is not in your list, "
+    "call `load_tools` first; do not work around a missing tool or say it cannot be done.\n"
 )
 
 PLAN_GUIDANCE = (
@@ -10529,6 +10532,120 @@ def _load_persona() -> str:
 
 
 # ---------------------------------------------------------------------
+# Tool groups. The tool list goes out with every request, so sending all of it costs about 7,700 tokens before
+# the user has typed a word. A request carries the tools in no group (reading, writing and searching files, a
+# command, the clipboard, plans, questions, the to-do list, web search, skills) and only the groups the
+# conversation has called for. Which groups those are is worked out from the conversation itself, so nothing
+# has to be kept, saved or restored: /resume, /undo and a summary all come out right. A group is in once
+#   - what the user typed suggests it (its `words`);
+#   - a skill's instructions, however they were loaded, or the user name one of its tools;
+#   - the model asked for it with load_tools, or called one of its tools.
+# A conversation only grows, so the list only grows: it changes at most once per group, and the start of every
+# request is otherwise the same bytes (see PrefixTests).
+# ---------------------------------------------------------------------
+
+_OUTLOOK_WORDS = (r"e-?mail(s|ed|ing)?|inbox|outlook|calendars?|meetings?|appointments?|schedul(e|es|ed|ing)|agendas?|"
+                  r"invit(e|es|ed|ation|ations)|"
+                  r"mail|mailbox|msg")
+TOOL_GROUPS: dict[str, dict] = {
+    "documents": {
+        "tools": ("write_docx", "fill_docx_template", "update_excel", "write_pptx", "edit_pptx"),
+        "words": (r"docx?|xlsx?|pptx?|word|excel|spreadsheets?|workbooks?|worksheets?|powerpoint|slides?|decks?|"
+                  r"briefings?|presentations?|memos?|memorand(um|a)|templates?|letters?|reports?",),
+    },
+    "outlook": {
+        "tools": ("list_inbox", "open_email", "create_draft_email", "emails_to_pdf", "print_email_to_pdf",
+                  "list_calendars", "get_calendar"),
+        "words": (_OUTLOOK_WORDS,),
+    },
+    "outlook_rules": {
+        "tools": ("manage_outlook_categories", "manage_outlook_rules"),
+        "words": (_OUTLOOK_WORDS, r"rules?|categor(y|ies|ize|ise|ized|ised)|colou?r[- ]cod\w+"),   # both, in one message
+    },
+    "projects": {
+        "tools": ("insert_tracker_row", "update_tracker_row", "update_project", "project_status"),
+        "words": (r"projects?|trackers?|milestones?|suspenses?",),
+    },
+}
+_GROUP_OF_TOOL = {name: group for group, spec in TOOL_GROUPS.items() for name in spec["tools"]}
+_GROUP_WORDS = {group: [re.compile(rf"(?<![A-Za-z0-9])(?:{w})(?![A-Za-z0-9])", re.IGNORECASE) for w in spec["words"]]
+                for group, spec in TOOL_GROUPS.items()}
+_GROUPED_TOOL_NAME = re.compile(r"(?<![A-Za-z0-9_])(?:" + "|".join(sorted(_GROUP_OF_TOOL)) + r")(?![A-Za-z0-9_])")
+
+
+def _group_names(value) -> list[str]:
+    """The groups a load_tools call names: 'outlook', 'Outlook, documents', or a list of them."""
+    parts = value if isinstance(value, list) else re.split(r"[,;\s]+", str(value or ""))
+    return [str(p).strip().lower().replace("-", "_").replace(" ", "_") for p in parts if str(p).strip()]
+
+
+@tool(
+    "Getting more tools ready",
+    group="The group to load: documents, outlook, outlook_rules, or projects. Several can be given, separated by commas.",
+)
+def load_tools(group: str) -> str:
+    """Load a group of tools that is not in your tool list yet. You can call them from your next reply on.
+    Groups: documents (create or change Word, Excel and PowerPoint files: write_docx, fill_docx_template,
+    update_excel, write_pptx, edit_pptx); outlook (the inbox, the calendar, draft emails, emails to PDF:
+    list_inbox, open_email, create_draft_email, emails_to_pdf, print_email_to_pdf, list_calendars, get_calendar);
+    outlook_rules (Outlook mail rules and color categories: manage_outlook_rules, manage_outlook_categories);
+    projects (a project's record and tracker spreadsheets: project_status, update_project, insert_tracker_row,
+    update_tracker_row). When a request needs one of these and it is not in your list, load its group first;
+    never say something cannot be done before checking here. Load only what the request needs."""
+    asked = _group_names(group)
+    unknown = [g for g in asked if g not in TOOL_GROUPS]
+    if unknown or not asked:
+        return (f"Error: no tool group named {', '.join(repr(g) for g in unknown) or repr(group)}. "
+                f"The groups are: {', '.join(TOOL_GROUPS)}.")
+    return "\n".join(f"Loaded {g}: {', '.join(TOOL_GROUPS[g]['tools'])}." for g in dict.fromkeys(asked)) + \
+        "\nThey are in your tool list from your next reply on."
+
+
+def tool_groups_for(messages: list[dict]) -> list[str]:
+    """The groups this conversation has called for, in TOOL_GROUPS order."""
+    found: set[str] = set()
+    skill_calls: set[str] = set()
+
+    def named(text: str) -> None:
+        found.update(_GROUP_OF_TOOL[name] for name in set(_GROUPED_TOOL_NAME.findall(text)))
+
+    for m in messages:
+        if len(found) == len(TOOL_GROUPS):
+            break
+        role = m.get("role")
+        if role == "user":
+            # Words count only in what the user typed. A skill's instructions and a summary count for the tools
+            # they name: "attach nothing to the email" in a skill for summaries is no call for Outlook.
+            named(_message_text(m))
+            typed = _typed_request(m)
+            found.update(g for g, patterns in _GROUP_WORDS.items() if g not in found and all(p.search(typed) for p in patterns))
+        elif role == "assistant":
+            for tc in m.get("tool_calls") or []:
+                fn = (tc.get("function") if isinstance(tc, dict) else None) or {}
+                name = fn.get("name", "")
+                if name in _GROUP_OF_TOOL:
+                    found.add(_GROUP_OF_TOOL[name])
+                elif name == "load_skill":
+                    skill_calls.add(tc.get("id", ""))
+                elif name == "load_tools":
+                    try:
+                        args = json.loads(fn.get("arguments") or "{}")
+                    except ValueError:
+                        args = {}
+                    found.update(g for g in _group_names(args.get("group") if isinstance(args, dict) else "") if g in TOOL_GROUPS)
+        elif role == "tool" and m.get("tool_call_id", "") in skill_calls:
+            named(_message_text(m))
+    return [g for g in TOOL_GROUPS if g in found]
+
+
+def tools_for(messages: list[dict]) -> list[dict]:
+    """The tool schemas to send with this conversation: the tools in no group, and the groups it has called for.
+    In declaration order, so the same conversation always gives the same bytes."""
+    groups = set(tool_groups_for(messages))
+    return [t for t in TOOLS if _GROUP_OF_TOOL.get(t["function"]["name"]) in groups | {None}]
+
+
+# ---------------------------------------------------------------------
 # What a session costs. Every request re-sends the whole conversation and the tool list, so the count that
 # matters is tokens in per request, times requests. The service's own counts are used when it sends them
 # (stream_options.include_usage); otherwise about four characters per token.
@@ -10584,10 +10701,11 @@ class _ChatRequest:
     refuses the request for it, the same request is sent again without the ask and the answer is remembered in
     config.json (usage_counts), so the extra request happens at most once per model."""
 
-    def __init__(self, messages: list[dict], tool_choice: str = "auto", status: str = ""):
+    def __init__(self, messages: list[dict], tool_choice: str = "auto", status: str = "", tools: list[dict] | None = None):
         self.messages = messages
         self.status = status   # the line showing while the reply is awaited, put back after a wait took its place
-        self.kwargs = dict(model=MODEL, messages=messages, tools=TOOLS, tool_choice=tool_choice, stream=True)
+        self.kwargs = dict(model=MODEL, messages=messages, tools=tools_for(messages) if tools is None else tools,
+                           tool_choice=tool_choice, stream=True)
         self.worker = None
         self.reply_chars = 0
 
@@ -10669,15 +10787,15 @@ class _ChatRequest:
             completion = completion if isinstance(completion, int) else self.reply_chars // 4
             _USAGE.update(real=True, anchor_tokens=prompt, anchor_chars=chars)
         else:
-            prompt, completion = chars // 4 + _tools_tokens(), self.reply_chars // 4
+            prompt, completion = chars // 4 + _tools_tokens(self.kwargs["tools"]), self.reply_chars // 4
         for key, n in (("prompt", prompt), ("completion", completion)):
             _USAGE[key] += n
             _USAGE["turn_" + key] += n
 
 
-def _tools_tokens() -> int:
-    """About what the tool list adds to every request."""
-    return len(json.dumps(TOOLS)) // 4
+def _tools_tokens(tools: list[dict]) -> int:
+    """About what a tool list adds to every request that carries it."""
+    return len(json.dumps(tools)) // 4
 
 
 # ---------------------------------------------------------------------
@@ -11989,16 +12107,51 @@ COMPACT_INSTRUCTION = (
 )
 
 
-def compact_messages(messages: list[dict]) -> list[dict]:
-    """Replaces the conversation history with a model-written summary to free up context space."""
+DEFAULT_KEEP_RECENT_TOKENS = 12_000
+
+
+def get_keep_recent_tokens() -> int:
+    """How much of the end of a conversation a summary leaves word for word (tokens). config.json
+    "compact_keep_tokens"; 0 summarizes all of it. Never more than a quarter of the size that sets a summary
+    off, so a summarized conversation is always well under it."""
+    value = _read_config().get("compact_keep_tokens", DEFAULT_KEEP_RECENT_TOKENS)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        value = DEFAULT_KEEP_RECENT_TOKENS
+    limit = get_compact_threshold()
+    return min(int(value), limit // 4) if limit else int(value)
+
+
+def _recent_start(messages: list[dict], keep_tokens: int) -> int:
+    """Where the part of the conversation that a summary leaves word for word begins: the earliest request
+    (a user message, so a tool call is never parted from its result) from which everything to the end fits in
+    keep_tokens, and at most the newer half of the conversation, so a summary always has something to shorten.
+    len(messages) when not even the last request fits."""
+    start, size = len(messages), 0
+    keep_tokens = min(keep_tokens, _message_chars(messages[1:]) // 8)
+    for i in range(len(messages) - 1, 1, -1):   # 0 is the instructions, and 1 must be left to summarize
+        size += _message_chars(messages[i:i + 1])
+        if size > keep_tokens * 4:
+            break
+        if messages[i].get("role") == "user":
+            start = i
+    return start
+
+
+def compact_messages(messages: list[dict], keep_tokens: int | None = None) -> list[dict]:
+    """Replaces the older part of the conversation with a model-written summary to free up context space. The
+    most recent requests and their answers stay as they are (keep_tokens of them; None: the configured amount),
+    so what is being worked on right now is not blurred by the summary."""
     if len(messages) <= 1:
         return messages
+    start = _recent_start(messages, get_keep_recent_tokens() if keep_tokens is None else keep_tokens)
+    older, recent = messages[:start], messages[start:]
 
     waiting = "Compacting conversation... (press ESC or Ctrl+C to cancel)"
     _show_status_line(waiting)
-    # Same worker as a normal turn, so ESC cancels. The history contains tool calls, so the tool list must
+    # Same worker as a normal turn, so ESC cancels. The history contains tool calls, so its tool list must
     # accompany it; tool_choice "none" makes the model answer in text.
-    worker = _ChatRequest(messages + [{"role": "user", "content": COMPACT_INSTRUCTION}], tool_choice="none", status=waiting)
+    worker = _ChatRequest(older + [{"role": "user", "content": COMPACT_INSTRUCTION}], tool_choice="none", status=waiting,
+                          tools=tools_for(older))
     summary = ""
     try:
         for chunk in worker:
@@ -12016,20 +12169,23 @@ def compact_messages(messages: list[dict]) -> list[dict]:
     _reset_usage_anchor()
     _TODO["seen"] = None   # the summary does not carry the user's list
 
+    covers = ("Summary of the earlier part of our conversation (what came after it follows, word for word)" if recent
+              else "Summary of our conversation so far")
     return [
         {"role": "system", "content": build_system_prompt()},
-        {"role": "user", "content": f"{COMPACTED_MARK} Summary of our conversation so far:\n\n{summary}"
+        {"role": "user", "content": f"{COMPACTED_MARK} {covers}:\n\n{summary}"
                                     + (f"\n\nCurrent checklist:\n{tasks_summary()}" if _TASKS else "")},
         {"role": "assistant", "content": COMPACTED_REPLY},
+        *recent,
     ]
 
-def _compacted_into_new_file(messages: list[dict], before_summary=lambda: None) -> list[dict]:
+def _compacted_into_new_file(messages: list[dict], before_summary=lambda: None, keep_tokens: int | None = None) -> list[dict]:
     """The summary that replaces a conversation. The whole conversation is saved first and keeps its file, so
     /resume can still bring it back; what follows the summary is saved to a new file under the same title."""
     title, full = _conversation_title(messages), AUTOSAVE_NAME
     kept = save_session(messages, quiet=True)
     before_summary()
-    compacted = compact_messages(messages)
+    compacted = compact_messages(messages, keep_tokens)
     if kept:
         start_conversation_file(title=title, continues=full)
     return compacted
@@ -12068,7 +12224,8 @@ def _shrink_after_refusal(messages: list[dict], turn_start: int, turn: int, erro
     request = messages[turn_start - 1].get("content") if 0 < turn_start <= len(messages) else ""
     _close_open_tool_calls(messages, turn_start)
     try:
-        compacted = _compacted_into_new_file(messages, before_summary=lambda: clear_old_results(messages, turn))
+        # All of it is summarized: the newest part is the request being answered, which is put back below
+        compacted = _compacted_into_new_file(messages, before_summary=lambda: clear_old_results(messages, turn), keep_tokens=0)
     except KeyboardInterrupt:
         raise
     except Exception:
@@ -14098,12 +14255,14 @@ def _cmd_cost(state: dict, arg: str) -> None:
         return (f"{requests} request{'' if requests == 1 else 's'} to the model · {_short_count(prompt)} tokens sent · "
                 f"{_short_count(completion)} received")
     exact = _USAGE["real"]
+    groups, sent = tool_groups_for(state["messages"]), tools_for(state["messages"])
     console.print(
         f"  [dim]Last request you made:[/dim] {line(_USAGE['turn_requests'], _USAGE['turn_prompt'], _USAGE['turn_completion'])}\n"
         f"  [dim]Since Eustace started:[/dim] {line(_USAGE['requests'], _USAGE['prompt'], _USAGE['completion'])}\n"
         f"  [dim]The conversation now:[/dim]  {_tokens_label(_estimate_tokens(state['messages']))}"
         + (" [dim](summarized by itself past the second number)[/dim]" if get_compact_threshold() else "") + "\n"
-        f"  [dim]Every request also carries the list of tools, about {_short_count(_tools_tokens())} tokens.[/dim]\n"
+        f"  [dim]Every request also carries a list of tools, about {_short_count(_tools_tokens(sent))} tokens now"
+        f"{' (with ' + ', '.join(groups) + ')' if groups else ''}; all {len(TOOLS)} tools would be {_short_count(_tools_tokens(TOOLS))}.[/dim]\n"
         + "".join(f"  [dim]{escape(line)}[/dim]\n" for line in _credit_lines())
         + ("  [dim]Token counts are the service's own.[/dim]" if exact else
            "  [dim]Token counts are estimates (about four characters each): the service has not sent its own.[/dim]"))
@@ -14278,7 +14437,8 @@ def _cmd_sessions(state: dict, arg: str) -> None:
 def _cmd_compact(state: dict, arg: str) -> None:
     try:
         state["messages"] = _compacted_into_new_file(state["messages"])   # the summary is saved with the next reply
-        console.print("[dim cyan]✓ Context compacted into a summary. The full conversation is saved; /resume lists it.[/dim cyan]")
+        console.print("[dim cyan]✓ Context compacted into a summary, with the latest exchanges kept as they were. "
+                      "The full conversation is saved; /resume lists it.[/dim cyan]")
     except Exception as e:
         console.print(f"[bold red]Compact failed:[/bold red] {escape(str(e))}")
 
