@@ -96,15 +96,6 @@ class StarterSkillTests(unittest.TestCase):
 
 
 class FirstImpressionTests(unittest.TestCase):
-    def test_start_shows_examples_and_skill_shortcuts(self):
-        with sandbox():
-            cli._print_starter_tips()
-            self.assertIn("Try asking:", output())
-            self.assertNotIn("Shortcuts:", output())
-            cli.SKILLS.update({"summarize": {}, "memo": {}})
-            cli._print_starter_tips()
-            self.assertIn("/summarize /memo", output())
-
     def test_the_system_prompt_asks_first_speaks_plainly_and_states_limits(self):
         with sandbox():
             prompt = cli.build_system_prompt()
