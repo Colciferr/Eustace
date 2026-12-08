@@ -231,6 +231,123 @@ class LoadSkillTests(unittest.TestCase):
         self.assertIn("load_skill", cli.AVAILABLE_FUNCTIONS)
 
 
+PARAMETERS = """parameters:
+  - name: kind
+    ask: Which kind of document?
+    options: [Official memorandum, Talking paper, "Read-ahead, no talking"]
+    required: true
+  - name: for
+    ask: Who is it for?
+    default: the commander
+  - name: source_notes
+"""
+
+
+def with_parameters(folder, block=PARAMETERS):
+    path = os.path.join(folder, "SKILL.md")
+    with open(path, encoding="utf-8") as f:
+        whole = f.read()
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(whole.replace("---\n\n", block + "---\n\n", 1))
+
+
+class SkillParameterTests(unittest.TestCase):
+    """A skill may declare the details it works from (2.17.0). Typing its shortcut with nothing after it asks for
+    each; typing a request after it asks nothing."""
+
+    def skill(self, home, block=PARAMETERS):
+        with_parameters(make_skill(user_root(home), "memo", body="Write the memo."), block)
+        cli.SKILLS.update(cli.discover_skills(os.getcwd()))
+        return cli.SKILLS["memo"]
+
+    def test_the_list_is_read_from_the_frontmatter(self):
+        with sandbox() as (_, home):
+            kind, who, notes = self.skill(home)["parameters"]
+        self.assertEqual(kind, {"name": "kind", "label": "Kind", "ask": "Which kind of document?", "required": True, "default": "",
+                                "options": ["Official memorandum", "Talking paper", "Read-ahead, no talking"]})
+        self.assertEqual((who["ask"], who["default"], who["required"], who["options"]), ("Who is it for?", "the commander", False, []))
+        self.assertEqual((notes["name"], notes["label"], notes["ask"]), ("source_notes", "Source notes", "Source notes"))
+
+    def test_goose_recipe_words_and_odd_entries(self):
+        found = cli._skill_parameters(
+            "- key: Target Audience\n  description: 'Who reads it?'\n  requirement: required\n  input_type: string\n"
+            "- name: \n  ask: nameless\n"
+            "- name: tone\n  choices: Formal, Friendly\n  required: yes\n"
+            "- name: tone\n  ask: a second one with the same name\n"
+            "stray: line before any entry is fine\n"
+            "- just words, no key\n")
+        self.assertEqual([(p["name"], p["ask"], p["required"], p["options"]) for p in found],
+                         [("target_audience", "Who reads it?", True, []), ("tone", "Tone", True, ["Formal", "Friendly"])])
+        self.assertEqual(cli._skill_parameters(""), [])
+        many = "".join(f"- name: p{n}\n" for n in range(30))
+        self.assertEqual(len(cli._skill_parameters(many)), cli.MAX_SKILL_PARAMETERS)
+
+    def test_a_skill_without_parameters_is_as_before(self):
+        with sandbox() as (_, home), no_prompt():
+            make_skill(user_root(home), "plain")
+            cli.SKILLS.update(cli.discover_skills(os.getcwd()))
+            self.assertEqual(cli.SKILLS["plain"]["parameters"], [])
+            self.assertTrue(cli._skill_invocation("plain", "").endswith("(no further details; follow the skill)"))
+            self.assertNotIn("Details this skill works from", cli.load_skill("plain"))
+
+    def test_the_bare_shortcut_asks_for_each_detail_and_sends_the_answers(self):
+        with sandbox() as (_, home):
+            self.skill(home)
+            with typed("Talking paper", "", "my notes.docx"):
+                sent = cli._skill_invocation("memo", "")
+            self.assertTrue(sent.endswith("\n\nKind: Talking paper\nFor: the commander\nSource notes: my notes.docx"), sent[-120:])
+            self.assertEqual(cli._typed_request({"role": "user", "content": sent}),
+                             "/memo Kind: Talking paper\nFor: the commander\nSource notes: my notes.docx")
+            self.assertIn("Which kind of document?", output())
+            self.assertIn("(Enter: the commander)", output())
+            self.assertIn("Source notes (Enter skips)", output())
+
+    def test_an_optional_detail_can_be_skipped_and_a_required_one_cannot(self):
+        with sandbox() as (_, home):
+            self.skill(home)
+            with typed("Point paper", "the boss", ""):
+                sent = cli._skill_invocation("memo", "")
+            self.assertTrue(sent.endswith("\n\nKind: Point paper\nFor: the boss"))
+            with typed(""):                                    # Enter on the first, which is required: not started
+                self.assertIsNone(cli._skill_invocation("memo", ""))
+            self.assertIn("/memo was not started", output())
+
+    def test_a_request_after_the_shortcut_asks_nothing(self):
+        with sandbox() as (_, home), no_prompt():
+            self.skill(home)
+            sent = cli._skill_invocation("memo", "a talking paper for the commander from notes.docx")
+            self.assertTrue(sent.endswith("a talking paper for the commander from notes.docx"))
+            # the model is told what the skill works from, and to ask only for what is needed and missing
+            self.assertIn("## Details this skill works from", sent)
+            self.assertIn("- Kind: Which kind of document? (needed before starting)", sent)
+            self.assertIn("- For: Who is it for? Usually: the commander.", sent)
+
+    def test_choices_are_a_menu_on_a_real_console(self):
+        from _harness import keys
+        with sandbox() as (_, home):
+            self.skill(home, "parameters:\n  - name: tone\n    options: [Formal, Friendly]\n    required: true\n")
+            with keys("2", "\r"):
+                sent = cli._skill_invocation("memo", "")
+            self.assertTrue(sent.endswith("\n\nTone: Friendly"))
+            with keys("\x1b"):                                 # Esc on a required choice
+                self.assertIsNone(cli._skill_invocation("memo", ""))
+
+    def test_the_shipped_skills_declare_details_that_parse(self):
+        root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "skills")
+        with sandbox():
+            for name in ("memo", "briefing", "draft-email", "summarize"):
+                skill, why = cli._read_skill(os.path.join(root, name), "built-in")
+                self.assertIsNone(why, name)
+                self.assertTrue(skill["parameters"], name)
+                self.assertTrue(skill["parameters"][0]["required"], name)   # each starts with what it cannot do without
+                self.assertEqual(len({p["name"] for p in skill["parameters"]}), len(skill["parameters"]))
+            briefing, _ = cli._read_skill(os.path.join(root, "briefing"), "built-in")
+            self.assertIn("Read-ahead, no talking", briefing["parameters"][2]["options"])
+            skill, why = cli._read_skill(os.path.join(root, "project-management"), "built-in")
+            self.assertEqual((why, skill["parameters"]), (None, []))
+            self.assertNotIn("parameters", skill["description"])
+
+
 class SkillProtectionTests(unittest.TestCase):
     def test_writes_under_agents_always_ask_even_in_auto_mode(self):
         approval = RecordingApproval(default=False)

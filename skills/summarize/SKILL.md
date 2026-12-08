@@ -1,6 +1,13 @@
 ---
 name: summarize
 description: Summarize one or more documents (PDF, Word, Excel, PowerPoint) for a reader, with each point traced to its source.
+parameters:
+  - name: documents
+    ask: Which files or folder should be summarized?
+    required: true
+  - name: reader
+    ask: Who is the summary for?
+    options: [Just me, My supervisor, The commander, A briefing slide]
 ---
 # Summarize documents
 

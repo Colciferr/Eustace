@@ -1,6 +1,13 @@
 ---
 name: draft-email
 description: Draft a new email or a reply in Outlook, from what the user describes or an email they copied. The draft opens for them to review and send.
+parameters:
+  - name: email
+    ask: What should the email say, and who is it for?
+    required: true
+  - name: tone
+    ask: What tone?
+    options: [Formal, Friendly but professional, Short and direct]
 ---
 # Draft an email
 

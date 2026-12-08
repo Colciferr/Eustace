@@ -1,6 +1,18 @@
 ---
 name: memo
 description: Write an Air Force official memorandum, talking paper, or bullet background paper as a Word document, using the office's template when there is one.
+parameters:
+  - name: kind
+    ask: Which kind of document?
+    options: [Official memorandum, Talking paper, Bullet background paper, Point paper]
+    required: true
+  - name: subject
+    ask: What is it about?
+    required: true
+  - name: for
+    ask: Who is it for (MEMORANDUM FOR)?
+  - name: source
+    ask: Which notes or documents should it be written from?
 ---
 # Write a memo or staff paper
 
