@@ -369,5 +369,37 @@ class SessionTests(unittest.TestCase):
         self.assertIsNone(tips)
 
 
+class FullScreenTests(unittest.TestCase):
+    def test_the_tip_sits_under_the_reply_in_the_full_screen_view_too(self):
+        from test_screen import fullscreen, mode, wait_for, ENTER, CTRL_D
+
+        def script(pipe, screen):
+            mode(screen, "input")
+            seen["start"] = screen.transcript.plain_text()
+            pipe.send_text("anything in my inbox?" + ENTER)
+            wait_for(lambda: "Tip:" in screen.transcript.plain_text())
+            mode(screen, "input")
+            seen["after"] = screen.transcript.plain_text()
+            pipe.send_text(CTRL_D)
+
+        seen = {}
+        saved = cli._init_client, cli.MODEL, cli.AUTOSAVE_NAME
+        cli._init_client = lambda: None
+        try:
+            with sandbox(client=ScriptedClient([text("Nothing new.")]), approval=RecordingApproval()):
+                fullscreen(cli._session, script)
+        finally:
+            cli._init_client, cli.MODEL, cli.AUTOSAVE_NAME = saved
+        self.assertIn("/tips shows what Eustace can do", seen["start"])
+        self.assertIn(cli.AI_NOTICE, " ".join(seen["start"].split()))
+        self.assertNotIn("Tip:", seen["start"])
+        self.assertLess(seen["after"].index("Nothing new."), seen["after"].index("Tip: Eustace can also"))
+        self.assertEqual(seen["after"].count("Tip:"), 1)
+
+    def test_tips_is_in_the_slash_menu(self):
+        self.assertIs(cli.COMMANDS["/tips"][1], cli._cmd_tips)
+        self.assertEqual(list(cli.COMMANDS)[:2], ["/help", "/tips"])
+
+
 if __name__ == "__main__":
     unittest.main()
