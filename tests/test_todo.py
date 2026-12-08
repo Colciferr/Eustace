@@ -330,11 +330,11 @@ class CommandTests(unittest.TestCase):
     def test_the_command_is_listed_and_the_classic_layout_says_when_there_is_something_to_do(self):
         self.assertIs(cli.COMMANDS["/todo"][1], cli._cmd_todo)
         with sandbox():
-            cli._print_starter_tips()
+            cli._print_where_things_stand()
             self.assertNotIn("Your list has", output())
             cli.change_todos("add", texts=THREE)
             cli.change_todos("done", numbers=[1])
-            cli._print_starter_tips()
+            cli._print_where_things_stand()
             self.assertIn("Your list has 2 to do:", output())
 
     def test_a_long_list_is_cut_short_after_a_change_and_shown_whole_by_todo(self):

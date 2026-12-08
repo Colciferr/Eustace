@@ -11852,7 +11852,8 @@ def _turn_summary(actions: int, seconds: float) -> str:
 
 def run_agent_turn(messages: list[dict], request: str | None = None):
     """Streams responses & tool calls with instant ESC or Ctrl+C cancellation. `request` is what the user typed,
-    used to name this turn's file changes in /undo (default: the latest user message)."""
+    used to name this turn's file changes in /undo (default: the latest user message). Returns True when the
+    request was answered in full."""
     partial_reply = ""
     APPROVAL_HANDLER.reset_turn()
     _TURN["id"] += 1
@@ -12023,6 +12024,7 @@ def run_agent_turn(messages: list[dict], request: str | None = None):
                             result = f"Error: Tool execution failed: {fe}"
 
                     _note_reading(fn_name, fn_args or {}, result)
+                    note_feature_use(fn_name, fn_args)
                     feedback = getattr(APPROVAL_HANDLER, "last_feedback", "")
                     if feedback:
                         result = f"{result}\nThe user said: {feedback}"
@@ -12098,6 +12100,7 @@ def run_agent_turn(messages: list[dict], request: str | None = None):
             _print_result_card(turn)
         elif changed:
             console.print(f"  [dim]{escape(_visible_controls(changed))}[/dim]")
+    return finished
 
 
 COMPACT_INSTRUCTION = (
@@ -14158,21 +14161,44 @@ class _Quit(Exception):
     """Raised by /exit to leave the main loop."""
 
 
+HELP_KEYS = (
+    ("Enter", "Send"),
+    ("Alt+Enter, or \\ at the end", "Add a line"),
+    ("Up, Down", "Earlier requests"),
+    ("@", "Complete a file path"),
+    ("ESC or Ctrl+C", "Stop a reply"),
+    ("Shift+Tab", "Switch auto mode"),
+    ("Ctrl+O", "Show or hide details"),
+    ("Ctrl+B", "Show or hide the side panel"),
+    ("Mouse wheel, PgUp, PgDn", "Scroll (also Ctrl+Up, Ctrl+Down)"),
+    ("Shift while dragging", "Select text in Windows Terminal; /copy is easier"),
+)
+
+
+def _skill_help(name: str) -> str:
+    """A skill's row in /help: what it does, then how it is run."""
+    what = _clean_line(str(SKILLS[name].get("description") or ""), 90).rstrip(".")
+    return (what + ". " if what else "") + f"Type /{name} and your request"
+
+
 def _cmd_help(state: dict, arg: str) -> None:
     table = Table(box=None, show_header=False, padding=(0, 2, 0, 2))
+    table.add_row("[dim]COMMANDS[/dim]", "")
     for name, (desc, _) in COMMANDS.items():
         table.add_row(f"[cyan]{escape(name)}[/cyan]", escape(desc))  # "[name]" in a description is text, not markup
     for name in SKILLS:
-        table.add_row(f"[cyan]/{escape(name)}[/cyan]", "Run this skill: /" + escape(name) + " [request]")
+        table.add_row(f"[cyan]/{escape(name)}[/cyan]", escape(_skill_help(name)))
+    table.add_row("", "")
+    table.add_row("[dim]KEYS[/dim]", "")
+    for key, does in HELP_KEYS:
+        table.add_row(escape(key), escape(does))
     console.print(table)
-    console.print(
-        "  [dim]Enter sends · Alt+Enter or a trailing \\ adds a line · ↑↓ history · @ completes a file path\n"
-        "  Shift+Tab switches auto mode · ESC or Ctrl+C stops a reply · EUSTACE_PLAIN=1 switches back to the plain prompt\n"
-        "  Ctrl+O shows or hides details · Ctrl+B shows or hides the side panel · mouse wheel, PgUp/PgDn or Ctrl+Up/Down scroll · eustace --classic starts the layout from before 2.0\n"
-        "  /undo puts back files Eustace changed in the last 7 days, newest first; changes made by shell commands are not covered\n"
-        "  To copy text: /copy (last reply) or /copy all. Hold Shift while dragging to select in Windows Terminal;\n"
-        "  \"mouse\": false in .eustace\\config.json gives drag-selecting back to the classic console and turns off the wheel[/dim]"
-    )
+    console.print()
+    console.print(Padding(
+        "[dim]/undo covers files Eustace changed in the last 7 days, newest first; changes made by shell commands are not covered.\n"
+        "eustace --classic starts the layout from before 2.0, and EUSTACE_PLAIN=1 the plain prompt.\n"
+        "\"mouse\": false in .eustace\\config.json gives drag-selecting back to the classic console and turns off the wheel.\n"
+        f"{AI_NOTICE}[/dim]", (0, 2)))
 
 
 def _message_text(message: dict) -> str:
@@ -14450,7 +14476,7 @@ def _cmd_new(state: dict, arg: str) -> None:
     _open_conversation(state, [{"role": "system", "content": build_system_prompt()}])
     _clear_view(started=False)
     if SCREEN is None:
-        _print_starter_tips()
+        _print_where_things_stand()
     else:
         _print_start_screen()
     console.print("  [dim cyan]✓ New conversation." + (" The one before is saved: type /resume to go back to it." if had else "")
@@ -14658,7 +14684,191 @@ def _cmd_permissions(state: dict, arg: str) -> None:
     console.print(f"  [dim]Rules live in {escape(CONFIG_PATH)} under \"allow\". Remove one with /permissions remove <number>.[/dim]")
 
 
-# The one list of slash commands: the main loop dispatches from it and the input box's "/" menu shows it.
+# =====================================================================
+# TIPS: what Eustace can do that a new user would not guess
+# =====================================================================
+# One list feeds /tips and the single line Eustace may add under a reply. The harness chooses and prints the line,
+# so the list is never sent to the model; only a tip that was shown is passed on, once, so that "yes, do that"
+# means something. An entry's `words` are what in a request makes it worth a mention; its `uses` are the tools,
+# skills ("/memo") and commands ("/todo") whose use shows the user already knows it; `skill` is the skill that
+# has to be loaded for it to exist at all.
+class Feature(typing.NamedTuple):
+    key: str
+    job: str
+    what: str          # reads after "Eustace can also ..."
+    example: str = ""  # something to type
+    words: str = ""
+    uses: tuple = ()
+    skill: str = ""
+
+
+_MAIL_WORDS = r"e-?mails?|inbox|outlook|msg"
+FEATURES = (
+    Feature("read_email", "Email and calendar", "read an email you drag in from Outlook",
+            "Summarize the email I just dragged in", _MAIL_WORDS, ("read_file:.msg", "emails_to_pdf")),
+    Feature("email_pdf", "Email and calendar", "save emails as PDFs",
+            "Turn the emails in this folder into PDFs", _MAIL_WORDS, ("emails_to_pdf", "print_email_to_pdf")),
+    Feature("draft_email", "Email and calendar", "draft an email for you to send from Outlook",
+            "Draft a reply to the email I copied: Tuesday works", _MAIL_WORDS, ("create_draft_email", "/draft-email")),
+    Feature("mail_rules", "Email and calendar", "sort arriving mail with Outlook rules",
+            "Make a rule that files DTS emails under Travel", _MAIL_WORDS, ("manage_outlook_rules", "manage_outlook_categories")),
+    Feature("calendars", "Email and calendar", "check shared calendars, not only yours",
+            "What's on the Plans calendar next week?", r"calendars?|meetings?|appointments?|schedules?", ("list_calendars",)),
+    Feature("summarize", "Documents", "summarize documents and cite each point",
+            "/summarize the PDFs in my Downloads folder", r"summar\w+|pdfs?", ("/summarize",), "summarize"),
+    Feature("memo", "Documents", "write an official memo or talking paper",
+            "/memo request two more laptops", r"memos?|memorand(um|a)|talking papers?|background papers?|letters?",
+            ("/memo",), "memo"),
+    Feature("briefing", "Documents", "build a PowerPoint briefing from your notes",
+            "/briefing from notes.docx, five slides", r"pptx?|powerpoint|slides?|decks?|briefings?|presentations?",
+            ("/briefing", "write_pptx"), "briefing"),
+    Feature("template", "Documents", "fill in a Word template, formatting kept",
+            "Fill in leave_template.docx for next week", r"templates?|forms?", ("fill_docx_template",)),
+    Feature("excel", "Documents", "change a spreadsheet or tracker in place",
+            "Mark row 4 complete in status.xlsx", r"xlsx?|excel|spreadsheets?|workbooks?",
+            ("update_excel", "insert_tracker_row", "update_tracker_row")),
+    Feature("clipboard", "Documents", "work from whatever you just copied",
+            "Tighten up the paragraph on my clipboard", r"copied|pasted?|clipboard", ("read_clipboard",)),
+    Feature("project", "Projects", "keep a project folder and its tracker current",
+            "/project-management catch up on Bldg 1220", r"projects?|trackers?",
+            ("/project-management", "update_project"), "project-management"),
+    Feature("project_status", "Projects", "say where a project stands and who owes what",
+            "Who owes me what on Bldg 1220?", r"projects?|trackers?|suspenses?|milestones?", ("project_status",)),
+    Feature("todo", "Projects", "keep your own to-do list",
+            "/todo call the clinic", r"to-?do( list)?|remind me|action items?|don'?t (let me )?forget", ("/todo", "update_todo_list")),
+    Feature("web", "Working with Eustace", "look something up on the web, with sources",
+            "Look up the current per diem rate for Tokyo", r"look(ing)? (it |that |this )?up|websites?", ("web_search",)),
+    Feature("resume", "Working with Eustace", "pick an earlier conversation back up",
+            "/resume", r"last time|earlier (conversation|chat)|where (we|i) left off", ("/resume",)),
+    Feature("undo", "Working with Eustace", "put back any file it changed", "/undo", uses=("/undo",)),
+    Feature("auto", "Working with Eustace", "stop asking before each change (auto mode)", "Shift+Tab, or /auto", uses=("/auto",)),
+    Feature("at_file", "Working with Eustace", "find a file for you as you type its name", "@ and the first letters"),
+    Feature("copy", "Working with Eustace", "copy its last reply to the clipboard", "/copy", uses=("/copy",)),
+)
+_FEATURE_WORDS = {f.key: re.compile(rf"(?<![A-Za-z0-9])(?:{f.words})(?![A-Za-z0-9])", re.IGNORECASE) for f in FEATURES if f.words}
+MAX_TIP_REQUEST_CHARS = 400
+TIPS_FILE = "tips.json"   # in the settings folder: {"used": [feature keys], "told": [feature keys]}
+# used: features the user has used; told: features a tip was shown for; given: a tip was shown this run
+_TIPS: dict = {"used": None, "told": None, "given": False}
+
+
+def _tips_path() -> str:
+    return os.path.join(EUSTACE_HOME, TIPS_FILE)
+
+
+def _known_features() -> set:
+    """The features no tip is owed for: used or already mentioned (tips.json, read once)."""
+    if _TIPS["used"] is None:
+        try:
+            with open(_tips_path(), "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            saved = saved if isinstance(saved, dict) else {}
+        except (OSError, ValueError):
+            saved = {}
+        for kind in ("used", "told"):
+            _TIPS[kind] = {k for k in saved.get(kind, []) if isinstance(k, str)} if isinstance(saved.get(kind), list) else set()
+    return _TIPS["used"] | _TIPS["told"]
+
+
+def _learn_features(keys, kind: str = "used") -> None:
+    """Remembers that the user knows these features, so no tip is spent on them. A failed write only means a
+    tip may be shown twice."""
+    new = set(keys) - _known_features()
+    if not new:
+        return
+    _TIPS["used"] = None   # read the file again: another Eustace window may have added to it
+    _known_features()
+    _TIPS[kind] |= new
+    try:
+        _write_json_atomic(_tips_path(), {"used": sorted(_TIPS["used"]), "told": sorted(_TIPS["told"])})
+    except OSError:
+        pass
+
+
+def note_feature_use(name: str, args: dict | None = None) -> None:
+    """Called for every tool that runs and every command or skill the user types."""
+    names = {name}
+    if name == "load_skill":
+        names.add("/" + str((args or {}).get("name", "")).strip().lower())
+    elif name == "read_file" and str((args or {}).get("path", "")).lower().endswith(".msg"):
+        names.add("read_file:.msg")
+    _learn_features(f.key for f in FEATURES if names & set(f.uses))
+
+
+def tips_enabled() -> bool:
+    """config.json "tips": false (or /tips off) stops the line under replies; /tips itself always works."""
+    return _read_config().get("tips", True) is not False
+
+
+def _available_features() -> list[Feature]:
+    return [f for f in FEATURES if not f.skill or f.skill in SKILLS]
+
+
+def tip_for(request: str) -> Feature | None:
+    """The one feature worth a mention after this request: the first one it touches that the user has neither
+    used nor been told of. At most one per run of Eustace, and none for a request that is a command."""
+    if _TIPS["given"] or not tips_enabled() or not request.strip() or request.lstrip().startswith("/"):
+        return None
+    known = _known_features()
+    request = request[:MAX_TIP_REQUEST_CHARS]   # what was asked, not a document pasted under it
+    return next((f for f in _available_features()
+                 if f.key not in known and f.key in _FEATURE_WORDS and _FEATURE_WORDS[f.key].search(request)), None)
+
+
+def _tip_line(feature: Feature) -> str:
+    return f"Eustace can also {feature.what}. Try: {feature.example}"
+
+
+def offer_tip(state: dict, request: str) -> None:
+    """After a finished reply: one dim line naming a feature the request touched, once per feature, ever."""
+    feature = tip_for(request)
+    if feature is None:
+        return
+    first = not _TIPS["told"]
+    _TIPS["given"] = True
+    _learn_features([feature.key], "told")
+    more = "\nA tip like this shows once, when it fits. /tips lists them all; /tips off stops them." if first else ""
+    console.print(Padding(f"[dim]Tip: {escape(_tip_line(feature))}{more}[/dim]", (0, 2)))
+    # The model did not write the tip, and "yes, do that" must still mean something to it
+    told = f'Under your last reply the user was shown this tip: "{_tip_line(feature)}"'
+    state["pending_note"] = (state.get("pending_note", "") + "\n" + told).strip()
+
+
+def _cmd_tips(state: dict, arg: str) -> None:
+    """/tips: what Eustace can do, by job, each with something to type. /tips off and /tips on switch the line
+    Eustace adds under a reply."""
+    word = arg.strip().lower()
+    if word in ("off", "on"):
+        _update_config(tips=word == "on")
+        console.print("  [dim]Eustace will mention a feature under a reply when it fits, once each.[/dim]" if word == "on" else
+                      "  [dim]No more tips under replies. /tips still lists everything; /tips on brings them back.[/dim]")
+        return
+    if word:
+        console.print("[dim yellow]Usage: /tips, /tips off, or /tips on[/dim yellow]")
+        return
+    features = _available_features()
+    # Side by side when both columns fit on a row; in a narrow window the example goes under its feature
+    wide = console.width >= max(len(f.what) for f in features) + max(len(f.example) for f in features) + 12
+    table = Table(box=None, show_header=False, padding=(0, 2, 0, 2))
+    job = None
+    for feature in features:
+        if feature.job != job:
+            if job is not None:
+                table.add_row("")
+            job = feature.job
+            table.add_row(f"[dim]{escape(job.upper())}[/dim]")
+        what, example = "  " + escape(feature.what[0].upper() + feature.what[1:]), f"[cyan]{escape(feature.example)}[/cyan]"
+        if wide:
+            table.add_row(what, example)
+        else:
+            table.add_row(f"{what}\n      {example}")
+    console.print(table)
+    console.print()
+    console.print(Padding("[dim]The right column is something you can type. /help lists every command and key.\n"
+                          + ("Eustace mentions one of these under a reply when it fits, once each. /tips off stops that."
+                             if tips_enabled() else "Tips under replies are off. /tips on brings them back.") + "[/dim]", (0, 2)))
+
+
 def _cmd_skills(state: dict, arg: str) -> None:
     if not SKILLS:
         console.print("[dim]No skills loaded. Put skill folders (each with a SKILL.md) in .agents/skills in your project, "
@@ -14681,8 +14891,10 @@ def _skill_invocation(name: str, request: str) -> str | None:
     return f"{loaded}\n\n[The user ran /{name}. Follow the skill above for this request.]\n\n{ask}"
 
 
+# The one list of slash commands: the main loop dispatches from it and the input box's "/" menu shows it.
 COMMANDS: dict[str, tuple[str, typing.Callable[[dict, str], None]]] = {
     "/help": ("Show commands and keys", _cmd_help),
+    "/tips": ("What Eustace can do, with an example of each: /tips [off|on]", _cmd_tips),
     "/status": ("Model, folder, session and token estimate", _cmd_status),
     "/new": ("Start a new conversation on a clean screen (this one stays saved)", _cmd_new),
     "/save": ("Save this conversation under a name: /save [name]", _cmd_save),
@@ -14707,23 +14919,18 @@ COMMANDS: dict[str, tuple[str, typing.Callable[[dict, str], None]]] = {
 _COMMAND_ALIASES = {"/quit": "/exit", "/clear": "/new", "/cls": "/new"}
 
 
-STARTER_EXAMPLES = (
-    "Summarize the PDFs in my Downloads folder",
-    "Turn notes.docx into a one-page memo for the commander",
-    "What's on my calendar this week?",
-)
+AI_NOTICE = "Eustace is an AI. AI can make mistakes. Double check any important information."
+START_POINTERS = "[cyan]/tips[/cyan] [dim]shows what Eustace can do ·[/dim] [cyan]/help[/cyan] [dim]lists commands and keys[/dim]"
 
 
-def _print_starter_tips() -> None:
-    """A few example requests and the skill shortcuts, so a new user isn't facing an empty box."""
-    console.print("[dim]Try asking:[/dim] " + "  [dim]·[/dim]  ".join(f"[cyan]{escape(e)}[/cyan]" for e in STARTER_EXAMPLES))
-    if SKILLS:
-        names = list(SKILLS)[:8]
-        more = f" [dim](+{len(SKILLS) - len(names)} more: /skills)[/dim]" if len(SKILLS) > len(names) else ""
-        console.print("[dim]Shortcuts:[/dim] " + " ".join(f"[cyan]/{escape(n)}[/cyan]" for n in names)
-                      + more + " [dim]followed by your request[/dim]")
-    if todo_open():   # the classic layout has no side panel to show the list in
-        console.print(f"[dim]Your list has {todo_open()} to do:[/dim] [cyan]/todo[/cyan] [dim]shows it[/dim]")
+def _last_conversation_line() -> str:
+    """The newest saved conversation, by what was first asked, and how to get back to it ('' when there is none)."""
+    sessions = resumable_sessions()
+    if not sessions:
+        return ""
+    # the command first: a narrow window cuts the row short at its end
+    return (f"[cyan]/resume[/cyan] [dim]goes back to[/dim] {escape(_session_title(sessions[0]))} "
+            f"[dim]({escape(_session_when(sessions[0]))})[/dim]")
 
 
 def _greeting() -> str:
@@ -14747,31 +14954,10 @@ def _session_when(item: dict) -> str:
 
 
 def _print_start_screen() -> None:
-    """The full-screen view's opening: what to do here, a few ways to start, and what was done recently."""
+    """The full-screen view's opening: a greeting, where the user left off, and where to look for more. What
+    Eustace can do is in /tips and the commands are in /help, so the first screen stays a few lines long."""
     console.print()
     console.print(f"  [bold]{_greeting()}. What do you need done?[/bold]")
-    console.print("  [dim]Describe it the way you'd ask a coworker. Eustace will ask if anything's unclear.[/dim]")
-    console.print()
-    console.print("  [dim]TRY ASKING[/dim]")
-    for example in STARTER_EXAMPLES:
-        console.print(f"    {escape(example)}")
-    if SKILLS:
-        console.print()
-        console.print("  [dim]SHORTCUTS (type one, then your request)[/dim]")
-        width = max(len(n) for n in SKILLS) + 1
-        for name, skill in list(SKILLS.items())[:8]:
-            console.print(f"    [cyan]{escape(('/' + name).ljust(width + 1))}[/cyan] [dim]{escape(_clean_line(skill.get('description', ''), 200))}[/dim]",
-                          no_wrap=True, overflow="ellipsis")
-    sessions = resumable_sessions()
-    if sessions:
-        console.print()
-        console.print("  [dim]RECENT (type /resume to look through them and pick one up)[/dim]")
-        when = [_session_when(item) for item in sessions[:3]]
-        for item, at in zip(sessions, when):
-            console.print(f"    [dim]{escape(at.ljust(max(map(len, when))))}[/dim]  {escape(_session_title(item))}",
-                          no_wrap=True, overflow="ellipsis")
-        if len(sessions) > 3:
-            console.print(f"    [dim]and {len(sessions) - 3} more[/dim]")
     if ELEVATED:
         console.print()
         console.print("  [bold red]Running as Administrator.[/bold red] [red]Everything Eustace runs gets admin rights, "
@@ -14780,25 +14966,23 @@ def _print_start_screen() -> None:
         console.print()
         console.print("  [bold yellow]DEV MODE: public Gemini API. Test data only. Never CUI / PII / PHI.[/bold yellow]")
     console.print()
+    last = _last_conversation_line()
+    if last:
+        console.print("  " + last, no_wrap=True, overflow="ellipsis")
+    console.print(Padding(f"{START_POINTERS}\n[dim]{AI_NOTICE}[/dim]", (0, 2)))   # a narrow window wraps it inside the margin
+    console.print()
 
 
 def _print_banner() -> None:
     """The classic layout's startup panel."""
-    cwd = os.getcwd()
-    sessions = resumable_sessions()
-    session_hint = ""
-    if sessions:
-        session_hint = (f"\n[dim]Last conversation:[/dim] [bold]{escape(_session_title(sessions[0]))}[/bold] "
-                        f"[dim]({escape(_session_when(sessions[0]))})[/dim] · type [cyan]/resume[/cyan] to go back to it or pick another")
-
     if DEV_MODE:
         title_line = (
             f"[bold yellow]Eustace v{VERSION} — DEV MODE: public Gemini API[/bold yellow] "
-            f"([dim]{escape(MODEL)} | {len(TOOLS)} tools[/dim])\n"
+            f"([dim]{escape(MODEL)}[/dim])\n"
             f"[bold yellow]Test data only. Never CUI / PII / PHI. Config: {escape(EUSTACE_HOME)}[/bold yellow]\n"
         )
     else:
-        title_line = f"[bold cyan]GenAI.mil CLI — Eustace v{VERSION}[/bold cyan] ([dim]{escape(MODEL)} | {len(TOOLS)} tools[/dim])\n"
+        title_line = f"[bold cyan]GenAI.mil CLI — Eustace v{VERSION}[/bold cyan] ([dim]{escape(MODEL)}[/dim])\n"
     if ELEVATED:
         title_line += ("[bold red]!  Running as Administrator (elevated)[/bold red]\n"
                        "[red]   Everything Eustace runs gets admin rights. Auto mode is off for this session.[/red]\n")
@@ -14808,18 +14992,22 @@ def _print_banner() -> None:
     console.print(
         Panel.fit(
             title_line
-            + f"[dim]Workspace:[/dim] {escape(cwd)}\n"
-            f"[dim]Audit Log:[/dim] {escape(AUDIT_LOG_PATH)}\n"
-            "[dim]Commands:[/dim] [cyan]/help[/cyan], [cyan]/new[/cyan], [cyan]/save \\[name][/cyan], [cyan]/resume \\[name|#][/cyan], "
-            "[cyan]/compact[/cyan], [cyan]/model[/cyan], [cyan]/auto[/cyan], [cyan]/undo[/cyan], [cyan]/tasks[/cyan], [cyan]/todo[/cyan], "
-            "[cyan]/permissions[/cyan], [cyan]/skills[/cyan], [cyan]/key[/cyan], [cyan]/exit[/cyan]\n"
-            "[dim]Tip:[/dim] Press [bold]ESC[/bold] or [bold]Ctrl+C[/bold] while generating to stop mid-reply · "
-            "[bold]Shift+Tab[/bold] switches auto mode"
-            + ("\n[bold yellow]Auto mode is on[/bold yellow] [dim](started with --auto)[/dim]" if PERMISSION_MODE == "auto" else "")
-            + session_hint,
+            + f"[dim]Folder:[/dim] {escape(os.getcwd())}\n"
+            + START_POINTERS + "\n"
+            f"[dim]{AI_NOTICE}[/dim]"
+            + ("\n[bold yellow]Auto mode is on[/bold yellow] [dim](started with --auto)[/dim]" if PERMISSION_MODE == "auto" else ""),
             border_style=_accent(),
         )
     )
+
+
+def _print_where_things_stand() -> None:
+    """Under the classic layout's panel, which has no side panel: the last conversation and the to-do list."""
+    last = _last_conversation_line()
+    if last:
+        console.print(last, no_wrap=True, overflow="ellipsis")
+    if todo_open():
+        console.print(f"[dim]Your list has {todo_open()} to do:[/dim] [cyan]/todo[/cyan] [dim]shows it[/dim]")
 
 
 def _check_saved_model() -> None:
@@ -14843,7 +15031,7 @@ def _session() -> None:
         _print_banner()
     state = {"messages": [{"role": "system", "content": build_system_prompt()}]}  # also loads skills, which may ask
     if SCREEN is None:
-        _print_starter_tips()
+        _print_where_things_stand()
     else:
         _print_start_screen()
     if API_URL_WARNING:
@@ -14864,9 +15052,12 @@ def _session() -> None:
             word, _, arg = user_input.partition(" ")
             name = _COMMAND_ALIASES.get(word.lower(), word.lower())
             if name in COMMANDS:
+                note_feature_use(name)
                 COMMANDS[name][1](state, arg.strip())
                 continue
+            typed = user_input
             if name.startswith("/") and name[1:] in SKILLS and "\n" not in word:
+                note_feature_use(name)
                 user_input = _skill_invocation(name[1:], arg.strip())
                 if user_input is None:
                     continue
@@ -14877,9 +15068,11 @@ def _session() -> None:
             note = state.pop("pending_note", "")
             content = f"[Note from Eustace: {note}]\n\n{user_input}" if note else user_input
             state["messages"].append({"role": "user", "content": content})
-            run_agent_turn(state["messages"], request=raw_input)
+            finished = run_agent_turn(state["messages"], request=raw_input)
             # Checkpoint every completed turn to this run's autosave file
             save_session(state["messages"], quiet=True)
+            if finished:
+                offer_tip(state, typed)
 
         except _Quit:
             console.print("[dim]Goodbye![/dim]")
