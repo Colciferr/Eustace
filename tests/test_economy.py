@@ -335,7 +335,7 @@ class UsageTests(Base):
         self.assertNotIn("stream_options", client.requests[1])
         self.assertFalse(cli._USAGE["real"])
         self.assertEqual(cli._USAGE["requests"], 2)
-        self.assertGreater(cli._USAGE["prompt"], 2 * cli._tools_tokens())   # estimated, tool list included
+        self.assertGreater(cli._USAGE["prompt"], 2 * cli._tools_tokens(cli.tools_for(messages)))   # estimated, tool list included
 
     def test_a_service_that_refuses_the_ask_gets_the_request_again_without_it(self):
         client = ScriptedClient(ApiRefusal(400, "Unknown field: stream_options"), [text("Hello")])
@@ -690,8 +690,9 @@ class CompactionTests(Base):
 
 class PrefixTests(Base):
     def test_the_prefix_is_stable(self):
-        """The instructions and the tool list must be the same bytes in every request of a session, so a service
-        that caches the start of a request can."""
+        """The instructions and the tool list must be the same bytes from one request to the next, so a service
+        that caches the start of a request can. (The list grows when a group of tools is first called for, and
+        only then: test_tool_groups.)"""
         client = ScriptedClient([call("list_directory", '{"path": "."}', id="c1")], [text("one")], [text("two")])
         with sandbox(client=client, approval=RecordingApproval()):
             messages = [{"role": "system", "content": cli.build_system_prompt()}, {"role": "user", "content": "ls"}]

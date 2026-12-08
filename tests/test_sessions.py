@@ -289,7 +289,7 @@ class ConversationFileTests(_Conversations):
 
     def test_summarizing_keeps_the_full_conversation_and_carries_on_beside_it(self):
         with sandbox(approval=RecordingApproval()), mock.patch.object(
-                cli, "compact_messages", lambda messages: [MSGS[0], {"role": "user", "content": cli.COMPACTED_MARK + " Summary: stuff"},
+                cli, "compact_messages", lambda messages, keep_tokens=None: [MSGS[0], {"role": "user", "content": cli.COMPACTED_MARK + " Summary: stuff"},
                                                            {"role": "assistant", "content": cli.COMPACTED_REPLY}]):
             state = {"messages": convo(("plan the offsite", "ok"), ("book a room", "done"))}
             cli.save_session(state["messages"], quiet=True)
@@ -342,7 +342,7 @@ class ConversationFileTests(_Conversations):
             self.assertEqual((cli.AUTOSAVE_NAME, self.files()), (name, [name + ".json"]))
 
     def test_a_summary_that_fails_leaves_the_conversation_in_its_file(self):
-        def failing(messages):
+        def failing(messages, keep_tokens=None):
             raise RuntimeError("no summary")
 
         with sandbox(approval=RecordingApproval()), mock.patch.object(cli, "compact_messages", failing):
