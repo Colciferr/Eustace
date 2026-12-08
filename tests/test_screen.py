@@ -865,7 +865,7 @@ class StartScreenTests(unittest.TestCase):
                               {"role": "assistant", "content": "ok"}], name="auto_1", quiet=True)
             cli._print_start_screen()
             shown = output()
-        self.assertIn("type /resume", shown)
+        self.assertIn("/resume goes back to", shown)
         self.assertNotIn("/resume 1", shown)   # a number says nothing about the conversation; /resume shows the list
         self.assertIn("Today", shown)
         self.assertIn("Leave schedule for December", shown)
@@ -1225,7 +1225,8 @@ class PolishTests(unittest.TestCase):
                 rows = [r for r in output()[before:].splitlines() if "filepath" in r or "clipboard" in r]
                 self.assertEqual(len(rows), 1, rows)
                 self.assertLessEqual(cli.cell_len(rows[0]), width)
-                self.assertTrue(rows[0].rstrip().endswith("…"))
+                self.assertIn("/resume goes back to", rows[0])   # a narrow window cuts the end, never the command
+                self.assertTrue(rows[0].rstrip().endswith("…" if width < 140 else ")"))
 
 
 def cli_walk(container):

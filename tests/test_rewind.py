@@ -73,7 +73,7 @@ class RewindTests(Base):
             self.assertEqual(approval.calls, [])
             self.assertEqual(state["messages"], [{"role": "system", "content": "s"}])
             self.assertEqual(state["prefill"], "what is 2 + 2?")
-            self.assertIn("Try asking", output())                      # an empty conversation shows its opening again
+            self.assertIn("/resume goes back to", output())                      # an empty conversation shows its opening again
 
     def test_going_back_several_requests_puts_back_every_file_they_changed(self):
         client = ScriptedClient([write("a.txt", "1")], [text("a")], [text("chat")], [write("b.txt", "2")], [text("b")])

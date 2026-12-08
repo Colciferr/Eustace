@@ -528,7 +528,7 @@ class PickerTests(SessionCase):
         self.assertNotIn("reply about msl", seen["new"])
         self.assertNotIn("Picked up", seen["new"])
         self.assertIn("What do you need done?", seen["new"])
-        self.assertIn("Draft the MSL-100 removal note", seen["new"])   # ... which lists it under RECENT
+        self.assertIn("/resume goes back to", seen["new"])              # ... which says how to get back
         self.assertFalse(seen["started_after_new"])
 
     def test_a_new_conversation_scrolled_back_starts_at_its_newest_line(self):

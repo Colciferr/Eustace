@@ -130,6 +130,7 @@ def sandbox(client=None, approval=None):
     cli.SKILLS.clear()
     cli._SKILL_SESSION_DENIED.clear()
     cli._TODO.update(items=[], before=None, stamp=None, seen=None)   # the user's list is read from this test's home
+    cli._TIPS.update(used=None, told=None, given=False)               # ... and so is what the user has been told
     if client is not None:
         cli.client = client
     if approval is not None:
@@ -143,6 +144,7 @@ def sandbox(client=None, approval=None):
             setattr(cli, n, v)
         cli.SKILLS.clear()
         cli._TODO.update(items=[], before=None, stamp=None, seen=None)
+        cli._TIPS.update(used=None, told=None, given=False)
         cli._TITLE_BEFORE.clear()
         cli._STAR.update(on=False, text=None, frame=0, drawn=0.0, plain=False)
         # a test that ran main() switched Eustace's log on; it must not outlive the test's home folder
