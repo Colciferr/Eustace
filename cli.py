@@ -1577,7 +1577,9 @@ def _unknown_argument(args: list[str]) -> str:
         close = difflib.get_close_matches(arg, [f for f in _FLAGS if f != "-h"], n=1, cutoff=0.6)
         if not arg.startswith("-"):
             return (f'Eustace does not take "{arg}" on the command line. Start it with: eustace\n'
-                    "Then type what you want inside it. For the flags it knows: eustace --help")
+                    "Then type what you want inside it. To have one request answered without the window:\n"
+                    '  eustace -p "what you want"\n'
+                    "For the flags it knows: eustace --help")
         return (f"Eustace does not know the flag {arg}." + (f" Did you mean {close[0]}?" if close else "")
                 + "\nFor the flags it knows: eustace --help")
     return ""
@@ -3262,10 +3264,6 @@ class CLIApprovalHandler:
         # Bind the display to the bytes that will act: control characters (CR, ESC, VT, FF...) that rich
         # would silently drop or the terminal would interpret are made visible before anything is rendered.
         action_title = _visible_controls(action_title)
-        if HEADLESS:
-            self.last_decision = HEADLESS_DENIED
-            console.print(f"  [yellow]× Not done, with nobody to ask: {escape(action_title)}[/yellow]")
-            return False
         if not always_ask and self.current_tool in self.approved_tools:
             self.last_decision = "approved_all_session"
             console.print(f"  [dim green]✓ Auto-approved ({escape(self.current_tool)} this session): {escape(action_title)}[/dim green]")
@@ -3730,7 +3728,13 @@ def rule_candidate(kind: str, tool_name: str, target: str | None = None, command
 
 
 def decide(kind: str, tool_name: str = "", target: str | None = None, command: str | None = None) -> tuple[str, str]:
-    """("allow", reason) when the request may go ahead without a prompt, else ("ask", note). Unknown kinds ask."""
+    """("allow", reason) when the request may go ahead without a prompt, else ("ask", note). Unknown kinds ask.
+    A run with -p has nobody to ask: there it is ("deny", note) in place of every "ask"."""
+    verdict, note = _allowed(kind, tool_name, target, command)
+    return ("deny" if HEADLESS and verdict == "ask" else verdict), note
+
+
+def _allowed(kind: str, tool_name: str, target: str | None, command: str | None) -> tuple[str, str]:
     if kind in HEADLESS_ALLOW:
         return "allow", "command_line"
     if kind in NEVER_AUTOMATIC_KINDS or kind not in AUTO_KINDS:
@@ -3766,6 +3770,10 @@ def _permission(kind: str, title: str, detail: str = "", diff: str = "", target:
         admin = " [bold red]\\[admin][/bold red]" if ELEVATED else ""
         console.print(f"  [dim green]✓ {escape(_visible_controls(how))}: {escape(_visible_controls(what))}[/dim green]{admin}")
         return True
+    if verdict == "deny":
+        handler.last_decision = HEADLESS_DENIED
+        console.print(f"  [yellow]× Not done, with nobody to ask: {escape(_visible_controls(title))}[/yellow]")
+        return False
     if reason:
         note = f"[bold yellow]Always asks: matches the shell {escape(_visible_controls(reason))}[/bold yellow]"
         detail = f"{detail}\n{note}" if detail else note
@@ -12000,6 +12008,13 @@ def _take_steering(messages: list[dict]) -> None:
         messages.append({"role": "user", "content": STEERING_NOTE + text.strip(), MARK: {"steer": True}})
 
 
+def _unsend() -> None:
+    """After anything that was stopped or went wrong: what the user sent while Eustace worked goes back in the
+    box. Nothing is sent by itself once the user has said stop."""
+    if SCREEN is not None:
+        SCREEN.unsend()
+
+
 def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
     """Streams responses & tool calls with instant ESC or Ctrl+C cancellation. `request` is what the user typed,
     used to name this turn's file changes in /undo (default: the latest user message). Returns whether the
@@ -12229,10 +12244,13 @@ def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
         # Roll the turn back so a request the API rejected cannot poison every later one, but carry a plain-text
         # record of the tool calls that did run.
         ran = _ran_tool_calls(messages, turn_start_len)
+        added = [_typed_request(m) for m in messages[turn_start_len:] if m.get("role") == "user"]
         del messages[turn_start_len:]
         note = f"(Response failed with an error: {err_line})"
         if ran:
             note += "\nTool calls that completed before the failure:\n" + "\n".join(ran)
+        if added:
+            note += "\nThe user added while it ran:\n" + "\n".join(f"- {text}" for text in added)
         messages.append({"role": "assistant", "content": note})
     finally:
         _abandon_status_line()
@@ -12245,8 +12263,8 @@ def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
                         f"{escape(os.path.basename(_results_path()))}).[/dim]")
         for notice in service_notices():
             console.print(f"  [yellow]{escape(notice)}[/yellow]")
-        if not finished and SCREEN is not None:
-            SCREEN.unsend()
+        if not finished:
+            _unsend()
         if _TURN["actions"]:   # counted in the full-screen view only
             console.print(f"  [dim]{escape(_turn_summary(_TURN['actions'], time.monotonic() - started))}[/dim]")
         _finalize_checkpoints(turn)
@@ -12409,6 +12427,10 @@ MAX_AUTOSAVES = 30
 # full one. RUN_NAME never changes while Eustace runs; /undo's checkpoints are filed under it.
 AUTOSAVE_NAME = RUN_NAME = datetime.now().strftime("auto_%Y%m%d_%H%M%S")
 _AUTOSAVE_FILE = r"auto_\d{8}_\d{6}"
+# A request answered with -p is saved under a name of its own kind, so that a task that runs every morning never
+# pushes the conversations held in the window out of the MAX_AUTOSAVES that are kept.
+_HEADLESS_FILE = r"run_\d{8}_\d{6}"
+MAX_HEADLESS_SAVES = 10
 # What a conversation keeps when it moves to another file or comes back from one: its title (the first thing asked,
 # which a summary no longer contains) and the file that holds its unsummarized version. It applies only while
 # AUTOSAVE_NAME is still the name it was recorded for. "written" is when this window last saw that file change
@@ -12531,8 +12553,8 @@ def save_session(messages: list[dict], name: str = "", quiet: bool = False) -> s
 
 
 def _prune_autosaves() -> None:
-    """Keeps the MAX_AUTOSAVES autosaved conversations used most recently (and always the open one); named
-    sessions are never pruned."""
+    """Keeps the MAX_AUTOSAVES autosaved conversations used most recently and the MAX_HEADLESS_SAVES newest runs
+    with -p (and always the open one); named sessions are never pruned."""
     def used(fname: str) -> tuple[float, str]:
         try:
             return os.path.getmtime(os.path.join(SESSIONS_DIR, fname)), fname
@@ -12540,12 +12562,13 @@ def _prune_autosaves() -> None:
             return 0.0, fname
 
     try:
-        autos = sorted((f for f in os.listdir(SESSIONS_DIR) if re.fullmatch(_AUTOSAVE_FILE + r"\.json", f)), key=used)
-        keep = {f[:-len(".json")] for f in autos[-MAX_AUTOSAVES:]} | {AUTOSAVE_NAME}
-        for f in os.listdir(SESSIONS_DIR):   # the cleared tool results kept beside each autosave go with it
-            m = re.fullmatch(rf"({_AUTOSAVE_FILE})(\.results\.jsonl|\.json)", f)
-            if m and m.group(1) not in keep:
-                os.remove(os.path.join(SESSIONS_DIR, f))
+        for pattern, most in ((_AUTOSAVE_FILE, MAX_AUTOSAVES), (_HEADLESS_FILE, MAX_HEADLESS_SAVES)):
+            saved = sorted((f for f in os.listdir(SESSIONS_DIR) if re.fullmatch(pattern + r"\.json", f)), key=used)
+            keep = {f[:-len(".json")] for f in saved[-most:]} | {AUTOSAVE_NAME}
+            for f in os.listdir(SESSIONS_DIR):   # the cleared tool results kept beside each one go with it
+                m = re.fullmatch(rf"({pattern})(\.results\.jsonl|\.json)", f)
+                if m and m.group(1) not in keep:
+                    os.remove(os.path.join(SESSIONS_DIR, f))
     except OSError:
         pass
 
@@ -14795,8 +14818,9 @@ def _cmd_undo(state: dict, arg: str) -> None:
     if a and not a.isdigit():
         console.print("[dim yellow]Usage: /undo \\[number][/dim yellow]")
         return
-    points = _undo_points(state.get("messages") or [])[:9]
+    points = _undo_points(state.get("messages") or [])
     own = {os.path.normcase(p["turn_dir"]) for p in points if p["turn_dir"]}
+    points = points[:9]
     history = checkpoint_history()
     # (number in history, entry) of each change on record that is not one of this conversation's requests
     others = [(n, entry) for n, entry in enumerate(history, 1) if os.path.normcase(entry[0]) not in own]
@@ -15082,7 +15106,7 @@ def _reload_instructions(state: dict) -> None:
     """After a request that changed one of the working folder's instruction files: they are read again now, so
     the change applies to this conversation too. A changed file is shown and asked about, as it is at a start."""
     names = {name.lower() for name in AGENT_MD_NAMES}
-    if any(os.path.basename(path).lower() in names for path, _ in _ACTIVITY["changed"]):
+    if not HEADLESS and any(os.path.basename(path).lower() in names for path, _ in _ACTIVITY["changed"]):
         state["messages"][0]["content"] = build_system_prompt()
 
 
@@ -15299,12 +15323,14 @@ def _session() -> None:
             console.print("[dim]Goodbye![/dim]")
             break
         except KeyboardInterrupt:
+            _unsend()
             console.print("\n[dim yellow]Interrupted. Type /exit to quit, or enter your next prompt.[/dim yellow]")
             continue
         except EOFError:
             console.print("\n[dim]Goodbye![/dim]")
             break
         except Exception as e:
+            _unsend()
             console.print(f"\n[bold red]Error:[/bold red] {escape(str(e))}")
             if state["messages"] and state["messages"][-1].get("role") == "user":
                 state["messages"].pop()
@@ -15320,14 +15346,32 @@ def _session() -> None:
 MAX_PIPED_CHARS = 200_000
 
 
+def _console_code_page(of_output: bool) -> str | None:
+    """The code page of the console Eustace was started from ("cp437"), or None when there is none. It is what
+    PowerShell reads a program's piped output as, whatever Python would have written by default."""
+    try:
+        number = _kernel32.GetConsoleOutputCP() if of_output else _kernel32.GetConsoleCP()
+        return f"cp{number}" if isinstance(number, int) and number > 0 else None
+    except Exception:
+        return None
+
+
 def _piped_text() -> str:
-    """What was piped to Eustace, or "" when its input is the keyboard or there is none (Task Scheduler)."""
+    """What was piped to Eustace, or "" when its input is the keyboard or there is none (Task Scheduler). Read as
+    UTF-8 when it is that, and else in the console's code page."""
     try:
         if sys.stdin is None or sys.stdin.isatty():
             return ""
-        return sys.stdin.read(MAX_PIPED_CHARS + 1)
-    except (OSError, ValueError):
+        raw = sys.stdin.buffer.read(MAX_PIPED_CHARS * 4 + 1)
+    except (OSError, ValueError, AttributeError):
         return ""
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        try:
+            return raw.decode(_console_code_page(of_output=False) or "mbcs", errors="replace")
+        except LookupError:
+            return raw.decode("latin-1")
 
 
 def _headless_request(asked: str | None, piped: str) -> tuple[str, str]:
@@ -15342,32 +15386,45 @@ def _headless_request(asked: str | None, piped: str) -> tuple[str, str]:
     return asked or piped, ""
 
 
+def _answer_stream(stream):
+    """Standard output set up for the answer. Piped, it is written in the console's code page (UTF-8 with no
+    console, or when PYTHONIOENCODING or PYTHONUTF8 says so), and a character that page lacks becomes a question
+    mark instead of ending the run with an encoding error."""
+    try:
+        chosen = os.environ.get("PYTHONIOENCODING") or os.environ.get("PYTHONUTF8")
+        if stream.isatty() or chosen:
+            stream.reconfigure(errors="replace")
+        else:
+            stream.reconfigure(encoding=_console_code_page(of_output=True) or "utf-8", errors="replace")
+    except (AttributeError, LookupError, OSError, ValueError):
+        pass   # not a text stream that can be set up (a test's, or none at all): it is used as it is
+    return stream
+
+
 def _run_headless(asked: str | None) -> int:
     """Carries out one request and prints the answer. Returns the exit code: 0 answered, 1 stopped or failed,
     2 nothing to do."""
     global console
-    answer_to, sys.stdout = sys.stdout, sys.stderr   # nothing but the answer may reach standard output
+    answer_to, sys.stdout = _answer_stream(sys.stdout), sys.stderr   # nothing but the answer may reach standard output
     console = Console(file=sys.stderr)
     try:
-        for stream in (answer_to, sys.stderr, sys.stdin):
-            # a character the console's code page lacks must not end the run with an encoding error
-            if stream is not None and hasattr(stream, "reconfigure"):
-                stream.reconfigure(errors="replace")
         request, problem = _headless_request(asked, _piped_text())
+        if not problem and request.startswith("/") and request.split()[0].lower() in set(COMMANDS) | set(_COMMAND_ALIASES):
+            problem = f"-p takes a request or a skill's shortcut; {request.split()[0]} is a command for the window."
         if problem:
-            console.print(escape(problem), markup=False)
+            console.print(problem, markup=False, highlight=False)
             return 2
         _init_client()
+        start_conversation_file(datetime.now().strftime("run_%Y%m%d_%H%M%S"))
         state = {"messages": [{"role": "system", "content": build_system_prompt()}]}
-        if request.startswith("/") and request.split()[0].lower() in set(COMMANDS) | set(_COMMAND_ALIASES):
-            console.print(f"-p takes a request or a skill's shortcut; {request.split()[0]} is a command for the window.", markup=False)
-            return 2
+        _check_saved_model()
         prune_checkpoints()
         finished = _submit(state, request)
         if finished is None:   # a shortcut that could not be loaded, or a /word Eustace does not know
             return 2
-        answer_to.write(_message_text(state["messages"][-1]).strip() + "\n")
-        answer_to.flush()
+        if answer_to is not None:
+            answer_to.write(_message_text(state["messages"][-1]).strip() + "\n")
+            answer_to.flush()
         return 0 if finished else 1
     finally:
         sys.stdout = answer_to

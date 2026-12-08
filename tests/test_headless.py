@@ -17,6 +17,7 @@ def headless(client, piped="", allow=(), auto=False):
     """A sandbox in which Eustace was started with -p. Yields (workspace, home, what reached standard output)."""
     saved = (cli.HEADLESS, set(cli.HEADLESS_ALLOW), cli._init_client, cli.AUTOSAVE_NAME, cli._TURN["id"],
              cli._TURN.get("request", ""), sys.stdout)
+    carried = dict(cli._CARRIED)
     answer = io.StringIO()
     with sandbox(client=client) as (ws, home), typed(), mock.patch.object(cli, "_piped_text", lambda: piped):
         cli.HEADLESS, cli.HEADLESS_ALLOW = True, set(allow)
@@ -28,6 +29,7 @@ def headless(client, piped="", allow=(), auto=False):
         finally:
             (cli.HEADLESS, cli.HEADLESS_ALLOW, cli._init_client, cli.AUTOSAVE_NAME, cli._TURN["id"],
              cli._TURN["request"], sys.stdout) = saved
+            cli._CARRIED.update(carried)
             cli.set_tasks([])
 
 
@@ -58,7 +60,44 @@ class AnswerTests(unittest.TestCase):
             self.assertIs(sys.stdout, answer)               # standard output is given back
             sent = client.requests[0]["messages"]
             self.assertEqual(sent[-1], {"role": "user", "content": "what is here?"})
-            self.assertEqual(len(os.listdir(cli.SESSIONS_DIR)), 1)   # saved like any conversation: /resume has it
+            # saved for /resume, under a name of its own kind
+            self.assertRegex(os.listdir(cli.SESSIONS_DIR)[0], r"^run_\d{8}_\d{6}\.json$")
+            self.assertEqual(cli.list_saved_sessions()[0]["title"], "what is here?")
+
+    def test_runs_never_push_the_windows_conversations_out_and_only_the_newest_runs_are_kept(self):
+        with stderr_captured(), headless(ScriptedClient()) as (_, home, _answer):
+            os.makedirs(cli.SESSIONS_DIR)
+            body = {"messages": [{"role": "user", "content": "x"}, {"role": "assistant", "content": "y"}]}
+            names = [f"auto_202601{d:02d}_090000" for d in range(1, 31)] + [f"run_202601{d:02d}_060000" for d in range(1, 31)]
+            for n, name in enumerate(names):
+                path = os.path.join(cli.SESSIONS_DIR, name + ".json")
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump(body, f)
+                os.utime(path, (1_700_000_000 + n, 1_700_000_000 + n))
+            with open(os.path.join(cli.SESSIONS_DIR, "run_20260101_060000.results.jsonl"), "w") as f:
+                f.write("{}")
+            cli.start_conversation_file("run_20260201_060000")
+            cli.save_session([{"role": "user", "content": "today"}, {"role": "assistant", "content": "done"}], quiet=True)
+            left = sorted(os.listdir(cli.SESSIONS_DIR))
+            self.assertEqual(len([f for f in left if f.startswith("auto_")]), 30)        # every one of them
+            runs = [f for f in left if f.startswith("run_")]
+            self.assertEqual(len(runs), cli.MAX_HEADLESS_SAVES)
+            self.assertIn("run_20260201_060000.json", runs)
+            self.assertNotIn("run_20260101_060000.results.jsonl", runs)
+
+    def test_a_resumed_run_carries_on_in_a_file_of_the_windows_kind(self):
+        with sandbox():
+            saved = cli.AUTOSAVE_NAME
+            try:
+                cli.start_conversation_file("run_20260201_060000")
+                cli.save_session([{"role": "user", "content": "today"}, {"role": "assistant", "content": "done"}], quiet=True)
+                cli.start_conversation_file()
+                state = {"messages": [{"role": "system", "content": "s"}]}
+                cli._cmd_resume(state, "run_20260201_060000")
+                self.assertRegex(cli.AUTOSAVE_NAME, r"^auto_")
+                self.assertEqual(len(state["messages"]), 3)
+            finally:
+                cli.AUTOSAVE_NAME = saved
 
     def test_piped_text_follows_the_request_and_can_be_the_request(self):
         client = ScriptedClient([text("ok")], [text("ok")])
@@ -148,7 +187,7 @@ class NobodyToAskTests(unittest.TestCase):
             said = cli.propose_plan("A summary.", ["Read the reports", "Write the summary"])
             self.assertIn("Nobody is here to approve the plan", said)
             self.assertIsNone(cli._PLAN_GRANT["turn"])           # and it grants nothing
-            self.assertEqual(cli.decide("write", "write_file", target="x.txt")[0], "ask")
+            self.assertEqual(cli.decide("write", "write_file", target="x.txt")[0], "deny")
             self.assertEqual(cli._typed(), "")
             self.assertFalse(cli._ui_enabled())
 
@@ -168,6 +207,51 @@ class NobodyToAskTests(unittest.TestCase):
                 cli.ensure_api_url()
 
 
+class EncodingTests(unittest.TestCase):
+    def test_a_piped_answer_is_written_in_the_consoles_code_page_and_never_fails_on_a_character(self):
+        raw = io.BytesIO()
+        stream = io.TextIOWrapper(raw, encoding="ascii")                # stands in for a piped standard output
+        with mock.patch.object(cli, "_console_code_page", lambda of_output: "cp437"), \
+                mock.patch.dict(os.environ, {"PYTHONIOENCODING": "", "PYTHONUTF8": ""}):
+            cli._answer_stream(stream).write("café “quoted” ✓")
+            stream.flush()
+        self.assertEqual(raw.getvalue(), "café ?quoted? ?".encode("cp437"))
+        raw = io.BytesIO()
+        stream = io.TextIOWrapper(raw, encoding="ascii")
+        with mock.patch.object(cli, "_console_code_page", lambda of_output: None), \
+                mock.patch.dict(os.environ, {"PYTHONIOENCODING": "", "PYTHONUTF8": ""}):
+            cli._answer_stream(stream).write("café ✓")                   # no console (Task Scheduler): UTF-8
+            stream.flush()
+        self.assertEqual(raw.getvalue(), "café ✓".encode("utf-8"))
+        raw = io.BytesIO()
+        stream = io.TextIOWrapper(raw, encoding="utf-16")
+        with mock.patch.dict(os.environ, {"PYTHONIOENCODING": "utf-16"}):
+            cli._answer_stream(stream).write("é")                        # the user's own choice is left alone
+            stream.flush()
+        self.assertEqual(raw.getvalue().decode("utf-16"), "é")
+        self.assertIsNone(cli._answer_stream(None))                      # no standard output at all
+        self.assertIsNotNone(cli._answer_stream(io.StringIO()))
+
+    def test_piped_text_is_read_as_utf8_or_else_in_the_consoles_code_page(self):
+        class Piped:
+            def __init__(self, data):
+                self.buffer = io.BytesIO(data)
+
+            def isatty(self):
+                return False
+
+        cases = [("café “x”".encode("utf-8"), "café “x”"), (b"\xef\xbb\xbfwith a mark", "with a mark"),
+                 ("café".encode("cp437"), "café"), (b"", "")]
+        with mock.patch.object(cli, "_console_code_page", lambda of_output: "cp437"):
+            for data, expected in cases:
+                with mock.patch.object(sys, "stdin", Piped(data)):
+                    self.assertEqual(cli._piped_text(), expected)
+            with mock.patch.object(sys, "stdin", None):
+                self.assertEqual(cli._piped_text(), "")
+            with mock.patch.object(sys, "stdin", io.StringIO("no buffer, as under a test runner")):
+                self.assertEqual(cli._piped_text(), "")
+
+
 class CommandLineTests(unittest.TestCase):
     def test_the_request_and_the_list_are_values_not_unknown_arguments(self):
         for args in (["-p", "summarize notes.docx"], ["--print", "-- odd but a request"], ["-p", "x", "--auto"],
@@ -175,6 +259,7 @@ class CommandLineTests(unittest.TestCase):
             self.assertEqual(cli._unknown_argument(args), "", args)
         self.assertIn('does not take "extra"', cli._unknown_argument(["-p", "x", "extra"]))
         self.assertIn("Did you mean --print", cli._unknown_argument(["--pront", "x"]))
+        self.assertIn('eustace -p "what you want"', cli._unknown_argument(["summarize my notes"]))
 
     def test_the_value_of_a_flag(self):
         self.assertEqual(cli._flag_value(["--auto", "-p", "do it"], "-p", "--print"), "do it")

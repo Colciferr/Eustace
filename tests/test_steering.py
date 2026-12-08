@@ -101,10 +101,8 @@ class SteeringTests(Base):
             wait_for(lambda: list(screen.queued) == ["also do this"])
             pipe.send_text("half typed")
             wait_for(lambda: screen.input_buf.text == "half typed")
-            started = time.monotonic()
             pipe.send_text(ESC)
             wait_for(lambda: "Stopped by user" in screen.transcript.plain_text())
-            self.assertLess(time.monotonic() - started, 0.45)      # not held up waiting for an Alt+key
             mode(screen, "input")
             wait_for(lambda: screen.input_buf.text == "also do this\nhalf typed")
             self.assertEqual(list(screen.queued), [])
@@ -180,6 +178,79 @@ class SteeringTests(Base):
             self.assertEqual(len(rows), 3)                          # never more than three rows above the box
             self.assertTrue(all(cli.cell_len(row) <= screen.body_size()[0] for row in rows))
             self.assertEqual(screen.take_steering(), ["one", "two " * 200, "three", "four"])
+            # With the box in focus Esc also begins every Alt+key. Stopping must not wait to see whether one
+            # follows, so its binding is eager, and no key that begins with Esc is bound while Eustace works.
+            screen.input_buf.text = ""
+            stops = [b for b in screen.app.key_bindings.bindings if [str(getattr(k, "value", k)) for k in b.keys] == ["escape"] and b.filter()]
+            self.assertTrue(stops and all(b.eager() for b in stops))
+            self.assertFalse([b for b in screen.app.key_bindings.bindings
+                              if len(b.keys) > 1 and str(getattr(b.keys[0], "value", b.keys[0])) == "escape" and b.filter()])
+
+    def test_a_request_that_fails_keeps_what_the_user_added_in_its_record(self):
+        def fails():
+            raise RuntimeError("HTTP 500")
+            yield
+
+        client = GatedClient([call("list_directory", "{}", id="c1")], fails)
+
+        def script(pipe, screen):
+            mode(screen, "input")
+            pipe.send_text("list" + ENTER)
+            wait_for(lambda: len(client.requests) == 1)
+            pipe.send_text("and count them" + ENTER)
+            wait_for(lambda: list(screen.queued) == ["and count them"])
+            client.gates[0].set()
+            wait_for(lambda: len(client.requests) == 2)                 # the step took the first message
+            pipe.send_text("later" + ENTER)
+            wait_for(lambda: list(screen.queued) == ["later"])
+            client.gates[1].set()
+            wait_for(lambda: "System Loop Error" in screen.transcript.plain_text())
+            mode(screen, "input")
+            wait_for(lambda: screen.input_buf.text == "later")          # not sent by itself after a failure
+            self.seen = [m for m in cli_state["messages"]]
+            pipe.send_text("\x03" + CTRL_D)
+
+        cli_state = {}
+        real = cli._submit
+
+        def submit(state, user_input):
+            cli_state["messages"] = state["messages"]
+            return real(state, user_input)
+
+        with sandbox(client=client, approval=RecordingApproval()):
+            saved, cli._submit = cli._submit, submit
+            try:
+                fullscreen(cli._session, script)
+            finally:
+                cli._submit = saved
+        note = self.seen[-1]["content"]
+        self.assertIn("Response failed with an error", note)
+        self.assertIn("The user added while it ran:\n- and count them", note)
+        self.assertEqual(len(client.requests), 2)
+
+    def test_stopping_a_command_also_puts_what_was_sent_back(self):
+        class Stops(ScriptedClient):
+            def _create(self, **kwargs):
+                raise KeyboardInterrupt
+
+        def session():
+            cli.SCREEN.queued.append("sent during /compact")
+            state = {"messages": [{"role": "system", "content": "s"}, {"role": "user", "content": "a"},
+                                  {"role": "assistant", "content": "b"}]}
+            try:
+                cli._submit(state, "/compact")
+            except KeyboardInterrupt:
+                cli._unsend()
+            self.text = cli._read_user_input(state["messages"])
+
+        def script(pipe, screen):
+            mode(screen, "input")
+            wait_for(lambda: screen.input_buf.text == "sent during /compact")
+            pipe.send_text(" and edited" + ENTER)
+
+        with sandbox(client=Stops()):
+            fullscreen(session, script)
+        self.assertEqual(self.text, "sent during /compact and edited")
 
     def test_the_classic_layout_has_no_box_to_take_from(self):
         messages = [{"role": "user", "content": "x"}]
