@@ -186,7 +186,8 @@ class AuditLogTests(unittest.TestCase):
     def _records(self):
         with open(cli.AUDIT_LOG_PATH, encoding="utf-8") as f:
             raw = f.read()
-        return raw, [json.loads(line) for line in raw.splitlines()]
+        # the records of tool calls; what else the log holds (requests, modes, trust) has tests of its own
+        return raw, [r for r in map(json.loads, raw.splitlines()) if r.get("event") == "tool"]
 
     def test_data_is_hashed_and_actions_are_kept(self):
         with sandbox(approval=RecordingApproval(default=True)) as (ws, _):

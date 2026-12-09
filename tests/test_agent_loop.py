@@ -328,7 +328,7 @@ class MainLoopSmokeTests(unittest.TestCase):
                 out = output()
                 saved = sorted(os.listdir(cli.SESSIONS_DIR))
                 with open(cli.AUDIT_LOG_PATH, encoding="utf-8") as f:
-                    audit_lines = f.read().splitlines()
+                    audit_lines = [line for line in f.read().splitlines() if json.loads(line).get("event") == "tool"]
                 self.assertEqual(cli.load_saved_model(), "custom-model-id")
         finally:
             cli._init_client, cli.MODEL, cli.AUTOSAVE_NAME = saved_init, saved_model, saved_name
