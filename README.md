@@ -1,11 +1,10 @@
 # Electronic Utility for Scripting, Tasks, and Automated Command Execution (EUSTACE)
-A local CLI agent powered by **GenAI.mil** models with built-in tools for local files, PowerShell, Microsoft Office (Word, Excel, PowerPoint, PDF), and Classic Outlook.
-Although this was built with GenAI.mil in mind, it can technically access any OpenAI-compatible API endpoint and isn't strictly a DoD tool.
+My AI harness with built-in tools for local files, PowerShell, Microsoft Office (Word, Excel, PowerPoint), PDF and Classic Outlook.
 
 ## Prerequisites
 * **Windows Workstation** (No administrator rights required)
 * **Python 3.11 or later** (check with `py --version`; if it's missing, see "Other ways to install")
-* **GenAI.mil API Key and API address** (Eustace will prompt you for both)
+* **An API Key and API address** (Eustace will prompt you for both)
 
 ---
 
@@ -32,7 +31,7 @@ If a download times out, run `$env:PIP_DEFAULT_TIMEOUT=180` and then the same li
    ```powershell
    eustace
    ```
-3. On your first run, Eustace will prompt you to paste your **API address** (the one shown on the GenAI.mil site where you got your key) and then your **GenAI.mil API Key**. It saves both to `~/.eustace/.env` (as `EUSTACE_API_URL` and `STARK_API_KEY`).
+3. On your first run, Eustace will prompt you to paste your **API address** **API Key**. It saves both to `~/.eustace/.env` (as `EUSTACE_API_URL` and `STARK_API_KEY`).
 4. To use a different OpenAI-compatible service, change `EUSTACE_API_URL` in that file.
 
 ---
