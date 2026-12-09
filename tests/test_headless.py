@@ -67,6 +67,7 @@ class AnswerTests(unittest.TestCase):
     def test_runs_never_push_the_windows_conversations_out_and_only_the_newest_runs_are_kept(self):
         with stderr_captured(), headless(ScriptedClient()) as (_, home, _answer):
             os.makedirs(cli.SESSIONS_DIR)
+            cli._update_config(keep_days=0)   # this test is about how many are kept; their age has its own test
             body = {"messages": [{"role": "user", "content": "x"}, {"role": "assistant", "content": "y"}]}
             names = [f"auto_202601{d:02d}_090000" for d in range(1, 31)] + [f"run_202601{d:02d}_060000" for d in range(1, 31)]
             for n, name in enumerate(names):
