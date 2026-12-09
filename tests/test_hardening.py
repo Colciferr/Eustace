@@ -633,7 +633,7 @@ class NetworkDriveTests(unittest.TestCase):
             with typed("y"):   # would be the answer to a trust question; none may be asked
                 self.assertIsNone(cli._load_agent_md(path, trusted=False))
                 self.assertIsNone(cli._load_agent_md(path, trusted=False))
-            self.assertEqual(output().count("it is on a network drive"), 1)   # said once
+            self.assertEqual(" ".join(output().split()).count("it is on a network drive"), 1)   # said once
             self.assertNotIn("Trust this file", output())
             self.assertEqual(len(audit(home, "network_instructions_skipped")), 1)
             # one already trusted on an earlier version is not loaded either: the share's other users can change it
@@ -674,7 +674,7 @@ class NetworkDriveTests(unittest.TestCase):
             with typed("y"):
                 found = cli.discover_skills(ws)
             self.assertEqual(list(found), ["my-own"])
-            self.assertIn("it is on a network drive", output())
+            self.assertIn("it is on a network drive", " ".join(output().split()))
             self.assertNotIn("tidy-up", output().replace("Skipped skills in", ""))
 
 
