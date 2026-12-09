@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace as NS
 from unittest import mock
 
-from _harness import cli, ScriptedClient, sandbox, text, typed, output
+from _harness import cli, ScriptedClient, RecordingApproval, sandbox, text, call, typed, output
 from test_screen import bare_screen
 
 GENAI = "https://api.genai.mil/v1"
@@ -163,6 +163,66 @@ class NoticeTests(Base):
             cli.run_agent_turn(TURN())
             self.assertEqual(" ".join(output().split()).count("credits left today"), 1)   # not said again
             self.assertEqual(output().count("Your API key expires"), 1)
+
+
+class BudgetTests(Base):
+    """2.19.0: when the day's credits run low the model is told with the request, so it can plan around the limit
+    the user is about to hit. The note is part of the message, so the conversation stays the same bytes."""
+    USED = {"x-ratelimit-credits-used": "400"}
+
+    def test_nothing_is_said_while_the_limit_is_far_off_or_unknown(self):
+        with sandbox():
+            self.assertEqual(cli.budget_note(), "")                          # the service has not said
+            cli.note_headers(credits(60000, **self.USED))
+            self.assertEqual(cli.budget_note(), "")                          # 60% left: nothing to plan around
+            cli.note_headers(credits(26000))
+            self.assertEqual(cli.budget_note(), "")
+            cli.note_headers(credits(0))
+            self.assertEqual(cli.budget_note(), "")                          # none left: the refusal says so
+            cli.note_headers(credits(10, reset=0))
+            self.assertEqual(cli.budget_note(), "")                          # past its reset: no longer known
+
+    def test_low_credits_are_said_with_the_steps_they_buy_and_when_they_return(self):
+        with sandbox():
+            cli.note_headers(credits(20000, **self.USED))
+            said = cli.budget_note()
+            self.assertTrue(said.startswith("the user has 20% of today's credits left, enough for about 50 more steps "
+                                            "the size of the last one, and no more until about "), said)
+            self.assertIn("as few steps as you can", said)
+            self.assertIn("say what is left", said)
+            self.assertNotIn("]", said)                                      # it goes inside a [Note from Eustace: ...]
+            cli.SERVICE.pop("credits_used")
+            self.assertTrue(cli.budget_note().startswith("the user has 20% of today's credits left, and no more"))
+            cli.note_headers({"x-ratelimit-remaining-credits-day": "1500"})  # no allowance said: no percentage
+            cli.SERVICE.pop("credits_limit", None)
+            self.assertEqual(cli.budget_note(), "")
+
+    def test_the_request_carries_it_once_and_the_start_of_the_conversation_does_not_change(self):
+        client = ScriptedClient([call("list_directory", "{}", id="c1")], [text("Two files.")], [text("Glad to help.")],
+                                [text("Done.")])
+        with sandbox(client=client), typed():
+            cli.APPROVAL_HANDLER = RecordingApproval(default=True)
+            state = {"messages": [{"role": "system", "content": cli.build_system_prompt()}]}
+            system = state["messages"][0]["content"]
+            cli.note_headers(credits(20000, **self.USED))
+            cli._submit(state, "what is in this folder?")
+            asked = state["messages"][1]
+            self.assertTrue(asked["content"].startswith("[Note from Eustace: the user has 20% of today's credits left"))
+            self.assertTrue(asked["content"].endswith("]\n\nwhat is in this folder?"))
+            self.assertEqual(cli._typed_request(asked), "what is in this folder?")   # titles, /undo and tool groups see what was typed
+            first, second = client.requests[0]["messages"], client.requests[1]["messages"]
+            self.assertEqual(first, second[:len(first)])                      # one turn: the same bytes each step
+            self.assertEqual(first[0]["content"], system)                     # and never in the instructions
+            self.assertNotIn("credits left", system)
+
+            cli._submit(state, "thanks")                                      # sent with no tools: nothing to plan
+            self.assertEqual(state["messages"][-2]["content"], "thanks")
+            self.assertEqual(client.requests[2]["tool_choice"], "none")
+
+            cli.note_headers(credits(90000))                                  # a new day
+            cli._submit(state, "and the folder above?")
+            self.assertEqual(state["messages"][-2]["content"], "and the folder above?")
+            self.assertEqual(state["messages"][1], asked)                     # what was said stays as it was said
 
 
 class LimitTests(Base):
