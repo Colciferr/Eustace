@@ -15374,10 +15374,12 @@ class _Screen:
         self.invalidate()
 
     def side_shown(self) -> bool:
-        """The side panel needs a wide window. It stays off the start screen and appears with the first request,
-        unless the user's list has something left to do: that is shown from the start."""
+        """The side panel needs a wide window and something to show: a plan's steps, notes, files of this
+        request, or the user's list (on the start screen, only a list with something left to do). With none of
+        those the conversation has the whole width (2.21.1; before, each part held its place with a line saying
+        what would appear there)."""
         return self.side and self._size().columns >= SIDE_PANEL_MIN_COLUMNS and \
-            bool(self.started or _TASKS or _PAD or _ACTIVITY["using"] or _ACTIVITY["changed"] or todo_open())
+            bool(_TASKS or _PAD or _ACTIVITY["using"] or _ACTIVITY["changed"] or todo_open() or (self.started and todo_items()))
 
     @staticmethod
     def _side_entry(mark: str, mark_style: str, text: str, style: str, wrap: bool = True) -> list[tuple[str, str]]:
@@ -15398,10 +15400,10 @@ class _Screen:
         clip = lambda value: value if cell_len(value) <= width else set_cell_size(value, width - 1).rstrip() + "…"
         return [(mark_style, f" {mark} "), (style, clip(lines[0]) + "\n")] + [(style, " " * lead + clip(extra) + "\n") for extra in lines[1:]]
 
-    def _side_progress(self, hints: bool) -> list[tuple[str, str]]:
+    def _side_progress(self) -> list[tuple[str, str]]:
         room = SIDE_PANEL_WIDTH - 2
         if not _TASKS:
-            return [("class:hint", "\n PROGRESS\n Steps show here once you\n approve a plan.\n")] if hints else []
+            return []
         done = sum(t["status"] == "done" for t in _TASKS)
         filled = round(room * done / len(_TASKS))
         out = [("class:hint", f"\n PROGRESS · {'DONE' if done == len(_TASKS) else f'{done} OF {len(_TASKS)}'}\n"),
@@ -15430,7 +15432,7 @@ class _Screen:
             body = body[:room - 1] + [("class:hint", f" and {len(body) - room + 1} more · /scratchpad\n")]
         return [("class:hint", "\n EUSTACE'S NOTES\n")] + body
 
-    def _side_files(self, most: int, hints: bool) -> list[tuple[str, str]]:
+    def _side_files(self, most: int) -> list[tuple[str, str]]:
         """What the request has read and changed, the newest `most` of each (none of it at 0)."""
         def fit(value: str, room: int = SIDE_PANEL_WIDTH - 4) -> str:
             value = _visible_controls(value)
@@ -15439,8 +15441,6 @@ class _Screen:
         out: list[tuple[str, str]] = []
         if not most:
             return out
-        if hints and not _ACTIVITY["using"] and not _ACTIVITY["changed"]:
-            out.append(("class:hint", "\n FILES\n Documents Eustace reads\n and files it changes show\n here.\n"))
         if _ACTIVITY["using"]:
             out.append(("class:hint", "\n USING\n"))
             names = [os.path.basename(str(u).rstrip("\\/")) or str(u) for u in _ACTIVITY["using"]]
@@ -15460,7 +15460,7 @@ class _Screen:
         too long for the room goes to one row an item, and then says how many it left out."""
         items = todo_items()
         if not items:
-            return [("class:hint", "\n YOUR LIST\n Ask Eustace to add to your\n to-do list, or type /todo.\n")]
+            return []
         left = sum(not t["done"] for t in items)
         head = [("class:hint", f"\n YOUR LIST · {f'{left} TO DO' if left else 'ALL DONE'}\n")]
         room = max(rows - 2, 1)
@@ -15474,25 +15474,25 @@ class _Screen:
 
     def _side_text(self):
         """Top to bottom: Eustace's progress on the plan, its notes, the files of this request, the user's own
-        list. When they do not all fit, the user's list gives up rows first, down to SIDE_TODO_MIN_ROWS. Then
-        the files show fewer names, the lines that say what an empty part is for go, and then the files do:
-        they are in the conversation and under /open as well. Last, Eustace's notes are cut to the rows that
-        are left, and left out when those are fewer than SIDE_NOTES_MIN_ROWS: /scratchpad shows all of them."""
+        list. A part with nothing in it takes no room. When they do not all fit, the user's list gives up rows
+        first, down to SIDE_TODO_MIN_ROWS. Then the files show fewer names, and then none: they are in the
+        conversation and under /open as well. Last, Eustace's notes are cut to the rows that are left, and left
+        out when those are fewer than SIDE_NOTES_MIN_ROWS: /scratchpad shows all of them."""
         rows = max(self._size().rows - 3 - self._il5_rows(), 1) + 1   # under the bar and its rule, above the key row; the first blank row is dropped
         lines = lambda parts: sum(text.count("\n") for _, text in parts)
         floor = min(lines(self._side_todos(rows)), SIDE_TODO_MIN_ROWS)
         notes = self._side_notes()
-        for most, hints in ((8, True), (3, True), (3, False), (1, False), (0, False)):
-            above = self._side_progress(hints) + notes + self._side_files(most, hints)
+        progress = self._side_progress()
+        for most in (8, 3, 1, 0):
+            above = progress + notes + self._side_files(most)
             if lines(above) + floor <= rows:
                 break
         else:
             if notes:
-                progress = self._side_progress(False)
                 room = rows - floor - lines(progress)
                 above = progress + (self._side_notes(room) if room >= SIDE_NOTES_MIN_ROWS else [])
         out = above + self._side_todos(max(rows - lines(above), 3))
-        return [(out[0][0], out[0][1][1:])] + out[1:]
+        return [(out[0][0], out[0][1][1:])] + out[1:] if out else []
 
     def _il5_rows(self) -> int:
         """1 while the authorization bar is on the screen (the endpoint is GenAI.mil's), else 0."""

@@ -568,11 +568,9 @@ class SidePanelTests(unittest.TestCase):
             cli._ACTIVITY.update(using=[], changed=[])
             self.assertFalse(screen.side_shown())                      # not on the start screen
             screen.started = True                                      # the first request was sent
-            self.assertTrue(screen.side_shown())
-            empty = self.side(screen)
-            self.assertIn("once you", empty)
-            self.assertIn("Documents Eustace reads", empty)
-            self.assertTrue(all(cli.cell_len(line) <= cli.SIDE_PANEL_WIDTH for line in empty.splitlines()))
+            self.assertFalse(screen.side_shown())                      # 2.21.1: and not while it has nothing to show
+            self.assertEqual(screen._side_text(), [])
+            self.assertEqual(screen.body_size()[0], 123)               # the conversation has the whole width
             screen.started = False
             cli.set_tasks([{"text": "Read the three reports", "status": "done"},
                            {"text": "Write a summary that is long enough to need a second line here", "status": "in_progress"}])
@@ -632,7 +630,6 @@ class SidePanelTests(unittest.TestCase):
             cli.set_tasks([])
             cli._ACTIVITY.update(using=[], changed=[])
             screen.started = True
-            self.assertIn(" YOUR LIST\n Ask Eustace to add to your\n to-do list, or type /todo.\n", self.side(screen))
             cli.change_todos("add", texts=["Call the clinic", "Send the trip report to Maj Smith before Friday at noon", "Book travel"])
             cli.change_todos("done", numbers=[1])
             cli.set_tasks([{"text": "Read the three reports", "status": "in_progress"}])
@@ -647,6 +644,32 @@ class SidePanelTests(unittest.TestCase):
             self.assertTrue(all(cli.cell_len(line) <= cli.SIDE_PANEL_WIDTH for line in shown.splitlines()))
             cli.change_todos("done", numbers=[1, 2])
             self.assertIn("YOUR LIST · ALL DONE", self.side(screen))
+
+    def test_a_part_with_nothing_in_it_takes_no_room(self):
+        """2.21.1: no heading and no line saying what would appear there. Each part shows up with its first
+        entry, and the panel itself with the first part."""
+        with sandbox(), bare_screen() as screen:
+            class Wide: rows, columns = 36, 124
+            screen._size = lambda: Wide
+            screen.started = True
+            cli.set_tasks([])
+            cli._ACTIVITY.update(using=[], changed=[])
+            cli._ACTIVITY.update(using=["notes.docx"])
+            self.assertEqual(self.side(screen), " USING\n notes.docx\n")
+            cli._ACTIVITY.update(using=[])
+            cli.change_todos("add", texts=["Call the clinic"])
+            self.assertEqual(self.side(screen), " YOUR LIST · 1 TO DO\n 1 Call the clinic\n")
+            cli.set_tasks([{"text": "Read the reports", "status": "pending"}])
+            shown = self.side(screen)
+            self.assertTrue(shown.startswith(" PROGRESS · 0 OF 1\n"))
+            for gone in ("FILES", "USING", "CHANGED", "NOTES", "once you", "Documents Eustace reads", "Ask Eustace to add"):
+                self.assertNotIn(gone, shown)
+            cli.scratchpad("Findings", "Quote is $48,750")
+            self.assertLess(self.side(screen).index("PROGRESS"), self.side(screen).index("EUSTACE'S NOTES"))
+            cli.set_tasks([])
+            cli._PAD.clear()
+            cli.change_todos("remove", numbers=[1])
+            self.assertFalse(screen.side_shown())
 
     def test_a_list_with_something_to_do_shows_the_panel_from_the_start_screen(self):
         with sandbox(), bare_screen() as screen:
@@ -1290,7 +1313,7 @@ class ReflowTests(unittest.TestCase):
             self.assertFalse(screen.side_shown())
             screen.console.print("    " + self.LONG)
             before = screen.transcript.plain_text()
-            screen.started = True
+            cli._ACTIVITY.update(using=["notes.docx"], changed=[])   # the panel has something to show
             self.assertTrue(screen.side_shown())
             self.settle(screen)
             after = screen.transcript.plain_text()
