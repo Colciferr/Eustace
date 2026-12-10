@@ -138,6 +138,7 @@ def sandbox(client=None, approval=None):
     cli._SKILL_STOP.update(name="", turn=0)
     cli._TURN.pop("stop", None)
     cli._TODO.update(items=[], before=None, stamp=None, seen=None)   # the user's list is read from this test's home
+    cli._PAD.clear()         # notes an earlier test left on the scratchpad
     cli._TIPS.update(used=None, told=None, given=False)               # ... and so is what the user has been told
     if client is not None:
         cli.client = client
