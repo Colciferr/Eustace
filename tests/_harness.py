@@ -226,6 +226,18 @@ def _settle(screen) -> None:
     time.sleep(0.02)
 
 
+def _drawn(screen) -> None:
+    """Waits until the view has drawn what it is asking now."""
+    before = screen.app.render_counter
+    try:
+        screen.app.loop.call_soon_threadsafe(screen.app.invalidate)
+    except Exception:
+        return
+    end = time.monotonic() + 1
+    while screen.app.render_counter == before and time.monotonic() < end:
+        time.sleep(0.005)
+
+
 @contextlib.contextmanager
 def keys(*chunks):
     """Runs the test's own code beside a live full-screen view (menus, the line prompt, the input box) that is fed
@@ -262,6 +274,7 @@ def keys(*chunks):
                 if over.is_set() or not asking():
                     return
                 request = screen._request
+                _drawn(screen)   # a person answers what they can see
                 pipe.send_text(chunk)
                 _settle(screen)
                 if "\r" in chunk or chunk in ("\x03", "\x04"):   # it answers: wait for the next question, or the end
