@@ -14,6 +14,7 @@ import hashlib
 from html.parser import HTMLParser
 import http.client
 import importlib
+import importlib.util
 import inspect
 import io
 import json
@@ -58,7 +59,7 @@ from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
-VERSION = "2.19.0"
+VERSION = "2.19.1"
 
 # When output is redirected to a file or pipe, Windows uses the ANSI code page, which cannot encode the symbols
 # printed here; degrade to "?" instead of crashing mid-turn.
@@ -4805,6 +4806,53 @@ SHELL_TIMEOUT_SECONDS = 120
 MAX_SHELL_OUTPUT_CHARS = 20000
 
 
+def _shell_env() -> dict[str, str]:
+    """The environment of a command run_powershell starts: the user's own, without the service keys, and with
+    Eustace's Python first.
+
+    "python" in a command would otherwise be whichever Python the PC finds first, which is rarely the one Eustace
+    was installed into and so has none of its libraries (openpyxl, python-docx, python-pptx, pypdf): a script
+    that imports one fails with "No module named ...". The folder of this Python goes first on the PATH, so
+    "python" is this one; VIRTUAL_ENV makes the "py" launcher pick it too; EUSTACE_PYTHON names it outright for
+    a script or skill that wants to be sure."""
+    env = {k: v for k, v in os.environ.items() if k not in ("STARK_API_KEY", "GEMINI_API_KEY")}
+    python = sys.executable or ""
+    if not os.path.isfile(python):
+        return env
+    env["EUSTACE_PYTHON"] = python
+    key = next((k for k in env if k.upper() == "PATH"), "PATH")
+    folder = os.path.dirname(python)
+    rest = [f for f in env.get(key, "").split(os.pathsep) if f and not _same_path(f, folder)]
+    env[key] = os.pathsep.join([folder] + rest)
+    if sys.prefix != sys.base_prefix:
+        env["VIRTUAL_ENV"] = sys.prefix
+    else:
+        env.pop("VIRTUAL_ENV", None)   # someone else's environment would win over the PATH for "py"
+    return env
+
+
+_MISSING_MODULE_RE = re.compile(r"No module named ['\"]?([A-Za-z_][\w.]*)")
+
+
+def _missing_module_note(output: str) -> str:
+    """A line for the model when a command's Python could not import a library, so it does not run the same
+    command again: whether Eustace's own Python has the library, and what to do in either case."""
+    found = _MISSING_MODULE_RE.search(output or "")
+    if not found:
+        return ""
+    name = found.group(1)
+    try:
+        have = importlib.util.find_spec(name.split(".")[0]) is not None
+    except Exception:
+        have = False
+    if have:
+        return (f"[Eustace: the Python this command used does not have '{name}', but Eustace's own Python does. "
+                "Run the script with it: & $env:EUSTACE_PYTHON <script>. Do not repeat the command as it was.]")
+    return (f"[Eustace: '{name}' is not installed in the Python that scripts run with, so repeating this command "
+            "will fail the same way. Do the work with your own tools or without that library, or tell the user "
+            "what is missing. Do not install software unless the user asks.]")
+
+
 @tool("Running PowerShell", command="The PowerShell command line to execute.")
 def run_powershell(command: str) -> str:
     """Run a PowerShell command on the user's local PC in the current working directory (file management,
@@ -4830,7 +4878,7 @@ def run_powershell(command: str) -> str:
         ):
             return "Operation aborted: User did NOT approve running the command."
 
-        child_env = {k: v for k, v in os.environ.items() if k not in ("STARK_API_KEY", "GEMINI_API_KEY")}
+        child_env = _shell_env()
         try:
             proc = subprocess.run(
                 [shell, "-NoProfile", "-NonInteractive", "-Command", command],
@@ -4857,6 +4905,9 @@ def run_powershell(command: str) -> str:
         output = "\n".join(parts)
         if len(output) > MAX_SHELL_OUTPUT_CHARS:
             output = output[:MAX_SHELL_OUTPUT_CHARS] + f"\n... [Truncated at {MAX_SHELL_OUTPUT_CHARS} chars]"
+        note = _missing_module_note(proc.stdout + "\n" + proc.stderr)
+        if note:
+            output += "\n" + note
 
         console.print(f"[dim]{escape(_sanitize_for_display(output))}[/dim]")
         return output
