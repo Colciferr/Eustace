@@ -129,6 +129,9 @@ def sandbox(client=None, approval=None):
     cli.BUILTIN_SKILLS_DIRS = []  # the starter skills beside cli.py would otherwise load in every test
     cli.SKILLS.clear()
     cli._SKILL_SESSION_DENIED.clear()
+    cli.SKILL_PROBLEMS.clear()
+    cli._SKILL_STOP.update(name="", turn=0)
+    cli._TURN.pop("stop", None)
     cli._TODO.update(items=[], before=None, stamp=None, seen=None)   # the user's list is read from this test's home
     cli._TIPS.update(used=None, told=None, given=False)               # ... and so is what the user has been told
     if client is not None:
@@ -143,6 +146,8 @@ def sandbox(client=None, approval=None):
         for n, v in saved.items():
             setattr(cli, n, v)
         cli.SKILLS.clear()
+        cli.SKILL_PROBLEMS.clear()
+        cli._TURN.pop("stop", None)
         cli._TODO.update(items=[], before=None, stamp=None, seen=None)
         cli._TIPS.update(used=None, told=None, given=False)
         cli._TITLE_BEFORE.clear()
