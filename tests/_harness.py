@@ -91,7 +91,7 @@ def sandbox(client=None, approval=None):
              "AGENTS_SKILLS_HOME", "SHIPPED_PROMPT_PATH", "_UPDATE_HOME", "_console_font_face", "_console_is_hosted",
              "_install_star_font", "_read_console_font", "_set_console_font", "BUILTIN_SKILLS_DIRS", "CLASSIC_UI",
              "_ensure_star_font", "_console_lacks_star_font", "_check_start_command", "_read_console_title",
-             "_set_console_title")
+             "_set_console_title", "_event_log_wanted", "POLICY", "_on_network_drive")
     saved = {n: getattr(cli, n) for n in names if hasattr(cli, n)}
     cwd = os.getcwd()
     cli.console = cli.Console(file=io.StringIO(), width=120)  # keep test logs readable; inspect via cli.console.file
@@ -104,6 +104,11 @@ def sandbox(client=None, approval=None):
     # an installed Eustace ships a persona under sys.prefix; tests must not see the machine's own copy or home
     cli.SHIPPED_PROMPT_PATH = os.path.join(home, "shipped", "system_prompt.md")
     cli._UPDATE_HOME = home
+    cli._event_log_wanted = lambda: False  # the PC's own Application log is not the tests' to write to
+    cli.POLICY = {"hosts": [], **{field: False for field in cli._POLICY_SWITCHES.values()}}  # no policy, whatever this PC has
+    cli._on_network_drive = lambda path: False  # temp folders on a CI runner can sit on a mapped drive
+    cli._UNTRUSTED["sources"] = []
+    cli._AUDIT_STATE.update(warned=False, event_log=None)
     cli.ELEVATED = False  # CI runners are often elevated; tests opt in to the elevated behavior explicitly
     cli.PERMISSION_MODE = "default"
     # the star depends on the font of the window the tests happen to run in; tests that want it say so (star_font)
