@@ -3190,6 +3190,33 @@ PROTECTED_ROOTS = [
 ]
 
 
+def _code_roots() -> list[str]:
+    """Folders whose files Python runs the next time Eustace starts: this Python and the environment Eustace is
+    installed in (a .pth file or an edited module there runs before any of Eustace's checks), the account's own
+    Python folder ("pip install --user"), and every other folder Python imports from. A folder that holds the
+    working folder is left out, so a user who keeps their work inside one of these is not locked out of it;
+    Eustace's own files are protected by name (_OWN_CODE) wherever they are."""
+    import site
+    start = os.path.realpath(os.getcwd())
+    found = [sys.prefix, sys.exec_prefix, sys.base_prefix, sys.base_exec_prefix, *sys.path]
+    try:
+        found.append(site.getuserbase())
+    except Exception:
+        pass
+    roots: list[str] = []
+    for p in found:
+        if not p or not isinstance(p, str):
+            continue
+        real = os.path.normcase(os.path.realpath(p))
+        if real not in roots and not _is_under(start, real) and os.path.isdir(real):
+            roots.append(real)
+    return roots
+
+
+_OWN_DIR = os.path.dirname(os.path.realpath(__file__))
+_OWN_CODE = {os.path.normcase(os.path.join(_OWN_DIR, f)) for f in ("cli.py", "eustace.py")}
+
+
 def _is_under(target: str, root: str) -> bool:
     """True if target is root itself or lives anywhere beneath it (lexical; pass canonical paths)."""
     t = os.path.normcase(os.path.normpath(target))
@@ -3198,6 +3225,9 @@ def _is_under(target: str, root: str) -> bool:
         return os.path.commonpath([t, r]) == r
     except ValueError:  # different drives
         return False
+
+
+CODE_ROOTS = _code_roots()
 
 
 # ---------------------------------------------------------------------
@@ -3402,8 +3432,11 @@ def _is_sensitive_canon(canon: str) -> bool:
 
 def _is_protected_path(target: str) -> bool:
     """True if the model must never write here: the Windows and Program Files trees, the Startup folders,
-    and PowerShell profile scripts (the last two run code automatically at logon or shell start)."""
-    if any(_is_under(target, root) for root in PROTECTED_ROOTS):
+    PowerShell profile scripts (the last two run code automatically at logon or shell start), and the code
+    Eustace itself runs from (CODE_ROOTS, _OWN_CODE): a write there would run at the next start, before any check."""
+    if any(_is_under(target, root) for root in PROTECTED_ROOTS + CODE_ROOTS):
+        return True
+    if os.path.normcase(os.path.normpath(target)) in _OWN_CODE:
         return True
     folder, name = os.path.split(os.path.normpath(target).lower())
     return fnmatch.fnmatch(name, "*profile.ps1") and os.path.basename(folder) in ("windowspowershell", "powershell")
@@ -4067,28 +4100,78 @@ def shell_deny_match(command: str) -> str | None:
 # (protected folders, secrets, checkpoints for /undo); the shell has none of those, which is why it is the one
 # that asks again.
 UNTRUSTED_TOOLS = {"web_search": "a web search result", "read_clipboard": "text from the clipboard",
-                   "list_inbox": "email subject lines", "get_calendar": "calendar entries from other people"}
+                   "list_inbox": "email subject lines", "get_calendar": "calendar entries from other people",
+                   "emails_to_pdf": "email subject lines"}   # its PDFs are named after the subjects
 _UNTRUSTED: dict = {"sources": []}   # what this conversation contains, in the order it arrived
 _NOT_READ = ("Error", "Security", "Operation aborted", "(Clipboard is empty", "Nothing was")
+# read_file and read_clipboard hand back the text itself, so its first word is the author's: a file or a copied
+# email that begins "Security notice" must not pass for a refusal. Those two say, by setting this before they
+# read, that text did come in; the result's first word is only trusted for tools that put their own header first.
+_RAW_TEXT_TOOLS = ("read_file", "read_clipboard")
+_OUTSIDE_TEXT = {"returned": False}
+
+# Files Eustace made from emails (emails_to_pdf's PDFs and the attachments it saved). They are emails, wherever
+# they sit, and they stay on disk after the conversation that made them, so the list is kept in EUSTACE_HOME.
+FROM_EMAIL_MAX = 5000
 
 
-def _untrusted_label(name: str, args: dict, result: str) -> str:
-    """What a finished tool call brought into the conversation that someone else wrote, or ""."""
-    if not isinstance(args, dict) or str(result).startswith(_NOT_READ):
+def _from_email_path() -> str:
+    return os.path.join(EUSTACE_HOME, "from_email.json")
+
+
+def _from_email_files() -> list[str]:
+    try:
+        with open(_from_email_path(), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return []
+    return [p for p in data if isinstance(p, str)] if isinstance(data, list) else []
+
+
+def remember_from_email(paths: list[str]) -> None:
+    """Adds files made from emails to the list _untrusted_label checks."""
+    if not paths:
+        return
+    new = [os.path.normcase(os.path.realpath(p)) for p in paths]
+    kept = [p for p in _from_email_files() if p not in new] + new
+    try:
+        os.makedirs(EUSTACE_HOME, exist_ok=True)
+        _write_json_atomic(_from_email_path(), kept[-FROM_EMAIL_MAX:])
+    except OSError as e:
+        _LOG.warning("the list of files made from emails could not be saved: %s", e)
+
+
+def _untrusted_label(name: str, args: dict, result: str, returned: bool | None = None) -> str:
+    """What a finished tool call brought into the conversation that someone else wrote, or "". `returned` is
+    whether read_file or read_clipboard got as far as reading (_OUTSIDE_TEXT); None when that is not known, as
+    for a result saved before results carried their own label, and then a read is taken to have happened
+    whatever its result says."""
+    if not isinstance(args, dict):
+        return ""
+    if name in _RAW_TEXT_TOOLS:
+        if returned is False:
+            return ""
+    elif str(result).startswith(_NOT_READ):
         return ""
     if name in UNTRUSTED_TOOLS:
         return UNTRUSTED_TOOLS[name]
     if name in ("read_file", "search_files"):
-        path = str(args.get("path") or "")
+        path = str(args.get("path") or ("." if name == "search_files" else ""))
         if name == "read_file" and path.lower().rstrip(" .").endswith((".msg", ".eml")):
             return "an email"
         if name == "search_files" and re.search(r"\.(msg|eml)\b", str(result), re.IGNORECASE):
             return "an email"
         try:
-            if path and not _is_under(_canonical_path(path), _workspace_root()):
-                return "a file from outside the working folder"
+            canon = _canonical_path(path) if path else ""
         except (ValueError, OSError):
             return ""
+        if canon:
+            made = _from_email_files()
+            key = os.path.normcase(canon)
+            if (key in made if name == "read_file" else any(_is_under(p, key) for p in made)):
+                return "an email"
+            if not _is_under(canon, _workspace_root()):
+                return "a file from outside the working folder"
     return ""
 
 
@@ -4120,10 +4203,11 @@ def untrusted_from_messages(messages: list[dict]) -> list[str]:
                     calls[tc["id"]] = (tc["function"]["name"], json.loads(tc["function"]["arguments"] or "{}"))
                 except (KeyError, TypeError, ValueError):
                     continue
-        elif m.get("role") == "tool" and m.get("tool_call_id") in calls:
+        elif m.get("role") == "tool" and m.get("tool_call_id") in calls and not isinstance(kept, list):
+            # a result saved before results carried a label of their own: work it out again (a result cleared to
+            # save room was read all the same)
             name, args = calls[m["tool_call_id"]]
             content = str(m.get("content") or "")
-            # a result cleared to save room was read all the same
             labels.append(_untrusted_label(name, args, "" if CLEARED_MARK in content else content))
         found += [label for label in labels if label and label not in found]
     return found
@@ -5067,6 +5151,7 @@ def read_file(path: str, start_line: int = 0, end_line: int = 0, pages: str = ""
         if (sheet or cells) and ext not in (".xlsx", ".xlsm"):
             return "Error: 'sheet' and 'range' are for Excel files. For this file use start_line and end_line."
 
+        _OUTSIDE_TEXT["returned"] = True   # from here on, what comes back may be the file's own words
         again = ""
         try:
             if ext == ".pdf" and not (start_line or end_line):
@@ -5473,6 +5558,7 @@ def read_clipboard(max_chars: int = 30000) -> str:
     ):
         return "Operation aborted: User did NOT approve reading the clipboard."
 
+    _OUTSIDE_TEXT["returned"] = True
     if len(text) > max_chars:
         text = text[:max_chars] + f"\n... [Clipboard truncated at {max_chars} chars]"
     return text if text.strip() else "(Clipboard contains only whitespace)"
@@ -10290,9 +10376,11 @@ def emails_to_pdf(source: str, output_folder: str = "", save_attachments: bool =
                         if err:
                             raise RuntimeError(err)
                     _checkpoint(plan["pdf"])
+                    remember_from_email([plan["pdf"]])   # before it exists: a half-made PDF is an email too
                     left_out = _build_pdf(word, plan, plan["pdf"])
                     for target, data in plan["files"]:
                         _checkpoint(target)
+                        remember_from_email([target])
                         _write_new(target, data)
                 except KeyboardInterrupt:
                     raise
@@ -12759,6 +12847,7 @@ def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
 
                     APPROVAL_HANDLER.last_decision = "auto"
                     APPROVAL_HANDLER.current_tool = fn_name
+                    _OUTSIDE_TEXT["returned"] = False
                     if arg_err:
                         # Never run a tool on arguments the model did not actually send
                         console.print(f"  [bold red]{escape(arg_err)}[/bold red]")
@@ -12771,7 +12860,9 @@ def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
                             result = f"Error: Tool execution failed: {fe}"
 
                     _note_reading(fn_name, fn_args or {}, result)
-                    note_untrusted(_untrusted_label(fn_name, fn_args or {}, str(result)))
+                    brought = "" if arg_err else _untrusted_label(fn_name, fn_args or {}, str(result),
+                                                                  _OUTSIDE_TEXT["returned"])
+                    note_untrusted(brought)
                     if APPROVAL_HANDLER.last_decision == HEADLESS_DENIED:
                         result = f"{result}\n{HEADLESS_DENIAL_NOTE}"
                     note_feature_use(fn_name, fn_args)
@@ -12790,6 +12881,9 @@ def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
                         "role": "tool",
                         "tool_call_id": tc["id"],
                         "content": content,
+                        # what it brought in, as decided now: a resumed conversation reads this back instead of
+                        # working it out again from another working folder
+                        MARK: {"untrusted": [brought] if brought else []},
                     })
 
                 continue
