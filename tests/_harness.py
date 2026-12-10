@@ -139,6 +139,8 @@ def sandbox(client=None, approval=None):
     cli._TURN.pop("stop", None)
     cli._TODO.update(items=[], before=None, stamp=None, seen=None)   # the user's list is read from this test's home
     cli._PAD.clear()         # notes an earlier test left on the scratchpad
+    # ... and the conversation file it was writing: its title would otherwise name this test's conversations
+    cli._CARRIED.update(name=cli.AUTOSAVE_NAME, title="", continues="", written=None)
     cli._TIPS.update(used=None, told=None, given=False)               # ... and so is what the user has been told
     if client is not None:
         cli.client = client
@@ -157,6 +159,7 @@ def sandbox(client=None, approval=None):
         cli._TODO.update(items=[], before=None, stamp=None, seen=None)
         cli._TIPS.update(used=None, told=None, given=False)
         cli._TITLE_BEFORE.clear()
+        cli._CARRIED.update(name=cli.AUTOSAVE_NAME, title="", continues="", written=None)
         cli._STAR.update(on=False, text=None, frame=0, drawn=0.0, plain=False)
         # a test that ran main() switched Eustace's log on; it must not outlive the test's home folder
         if cli._LOG_STATE["handler"] is not None:
