@@ -4144,8 +4144,8 @@ _PYTHON_NAMES = re.compile(r"(?:python[0-9.]*|py)(?:\.exe)?", re.IGNORECASE)
 def _own_skill_of(path: str) -> dict | None:
     """The skill this file belongs to, when it is one of the user's own or built-in skills and its folder is
     as it was when the skill was read: a script changed since then is not the one that was loaded."""
-    if re.sub(r"[\w .:\\/()+,@=-]", "", path):
-        return None   # a wildcard, a ~ or anything else PowerShell would read as more than a plain path
+    if path.startswith("~") or re.sub(r"[\w .:\\/()+,@=~-]", "", path):
+        return None   # a wildcard, a leading ~ or anything else PowerShell would read as more than a plain path
     try:
         canon = _canonical_path(path)
     except (ValueError, OSError):
