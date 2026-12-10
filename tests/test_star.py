@@ -1001,29 +1001,6 @@ try:
     cli._UPDATE_HOME = os.path.dirname(RESULT)   # the "removed" mark goes here, not into the runner's own folder
     names = lambda: sorted(os.path.basename(p) for p in cli._installed_font_files())
     out["family_at_first"] = cli._font_family_loaded()
-    old = os.environ.get("EUSTACE_OLD_FONT", "")
-    if os.path.isfile(old):
-        # An install from before the font changed on 30 Nov: the old build under the plain name, registered,
-        # and loaded the way Windows loads a registered font at logon.
-        legacy = os.path.join(cli._user_font_dir(), cli.STAR_FONT_FILE)
-        os.makedirs(os.path.dirname(legacy), exist_ok=True)
-        shutil.copyfile(old, legacy)
-        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, cli._FONT_REG_KEY, 0, winreg.KEY_SET_VALUE) as key:
-            winreg.SetValueEx(key, cli._FONT_REG_VALUE, 0, winreg.REG_SZ, legacy)
-        out["old_loaded"] = cli._announce_font(legacy, add=True)
-        out["old_family"] = cli._font_family_loaded()
-        try:   # what 2.4.0 did next: copy the new build over it
-            shutil.copyfile(cli._star_font_source(), legacy)
-            out["old_overwrite"] = "written"
-        except OSError as e:
-            out["old_overwrite"] = type(e).__name__ + ": " + str(e)
-        said = io.StringIO()
-        with contextlib.redirect_stdout(said):
-            out["upgrade"] = cli._install_star_font(brief=True)
-        out["upgrade_said"] = said.getvalue()
-        out["upgrade_files"] = names()
-        out["upgrade_registered"] = os.path.basename(cli._registered_font_path() or "")
-        out["upgrade_family"] = cli._font_family_loaded()
     out["install"] = cli._install_star_font()
     out["install_files"] = names()
     out["install_family"] = cli._font_family_loaded()
@@ -1349,24 +1326,6 @@ class RealConsoleTests(unittest.TestCase):
         self.assertTrue(self.result["install_family"])
         self.assertIn(os.path.basename(cli._user_font_path()), self.result["install_files"])
         self.assertIsNone(self.result["remove_registered"])
-
-    def test_an_install_from_before_the_font_changed_moves_to_the_new_font(self):
-        if "upgrade" not in self.result:
-            self.skipTest("the workflow did not fetch the old font (EUSTACE_OLD_FONT)")
-        self.assertEqual(self.result["old_loaded"], 1, "Windows did not load the old font, so nothing was tested")
-        self.assertTrue(self.result["old_family"])
-        self.assertEqual(self.result["upgrade"], 0, self.result["upgrade_said"])
-        self.assertNotIn("[!!]", self.result["upgrade_said"])
-        self.assertIn(os.path.basename(cli._user_font_path()), self.result["upgrade_files"])
-        self.assertEqual(self.result["upgrade_registered"], os.path.basename(cli._user_font_path()))
-        self.assertTrue(self.result["upgrade_family"])
-
-    def test_windows_refuses_to_write_over_a_font_file_it_has_loaded(self):
-        # Why 2.4.0's install ended in "permission denied" once the font had changed. If this ever fails, Windows
-        # stopped locking loaded fonts and the hash in the file name is no longer needed.
-        if "old_overwrite" not in self.result:
-            self.skipTest("the workflow did not fetch the old font (EUSTACE_OLD_FONT)")
-        self.assertTrue(self.result["old_overwrite"].startswith("PermissionError"), self.result["old_overwrite"])
 
     def test_windows_resolves_the_font_by_name_and_finds_all_sixteen_stars(self):
         self.assertEqual(self.result["gdi_face"], cli.STAR_FONT_FAMILY)

@@ -852,7 +852,6 @@ class IsInstalledTests(unittest.TestCase):
 
     def test_pips_record_of_this_very_file_is_an_install(self):
         self.assertTrue(self._installed({"eustace": self._dist(cli.__file__, "cli.py,sha256=x,1\n")}))
-        self.assertTrue(self._installed({"genai-cli": self._dist(cli.__file__, "cli.py,sha256=x,1\n")}))
 
     def test_a_build_leftover_beside_the_source_is_not(self):
         # "pip install ." and "python -m build" leave eustace.egg-info in the folder; it names cli.py there

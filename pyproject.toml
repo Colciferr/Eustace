@@ -3,8 +3,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-# The name on the package index (pipx install eustace). Existing installs made under the old name, genai-cli,
-# move to this one on their next update (see _retire_old_dists in cli.py).
+# The name on the package index (pipx install eustace).
 name = "eustace"
 dynamic = ["version"]
 description = "Office-work AI agent for the Windows console: local files, Word, Excel, PowerPoint, PDF, and Outlook"

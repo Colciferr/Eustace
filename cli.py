@@ -74,7 +74,6 @@ for _stream in (sys.stdout, sys.stderr):
 # or a dependency is broken. Nothing here is a model tool.
 UPDATE_REPO_URL = "https://github.com/Colciferr/eustace.git"
 _DIST_NAME = "eustace"  # the name in pyproject.toml, and on the package index
-_OLD_DIST_NAMES = ("genai-cli",)  # earlier names of the same program; an update retires their records
 # "eustace --update 2.4.0" names a release on the package index; any other name is a branch, tag or commit in git
 _RELEASE_RE = re.compile(r"\d+\.\d+\.\d+")
 # system_prompt.md as installed with this version (pyproject.toml data-files). setup.ps1 copies the persona to
@@ -174,26 +173,21 @@ def _install_source() -> tuple[str, str]:
     install's origin in direct_url.json; a release from the index has none."""
     import importlib.metadata
     here = os.path.normcase(os.path.realpath(__file__))
-    for name in (_DIST_NAME,) + _OLD_DIST_NAMES:
-        try:
-            dist = importlib.metadata.distribution(name)
-        except Exception:
-            continue
-        try:
-            # the record must be this program's own: a source checkout can hold a build's leftover eustace.egg-info
-            if os.path.normcase(os.path.realpath(str(dist.locate_file("cli.py")))) != here:
-                continue
-        except Exception:
-            continue
-        try:
-            text = dist.read_text("direct_url.json")
-            if not text:
-                return "index", ""
-            commit = str(json.loads(text).get("vcs_info", {}).get("commit_id") or "")
-        except Exception:
+    try:
+        dist = importlib.metadata.distribution(_DIST_NAME)
+        # the record must be this program's own: a source checkout can hold a build's leftover eustace.egg-info
+        if os.path.normcase(os.path.realpath(str(dist.locate_file("cli.py")))) != here:
             return "folder", ""
-        return ("git", commit) if commit else ("folder", "")
-    return "folder", ""  # not installed: run from a checkout
+    except Exception:
+        return "folder", ""  # not installed: run from a checkout
+    try:
+        text = dist.read_text("direct_url.json")
+        if not text:
+            return "index", ""
+        commit = str(json.loads(text).get("vcs_info", {}).get("commit_id") or "")
+    except Exception:
+        return "folder", ""
+    return ("git", commit) if commit else ("folder", "")
 
 
 def _installed_commit() -> str:
@@ -436,50 +430,6 @@ def _self_update(args: list[str]) -> int:
     return _start_update_window(f"git+{UPDATE_REPO_URL}@{commit}")
 
 
-def _retire_old_dists() -> list[str]:
-    """After an update installed Eustace under its current name into an environment made under an earlier one
-    (genai-cli): removes the earlier name's record, so pip and pipx see one program instead of two that claim
-    the same files. The files now belong to the current name and stay. pipx's own record is renamed too, so
-    pipx still knows what this environment holds. Returns the records removed."""
-    import importlib.metadata
-    try:
-        current = importlib.metadata.distribution(_DIST_NAME)
-    except Exception:
-        return []  # running from a checkout, or this environment has no install under the current name
-    site_dir = os.path.abspath(str(current.locate_file("")))
-    prefix = os.path.abspath(sys.prefix)
-    if os.path.commonpath([site_dir, prefix]) != prefix:
-        return []  # only ever this environment's own folders
-    # pip writes genai-cli's record as genai_cli-2.3.0.dist-info; any separator and any case match
-    patterns = [re.compile("[-_.]".join(map(re.escape, re.split(r"[-_.]+", name))) + r"-.+\.dist-info", re.I)
-                for name in _OLD_DIST_NAMES]
-    removed = []
-    for entry in sorted(os.listdir(site_dir)):
-        if any(p.fullmatch(entry) for p in patterns) and os.path.isdir(os.path.join(site_dir, entry)):
-            shutil.rmtree(os.path.join(site_dir, entry))
-            removed.append(entry)
-
-    meta_path = os.path.join(prefix, "pipx_metadata.json")
-    try:
-        with open(meta_path, encoding="utf-8") as f:
-            meta = json.load(f)
-    except (OSError, ValueError):
-        meta = None
-    main = meta.get("main_package") if isinstance(meta, dict) else None
-    if isinstance(main, dict) and main.get("package") in _OLD_DIST_NAMES:
-        main["package"] = _DIST_NAME
-        main["package_or_url"] = _DIST_NAME  # "pipx reinstall" then takes the release from the index
-        if "package_version" in main:
-            main["package_version"] = VERSION
-        tmp = meta_path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(meta, f, indent=4, sort_keys=True)
-        os.replace(tmp, meta_path)
-    if removed:
-        print(f"[ok] Eustace is now installed under its new name, {_DIST_NAME} (was " + ", ".join(_OLD_DIST_NAMES) + ").")
-    return removed
-
-
 def _post_update(args: list[str]) -> int:
     """Run by the update window with the new version: reports it, and offers the new system_prompt.md when this
     version ships a different one. The user's copy in ~/.eustace is never replaced without a yes, unless it is
@@ -493,10 +443,6 @@ def _post_update(args: list[str]) -> int:
         print(f"\n[ok] Eustace v{VERSION} is now at commit {commit[:7]}")
     else:
         print(f"\n[ok] Eustace v{VERSION} is installed.")
-    try:
-        _retire_old_dists()
-    except Exception as e:
-        print(f"[..] Could not tidy up the old install's records ({e}). Eustace works; this only affects pip's list.")
     try:
         _install_star_font(brief=True)  # the font travels with every version; an update keeps it current
     except Exception as e:
@@ -1275,15 +1221,12 @@ def _is_installed() -> bool:
     cli.py), so the record must also be one pip wrote when it installed: only those list the installed files."""
     import importlib.metadata
     here = os.path.normcase(os.path.realpath(__file__))
-    for name in (_DIST_NAME,) + _OLD_DIST_NAMES:
-        try:
-            dist = importlib.metadata.distribution(name)
-            if (os.path.normcase(os.path.realpath(str(dist.locate_file("cli.py")))) == here
-                    and dist.read_text("RECORD")):
-                return True
-        except Exception:
-            continue
-    return False
+    try:
+        dist = importlib.metadata.distribution(_DIST_NAME)
+        return bool(os.path.normcase(os.path.realpath(str(dist.locate_file("cli.py")))) == here
+                    and dist.read_text("RECORD"))
+    except Exception:
+        return False
 
 
 def _start_command_line() -> str:
@@ -2880,42 +2823,19 @@ class ServiceClient:
             raise APIConnectionError(f"could not reach the service ({type(e).__name__}: {e})") from e
 
 
-SDK_FALLBACK_ENV = "EUSTACE_SDK"
-
-
-def _sdk_client(base_url: str, api_key: str):
-    """The OpenAI SDK's client, as Eustace used it up to 2.12: the way back for one release, on a PC where the
-    client above fails and the SDK still loads. Asked for with EUSTACE_SDK=1; the SDK is no longer installed
-    with Eustace, so it has to be added by hand (pipx inject eustace openai). None when it cannot be loaded."""
-    try:
-        openai = importlib.import_module("openai")
-        timeout = openai.Timeout(API_READ_TIMEOUT_SECONDS, connect=API_CONNECT_TIMEOUT_SECONDS)
-        return openai.OpenAI(
-            base_url=base_url, api_key=api_key, timeout=timeout, max_retries=API_MAX_RETRIES,
-            http_client=openai.DefaultHttpxClient(timeout=timeout, event_hooks={"response": [note_response]}))
-    except Exception as e:
-        console.print(f"[yellow]{SDK_FALLBACK_ENV} is set, but the OpenAI SDK could not be loaded ({escape(str(e))}). "
-                      "Using Eustace's own client.[/yellow]")
-        return None
-
-
 def _init_client() -> None:
     global client
     base_url = ensure_api_url()   # before the key, so the key prompt can name the service
     api_key = ensure_api_key()
-    client = None
-    if os.environ.get(SDK_FALLBACK_ENV, "").strip() not in ("", "0"):
-        client = _sdk_client(base_url, api_key)
-    if client is None:
-        client = ServiceClient(
-            base_url=base_url,
-            api_key=api_key,
-            connect_timeout=API_CONNECT_TIMEOUT_SECONDS,
-            read_timeout=API_READ_TIMEOUT_SECONDS,
-            max_retries=API_MAX_RETRIES,
-            # every answer from the service, whichever request it is for, passes note_response on its way in
-            on_response=note_response,
-        )
+    client = ServiceClient(
+        base_url=base_url,
+        api_key=api_key,
+        connect_timeout=API_CONNECT_TIMEOUT_SECONDS,
+        read_timeout=API_READ_TIMEOUT_SECONDS,
+        max_retries=API_MAX_RETRIES,
+        # every answer from the service, whichever request it is for, passes note_response on its way in
+        on_response=note_response,
+    )
     # The client holds the key from here on. Drop it from the process environment so nothing this process
     # launches (os.startfile handlers, PowerShell) can inherit it.
     for name in ("STARK_API_KEY", "GEMINI_API_KEY"):
@@ -13889,7 +13809,6 @@ def _show_reply(reply: str, model: str = "") -> None:
 
 MAX_TOOL_RESULT_CHARS = 30000
 MAX_TOOL_ROUNDS = 40
-ARG_PREVIEW_CHARS = 120
 
 
 SELF_DESCRIBING_TOOLS = {"ask_user", "propose_plan", "update_tasks", "update_todo_list", "scratchpad", "chart"}  # they draw their own question, plan, list, note or chart

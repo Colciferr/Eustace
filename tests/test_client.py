@@ -550,32 +550,8 @@ class FallbackTests(Base):
         return cli.client
 
     def test_eustaces_own_client_is_the_one_used(self):
-        self.assertIsInstance(self.init({cli.SDK_FALLBACK_ENV: ""}), cli.ServiceClient)
-        self.assertIsInstance(self.init({cli.SDK_FALLBACK_ENV: "0"}), cli.ServiceClient)
-
-    def test_asking_for_the_sdk_without_having_it_says_so_and_carries_on(self):
-        with mock.patch.object(cli.importlib, "import_module", side_effect=ImportError("No module named 'openai'")), \
-                mock.patch.object(cli.console, "print") as said:
-            self.assertIsInstance(self.init({cli.SDK_FALLBACK_ENV: "1"}), cli.ServiceClient)
-        self.assertIn("could not be loaded", said.call_args[0][0])
-
-    def test_with_the_sdk_installed_the_switch_builds_its_client_with_the_same_settings(self):
-        made = {}
-
-        class FakeSDK:
-            Timeout = staticmethod(lambda read, connect: ("timeout", read, connect))
-            DefaultHttpxClient = staticmethod(lambda **kw: ("http", kw["timeout"], kw["event_hooks"]["response"]))
-
-            @staticmethod
-            def OpenAI(**kw):
-                made.update(kw)
-                return "the SDK's client"
-
-        with mock.patch.object(cli.importlib, "import_module", lambda name: FakeSDK):
-            self.assertEqual(self.init({cli.SDK_FALLBACK_ENV: "1"}), "the SDK's client")
-        self.assertEqual((made["base_url"], made["api_key"], made["max_retries"]), (f"http://127.0.0.1:{self.port}/v1", "KEY-123", cli.API_MAX_RETRIES))
-        self.assertEqual(made["timeout"], ("timeout", cli.API_READ_TIMEOUT_SECONDS, cli.API_CONNECT_TIMEOUT_SECONDS))
-        self.assertEqual(made["http_client"][2], [cli.note_response])
+        self.assertIsInstance(self.init({}), cli.ServiceClient)
+        self.assertIsInstance(self.init({"EUSTACE_SDK": "1"}), cli.ServiceClient)   # the switch from 2.13 is gone
 
 
 class NoCompiledPartsTests(unittest.TestCase):
