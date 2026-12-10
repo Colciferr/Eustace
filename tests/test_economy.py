@@ -1,5 +1,6 @@
 """2.8.0: what keeps a day of use cheap. Reading a file in parts, searching by pattern, counting what is sent,
 clearing old tool results, and summarizing the conversation before it grows too large."""
+import inspect
 import json
 import os
 import unittest
@@ -710,8 +711,14 @@ class PrefixTests(Base):
             prompt = cli.build_system_prompt()
         self.assertNotIn("Available Tools", prompt)
         self.assertNotIn("`manage_outlook_rules`, `", prompt)
-        for phrase in ("Working Economically", "together, in one reply", "`start_line`/`end_line`", "pass `whole`", "cleared", "never put them in `edit_file`"):
+        for phrase in ("Working Economically", "together, in one reply", "search first and read only that part", "read it whole in one call"):
             self.assertIn(phrase, prompt)
+        # how the reading tools are called is said once, by the tools, and a cleared result says what it is itself
+        described = {t["function"]["name"]: json.dumps(t["function"]) for t in cli.TOOLS}
+        for phrase in ("start_line", "`whole`", "not part of the file"):
+            self.assertIn(phrase.strip("`"), described["read_file"])
+            self.assertNotIn(phrase, prompt)
+        self.assertIn("Call it again if you need what it said", inspect.getsource(cli))
 
 
 if __name__ == "__main__":
