@@ -261,7 +261,7 @@
     "type": "function",
     "function": {
       "name": "update_excel",
-      "description": "Create a new Excel (.xlsx) workbook or update an existing one by appending rows to a sheet and/or setting specific cell coordinates (e.g. {'B4': 'Complete', 'C4': 100}). For a table with a banner, a footer or anything else below it, such as a project tracker, use insert_tracker_row and update_tracker_row instead.",
+      "description": "Create a new Excel (.xlsx) workbook or update an existing one by appending rows to a sheet, setting specific cell coordinates (e.g. {'B4': 'Complete', 'C4': 100}), and/or adding a chart. For a table with a banner, a footer or anything else below it, such as a project tracker, use insert_tracker_row and update_tracker_row instead.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -286,6 +286,54 @@
           "cell_updates": {
             "type": "object",
             "description": "Optional dictionary mapping cell coordinates (like 'A1', 'C5') to new values."
+          },
+          "chart": {
+            "type": "object",
+            "description": "Optional chart to add: its numbers are written under the sheet's rows and one of Excel's own charts is placed beside them. type (bar, stacked, pie, column, line or scatter), title, labels, and values for one series or series ([{name, values}]) for several.",
+            "properties": {
+              "type": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "labels": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "values": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                }
+              },
+              "series": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "values": {
+                      "type": "array",
+                      "items": {
+                        "type": "number"
+                      }
+                    }
+                  }
+                }
+              },
+              "unit": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "labels"
+            ]
           }
         },
         "required": [
@@ -463,7 +511,7 @@
     "type": "function",
     "function": {
       "name": "write_pptx",
-      "description": "Create or overwrite a PowerPoint (.pptx) presentation from a list of slides. Each slide can have a title, subtitle, bullets, speaker notes, a table, and an image. Pass template_path to build on an existing deck or template so the result uses its theme and layouts. To change an existing deck, use edit_pptx instead.",
+      "description": "Create or overwrite a PowerPoint (.pptx) presentation from a list of slides. Each slide can have a title, subtitle, bullets, speaker notes, a table or a chart, and an image. Pass template_path to build on an existing deck or template so the result uses its theme and layouts. To change an existing deck, use edit_pptx instead.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -512,6 +560,54 @@
                 "image_path": {
                   "type": "string",
                   "description": "Path to a .png or .jpg file to place on the slide."
+                },
+                "chart": {
+                  "type": "object",
+                  "description": "One of PowerPoint's own charts, in place of a table. type (bar, stacked, pie, column, line or scatter), title, labels, and values for one series or series ([{name, values}]) for several.",
+                  "properties": {
+                    "type": {
+                      "type": "string"
+                    },
+                    "title": {
+                      "type": "string"
+                    },
+                    "labels": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "values": {
+                      "type": "array",
+                      "items": {
+                        "type": "number"
+                      }
+                    },
+                    "series": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "values": {
+                            "type": "array",
+                            "items": {
+                              "type": "number"
+                            }
+                          }
+                        }
+                      }
+                    },
+                    "unit": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "labels"
+                  ]
                 }
               }
             },
@@ -547,7 +643,7 @@
           },
           "operations": {
             "type": "array",
-            "description": "Edits applied in order; slide numbers refer to the deck as it stands at that step. Each is an object with 'op' and its fields: replace_text {find, replace, slide?} replaces text everywhere (or on one slide), keeping formatting; set_text {slide, shape, text, row?, col?} sets a shape's text by the [id] shown in the outline (row and col for a table cell; one paragraph per line, two leading spaces per indent level); set_notes {slide, text}; add_slide {at?, layout?, title?, subtitle?, bullets?, notes?, table?, image_path?}; delete_slide {slide}; move_slide {slide, to}.",
+            "description": "Edits applied in order; slide numbers refer to the deck as it stands at that step. Each is an object with 'op' and its fields: replace_text {find, replace, slide?} replaces text everywhere (or on one slide), keeping formatting; set_text {slide, shape, text, row?, col?} sets a shape's text by the [id] shown in the outline (row and col for a table cell; one paragraph per line, two leading spaces per indent level); set_notes {slide, text}; add_slide {at?, layout?, title?, subtitle?, bullets?, notes?, table?, image_path?, chart?}; delete_slide {slide}; move_slide {slide, to}.",
             "items": {
               "type": "object",
               "properties": {
@@ -996,6 +1092,74 @@
   {
     "type": "function",
     "function": {
+      "name": "chart",
+      "description": "Draw a chart for the user from numbers you already have. Send the data only: Eustace lays it out and puts a small chart in the side panel and a larger one in the conversation. Use one when the shape of the numbers is the point: which amounts are larger, what a total is made of, how something moved over time, how two measures relate. One or two numbers read better in a sentence, and figures to look up one by one in a table. The user sees the chart with its numbers, so your reply says what it shows without listing them again. A chart with the title of one already in the side panel replaces it. For a chart inside an Excel or PowerPoint file, give the same fields to update_excel or write_pptx. Needs no approval.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "description": "bar (compare amounts), stacked (what several totals are made of), share (the parts of one whole, as a pie would show), column or line (change over time), spark (one-row trends), scatter (how two measures relate)."
+          },
+          "title": {
+            "type": "string",
+            "description": "What the chart shows, in a few words."
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "One label per value: the categories, or the dates along a line. For scatter, the x values."
+          },
+          "values": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            },
+            "description": "The numbers, for one series."
+          },
+          "series": {
+            "type": "array",
+            "description": "For several series, instead of values.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "values": {
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  }
+                }
+              },
+              "required": [
+                "name",
+                "values"
+              ]
+            }
+          },
+          "unit": {
+            "type": "string",
+            "description": "Unit of the numbers, such as $ or %."
+          },
+          "note": {
+            "type": "string",
+            "description": "A one-line caveat or source, shown under the chart."
+          }
+        },
+        "required": [
+          "type",
+          "title"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
       "name": "update_todo_list",
       "description": "Change or read the user's own to-do list, which is saved on this PC and shown on their screen. Use it only when the user asks for a to-do list or action items, asks to add, check off, change, or remove something on their list, or asks what is on it. Never change it on your own. Needs no approval. Returns the list.",
       "parameters": {
@@ -1102,13 +1266,13 @@
     "type": "function",
     "function": {
       "name": "load_tools",
-      "description": "Load a group of tools that is not in your tool list yet. You can call them from your next reply on. Groups: documents (create or change Word, Excel and PowerPoint files: write_docx, fill_docx_template, update_excel, write_pptx, edit_pptx); outlook (the inbox, the calendar, draft emails, emails to PDF: list_inbox, open_email, create_draft_email, emails_to_pdf, print_email_to_pdf, list_calendars, get_calendar); outlook_rules (Outlook mail rules and color categories: manage_outlook_rules, manage_outlook_categories); projects (a project's record and tracker spreadsheets: project_status, update_project, insert_tracker_row, update_tracker_row); scratchpad (notes the user reads beside the conversation during long work). Load only what the request needs.",
+      "description": "Load a group of tools that is not in your tool list yet. You can call them from your next reply on. Groups: documents (create or change Word, Excel and PowerPoint files: write_docx, fill_docx_template, update_excel, write_pptx, edit_pptx); outlook (the inbox, the calendar, draft emails, emails to PDF: list_inbox, open_email, create_draft_email, emails_to_pdf, print_email_to_pdf, list_calendars, get_calendar); outlook_rules (Outlook mail rules and color categories: manage_outlook_rules, manage_outlook_categories); projects (a project's record and tracker spreadsheets: project_status, update_project, insert_tracker_row, update_tracker_row); scratchpad (notes the user reads beside the conversation during long work); charts (draw a bar, share, line or scatter chart for the user when numbers read better as a picture: chart). Load only what the request needs.",
       "parameters": {
         "type": "object",
         "properties": {
           "group": {
             "type": "string",
-            "description": "The group to load: documents, outlook, outlook_rules, projects, or scratchpad. Several can be given, separated by commas."
+            "description": "The group to load: documents, outlook, outlook_rules, projects, scratchpad, or charts. Several can be given, separated by commas."
           }
         },
         "required": [

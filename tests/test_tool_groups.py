@@ -49,7 +49,7 @@ class GroupTableTests(unittest.TestCase):
             self.assertNotIn(f"`{name}`", prompt, "the instructions rely on a tool that is not always sent")
 
     def test_all_groups_together_are_the_whole_list_in_its_order(self):
-        everything = asked("email the project briefing, then add a mail rule, and keep a scratchpad")
+        everything = asked("email the project briefing, then add a mail rule, keep a scratchpad, and chart it")
         self.assertEqual(cli.tool_groups_for(everything), list(cli.TOOL_GROUPS))
         self.assertEqual(cli.tools_for(everything), [t for t in cli.TOOLS if t["function"]["name"] not in cli.HEADLESS_ONLY_TOOLS])
 
@@ -77,6 +77,9 @@ class WhatCallsForAGroupTests(unittest.TestCase):
             ("color-code my inbox by category", ["outlook", "outlook_rules"]),
             ("put the meeting notes in a memo and email it", ["documents", "outlook"]),
             ("keep a scratch pad of what you find", ["scratchpad"]),
+            ("chart the quote by line item", ["charts"]),
+            ("How much did we spend per month?", ["charts"]),
+            ("show the trend as a graph in the Excel file", ["documents", "charts"]),
         ):
             self.assertEqual(self.groups(said), expected, said)
 
@@ -157,7 +160,7 @@ class LoadToolsTests(unittest.TestCase):
         for group in ("spreadsheets", "", "documents, nope"):
             said = cli.load_tools(group)
             self.assertTrue(said.startswith("Error"), said)
-            self.assertIn("documents, outlook, outlook_rules, projects, scratchpad", said)
+            self.assertIn("documents, outlook, outlook_rules, projects, scratchpad, charts", said)
 
     def test_the_group_is_in_the_next_request_of_the_same_turn(self):
         client = ScriptedClient([call("load_tools", '{"group": "projects"}', id="c1")], [text("ready")])

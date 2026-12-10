@@ -59,7 +59,7 @@ from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
-VERSION = "2.21.1"
+VERSION = "2.22.0"
 
 # When output is redirected to a file or pipe, Windows uses the ANSI code page, which cannot encode the symbols
 # printed here; degrade to "?" instead of crashing mid-turn.
@@ -5304,6 +5304,138 @@ def list_directory(path: str = ".") -> str:
         return f"Error listing directory '{path}': {e}"
 
 
+# A chart inside a file (update_excel, write_pptx, edit_pptx) is described the way the chart tool's is: see
+# chart_spec. There it becomes one of the program's own charts, which the user can restyle and whose numbers
+# they can change.
+_CHART_PARAM = {
+    "type": "object",
+    "description": "A chart: type (bar, stacked, pie, column, line or scatter), title, labels, and values for one series "
+                   "or series ([{name, values}]) for several.",
+    "properties": {"type": {"type": "string"}, "title": {"type": "string"},
+                   "labels": {"type": "array", "items": {"type": "string"}},
+                   "values": {"type": "array", "items": {"type": "number"}},
+                   "series": {"type": "array", "items": {"type": "object", "properties": {
+                       "name": {"type": "string"}, "values": {"type": "array", "items": {"type": "number"}}}}},
+                   "unit": {"type": "string"}},
+    "required": ["type", "labels"],
+}
+
+
+def _office_chart(raw, where: str) -> tuple[dict | None, str | None]:
+    """(the chart as chart_spec gives it, None) for a chart sent to a document tool, else (None, error)."""
+    if not isinstance(raw, dict):
+        return None, f"Error: {where} must be an object with type, title, labels and values or series."
+    unknown = sorted(set(raw) - set(_CHART_FIELDS))
+    if unknown:
+        return None, f"Error: {where} has unknown field(s): {', '.join(unknown)}. Allowed: {', '.join(_CHART_FIELDS)}."
+    if "type" not in raw:
+        return None, f"Error: {where} needs a type: bar, stacked, pie, column, line or scatter."
+    spec, problem = chart_spec(**raw)
+    return (spec, None) if spec else (None, problem.replace("Error: ", f"Error: {where}: ", 1))
+
+
+def _chart_table(spec: dict) -> list[list]:
+    """The chart's numbers as the rows of a sheet: a header row, then one row a label (or a point's x) with a
+    column for each series."""
+    series = spec["series"]
+    if spec["type"] == "scatter":
+        xs = sorted({x for s in series for x, _ in s["values"]})
+        ys = [dict(s["values"]) for s in series]
+        return [["x"] + [s["name"] or "y" for s in series]] + [[x] + [y.get(x) for y in ys] for x in xs]
+    count = max(len(s["values"]) for s in series)
+    labels = spec["labels"] if len(spec["labels"]) == count else [str(n + 1) for n in range(count)]
+    return [[""] + [s["name"] or spec["title"] or "Value" for s in series]] + \
+           [[labels[i]] + [s["values"][i] if i < len(s["values"]) else None for s in series] for i in range(count)]
+
+
+def _chart_number_format(unit: str) -> str:
+    return {"$": '"$"#,##0', "€": '"€"#,##0', "£": '"£"#,##0', "¥": '"¥"#,##0', "%": '0"%"'}.get(unit, "General")
+
+
+_XL_CHART_ROWS = 18   # the rows a chart 8.5 cm tall covers at Excel's usual row height
+
+
+def _xl_add_chart(openpyxl, ws, spec: dict) -> str:
+    """Writes the chart's numbers under whatever the sheet holds and puts one of Excel's own charts beside them.
+    Returns where, for the tool's answer."""
+    from openpyxl.chart import BarChart, LineChart, PieChart, Reference, ScatterChart, Series
+    table = _chart_table(spec)
+    top = ws.max_row + 2 if any(c.value is not None for row in ws.iter_rows() for c in row) else 1
+    for earlier in ws._charts:   # clear of the charts already on the sheet, each about _XL_CHART_ROWS rows tall
+        start = getattr(getattr(earlier.anchor, "_from", None), "row", None)
+        if isinstance(start, int):
+            top = max(top, start + 1 + _XL_CHART_ROWS + 1)
+    for r, row in enumerate(table):
+        for c, value in enumerate(row):
+            cell = ws.cell(row=top + r, column=c + 1, value=value)
+            if r and c:
+                cell.number_format = _chart_number_format(spec["unit"])
+    last, columns, kind = top + len(table) - 1, len(table[0]), spec["type"]
+    if kind == "scatter":
+        drawing = ScatterChart()
+        drawing.style = 13
+        xs = Reference(ws, min_col=1, min_row=top + 1, max_row=last)
+        for c in range(2, columns + 1):
+            one = Series(Reference(ws, min_col=c, min_row=top, max_row=last), xs, title_from_data=True)
+            one.marker.symbol, one.graphicalProperties.line.noFill = "circle", True
+            drawing.series.append(one)
+    else:
+        drawing = PieChart() if kind == "share" else LineChart() if kind in ("line", "spark") else BarChart()
+        if isinstance(drawing, BarChart):
+            drawing.type = "col" if kind == "column" else "bar"
+            if kind == "stacked":
+                drawing.grouping, drawing.overlap = "stacked", 100
+            if drawing.type == "bar":
+                drawing.x_axis.scaling.orientation = "maxMin"   # the first label at the top, as in the sheet
+        drawing.add_data(Reference(ws, min_col=2, max_col=2 if kind == "share" else columns, min_row=top, max_row=last), titles_from_data=True)
+        drawing.set_categories(Reference(ws, min_col=1, min_row=top + 1, max_row=last))
+    if kind != "share":
+        drawing.x_axis.delete = drawing.y_axis.delete = False   # the library leaves the axes out otherwise
+    if columns == 2 and kind != "share":
+        drawing.legend = None
+    drawing.title = spec["title"] or None
+    drawing.width, drawing.height = 16, 8.5
+    anchor = f"{openpyxl.utils.get_column_letter(columns + 2)}{top}"
+    ws.add_chart(drawing, anchor)
+    return f"data in A{top}:{openpyxl.utils.get_column_letter(columns)}{last}, chart at {anchor}"
+
+
+def _pptx_add_chart(slide, spec: dict, left: int, top: int, width: int, height: int, titled: bool) -> None:
+    """Puts one of PowerPoint's own charts on the slide. titled: the slide's title already says what it shows."""
+    data_module, XL, LEGEND = _need("pptx.chart.data", PPTX_FEATURE), _need("pptx.enum.chart", PPTX_FEATURE).XL_CHART_TYPE, \
+        _need("pptx.enum.chart", PPTX_FEATURE).XL_LEGEND_POSITION
+    kind, series = spec["type"], spec["series"]
+    if kind == "scatter":
+        data = data_module.XyChartData()
+        for s in series:
+            points = data.add_series(s["name"] or "y")
+            for x, y in s["values"]:
+                points.add_data_point(x, y)
+    else:
+        table = _chart_table(spec)
+        data = data_module.CategoryChartData(number_format=_chart_number_format(spec["unit"]))
+        data.categories = [row[0] for row in table[1:]]
+        for c in range(1, 2 if kind == "share" else len(table[0])):
+            data.add_series(table[0][c], [row[c] for row in table[1:]])
+    style = {"bar": XL.BAR_CLUSTERED, "stacked": XL.BAR_STACKED, "share": XL.PIE, "column": XL.COLUMN_CLUSTERED,
+             "line": XL.LINE_MARKERS, "spark": XL.LINE, "scatter": XL.XY_SCATTER}[kind]
+    drawing = slide.shapes.add_chart(style, left, top, width, height, data).chart
+    drawing.has_title = bool(spec["title"]) and not titled
+    if drawing.has_title:
+        drawing.chart_title.text_frame.text = spec["title"]
+    drawing.has_legend = kind == "share" or len(series) > 1
+    if drawing.has_legend:
+        drawing.legend.position, drawing.legend.include_in_layout = LEGEND.BOTTOM, False
+    if kind == "share":
+        drawing.plots[0].has_data_labels = True
+        labels = drawing.plots[0].data_labels
+        labels.show_percentage, labels.show_value, labels.number_format, labels.number_format_is_linked = True, False, "0%", False
+    elif kind in ("bar", "stacked"):
+        drawing.category_axis.reverse_order = True   # the first label at the top
+        if kind == "bar" and len(series) == 1:
+            drawing.plots[0].has_data_labels = True
+
+
 class ToolUnavailable(Exception):
     """An optional library could not be loaded on this machine."""
 
@@ -6279,16 +6411,20 @@ def fill_docx_template(template_path: str, output_path: str, replacements: dict)
     sheet_name="Optional target worksheet name (defaults to active sheet, or creates sheet if missing).",
     append_rows="Optional list of rows (each row is a list of cell values) to append to the bottom of the sheet.",
     cell_updates="Optional dictionary mapping cell coordinates (like 'A1', 'C5') to new values.",
+    chart={**_CHART_PARAM, "description": "Optional chart to add: its numbers are written under the sheet's rows and one of "
+                                          "Excel's own charts is placed beside them. " + _CHART_PARAM["description"][9:]},
 )
 def update_excel(
     path: str,
     sheet_name: str = "",
     append_rows: list[list[str]] | None = None,
     cell_updates: dict | None = None,
+    chart: dict | None = None,
 ) -> str:
-    """Create a new Excel (.xlsx) workbook or update an existing one by appending rows to a sheet and/or setting
-    specific cell coordinates (e.g. {'B4': 'Complete', 'C4': 100}). For a table with a banner, a footer or anything
-    else below it, such as a project tracker, use insert_tracker_row and update_tracker_row instead."""
+    """Create a new Excel (.xlsx) workbook or update an existing one by appending rows to a sheet, setting
+    specific cell coordinates (e.g. {'B4': 'Complete', 'C4': 100}), and/or adding a chart. For a table with a
+    banner, a footer or anything else below it, such as a project tracker, use insert_tracker_row and
+    update_tracker_row instead."""
     try:
         openpyxl = _need("openpyxl", "Excel support")
         target, err = _guard_write(path, ext=(".xlsx", ".xlsm"))
@@ -6302,7 +6438,12 @@ def update_excel(
                 "Error: a new macro-enabled workbook (.xlsm) cannot be created by this tool; use .xlsx. "
                 "Existing .xlsm workbooks can be updated."
             )
-        if exists and append_rows:
+        drawn = None
+        if chart:
+            drawn, err = _office_chart(chart, "chart")
+            if err:
+                return err
+        if exists and (append_rows or drawn):
             # Appending puts rows after the last row that holds anything, which on a tracker is the CUI footer.
             peek = openpyxl.load_workbook(target)
             last_sheet = peek[sheet_name] if sheet_name in peek.sheetnames else None if sheet_name else peek.active
@@ -6310,7 +6451,7 @@ def update_excel(
             if rows and _xl_is_banner(rows[max(rows)]):
                 return (f"Error: the sheet ends with a banner row (row {max(rows)}: {_xl_text(next(iter(rows[max(rows)].values())))}), and "
                         "appended rows would land below it. Use insert_tracker_row, which adds rows to the table above the "
-                        "banner. No changes were made.")
+                        "banner" + (", and put the chart on a sheet of its own with sheet_name" if drawn else "") + ". No changes were made.")
         preview = [f"Workbook: {target} ({'existing' if exists else 'new file'})"]
         if exists:
             preview.append(
@@ -6332,6 +6473,9 @@ def update_excel(
                 preview.append(f"  {cell_ref} := {val}")
             if len(cell_items) > 25:
                 preview.append(f"  ... (+{len(cell_items) - 25} more cells)")
+        if drawn:
+            preview.append(f"\nChart to add: {drawn['type']}, \"{drawn['title']}\", with its numbers under the sheet's rows:")
+            preview += ["  | " + " | ".join("" if c is None else str(c) for c in row) + " |" for row in _chart_table(drawn)[:15]]
 
         err = _approve_and_recheck(
             target, f"Update Excel workbook: {target}",
@@ -6366,17 +6510,20 @@ def update_excel(
                 ws[cell_ref.upper()] = val
                 cells_changed += 1
 
+        charted = _xl_add_chart(openpyxl, ws, drawn) if drawn else ""
+
         os.makedirs(os.path.dirname(target), exist_ok=True)
         wb.save(target)
         wb.close()
         _mark_of_the_web(target)
 
         console.print(
-            f"[bold green]✓ Excel updated ({rows_added} rows appended, {cells_changed} cells set): {escape(target)}[/bold green]\n"
+            f"[bold green]✓ Excel updated ({rows_added} rows appended, {cells_changed} cells set"
+            f"{', 1 chart added' if charted else ''}): {escape(target)}[/bold green]\n"
         )
         return (
             f"Success: Workbook '{target}' (sheet '{ws.title}') updated "
-            f"({rows_added} rows appended, {cells_changed} cells updated)."
+            f"({rows_added} rows appended, {cells_changed} cells updated{'; chart added: ' + charted if charted else ''})."
         )
     except Exception as e:
         return f"Error updating Excel file '{path}': {e}"
@@ -8250,7 +8397,7 @@ def project_status(path: str, view: str = "summary") -> str:
 
 PPTX_FEATURE = "PowerPoint support"
 MAX_PPTX_SLIDES = 200
-_PPTX_SLIDE_KEYS = {"layout", "title", "subtitle", "bullets", "notes", "table", "image_path"}
+_PPTX_SLIDE_KEYS = {"layout", "title", "subtitle", "bullets", "notes", "table", "image_path", "chart"}
 _PPTX_SLIDE_SCHEMA = {
     "type": "object",
     "properties": {
@@ -8261,6 +8408,7 @@ _PPTX_SLIDE_SCHEMA = {
         "notes": {"type": "string", "description": "Speaker notes."},
         "table": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}, "description": "Table rows; the first row is the header."},
         "image_path": {"type": "string", "description": "Path to a .png or .jpg file to place on the slide."},
+        "chart": {**_CHART_PARAM, "description": "One of PowerPoint's own charts, in place of a table. " + _CHART_PARAM["description"][9:]},
     },
 }
 
@@ -8332,6 +8480,24 @@ def _pptx_text_lines(text_frame) -> list[str]:
             for p in text_frame.paragraphs if p.text.strip()]
 
 
+def _pptx_chart_lines(drawing) -> list[str]:
+    """A chart on a slide as text: its title, then its numbers, one row a category (or one a series, when the
+    chart keeps no categories)."""
+    try:
+        lines = [drawing.chart_title.text_frame.text.strip()] if drawing.has_title and drawing.chart_title.has_text_frame else []
+        series = [s for plot in drawing.plots for s in plot.series]
+        labels = [str(c) for c in drawing.plots[0].categories] if len(drawing.plots) else []
+        show = lambda v: "" if v is None else _chart_num(v) if isinstance(v, (int, float)) else str(v)
+        if labels and all(len(s.values) == len(labels) for s in series):
+            lines.append(" | ".join([""] + [s.name for s in series]))
+            lines += [" | ".join([label] + [show(s.values[i]) for s in series]) for i, label in enumerate(labels[:200])]
+        else:
+            lines += [f"{s.name}: " + ", ".join(show(v) for v in list(s.values)[:200]) for s in series]
+        return lines
+    except Exception:   # a chart of a kind the library does not read
+        return ["(chart: its numbers could not be read)"]
+
+
 def _pptx_outline(prs) -> str:
     """Text outline of a deck: every slide's layout, each shape as '[id] name (kind): text', tables row by row,
     grouped shapes nested, and speaker notes. read_file returns it, and the before/after diff of this outline is
@@ -8347,6 +8513,9 @@ def _pptx_outline(prs) -> str:
                 out.append(head + ":")
                 for row in shape.table.rows:
                     out.append(pad + "    " + " | ".join(" / ".join(c.text.split("\n")).strip() for c in row.cells))
+            elif getattr(shape, "has_chart", False):
+                out.append(head + ":")
+                out.extend(pad + "    " + line for line in _pptx_chart_lines(shape.chart))
             elif shape.has_text_frame and shape.text_frame.text.strip():
                 lines = _pptx_text_lines(shape.text_frame)
                 if len(lines) == 1:
@@ -8396,6 +8565,14 @@ def _pptx_validate_slide(spec, where: str) -> str | None:
             return f"Error: {where} field 'table' must be a non-empty list of non-empty rows."
         if len(rows) > 50 or max(len(r) for r in rows) > 20:
             return f"Error: {where} table is larger than 50 rows by 20 columns."
+    if "chart" in spec:
+        if "table" in spec:
+            return f"Error: {where} has a table and a chart, and there is room for one. Put the other on its own slide."
+        drawn, err = _office_chart(spec["chart"], f"{where} chart")
+        if err:
+            return err
+        if max(len(s["values"]) for s in drawn["series"]) > 200:
+            return f"Error: {where} chart has more than 200 values in a series."
     return None
 
 
@@ -8427,7 +8604,7 @@ def _pptx_pick_layout(prs, spec: dict, where: str):
             return by_name[wanted.lower()]
         raise ValueError(f"{where}: no layout named '{wanted}'. Available: {', '.join(layout.name for layout in layouts)}")
     content = bool(spec.get("bullets"))
-    extras = bool(spec.get("table") or spec.get("image_path"))
+    extras = bool(spec.get("table") or spec.get("chart") or spec.get("image_path"))
     if not content and not extras:
         prefer = ("title slide",) if spec.get("subtitle") or len(prs.slides) == 0 else ("title only", "section header")
     else:
@@ -8477,8 +8654,9 @@ def _pptx_add_slide(prs, spec: dict, where: str, image: str | None = None):
         left, top, w, h = int(width * 0.06), int(height * 0.24), int(width * 0.88), int(height * 0.64)
 
     bullets, table = spec.get("bullets") or [], spec.get("table")
+    drawn = _office_chart(spec["chart"], where)[0] if "chart" in spec else None
     if image:  # picture takes the right-hand side whenever it shares the slide
-        shares = bool(bullets or table)
+        shares = bool(bullets or table or drawn)
         img_left, img_w = (left + int(w * 0.58), int(w * 0.42)) if shares else (left, w)
         if shares:
             w = int(w * 0.55)
@@ -8486,7 +8664,7 @@ def _pptx_add_slide(prs, spec: dict, where: str, image: str | None = None):
         scale = min(img_w / pic.width, h / pic.height)
         pic.width, pic.height = int(pic.width * scale), int(pic.height * scale)
         pic.left, pic.top = img_left + (img_w - pic.width) // 2, top + (h - pic.height) // 2
-    text_h = int(h * 0.45) if (bullets and table) else h
+    text_h = int(h * 0.45) if (bullets and table) else int(h * 0.3) if (bullets and drawn) else h
     if bullets:
         if body is None:
             body = slide.shapes.add_textbox(left, top, w, text_h)
@@ -8503,6 +8681,9 @@ def _pptx_add_slide(prs, spec: dict, where: str, image: str | None = None):
         for r, row in enumerate(table):
             for c in range(cols):
                 frame.table.cell(r, c).text = str(row[c]) if c < len(row) else ""
+    if drawn:
+        c_top = top + text_h if bullets else top
+        _pptx_add_chart(slide, drawn, left, c_top, w, top + h - c_top, bool(title))
     for leftover in text_holders:
         leftover._element.getparent().remove(leftover._element)
 
@@ -8555,7 +8736,7 @@ def _pptx_approve_and_save(prs, target: str, before: bytes | None, old_outline: 
 )
 def write_pptx(path: str, slides: list[dict], template_path: str = "", keep_template_slides: bool = False) -> str:
     """Create or overwrite a PowerPoint (.pptx) presentation from a list of slides. Each slide can have a title,
-    subtitle, bullets, speaker notes, a table, and an image. Pass template_path to build on an existing deck or
+    subtitle, bullets, speaker notes, a table or a chart, and an image. Pass template_path to build on an existing deck or
     template so the result uses its theme and layouts. To change an existing deck, use edit_pptx instead."""
     try:
         _need("pptx", PPTX_FEATURE)
@@ -8727,7 +8908,7 @@ def _pptx_apply(prs, op, image: str | None) -> None:
             "set_text {slide, shape, text, row?, col?} sets a shape's text by the [id] shown in the outline "
             "(row and col for a table cell; one paragraph per line, two leading spaces per indent level); "
             "set_notes {slide, text}; "
-            "add_slide {at?, layout?, title?, subtitle?, bullets?, notes?, table?, image_path?}; "
+            "add_slide {at?, layout?, title?, subtitle?, bullets?, notes?, table?, image_path?, chart?}; "
             "delete_slide {slide}; move_slide {slide, to}."
         ),
         "items": {"type": "object", "properties": {"op": {"type": "string", "enum": list(_PPTX_OPS)}}, "required": ["op"]},
@@ -11383,13 +11564,23 @@ def _pad_apply(pad: dict[str, str], section, content) -> tuple[str, str]:
         f" It was cut to fit: a section holds {MAX_PAD_LINES} lines and {MAX_PAD_CHARS} characters." if cut else ""), name
 
 
-def _clean_pad(raw) -> dict[str, str]:
-    """Notes read from a saved conversation, held to what the tool itself would have let in."""
+def _clean_pad(raw, charts=None) -> dict[str, str]:
+    """Notes read from a saved conversation, held to what the tools themselves would have let in. charts: what
+    the sections that are charts are of ({section: the chart tool's arguments})."""
     pad: dict[str, str] = {}
     for name, text in raw.items() if isinstance(raw, dict) else []:
-        if isinstance(text, str):
+        spec = chart_spec(**charts[name])[0] if isinstance(charts, dict) and _chart_arguments(charts.get(name)) else None
+        if spec is not None and spec["title"] and len(pad) < MAX_PAD_SECTIONS:
+            _chart_into_pad(pad, spec)
+        elif isinstance(text, str):
             _pad_apply(pad, name, text)
     return pad
+
+
+def pad_marks(pad: dict[str, str]) -> dict:
+    """The notes as a message's mark holds them: every section's text, and for a chart what it is of."""
+    charts = {name: _chart_call(text.spec) for name, text in pad.items() if isinstance(text, ChartNote)}
+    return {"pad": {name: str(text) for name, text in pad.items()}, **({"charts": charts} if charts else {})}
 
 
 def pad_from_messages(messages: list[dict]) -> dict[str, str]:
@@ -11400,17 +11591,22 @@ def pad_from_messages(messages: list[dict]) -> dict[str, str]:
     for m in messages:
         for tc in (m.get("tool_calls") or []) if m.get("role") == "assistant" else []:
             fn = (tc.get("function") if isinstance(tc, dict) else None) or {}
-            if fn.get("name") != "scratchpad" or not answered.get(tc.get("id", ""), "").startswith(PAD_UPDATED):
+            wrote = answered.get(tc.get("id", ""), "").startswith({"scratchpad": PAD_UPDATED, "chart": CHART_IN_PANEL}.get(fn.get("name"), "\0"))
+            if not wrote:
                 continue
             try:
                 args = json.loads(fn.get("arguments") or "{}")
             except (TypeError, ValueError):
                 continue
-            if isinstance(args, dict):
+            if fn["name"] == "chart":
+                spec = chart_spec(**args)[0] if _chart_arguments(args) else None
+                if spec is not None:
+                    _chart_into_pad(pad, spec)
+            elif isinstance(args, dict):
                 _pad_apply(pad, args.get("section"), args.get("content"))
         mark = m.get(MARK)
         if isinstance(mark, dict) and isinstance(mark.get("pad"), dict):
-            pad = _clean_pad(mark["pad"])
+            pad = _clean_pad(mark["pad"], mark.get("charts"))
     return pad
 
 
@@ -11475,8 +11671,9 @@ def _pad_rows(text: str, width: int) -> list[str]:
 def _pad_panel(pad: dict[str, str], title: str) -> Panel:
     body = Text()
     for n, (name, text) in enumerate(pad.items()):
-        body.append(("\n\n" if n else "") + name + "\n", style="cyan")
-        body.append(text)
+        chart = isinstance(text, ChartNote)
+        body.append(("\n\n" if n else "") + (text.spec["title"] if chart else name) + "\n", style="cyan")
+        body.append_text(_chart_styled(chart_rows(text.spec, CHART_PANEL_WIDTH, _chart_fine(), False)[0]) if chart else Text(text))
     return Panel(body, title=f"[cyan]{escape(title)}[/cyan]", title_align="left", border_style="dim cyan",
                  box=_panel_box(), padding=(0, 1))
 
@@ -11504,6 +11701,691 @@ def scratchpad(section: str, content: str = "") -> str:
     else:
         console.print(_pad_panel({name: _PAD[name]}, "Eustace's notes"))
     return said
+
+
+# =====================================================================
+# CHARTS. One tool takes a small description of a chart (its type, labels and numbers) and Eustace draws it:
+# the model never lays out characters itself, which costs tokens and comes out crooked. The drawing is plain
+# text cells, so the same chart goes in the conversation, in the side panel and in a summary. Every series has
+# its own fill or line pattern or marker as well as its own color, and every bar its number, so nothing is told
+# by color alone. Two sets of characters: the fine one (eighths of a cell) for the star font and hosted
+# terminals, and one that keeps to what every classic console font has (full, half and shaded blocks, single
+# and double lines).
+# A chart that fits comfortably in the side panel goes into Eustace's notes; any other is printed in the
+# conversation. Eustace decides that from the drawn size, so the model does not have to know the window.
+# =====================================================================
+
+CHART_TYPES = ("bar", "stacked", "share", "column", "line", "spark", "scatter")
+_CHART_ALIASES = {
+    "bars": "bar", "hbar": "bar", "horizontal_bar": "bar", "barh": "bar", "grouped": "bar", "grouped_bar": "bar",
+    "stacked_bar": "stacked", "stack": "stacked",
+    "pie": "share", "donut": "share", "doughnut": "share", "proportion": "share", "percent": "share", "shares": "share",
+    "columns": "column", "vbar": "column", "vertical_bar": "column", "histogram": "column",
+    "lines": "line", "trend": "line", "area": "line", "time_series": "line", "timeseries": "line",
+    "sparkline": "spark", "sparklines": "spark", "sparks": "spark",
+    "scatterplot": "scatter", "scatter_plot": "scatter", "points": "scatter", "xy": "scatter",
+}
+# Eight hues in a fixed order, picked for a dark window and checked for people who do not see every color
+# (neighbors stay apart). A ninth part is never a new color: the smallest parts are added up as "Other".
+CHART_COLORS = ("#338ced", "#e76624", "#00a888", "#d28e05", "#e24d8b", "#0aac23", "#9887ef", "#eb6263")
+_CHART_FILLS = "█▓▒░"                # a series' fill; with the color, never instead of it
+_CHART_MARKS = "•■▲○"                # a series' marker in a scatter chart, and the third and fourth line
+_CHART_LINES = ("─│╭╮╰╯", "═║╔╗╚╝")  # level, upright, and the four corners: first and second line
+_EIGHTHS = " ▏▎▍▌▋▊▉"
+_LEVELS = " ▁▂▃▄▅▆▇█"
+MAX_CHART_SERIES = 4                 # series told apart by pattern: bar groups, lines, scatter
+MAX_CHART_PARTS = 8                  # parts of a whole, and the layers of a stacked bar
+MAX_CHART_ROWS = 30                  # labels drawn as rows; the rest are counted
+MAX_CHART_VALUES = 2000              # numbers in one series
+MAX_CHART_TITLE = 80
+MAX_CHART_WIDTH = 76
+CHART_MIN_WIDTH = 24                 # nothing is drawn narrower than this, whatever is asked
+MAX_CHART_BAR = 40                   # cells in the longest bar: longer ones are no easier to compare
+CHART_PAD_ROWS = 9                   # a chart no taller than this, with nothing shortened, fits the side panel comfortably
+_CHART_MISSING = ("", "-", "–", "—", "n/a", "na", "none", "null", "nan")
+Row = list                           # one drawn row: [(key, text)], key a series number, "dim", or None for plain text
+
+
+def _chart_drawable(number: float) -> float:
+    """number, unless it is too large to put on a scale with others (the arithmetic of a scale runs out)."""
+    if abs(number) > 1e15:
+        raise ValueError(number)
+    return number
+
+
+def _chart_number(value):
+    """A number as the model sent it: 48750, "48,750", "$48,750", "45%", "(1,200)". None for a gap; raises
+    ValueError for anything else."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(repr(value))
+    if isinstance(value, (int, float)):
+        return _chart_drawable(float(value)) if math.isfinite(value) else None
+    if not isinstance(value, str):
+        raise ValueError(repr(value))
+    s = value.strip()
+    if s.lower() in _CHART_MISSING:
+        return None
+    negative = s.startswith("(") and s.endswith(")")
+    s = re.sub(r"[,$€£¥%\s_]", "", s.strip("()"))
+    scale = {"k": 1e3, "m": 1e6, "b": 1e9}.get(s[-1:].lower(), 1) if s[-1:].isalpha() else 1
+    number = float(s[:-1] if scale != 1 else s) * scale   # ValueError for text that is not a number
+    if not math.isfinite(number):
+        return None
+    return _chart_drawable(-number if negative else number)
+
+
+def _chart_num(v: float, short: bool = False) -> str:
+    a = abs(v)
+    if a >= 1e7 or (short and a >= 1e4):
+        for size, letter in ((1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "K")):
+            if a >= size:
+                return f"{v / size:.1f}".removesuffix(".0") + letter
+    if a >= 1e15:
+        return f"{v:.2g}"
+    if v == int(v):
+        return f"{int(v):,}"
+    if short:   # three figures say enough beside an axis or in a narrow column
+        return f"{v:,.0f}" if a >= 1000 else f"{float(f'{v:.3g}'):g}"
+    text = f"{v:,.1f}" if a >= 100 else f"{v:,.2f}" if a >= 0.1 else f"{v:.2g}"
+    return text.rstrip("0").rstrip(".") if "." in text and "e" not in text else text
+
+
+def _chart_value(v, unit: str = "", short: bool = False) -> str:
+    if v is None:
+        return "n/a"
+    text = _chart_num(v, short)
+    if unit in ("$", "€", "£", "¥"):
+        return ("-" if text.startswith("-") else "") + unit + text.lstrip("-")
+    return text + ("%" if unit == "%" else f" {unit}" if unit else "")
+
+
+def _chart_fit(text: str, width: int) -> str:
+    """text in exactly width cells: padded, or cut with an ellipsis."""
+    if cell_len(text) > width:
+        text = set_cell_size(text, max(width - 1, 0)).rstrip() + "…" if width > 0 else ""
+    return set_cell_size(text, width)
+
+
+def _chart_split(sizes: list[float], cells: int, least: bool = True) -> list[int]:
+    """cells shared out in proportion to sizes, each to a whole number, adding up exactly (largest remainders
+    first). least: a part that is more than nothing gets a cell while there are cells to give."""
+    total = sum(sizes)
+    if total <= 0 or cells <= 0:
+        return [0] * len(sizes)
+    exact = [s / total * cells for s in sizes]
+    out = [int(e) for e in exact]
+    for i in sorted(range(len(sizes)), key=lambda i: (out[i] - exact[i], i))[:cells - sum(out)]:
+        out[i] += 1
+    for i, s in enumerate(sizes if least else ()):
+        if s > 0 and out[i] == 0 and max(out) > 1:
+            out[out.index(max(out))] -= 1
+            out[i] = 1
+    return out
+
+
+def _chart_bar(cells: float, series: int, fine: bool, negative: bool = False) -> str:
+    """A bar of that many cells. The first series is solid and ends on a part of a cell; the others are shaded,
+    which only whole cells can be. A value that is more than nothing always shows."""
+    if cells <= 0:
+        return ""
+    if series % len(_CHART_FILLS):
+        return _CHART_FILLS[series % len(_CHART_FILLS)] * max(round(cells), 1)
+    if negative or not fine:
+        full, half = divmod(max(round(cells * 2), 1), 2)
+        return ("▐" if half else "") + "█" * full if negative else "█" * full + ("▌" if half else "")
+    full, part = divmod(max(round(cells * 8), 1), 8)
+    return "█" * full + (_EIGHTHS[part] if part else "")
+
+
+def _chart_legend(names: list[str], marks: list[str], width: int) -> list[Row]:
+    """What each pattern stands for, as many to a row as fit."""
+    rows: list[Row] = [[]]
+    used = 0
+    for n, (name, mark) in enumerate(zip(names, marks)):
+        name = _chart_fit(name, min(cell_len(name), max(width - cell_len(mark) - 1, 1)))
+        need = cell_len(mark) + 1 + cell_len(name)
+        if used and used + 2 + need > width:
+            rows.append([])
+            used = 0
+        if used:
+            rows[-1].append((None, "  "))
+            used += 2
+        rows[-1] += [(n, mark), (None, " " + name)]
+        used += need
+    return rows
+
+
+def _chart_bars(spec: dict, width: int, fine: bool, _tall: bool) -> tuple[list[Row], bool, list[str]]:
+    labels, series, unit = spec["labels"], spec["series"], spec["unit"]
+    notes = []
+    stacked = spec["type"] == "stacked"
+    most = MAX_CHART_ROWS if stacked else max(MAX_CHART_ROWS // len(series), 1)   # side by side, each series is a row
+    if len(labels) > most:
+        notes.append(f"the first {most} of {len(labels)} labels are drawn")
+        labels = labels[:most]
+    values = [[s["values"][i] for s in series] for i in range(len(labels))]
+    ends = [sum(v or 0 for v in row) for row in values] if stacked else [v for row in values for v in row if v is not None]
+    low, high = min([0.0] + ends), max([0.0] + ends)
+    span = (high - low) or 1.0
+    shown = [[_chart_value(sum(v or 0 for v in row), unit)] if stacked else [_chart_value(v, unit) for v in row] for row in values]
+    if max(cell_len(t) for row in shown for t in row) > max(width // 4, 6):
+        shown = [[_chart_value(sum(v or 0 for v in row), unit, True)] if stacked else [_chart_value(v, unit, True) for v in row]
+                 for row in values]
+    value_w = max(cell_len(t) for row in shown for t in row)
+    longest = max(cell_len(label) for label in labels)
+    label_w = min(longest, max(width - value_w - 2 - max(width // 3, 6), 4))
+    room = min(max(width - label_w - value_w - 2, 3), MAX_CHART_BAR)
+    tight = label_w < longest
+    zero = round(-low / span * room)
+    rows: list[Row] = []
+    for i, label in enumerate(labels):
+        if stacked:
+            sizes = [max(v or 0, 0) for v in values[i]]
+            cells = _chart_split(sizes, round(sum(sizes) / span * room))
+            bar = [(n, _CHART_FILLS[n % len(_CHART_FILLS)] * c) for n, c in enumerate(cells) if c]
+            drawn = sum(cells)
+            rows.append([(None, _chart_fit(label, label_w) + " "), *bar, (None, " " * (room - drawn + 1) + shown[i][0].rjust(value_w))])
+            continue
+        for n, v in enumerate(values[i]):
+            bar = _chart_bar(abs(v or 0) / span * room, n, fine, (v or 0) < 0)
+            bar = bar[-zero:] if (v or 0) < 0 and zero else bar[:room - zero]
+            before = zero - len(bar) if (v or 0) < 0 else zero
+            rows.append([(None, _chart_fit(label if n == 0 else "", label_w) + " " + " " * before), (n, bar),
+                         (None, " " * (room - before - len(bar) + 1) + shown[i][n].rjust(value_w))])
+    if len(series) > 1:
+        rows += _chart_legend([s["name"] for s in series], [_CHART_FILLS[n % len(_CHART_FILLS)] * 2 for n in range(len(series))], width)
+    return rows, tight, notes
+
+
+def _chart_share(spec: dict, width: int, _fine: bool, tall: bool) -> tuple[list[Row], bool, list[str]]:
+    """Parts of one whole: a strip the width of the chart cut into the parts, and under it each part's pattern,
+    name, percent and number. It is what a pie is for, in a shape a row of text can show."""
+    unit, notes = spec["unit"], []
+    parts = [(label, v or 0) for label, v in zip(spec["labels"], spec["series"][0]["values"])]
+    if len(parts) > MAX_CHART_PARTS:
+        keep = sorted(sorted(range(len(parts)), key=lambda i: -parts[i][1])[:MAX_CHART_PARTS - 1])
+        rest = [p for i, p in enumerate(parts) if i not in keep]
+        parts = [parts[i] for i in keep] + [(f"Other ({len(rest)})", sum(v for _, v in rest))]
+        notes.append(f"the {len(rest)} smallest parts are added up as Other")
+    total = sum(v for _, v in parts)
+    strip = _chart_split([v for _, v in parts], min(width, MAX_CHART_BAR + 12))
+    rows: list[Row] = [[(n, _CHART_FILLS[n % len(_CHART_FILLS)] * c) for n, c in enumerate(strip) if c]]
+    percents = _chart_split([v for _, v in parts], 100, least=False)
+    percent = [f"{p}%" if p or not v else "<1%" for p, (_, v) in zip(percents, parts)]
+    shown = [_chart_value(v, unit) for _, v in parts]
+    if max(map(cell_len, shown)) > max(width // 4, 6):
+        shown = [_chart_value(v, unit, True) for _, v in parts]
+    value_w = max(map(cell_len, shown))
+    longest = max(cell_len(label) for label, _ in parts)
+    with_values = width - 3 - 5 - value_w - 1 >= min(longest, 10)
+    label_w = min(longest, width - 3 - 5 - (value_w + 1 if with_values else 0))
+    for n, (label, _) in enumerate(parts):
+        rows.append([(n, _CHART_FILLS[n % len(_CHART_FILLS)] * 2), (None, " " + _chart_fit(label, label_w) + percent[n].rjust(5)
+                                                                   + (" " + shown[n].rjust(value_w) if with_values else ""))])
+    if tall or with_values:
+        rows.append([("dim", _chart_fit("Total", label_w + 3) + "100%".rjust(5) + (" " + _chart_value(total, unit, shown != [_chart_value(v, unit) for _, v in parts]).rjust(value_w) if with_values else ""))])
+    return rows, label_w < longest or not with_values, notes
+
+
+def _chart_buckets(values: list, count: int) -> list:
+    """values in count buckets, each the mean of what falls in it (None where nothing does)."""
+    out = []
+    for b in range(count):
+        chunk = [v for v in values[b * len(values) // count:max((b + 1) * len(values) // count, b * len(values) // count + 1)] if v is not None]
+        out.append(sum(chunk) / len(chunk) if chunk else None)
+    return out
+
+
+def _chart_stretch(values: list, count: int) -> list:
+    """values spread over count columns: fewer columns than values are bucket means, more are straight lines
+    between the values. A gap stays a gap."""
+    n = len(values)
+    if n > count:
+        return _chart_buckets(values, count)
+    if n == 1:
+        return [values[0]] * count
+    out = []
+    for x in range(count):
+        at = x * (n - 1) / (count - 1) if count > 1 else 0
+        left = min(int(at), n - 2)
+        a, b = values[left], values[left + 1]
+        share = at - left
+        out.append(a if share < 1e-9 else b if share > 1 - 1e-9 else None if a is None or b is None else a + (b - a) * share)
+    return out
+
+
+def _chart_axis(texts: list[str], at: list[int], width: int) -> str:
+    """One row of axis labels, each starting at (or pulled back to fit by) its column; one that would run into
+    the label before it is left out."""
+    row, end = [" "] * width, -2
+    for text, x in sorted(zip(texts, at), key=lambda pair: pair[1]):
+        text = text[:width]
+        x = max(min(x, width - len(text)), 0)
+        if x > end + 1 and text:
+            row[x:x + len(text)] = text
+            end = x + len(text) - 1
+    return "".join(row).rstrip()
+
+
+def _chart_x_labels(labels: list[str], columns: list[int], width: int) -> str:
+    """The labels under a plot: all of them when they fit, else the first, the last and the ones between that
+    have room."""
+    labels = [cell_len(label) == len(label) and label or label.encode("ascii", "replace").decode() for label in labels]
+    if not labels:
+        return ""
+    picks = list(range(len(labels)))
+    while len(picks) > 2 and sum(len(labels[i]) + 1 for i in picks) > width:
+        picks = picks[:-1:2] + [picks[-1]]
+    first, last = picks[0], picks[-1]
+    row = _chart_axis([labels[i] for i in (first, last) if i in picks] + [labels[i] for i in picks[1:-1]],
+                      [columns[i] for i in (first, last) if i in picks] + [columns[i] for i in picks[1:-1]], width)
+    return row
+
+
+def _chart_gutter(top: str, bottom: str, height: int, middle: str = "") -> list[str]:
+    """The scale at the left of a plot: its top and bottom values (and the middle one when the plot is tall
+    enough), each with a tick."""
+    w = max(cell_len(top), cell_len(bottom), cell_len(middle))
+    rows = [" " * w + " │"] * height
+    rows[0] = top.rjust(w) + " ┤"
+    rows[-1] = bottom.rjust(w) + " ┤"
+    if middle and height >= 5:
+        rows[height // 2] = middle.rjust(w) + " ┤"
+    return rows
+
+
+def _chart_columns(spec: dict, width: int, fine: bool, tall: bool) -> tuple[list[Row], bool, list[str]]:
+    values, unit = spec["series"][0]["values"], spec["unit"]
+    labels = spec["labels"] or [str(n + 1) for n in range(len(values))]
+    height = 7 if tall else 4
+    high = max([v for v in values if v is not None] + [0.0]) or 1.0
+    gutter = _chart_gutter(_chart_value(high, unit, True), _chart_value(0.0, unit, True), height)
+    room = max(width - cell_len(gutter[0]), 4)
+    tight = len(values) > room
+    if tight:
+        values = _chart_buckets(values, room)
+        labels = [labels[b * len(labels) // room] for b in range(room)]
+    n = len(values)
+    wide = max(min((room + 1) // n - 1, 6 if tall else 3), 1)
+    gap = 1 if n * (wide + 1) - 1 <= room else 0
+    steps = 8 if fine else 2
+    glyphs = _LEVELS if fine else " ▄█"
+    level = [0 if not v else max(round(v / high * height * steps), 1) for v in values]
+    rows: list[Row] = []
+    for r in range(height - 1, -1, -1):
+        cells = (" " * gap).join(glyphs[min(max(lv - r * steps, 0), steps)] * wide for lv in level)
+        rows.append([("dim", gutter[height - 1 - r]), (0, cells.rstrip())])
+    lead = " " * cell_len(gutter[0])
+    rows.append([("dim", lead + _chart_x_labels(labels, [i * (wide + gap) for i in range(n)], room))])
+    return rows, tight, []
+
+
+def _chart_spark(spec: dict, width: int, fine: bool, _tall: bool) -> tuple[list[Row], bool, list[str]]:
+    """One small row a series: its name, its shape from its lowest to its highest value, and where it started
+    and ended."""
+    unit = spec["unit"]
+    names = [s["name"] for s in spec["series"]]
+    name_w = min(max(map(cell_len, names)), max(width // 3, 4)) if any(names) else 0
+    ends = []
+    for s in spec["series"]:
+        real = [v for v in s["values"] if v is not None]
+        ends.append(f"{_chart_value(real[0], unit, True)}→{_chart_value(real[-1], unit, True)}" if real else "n/a")
+    end_w = max(map(cell_len, ends))
+    room = min(max(width - (name_w + 1 if name_w else 0) - end_w - 1, 4), MAX_CHART_BAR)
+    tight = name_w < max(map(cell_len, names)) or any(len(s["values"]) > room for s in spec["series"])
+    steps, height, glyphs = (8, 1, _LEVELS) if fine else (2, 2, " ▄█")
+    rows: list[Row] = []
+    for n, s in enumerate(spec["series"]):
+        values = _chart_buckets(s["values"], room) if len(s["values"]) > room else s["values"]
+        real = [v for v in values if v is not None]
+        low, high = (min(real), max(real)) if real else (0.0, 1.0)
+        span = (high - low) or 1.0
+        level = [0 if v is None else 1 + round((v - low) / span * (height * steps - 1)) if high > low else (height * steps + 1) // 2
+                 for v in values]
+        for r in range(height - 1, -1, -1):
+            cells = "".join(glyphs[min(max(lv - r * steps, 0), steps)] for lv in level)
+            last = r == 0
+            rows.append([(None, (_chart_fit(names[n] if last else "", name_w) + " ") if name_w else ""), (n, cells),
+                         (None, " " + ends[n] if last else "")])
+    return rows, tight, []
+
+
+def _chart_plot_size(width: int, gutter: int, tall: bool) -> tuple[int, int]:
+    return max(width - gutter, 6), (9 if tall else 5)
+
+
+def _chart_lines(spec: dict, width: int, _fine: bool, tall: bool) -> tuple[list[Row], bool, list[str]]:
+    series, unit = spec["series"], spec["unit"]
+    real = [v for s in series for v in s["values"] if v is not None]
+    low, high = min(real), max(real)
+    if low == high:
+        low, high = low - 1, high + 1
+    top, bottom, middle = (_chart_value(v, unit, True) for v in (high, low, (high + low) / 2))
+    gutter_w = max(map(cell_len, (top, bottom, middle))) + 2
+    points = max(len(s["values"]) for s in series)
+    room, height = _chart_plot_size(width, gutter_w, tall)
+    plot = min(room, 60) if points > 1 else min(room, 3)
+    gutter = _chart_gutter(top, bottom, height, middle)
+    grid: list[list[tuple]] = [[(None, " ")] * plot for _ in range(height)]
+    for n, s in enumerate(series):
+        ys = _chart_stretch(s["values"], plot)
+        at = [None if y is None else round((y - low) / (high - low) * (height - 1)) for y in ys]
+        for x, r in enumerate(at):
+            if r is None:
+                continue
+            if n >= len(_CHART_LINES):
+                grid[height - 1 - r][x] = (n, _CHART_MARKS[n % len(_CHART_MARKS)])
+                continue
+            flat, up, top_left, top_right, bottom_left, bottom_right = _CHART_LINES[n]
+            before = at[x - 1] if x else None
+            if before is None or before == r:
+                grid[height - 1 - r][x] = (n, flat)
+                continue
+            rising = r > before
+            grid[height - 1 - before][x] = (n, bottom_right if rising else top_right)
+            grid[height - 1 - r][x] = (n, top_left if rising else bottom_left)
+            for between in range(min(before, r) + 1, max(before, r)):
+                grid[height - 1 - between][x] = (n, up)
+    rows = [[("dim", gutter[i])] + _chart_runs(grid[i]) for i in range(height)]
+    labels = spec["labels"]
+    if labels:
+        columns = [round(i * (plot - 1) / (len(labels) - 1)) if len(labels) > 1 else 0 for i in range(len(labels))]
+        rows.append([("dim", " " * cell_len(gutter[0]) + _chart_x_labels(labels, columns, plot))])
+    if len(series) > 1:
+        marks = [_CHART_LINES[n][0] * 2 if n < len(_CHART_LINES) else _CHART_MARKS[n % len(_CHART_MARKS)] * 2 for n in range(len(series))]
+        rows += _chart_legend([s["name"] for s in series], marks, width)
+    return rows, points > room, []
+
+
+def _chart_runs(cells: list[tuple]) -> Row:
+    """A row of single cells as runs of the same key, with nothing drawn after the last mark."""
+    row: Row = []
+    for key, ch in cells:
+        if row and row[-1][0] == key:
+            row[-1] = (key, row[-1][1] + ch)
+        else:
+            row.append((key, ch))
+    if row and row[-1][0] is None:
+        row[-1] = (None, row[-1][1].rstrip())
+    return [part for part in row if part[1]]
+
+
+def _chart_scatter(spec: dict, width: int, _fine: bool, tall: bool) -> tuple[list[Row], bool, list[str]]:
+    series, unit = spec["series"], spec["unit"]
+    points = [p for s in series for p in s["values"]]
+    xs, ys = [p[0] for p in points], [p[1] for p in points]
+    (x_low, x_high), (y_low, y_high) = ((lo - 1, hi + 1) if lo == hi else (lo, hi) for lo, hi in ((min(xs), max(xs)), (min(ys), max(ys))))
+    top, bottom = _chart_value(y_high, unit, True), _chart_value(y_low, unit, True)
+    room, height = _chart_plot_size(width, max(cell_len(top), cell_len(bottom)) + 2, tall)
+    height += 2 if tall else 1
+    plot = min(room, 56)
+    gutter = _chart_gutter(top, bottom, height)
+    grid: list[list[tuple]] = [[(None, " ")] * plot for _ in range(height)]
+    for n, s in enumerate(series):
+        for x, y in s["values"]:
+            col = round((x - x_low) / (x_high - x_low) * (plot - 1))
+            row = height - 1 - round((y - y_low) / (y_high - y_low) * (height - 1))
+            held = grid[row][col][0]
+            grid[row][col] = (n, _CHART_MARKS[n % len(_CHART_MARKS)]) if held in (None, n) else ("dim", "*")
+    rows = [[("dim", gutter[i])] + _chart_runs(grid[i]) for i in range(height)]
+    low_text, high_text = _chart_num(x_low, True), _chart_num(x_high, True)
+    rows.append([("dim", " " * cell_len(gutter[0]) + _chart_axis([low_text, high_text], [0, plot - len(high_text)], plot))])
+    if len(series) > 1:
+        rows += _chart_legend([s["name"] for s in series], [_CHART_MARKS[n % len(_CHART_MARKS)] for n in range(len(series))], width)
+    if any(key == "dim" and ch == "*" for line in grid for key, ch in line):
+        rows.append([("dim", "* two series meet here")])
+    return rows, False, []
+
+
+_CHART_DRAW = {"bar": _chart_bars, "stacked": _chart_bars, "share": _chart_share, "column": _chart_columns,
+               "spark": _chart_spark, "line": _chart_lines, "scatter": _chart_scatter}
+
+
+def chart_rows(spec: dict, width: int, fine: bool = True, tall: bool = True) -> tuple[list[Row], bool, list[str]]:
+    """The chart drawn in rows no wider than width cells. Also: whether anything had to be shortened or thinned
+    to make it fit (which keeps it out of the side panel), and what of the data is not shown at all (which the
+    model is told). tall: the roomier plot of the conversation, not the side panel's."""
+    width = max(width, CHART_MIN_WIDTH)
+    rows, tight, notes = _CHART_DRAW[spec["type"]](spec, width, fine, tall)
+    if spec["note"]:
+        rows += [[("dim", row)] for row in _pad_rows(spec["note"], width)[:3]]
+    out = []
+    for row in rows:   # whatever the drawing above did, no row is wider than was asked
+        room, kept = width, []
+        for key, text in row:
+            if cell_len(text) > room:
+                text, tight = set_cell_size(text, room).rstrip(), True
+            room -= cell_len(text)
+            if text:
+                kept.append((key, text))
+        out.append(kept)
+    return out, tight, notes
+
+
+def chart_text(rows: list[Row]) -> str:
+    return "\n".join("".join(text for _, text in row).rstrip() for row in rows)
+
+
+def _chart_series(raw, scatter: bool, where: str, xs: list = ()) -> list:
+    if not isinstance(raw, list) or not raw:
+        raise ValueError(f"{where} must be a list of numbers.")
+    if scatter and not any(isinstance(item, (list, tuple, dict)) for item in raw):   # y values, with the x values as the labels
+        if len(xs) != len(raw):
+            raise ValueError(f"{where} holds {len(raw)} values and there are {len(xs)} labels. In a scatter chart the labels "
+                             "are the x values, one for each y value.")
+        raw = [[x, y] for x, y in zip(xs, raw)]
+    if len(raw) > MAX_CHART_VALUES:
+        raise ValueError(f"{where} holds {len(raw)} values; {MAX_CHART_VALUES} is the most.")
+    out = []
+    for n, item in enumerate(raw, 1):
+        try:
+            if scatter:
+                if isinstance(item, dict):
+                    item = [item.get("x"), item.get("y")]
+                if not isinstance(item, (list, tuple)) or len(item) != 2:
+                    raise ValueError
+                point = (_chart_number(item[0]), _chart_number(item[1]))
+                if None not in point:
+                    out.append(point)
+            else:
+                out.append(_chart_number(item))
+        except (ValueError, OverflowError):
+            raise ValueError(f"{where}: item {n} ({_clean_line(repr(item), 40)}) is not " + (
+                "two numbers. In a scatter chart the labels are the x values and the values the y values." if scatter
+                else "a number that can be drawn.")) from None
+    return out
+
+
+def chart_spec(type, title="", labels=None, values=None, series=None, unit="", note="") -> tuple[dict | None, str]:
+    """What the model sent, checked and put in one shape: (spec, "") or (None, what is wrong with it). Nothing
+    here raises, whatever comes in."""
+    kind = re.sub(r"[\s-]+", "_", type.strip().lower()) if isinstance(type, str) else ""
+    kind = _CHART_ALIASES.get(kind, kind)
+    if kind.endswith("_chart"):
+        kind = _CHART_ALIASES.get(kind[:-6], kind[:-6])
+    if kind not in CHART_TYPES:
+        return None, f"Error: no chart type {_clean_line(repr(type), 40)}. The types are: {', '.join(CHART_TYPES)}."
+    scatter = kind == "scatter"
+    if isinstance(labels, str):
+        labels = [part.strip() for part in labels.split(",")]
+    if labels is not None and not isinstance(labels, list):
+        return None, "Error: labels must be a list of short texts."
+    xs = labels or []
+    labels = [_clean_line(label if isinstance(label, str) else "" if label is None else str(label), 40) for label in xs]
+    if isinstance(series, dict):
+        series = [series] if "values" in series else [{"name": name, "values": vals} for name, vals in series.items()]
+    if series is not None and not isinstance(series, list):
+        return None, "Error: series must be a list of {name, values}."
+    if series and all(not isinstance(s, dict) for s in series):   # the numbers themselves, sent as series
+        series, values = None, values if values else series
+    try:
+        if series:
+            if values:
+                return None, "Error: give the numbers once: values for one series, or series for several."
+            out = []
+            for n, s in enumerate(series, 1):
+                if not isinstance(s, dict):
+                    return None, f"Error: series {n} must be an object with a name and its values."
+                name = _clean_line(s.get("name") if isinstance(s.get("name"), str) else "", 30) or f"Series {n}"
+                out.append({"name": name, "values": _chart_series(s.get("values", s.get("points")), scatter, f"series {n} ({name})", xs)})
+        else:
+            out = [{"name": "", "values": _chart_series(values, scatter, "values", xs)}]
+    except ValueError as e:
+        return None, f"Error: {e}"
+    most = MAX_CHART_PARTS if kind == "stacked" else 1 if kind in ("share", "column") else MAX_CHART_SERIES if kind != "spark" else MAX_PAD_LINES
+    if len(out) > most:
+        hint = {"share": " Use stacked to compare the make-up of several wholes.", "column": " Use bar or line for several series."}.get(kind, "")
+        return None, f"Error: a {kind} chart takes {most} series at most, and this has {len(out)}.{hint}"
+    if len({s["name"].lower() for s in out}) < len(out):
+        return None, "Error: two series have the same name."
+    if scatter:
+        labels, out = [], [s for s in out if s["values"]]   # a series whose every point has a gap in it is not there
+        if not out:
+            return None, "Error: there are no points to draw."
+    else:
+        longest = max(len(s["values"]) for s in out)
+        if not any(v is not None for s in out for v in s["values"]):
+            return None, "Error: there are no numbers to draw."
+        by_label = kind in ("bar", "stacked", "share")
+        if by_label and not labels:
+            return None, f"Error: a {kind} chart needs labels, one for each value."
+        if labels and len(labels) != longest and (by_label or kind == "column"):
+            return None, f"Error: there are {len(labels)} labels and {longest} values. They must match one to one."
+        if labels and kind == "line" and len(labels) not in (2, longest):
+            return None, (f"Error: there are {len(labels)} labels and {longest} values. Give one label for each value, "
+                          "or two: the first and the last.")
+        if any(len(s["values"]) != longest for s in out) and kind != "spark":
+            return None, "Error: every series needs the same number of values. Use null for a gap."
+        if kind in ("stacked", "share", "column") and any(v is not None and v < 0 for s in out for v in s["values"]):
+            return None, f"Error: a {kind} chart cannot show values below zero. Use bar" + (" or line." if kind == "column" else ".")
+        if kind == "share" and sum(v or 0 for v in out[0]["values"]) <= 0:
+            return None, "Error: the parts add up to nothing, so there is no whole to split."
+        if kind == "spark" and labels:
+            labels = []
+    unit = _clean_line(unit if isinstance(unit, str) else "", 8)
+    return {"type": kind, "title": _clean_line(title if isinstance(title, str) else "", MAX_CHART_TITLE), "labels": labels,
+            "series": out, "unit": unit, "note": _clean_line(note if isinstance(note, str) else "", 200)}, ""
+
+CHART_IN_PANEL = "Chart added to the side panel"
+_CHART_FIELDS = ("type", "title", "labels", "values", "series", "unit", "note")
+
+
+def _chart_arguments(args) -> bool:
+    """Whether args can be handed to chart_spec as they are (a saved conversation can hold anything)."""
+    return isinstance(args, dict) and "type" in args and set(args) <= set(_CHART_FIELDS)
+
+
+def _chart_call(spec: dict) -> dict:
+    """The chart tool's arguments that give this chart again."""
+    numbers = lambda s: [list(v) for v in s["values"]] if spec["type"] == "scatter" else s["values"]
+    one = len(spec["series"]) == 1 and not spec["series"][0]["name"]
+    return {"type": spec["type"], "title": spec["title"], "labels": spec["labels"], "unit": spec["unit"], "note": spec["note"],
+            **({"values": numbers(spec["series"][0])} if one else {"series": [{"name": s["name"], "values": numbers(s)} for s in spec["series"]]})}
+CHART_SHOWN = "Chart shown in the conversation"
+
+
+class ChartNote(str):
+    """A chart among Eustace's notes. It is the chart's text, so everything that reads a section reads this one
+    too (a summary, /scratchpad); it also holds what the chart is of, so the panel can draw it in color and in
+    the characters the window's font has."""
+    spec: dict
+
+    def __new__(cls, spec: dict):
+        self = super().__new__(cls, chart_text(chart_rows(spec, CHART_PANEL_WIDTH, True, False)[0]))
+        self.spec = spec
+        return self
+
+
+CHART_PANEL_WIDTH = 30               # the side panel's text width (SIDE_PANEL_WIDTH - 2)
+
+
+def _chart_fine() -> bool:
+    """Whether this window's font has the eighths of a cell (see _refresh_star)."""
+    return not _STAR["plain"]
+
+
+def _chart_pad_name(spec: dict) -> str:
+    return _clean_line(spec["title"], MAX_PAD_NAME) or "Chart"
+
+
+def _chart_into_pad(pad: dict[str, str], spec: dict) -> str:
+    """Puts the chart among the notes under its title, in the place of a section of that name if there is one."""
+    name = _chart_pad_name(spec)
+    held = next((key for key in pad if key.lower() == name.lower()), None)
+    if held is not None and held != name:
+        items = [(name if key == held else key, value) for key, value in pad.items()]
+        pad.clear()
+        pad.update(items)
+    pad[name] = ChartNote(spec)
+    return name
+
+
+def _chart_fits_panel(spec: dict, pad: dict[str, str]) -> bool:
+    """Whether the chart goes in the side panel: the window has room for the panel (a chart brings it up, as a
+    note does) with the notes unfolded, the chart drawn at the panel's width loses nothing and is short, and the
+    notes have a place and the rows for it."""
+    if SCREEN is None or not SCREEN.side_fits() or pad_hidden():
+        return False
+    rows, tight, left_out = chart_rows(spec, CHART_PANEL_WIDTH, _chart_fine(), False)
+    name = _chart_pad_name(spec)
+    held = next((key for key in pad if key.lower() == name.lower()), None)
+    if tight or left_out or len(rows) > CHART_PAD_ROWS or cell_len(spec["title"]) > CHART_PANEL_WIDTH:
+        return False
+    if held is None and len(pad) >= MAX_PAD_SECTIONS:
+        return False
+    others = sum(1 + len(_pad_rows(text, CHART_PANEL_WIDTH)) for key, text in pad.items() if key != held)
+    return others + 1 + len(rows) <= SCREEN.side_note_rows()
+
+
+def _chart_styled(rows: list[Row], indent: str = "") -> Text:
+    out = Text()
+    for n, row in enumerate(rows):
+        out.append(("\n" if n else "") + indent)
+        for key, text in row:
+            out.append(_sym(text), style=CHART_COLORS[key % len(CHART_COLORS)] if isinstance(key, int) else "dim" if key else "")
+    return out
+
+
+@tool(
+    "Drawing chart",
+    type="bar (compare amounts), stacked (what several totals are made of), share (the parts of one whole, as a pie "
+         "would show), column or line (change over time), spark (one-row trends), scatter (how two measures relate).",
+    title="What the chart shows, in a few words.",
+    labels="One label per value: the categories, or the dates along a line. For scatter, the x values.",
+    values="The numbers, for one series.",
+    series={"type": "array", "description": "For several series, instead of values.",
+            "items": {"type": "object", "properties": {"name": {"type": "string"}, "values": {"type": "array", "items": {"type": "number"}}},
+                      "required": ["name", "values"]}},
+    unit="Unit of the numbers, such as $ or %.",
+    note="A one-line caveat or source, shown under the chart.",
+)
+def chart(type: str, title: str, labels: list[str] | None = None, values: list[float] | None = None,
+          series: list[dict] | None = None, unit: str = "", note: str = "") -> str:
+    """Draw a chart for the user from numbers you already have. Send the data only: Eustace lays it out and puts a
+    small chart in the side panel and a larger one in the conversation. Use one when the shape of the numbers is
+    the point: which amounts are larger, what a total is made of, how something moved over time, how two measures
+    relate. One or two numbers read better in a sentence, and figures to look up one by one in a table. The user
+    sees the chart with its numbers, so your reply says what it shows without listing them again. A chart with
+    the title of one already in the side panel replaces it. For a chart inside an Excel or PowerPoint file, give
+    the same fields to update_excel or write_pptx. Needs no approval."""
+    spec, problem = chart_spec(type, title, labels, values, series, unit, note)
+    if spec is None:
+        return problem
+    if not spec["title"]:
+        return "Error: the chart needs a title that says what it shows."
+    if _chart_fits_panel(spec, _PAD):
+        name = _chart_into_pad(_PAD, spec)
+        console.print(f"  [dim green]✓ Chart in the side panel: {escape(name)}[/dim green]")
+        return f"{CHART_IN_PANEL}, under {name}. It stays there until a chart or note of that name replaces it."
+    width = max(min(console.width - 6, MAX_CHART_WIDTH), CHART_PANEL_WIDTH)
+    rows, _, left_out = chart_rows(spec, width, _chart_fine(), True)
+    console.print()
+    console.print(Text("  " + spec["title"], style="bold"))
+    console.print(_chart_styled(rows, "  "), no_wrap=True, overflow="crop", highlight=False)
+    console.print()
+    return CHART_SHOWN + "." + (f" Not all of it fits: {'; '.join(left_out)}." if left_out else "")
 
 
 # =====================================================================
@@ -11955,7 +12837,7 @@ def ask_user(question: str, options: list[str] | None = None) -> str:
 # ---------------------------------------------------------------------
 
 HEADLESS_ONLY_TOOLS = {"report_problem"}
-WINDOW_ONLY_TOOLS = {"scratchpad"}   # notes for someone reading along: a run with -p has nobody
+WINDOW_ONLY_TOOLS = {"scratchpad", "chart"}   # notes and drawings for someone reading along: a run with -p has nobody
 EXIT_PROBLEM = 3
 _PROBLEMS: list[str] = []          # what this run reported
 
@@ -12015,7 +12897,8 @@ def _load_persona() -> str:
 #   - what the user typed suggests it (its `words`);
 #   - a skill's instructions, however they were loaded, or the user name one of its tools;
 #   - the model asked for it with load_tools, or called one of its tools;
-#   - the model called a tool the group comes `after` (the scratchpad, once there is a plan or a checklist).
+#   - the model called a tool the group comes `after` (the scratchpad, once there is a plan or a checklist),
+#     or read a file of a kind it comes `after_reading` (charts, once a spreadsheet has been read).
 # A conversation only grows, so the list only grows: it changes at most once per group, and the start of every
 # request is otherwise the same bytes (see PrefixTests).
 # ---------------------------------------------------------------------
@@ -12049,12 +12932,24 @@ TOOL_GROUPS: dict[str, dict] = {
         "words": (r"scratch[- ]?pads?",),
         "after": ("propose_plan", "update_tasks"),
     },
+    # A chart is for numbers, so the tool comes when the user's words are about amounts or a picture of them, and
+    # when the model has opened a file that is mostly numbers.
+    "charts": {
+        "tools": ("chart",),
+        "words": (r"charts?|graphs?|plots?|pie|visuali[sz]\w+|trends?|break ?downs?|compar(e|es|ed|ing|isons?)|versus|vs|"
+                  r"costs?|spend(ing)?|totals?|percent(ages?)?|how (many|much)|stat(s|istics)|metrics|over time|"
+                  r"per (day|week|month|quarter|year)",),
+        "after": ("project_status",),
+        "after_reading": (".xlsx", ".xlsm", ".xls", ".csv", ".tsv"),
+    },
 }
 _GROUP_OF_TOOL = {name: group for group, spec in TOOL_GROUPS.items() for name in spec["tools"]}
 _GROUP_WORDS = {group: [re.compile(rf"(?<![A-Za-z0-9])(?:{w})(?![A-Za-z0-9])", re.IGNORECASE) for w in spec["words"]]
                 for group, spec in TOOL_GROUPS.items()}
 _GROUPS_AFTER = {name: [g for g, spec in TOOL_GROUPS.items() if name in spec.get("after", ())]
                  for spec in TOOL_GROUPS.values() for name in spec.get("after", ())}
+_GROUPS_READING = {g: re.compile("(?:" + "|".join(map(re.escape, spec["after_reading"])) + r')\s*"', re.IGNORECASE)
+                   for g, spec in TOOL_GROUPS.items() if spec.get("after_reading")}
 _GROUPED_TOOL_NAME = re.compile(r"(?<![A-Za-z0-9_])(?:" + "|".join(sorted(_GROUP_OF_TOOL)) + r")(?![A-Za-z0-9_])")
 
 
@@ -12066,7 +12961,7 @@ def _group_names(value) -> list[str]:
 
 @tool(
     "Getting more tools ready",
-    group="The group to load: documents, outlook, outlook_rules, projects, or scratchpad. Several can be given, "
+    group="The group to load: documents, outlook, outlook_rules, projects, scratchpad, or charts. Several can be given, "
           "separated by commas.",
 )
 def load_tools(group: str) -> str:
@@ -12076,7 +12971,8 @@ def load_tools(group: str) -> str:
     list_inbox, open_email, create_draft_email, emails_to_pdf, print_email_to_pdf, list_calendars, get_calendar);
     outlook_rules (Outlook mail rules and color categories: manage_outlook_rules, manage_outlook_categories);
     projects (a project's record and tracker spreadsheets: project_status, update_project, insert_tracker_row,
-    update_tracker_row); scratchpad (notes the user reads beside the conversation during long work). Load only
+    update_tracker_row); scratchpad (notes the user reads beside the conversation during long work); charts (draw
+    a bar, share, line or scatter chart for the user when numbers read better as a picture: chart). Load only
     what the request needs."""
     asked = _group_names(group)
     unknown = [g for g in asked if g not in TOOL_GROUPS]
@@ -12110,6 +13006,8 @@ def tool_groups_for(messages: list[dict]) -> list[str]:
                 fn = (tc.get("function") if isinstance(tc, dict) else None) or {}
                 name = fn.get("name", "")
                 found.update(_GROUPS_AFTER.get(name, ()))
+                if name == "read_file":   # the path's ending, as it stands in the call's JSON
+                    found.update(g for g, ending in _GROUPS_READING.items() if ending.search(str(fn.get("arguments") or "")))
                 if name in _GROUP_OF_TOOL:
                     found.add(_GROUP_OF_TOOL[name])
                 elif name == "load_skill":
@@ -12994,7 +13892,7 @@ MAX_TOOL_ROUNDS = 40
 ARG_PREVIEW_CHARS = 120
 
 
-SELF_DESCRIBING_TOOLS = {"ask_user", "propose_plan", "update_tasks", "update_todo_list", "scratchpad"}  # they draw their own question, plan, list or note
+SELF_DESCRIBING_TOOLS = {"ask_user", "propose_plan", "update_tasks", "update_todo_list", "scratchpad", "chart"}  # they draw their own question, plan, list, note or chart
 
 # A message that only acknowledges ("okay", "thanks", "got it, thanks!") is answered with tools switched off, so the
 # model cannot take it as a cue to open folders or the inbox. "Yes", "sure" and "go ahead" are not in the list: they
@@ -13036,6 +13934,8 @@ def _summarize_args(fn_name: str, fn_args: dict, plain: bool = False) -> str:
         detail = f"{len(fn_args.get('text', ''))} chars"
     elif fn_name == "scratchpad":
         detail = _clean_line(fn_args.get("section", ""), MAX_PAD_NAME)   # the note itself is drawn by the tool
+    elif fn_name == "chart":
+        detail = _clean_line(fn_args.get("title", ""), MAX_CHART_TITLE)
     elif plain:
         detail = ""
     else:
@@ -13833,9 +14733,7 @@ def compact_messages(messages: list[dict], keep_tokens: int | None = None) -> li
     covers = ("Summary of the earlier part of our conversation (what came after it follows, word for word)" if recent
               else "Summary of our conversation so far")
     pad = pad_from_messages(older)   # what the calls now summarized away had written; the ones in recent are still there
-    mark = {}
-    if pad:
-        mark["pad"] = pad
+    mark = pad_marks(pad) if pad else {}
     if _UNTRUSTED["sources"]:
         mark["untrusted"] = list(_UNTRUSTED["sources"])
     return [
@@ -15373,12 +16271,16 @@ class _Screen:
         self.scroll = max(self.scroll + lines, 0)
         self.invalidate()
 
+    def side_fits(self) -> bool:
+        """Whether the window is wide enough for the side panel and the user has not switched it off."""
+        return self.side and self._size().columns >= SIDE_PANEL_MIN_COLUMNS
+
     def side_shown(self) -> bool:
         """The side panel needs a wide window and something to show: a plan's steps, notes, files of this
         request, or the user's list (on the start screen, only a list with something left to do). With none of
         those the conversation has the whole width (2.21.1; before, each part held its place with a line saying
         what would appear there)."""
-        return self.side and self._size().columns >= SIDE_PANEL_MIN_COLUMNS and \
+        return self.side_fits() and \
             bool(_TASKS or _PAD or _ACTIVITY["using"] or _ACTIVITY["changed"] or todo_open() or (self.started and todo_items()))
 
     @staticmethod
@@ -15423,14 +16325,21 @@ class _Screen:
         if pad_hidden():
             return [("class:hint", "\n EUSTACE'S NOTES · HIDDEN\n /scratchpad show\n")]
         width = SIDE_PANEL_WIDTH - 2
-        body: list[tuple[str, str]] = []
+        body: list[list[tuple[str, str]]] = []   # one entry a row
         for name, text in list(_PAD.items()):   # a copy: the request's own thread writes them while this one draws
-            body.append(("class:prompt", f" {name if cell_len(name) <= width else set_cell_size(name, width - 1).rstrip() + '…'}\n"))
-            body += [("", f" {row}\n") for row in _pad_rows(text, width)]
+            if isinstance(text, ChartNote):
+                name = text.spec["title"]
+            body.append([("class:prompt", f" {name if cell_len(name) <= width else set_cell_size(name, width - 1).rstrip() + '…'}\n")])
+            if isinstance(text, ChartNote):
+                for row in chart_rows(text.spec, width, _chart_fine(), False)[0]:
+                    body.append([("", " ")] + [(f"fg:{CHART_COLORS[key % len(CHART_COLORS)]}" if isinstance(key, int) else "class:hint" if key else "", part)
+                                               for key, part in row] + [("", "\n")])
+                continue
+            body += [[("", f" {row}\n")] for row in _pad_rows(text, width)]
         room = len(body) if rows is None else max(rows - 2, 1)
         if len(body) > room:
-            body = body[:room - 1] + [("class:hint", f" and {len(body) - room + 1} more · /scratchpad\n")]
-        return [("class:hint", "\n EUSTACE'S NOTES\n")] + body
+            body = body[:room - 1] + [[("class:hint", f" and {len(body) - room + 1} more · /scratchpad\n")]]
+        return [("class:hint", "\n EUSTACE'S NOTES\n")] + [part for row in body for part in row]
 
     def _side_files(self, most: int) -> list[tuple[str, str]]:
         """What the request has read and changed, the newest `most` of each (none of it at 0)."""
@@ -15471,6 +16380,13 @@ class _Screen:
                 return head + [part for entry in entries for part in entry]
         shown = entries[:room - 1]
         return head + [part for entry in shown for part in entry] + [("class:hint", f" and {len(items) - len(shown)} more · /todo\n")]
+
+    def side_note_rows(self) -> int:
+        """The rows Eustace's notes can fill before they would be cut: the panel's, less the progress above them,
+        their own heading and what is always kept for the user's list."""
+        rows = max(self._size().rows - 3 - self._il5_rows(), 1) + 1
+        lines = lambda parts: sum(text.count("\n") for _, text in parts)
+        return rows - lines(self._side_progress()) - min(lines(self._side_todos(rows)), SIDE_TODO_MIN_ROWS) - 2
 
     def _side_text(self):
         """Top to bottom: Eustace's progress on the plan, its notes, the files of this request, the user's own
@@ -16737,6 +17653,8 @@ FEATURES = (
             "Type and press Enter while it works"),
     Feature("scratchpad", "Working with Eustace", "keep notes you can read along in the side panel",
             "/scratchpad", uses=("/scratchpad", "scratchpad")),
+    Feature("chart", "Working with Eustace", "draw a chart of your numbers",
+            "Chart the quote by line item", r"budgets?|costs?|totals?|percent(ages?)?|trends?|break ?downs?", ("chart",)),
     Feature("init", "Working with Eustace", "write down how this folder works, for every start",
             "/init", r"from now on|every time|always (use|do|write|name|put)|remember (that|this)", ("/init",)),
     Feature("auto", "Working with Eustace", "stop asking before each change (auto mode)", "Shift+Tab, or /auto", uses=("/auto",)),
