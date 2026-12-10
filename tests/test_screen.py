@@ -1,4 +1,5 @@
 """The full-screen view (2.0), the API key indicator, and the endpoint setting."""
+from unittest import mock
 import json
 import os
 import re
@@ -32,12 +33,11 @@ def fullscreen(session, script):
     from prompt_toolkit.input import create_pipe_input
     from prompt_toolkit.output import DummyOutput
 
-    saved_io, saved_enabled, saved_classic = dict(cli._UI_IO), cli._ui_enabled, cli.CLASSIC_UI
+    saved_io, saved_enabled = dict(cli._UI_IO), cli._ui_enabled
     result = {}
     with create_pipe_input() as pipe:
         cli._UI_IO.update(input=pipe, output=DummyOutput())
         cli._ui_enabled = lambda: True
-        cli.CLASSIC_UI = False
         failures = []
 
         def driver():
@@ -62,7 +62,7 @@ def fullscreen(session, script):
             thread.join(5)
             cli._UI_IO.clear()
             cli._UI_IO.update(saved_io)
-            cli._ui_enabled, cli.CLASSIC_UI = saved_enabled, saved_classic
+            cli._ui_enabled = saved_enabled
         if failures:
             raise failures[0]
     return result["screen"].transcript.plain_text(), result["screen"]
@@ -120,27 +120,16 @@ class FullScreenSessionTests(unittest.TestCase):
         self.assertNotIn("╭", shown.split("hello there")[1])  # and no box
         self.assertIn("Goodbye", shown)
 
-    def test_main_uses_the_view_unless_classic_is_asked_for(self):
-        with sandbox():
-            saved = cli._ui_enabled
-            cli._ui_enabled = lambda: True
-            try:
-                cli.CLASSIC_UI = False
-                self.assertTrue(cli._fullscreen_wanted())
-                cli._update_config(ui="classic")
-                self.assertFalse(cli._fullscreen_wanted())
-                cli._update_config(ui="")
-                os.environ["EUSTACE_CLASSIC"] = "1"
-                try:
-                    self.assertFalse(cli._fullscreen_wanted())
-                finally:
-                    del os.environ["EUSTACE_CLASSIC"]
-                cli.CLASSIC_UI = True
-                self.assertFalse(cli._fullscreen_wanted())
-                cli.CLASSIC_UI, cli._ui_enabled = False, lambda: False   # no real console: the plain prompt
-                self.assertFalse(cli._fullscreen_wanted())
-            finally:
-                cli._ui_enabled = saved
+    def test_main_uses_the_view_on_a_real_console_and_the_plain_prompt_otherwise(self):
+        ran = []
+        with sandbox(), mock.patch.object(cli, "_init_client", lambda: None), \
+                mock.patch.object(cli, "start_api_key_check", lambda: None), \
+                mock.patch.object(cli, "_session", lambda: ran.append("plain")), \
+                mock.patch.object(cli, "_run_fullscreen", lambda session: ran.append("view")):
+            for real_console, shown in ((True, "view"), (False, "plain")):
+                with mock.patch.object(cli, "_ui_enabled", lambda: real_console):
+                    cli.main()
+                self.assertEqual(ran.pop(), shown)
 
     def test_tool_approval_menu_and_details_toggle(self):
         client = ScriptedClient([call("write_file", json.dumps({"path": "a.txt", "content": "x"}), id="w")], [text("Saved.")])

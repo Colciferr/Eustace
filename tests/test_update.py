@@ -635,7 +635,7 @@ class UnknownArgumentTests(unittest.TestCase):
     """A mistyped flag used to be ignored: "eustace --upadte" simply started Eustace."""
 
     def test_every_flag_in_the_help_and_every_way_eustace_calls_itself_is_known(self):
-        for args in ([], ["--auto"], ["--classic", "--devmode"], ["--version"], ["--help"], ["-h"], ["--update"],
+        for args in ([], ["--auto"], ["--devmode"], ["--version"], ["--help"], ["-h"], ["--update"],
                      ["--update", "2.13.0"], ["--update", "main"], ["--update", "feat/no-compiled-core"],
                      ["--install-font"], ["--install-font", "auto"], ["--remove-font"], ["--fix-start"],
                      ["--handover"], ["--uninstall"], ["--uninstall", "--yes"], ["--auto", "--update", "main"],

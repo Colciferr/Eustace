@@ -1832,7 +1832,7 @@ def _handover_command() -> int:
 
 # --- Command-line flags (read before any path or client is derived from them) ---
 _ARGS = sys.argv[1:]
-_FLAGS = ("--auto", "--classic", "--devmode", "--version", "--update", "--install-font", "--remove-font",
+_FLAGS = ("--auto", "--devmode", "--version", "--update", "--install-font", "--remove-font",
           "--fix-start", "--handover", "--support", "--uninstall", "--yes", "--help", "-h", "-p", "--print", "--allow")
 _PRINT_FLAGS = ("-p", "--print")
 # What "--allow" may name for a run with -p, and the kinds of request (see PERMISSIONS) each word lets through.
@@ -1879,7 +1879,7 @@ if _unknown_argument(_ARGS):
     raise SystemExit(2)
 if "--help" in _ARGS or "-h" in _ARGS:
     print(
-        "usage: eustace [--auto] [--classic] [--devmode] [--version] [--update [latest|RELEASE|BRANCH|TAG|COMMIT]]\n"
+        "usage: eustace [--auto] [--devmode] [--version] [--update [latest|RELEASE|BRANCH|TAG|COMMIT]]\n"
         "               [--install-font | --remove-font] [--fix-start] [--handover] [--support]\n"
         "               [--uninstall [--yes]]\n"
         "       eustace -p \"REQUEST\" [--auto] [--allow outlook,web,clipboard,open]\n"
@@ -1901,8 +1901,6 @@ if "--help" in _ARGS or "-h" in _ARGS:
         "  --auto      Start in auto mode: file reads, file writes and shell commands run without asking,\n"
         "              except shell commands on the deny-list. Shift+Tab or /auto switches it off.\n"
         "              Ignored when Eustace runs as Administrator (elevated).\n"
-        "  --classic   Use the scrolling layout from before 2.0 instead of the full-screen view\n"
-        "              (also: EUSTACE_CLASSIC=1, or \"ui\": \"classic\" in config.json).\n"
         "  --devmode   Use the PUBLIC Google Gemini API (GEMINI_API_KEY, config in ~/.eustace-dev)\n"
         "              for functional testing off DODIN. Synthetic test data only; never CUI/PII/PHI.\n"
         "  --version   Print the version and exit.\n"
@@ -3968,7 +3966,7 @@ class CLIApprovalHandler:
 
         can_approve_all = not always_ask and bool(self.current_tool)
         rule = self.rule_candidate
-        interactive = _ui_enabled()
+        interactive = SCREEN is not None
         keys = "[bold yellow]\\[Y][/bold yellow] Approve   [bold yellow]\\[N][/bold yellow] Deny"
         if can_approve_all:
             keys += f"   [bold yellow]\\[A][/bold yellow] Approve all {escape(self.current_tool)} this session"
@@ -4023,7 +4021,7 @@ class CLIApprovalHandler:
 
     def _plain_card(self, action_title: str, detail_text: str, diff_text: str) -> bool:
         """The full-screen view's approval card: what will happen, in plain words, with a short preview. Nothing
-        is left out that the classic panel shows: the file's folder is named, a command is shown whole, every
+        is left out that the plain prompt's panel shows: the file's folder is named, a command is shown whole, every
         warning in detail_text is printed, and V shows every changed line. Returns whether the preview was cut."""
         more = 0
         kind, target, command = (self.context.get(k) for k in ("kind", "target", "command"))
@@ -11324,7 +11322,7 @@ def _plan_notes_nudge() -> str:
 
 def _ask_plan(can_skip_prompts: bool) -> tuple[str, str]:
     """(choice, what the user typed) with choice in go, go_files, change, cancel."""
-    if _ui_enabled():
+    if SCREEN is not None:
         options = [("go", "Yes, go ahead (ask me before each change)")]
         if can_skip_prompts:
             options.append(("go_files", "Yes, and don't ask me about each file it reads or saves"))
@@ -11339,7 +11337,7 @@ def _ask_plan(can_skip_prompts: bool) -> tuple[str, str]:
             choice = "go_files"
     feedback = ""
     if choice == "change":
-        feedback = _ask_line("What should change? ") if _ui_enabled() else input("  What should change? ").strip()
+        feedback = _ask_line("What should change? ")
         if not feedback:
             choice = "cancel"
     return choice, feedback
@@ -12527,7 +12525,7 @@ def _print_todos(limit: int | None = None) -> None:
 
 def _show_todo_change(note: str, undoable: bool = False) -> None:
     """One line in the conversation for a change to the list. The side panel shows the list itself; when it is
-    hidden (a narrow window, Ctrl+B, the classic layout) the list follows the line."""
+    hidden (a narrow window, Ctrl+B, the plain prompt) the list follows the line."""
     console.print(f"  [green]✓[/green] [dim]Your list ·[/dim] {escape(note)}" + (" [dim](/todo undo puts it back)[/dim]" if undoable else ""))
     if SCREEN is None or not SCREEN.side_shown():
         _print_todos(TODO_PRINT_ROWS)
@@ -12727,7 +12725,7 @@ def ask_user(question: str, options: list[str] | None = None) -> str:
         # full-screen view marks the user's messages instead; anything unmarked is Eustace.)
         console.print(Text("  Eustace", style=f"bold {_accent()}"))
         _ROUND["named"] = True
-    if _ui_enabled():
+    if SCREEN is not None:
         if opts:
             picked = _ask_menu(q, [(str(i), o) for i, o in enumerate(opts)] + [("other", "Something else (type it)")])
             answer = "" if picked is None else _ask_line("Your answer: ") if picked == "other" else opts[int(picked)]
@@ -13964,7 +13962,7 @@ _STAR_SPIN = (0, 1, 2, 3, 2, 1)            # width index per frame. Half a turn;
 _STAR_BOUNCE = (0, 1, 2, 3, 3, 2, 1, 0)    # height index per frame. Out of step with the spin: repeats every 24 frames
 STAR_FRAME_SECONDS = 0.1                   # one frame per wake-up of _StreamWorker's wait loop
 STAR_IDLE = chr(STAR_BASE)
-_STAR: dict = {"on": False, "text": None, "frame": 0, "drawn": 0.0, "plain": False}
+_STAR: dict = {"on": False, "plain": False}
 # The full-screen view is drawn for Eustace Mono. In a classic console window with any other font, these eight
 # characters are missing from the window's font; Windows then borrows them from another font whose lines sit
 # elsewhere in the cell, so a box's rounded corners no longer meet its sides. Each has a stand-in that every
@@ -14176,7 +14174,7 @@ def _refresh_star() -> bool:
 
 def _panel_box():
     """The box for a panel: rounded corners in the star font, square ones in a console font that lacks the
-    rounded ones (the full-screen view replaces them as it draws; the classic layout prints straight to the
+    rounded ones (the full-screen view replaces them as it draws; the plain prompt prints straight to the
     console, so the choice is made here)."""
     return box.SQUARE if _STAR["plain"] else box.ROUNDED
 
@@ -14187,62 +14185,36 @@ def _sym(text: str) -> str:
 
 
 def _show_status_line(text: str) -> None:
-    """The transient line shown while waiting for the model. With the star it is redrawn by _star_tick and the
-    cursor is hidden so it does not sit beside the star; _clear_status_line undoes both."""
+    """The transient line shown while waiting for the model: the full-screen view's status row (where the star
+    turns), or one dim line at the plain prompt. _clear_status_line takes it away."""
     if HEADLESS:
         return   # nobody is watching, and the line would end up in whatever file collects the run's messages
     if SCREEN is not None:
         SCREEN.set_status(text.replace(" (press ESC or Ctrl+C to stop)", ""))  # the key hints already say so
         return
-    if not _STAR["on"]:
-        console.print(f"  [dim cyan]{escape(text)}[/dim cyan]", end="\r")
-        return
-    _STAR.update(text=text, frame=0, drawn=0.0)
-    console.show_cursor(False)
-    _star_tick()
+    console.print(f"  [dim cyan]{escape(text)}[/dim cyan]", end="\r")
 
 
 def _star_tick() -> None:
     """Draws the next frame of the star if a status line is showing and a frame's time has passed."""
     if SCREEN is not None:
         SCREEN.tick()
-        return
-    text = _STAR["text"]
-    now = time.monotonic()
-    if text is None or now - _STAR["drawn"] < STAR_FRAME_SECONDS * 0.8:
-        return
-    line = Text("  ")
-    line.append(star_frame(_STAR["frame"]), style=_accent())
-    line.append(" " + text, style="dim cyan")
-    # One row always: a line that wrapped would scroll the window a little further on every frame
-    console.print(line, end="\r", no_wrap=True, overflow="crop", width=max(console.width - 1, 1))
-    _STAR["frame"] += 1
-    _STAR["drawn"] = now
 
 
 def _clear_status_line() -> None:
-    """Blanks the transient status line written with a carriage return and gives the cursor back."""
+    """Blanks the transient status line."""
     if HEADLESS:
         return
     if SCREEN is not None:
         SCREEN.set_status(None)
         return
-    animated, _STAR["text"] = _STAR["text"] is not None, None
     print(" " * 70, end="\r", flush=True)
-    if animated:
-        console.show_cursor(True)
 
 
 def _abandon_status_line() -> None:
-    """Safety net for exits that skipped _clear_status_line: never leave the cursor hidden."""
+    """Safety net for exits that skipped _clear_status_line."""
     if SCREEN is not None:
         SCREEN.set_status(None)
-        return
-    if _STAR["text"] is not None:
-        try:
-            _clear_status_line()
-        except Exception:
-            pass
 
 
 atexit.register(_abandon_status_line)
@@ -14410,7 +14382,7 @@ def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
                 messages.append({"role": "assistant", "content": note})
                 break
 
-            _ROUND["named"] = bool(full_reply)   # classic layout: a reply's box carries Eustace's name
+            _ROUND["named"] = bool(full_reply)   # plain prompt: a reply's box carries Eustace's name
             if full_reply:
                 if not HEADLESS or tool_calls_buffer:   # -p prints its answer itself, once, where it was asked to
                     _show_reply(full_reply, f"{short_model_label(MODEL)}{' | DEV' if DEV_MODE else ''}")
@@ -15094,8 +15066,8 @@ AUTO_BADGE = ">> AUTO "  # plain characters: the arrows used before are in neith
 
 
 def _ui_enabled() -> bool:
-    """True when the input box and arrow-key menus can be used: a real console on both ends, not switched off
-    with EUSTACE_PLAIN=1, and prompt_toolkit loadable. Otherwise Eustace uses plain typed prompts."""
+    """True when the full-screen view can be shown: a real console on both ends, not switched off with
+    EUSTACE_PLAIN=1, and prompt_toolkit loadable. Otherwise Eustace uses plain typed prompts."""
     if HEADLESS or os.environ.get("EUSTACE_PLAIN", "").strip() not in ("", "0"):
         return False
     try:
@@ -15105,14 +15077,6 @@ def _ui_enabled() -> bool:
         return True
     except Exception:
         return False
-
-
-def _flush_console_input() -> None:
-    """Discards keystrokes typed before a prompt appeared, so typed-ahead text cannot answer it."""
-    try:
-        _kernel32.FlushConsoleInputBuffer(_kernel32.GetStdHandle(_STD_INPUT_HANDLE))
-    except Exception:
-        pass
 
 
 def _diff_rows(diff_text: str) -> list[tuple]:
@@ -15210,17 +15174,6 @@ def _render_diff(rows: list[tuple], width: int) -> Text:
     return out
 
 
-def _ui_app(root, key_bindings, focus=None):
-    """A small inline (not full-screen) prompt_toolkit application that erases itself when it finishes."""
-    pt = _need("prompt_toolkit.application", UI_FEATURE)
-    layout = _need("prompt_toolkit.layout", UI_FEATURE).Layout(root, focused_element=focus)
-    style = _need("prompt_toolkit.styles", UI_FEATURE).Style.from_dict(_UI_STYLE)
-    app = pt.Application(layout=layout, key_bindings=key_bindings, style=style, full_screen=False,
-                         erase_when_done=True, input=_UI_IO["input"], output=_UI_IO["output"])
-    app.ttimeoutlen = 0.05  # a lone Esc is recognized quickly
-    return app
-
-
 MENU_ROWS = 10   # choices shown at once; a longer list (saved sessions, models) scrolls under the highlight
 
 
@@ -15253,72 +15206,19 @@ def _ask_menu(question: str, options: list[tuple[str, str]], allow_view: bool = 
     notes gives, for an option's key, up to MENU_NOTE_ROWS lines shown under the list while it is highlighted.
 
     Nothing is highlighted at first and only Enter confirms, so neither a stray key nor text typed before the
-    menu appeared can choose an option; pending keystrokes are discarded before it is shown. A list the user
-    asked for by name (/resume, /model) passes index to start on a choice: Enter then takes it."""
+    menu appeared can choose an option. A list the user asked for by name (/resume, /model) passes index to start
+    on a choice: Enter then takes it. Menus belong to the full-screen view; without it nothing is chosen, and
+    every caller asks its question as a typed line instead."""
     if SCREEN is not None:
         return SCREEN.ask_menu(question, options, allow_view, index, notes)
-    kb = _need("prompt_toolkit.key_binding", UI_FEATURE).KeyBindings()
-    layout = _need("prompt_toolkit.layout", UI_FEATURE)
-    controls = _need("prompt_toolkit.layout.controls", UI_FEATURE)
-    chosen = {"index": index}
-
-    @kb.add("up")
-    def _(event):
-        chosen["index"] = len(options) - 1 if chosen["index"] is None else (chosen["index"] - 1) % len(options)
-
-    @kb.add("down")
-    def _(event):
-        chosen["index"] = 0 if chosen["index"] is None else (chosen["index"] + 1) % len(options)
-
-    for n in range(min(len(options), 9)):   # one key each: the tenth choice and on are reached with the arrows
-        kb.add(str(n + 1))(lambda event, n=n: chosen.update(index=n))
-
-    @kb.add("enter")
-    def _(event):
-        if chosen["index"] is not None:
-            event.app.exit(result=options[chosen["index"]][0])
-
-    @kb.add("escape")
-    @kb.add("c-c")
-    def _(event):
-        event.app.exit(result=None)
-
-    if allow_view:
-        @kb.add("v")
-        def _(event):
-            event.app.exit(result="view")
-
-    def render():
-        parts = [("class:question", question + "\n")]
-        first, last = _menu_window(len(options), chosen["index"])
-        if first:
-            parts.append(("class:status", f"  ↑ {first} more\n"))
-        for i, (_, label) in list(enumerate(options))[first:last]:
-            mark, style = ("❯ ", "class:current") if i == chosen["index"] else ("  ", "")
-            parts.append((style, f"{mark}{i + 1}. {label}\n"))
-        if last < len(options):
-            parts.append(("class:status", f"  ↓ {len(options) - last} more\n"))
-        parts += [("class:status", f"\n     {row}") for row in _menu_note_rows(notes, options, chosen["index"], console.width - 6)]
-        if notes:
-            parts.append(("", "\n"))
-        hint = "↑↓ to move · Enter to confirm · Esc to cancel" + (" · V to view the full diff" if allow_view else "")
-        parts.append(("class:status", "\n" + hint))
-        return parts
-
-    window = layout.Window(controls.FormattedTextControl(render, focusable=True, show_cursor=False), dont_extend_height=True)
-    _flush_console_input()
-    return _ui_app(window, kb, focus=window).run()
+    return None
 
 
 def _ask_line(prompt_text: str) -> str:
     """One line of free text ("" if cancelled)."""
     if SCREEN is not None:
         return SCREEN.ask_line(prompt_text)
-    shortcuts = _need("prompt_toolkit.shortcuts", UI_FEATURE)
-    try:
-        return shortcuts.PromptSession(input=_UI_IO["input"], output=_UI_IO["output"]).prompt(prompt_text).strip()
-    except (KeyboardInterrupt, EOFError):
-        return ""
+    return input("  " + prompt_text).strip()
 
 
 def _complete_paths(fragment: str, limit: int = 50) -> list[str]:
@@ -15364,126 +15264,19 @@ def _completions_for(text: str) -> list[tuple[str, int, str]]:
     return []
 
 
-def _prompt_box(status_left: str, status_right: str, prefill: str = "") -> str:
-    """The boxed, multi-line input with a status line (or the completion list) beneath it, holding prefill to
-    start with. Returns the submitted text. Raises KeyboardInterrupt for Ctrl+C on an empty box, EOFError for Ctrl+D."""
-    layout = _need("prompt_toolkit.layout", UI_FEATURE)
-    controls = _need("prompt_toolkit.layout.controls", UI_FEATURE)
-    completion = _need("prompt_toolkit.completion", UI_FEATURE)
-    filters = _need("prompt_toolkit.filters", UI_FEATURE)
-    kb = _need("prompt_toolkit.key_binding", UI_FEATURE).KeyBindings()
-    Buffer = _need("prompt_toolkit.buffer", UI_FEATURE).Buffer
-    Frame = _need("prompt_toolkit.widgets", UI_FEATURE).Frame
-    FileHistory = _need("prompt_toolkit.history", UI_FEATURE).FileHistory
-
-    class Completer(completion.Completer):
-        def get_completions(self, document, complete_event):
-            for value, start, meta in _completions_for(document.text_before_cursor):
-                yield completion.Completion(value, start_position=start, display_meta=meta)
-
-    os.makedirs(EUSTACE_HOME, exist_ok=True)
-    buf = Buffer(multiline=True, completer=Completer(), complete_while_typing=True,
-                 history=FileHistory(os.path.join(EUSTACE_HOME, "history")))
-    buf.text, buf.cursor_position = prefill, len(prefill)
-    flash = {"text": ""}
-    buf.on_text_changed += lambda _: flash.update(text="")
-
-    @kb.add("enter")
-    def _(event):
-        state = buf.complete_state
-        if state and state.current_completion:       # a highlighted suggestion: take it, do not send yet
-            buf.apply_completion(state.current_completion)
-        elif buf.text.endswith("\\") and buf.cursor_position == len(buf.text):
-            buf.delete_before_cursor(1)              # trailing backslash: continue on a new line
-            buf.insert_text("\n")
-        elif buf.text.strip():
-            buf.append_to_history()
-            event.app.exit(result=buf.text)
-
-    @kb.add("escape", "enter")
-    @kb.add("c-j")
-    def _(event):
-        buf.insert_text("\n")
-
-    @kb.add("tab")
-    def _(event):
-        buf.complete_next() if buf.complete_state else buf.start_completion(select_first=True)
-
-    @kb.add("s-tab")
-    def _(event):
-        # Steps back through an open completion list; otherwise switches auto mode (shown in the status line)
-        if buf.complete_state:
-            buf.complete_previous()
-        elif not set_permission_mode("default" if PERMISSION_MODE == "auto" else "auto"):
-            flash["text"] = ELEVATED_AUTO_REFUSAL  # shown in the status line until the next key
-
-    @kb.add("c-v")
-    def _(event):
-        note = _paste_clipboard(buf)
-        flash["text"] = note
-
-    @kb.add("c-c")
-    def _(event):
-        buf.reset() if buf.text else event.app.exit(exception=KeyboardInterrupt())
-
-    @kb.add("c-d")
-    def _(event):
-        buf.delete() if buf.text else event.app.exit(exception=EOFError())
-
-    def line_prefix(lineno, wrap_count):
-        return [("class:prompt", "> ")] if lineno == 0 and wrap_count == 0 else [("", "  ")]
-
-    def status():
-        # The right side (token estimate) always stays visible; a long folder path loses its beginning instead
-        admin = ADMIN_BADGE + " " if ELEVATED else ""
-        badge = AUTO_BADGE if PERMISSION_MODE == "auto" else ""
-        text = flash["text"] or status_left
-        if API_STATUS["state"] in ("locked", "unreachable") and not flash["text"]:
-            text = f"{API_STATUS_LABELS[API_STATUS['state']]} (/key) · {text}"
-        elif credits_label() and not flash["text"]:
-            text = f"{credits_label(short=True)} · {text}"
-        room = max(event_size().columns - cell_len(status_right) - cell_len(badge) - cell_len(admin) - 3, 0)
-        left = text if cell_len(text) <= room else "…" + text[-max(room - 1, 0):] if room else ""
-        parts = [("class:status", " ")]
-        if admin:
-            parts += [("class:admin", ADMIN_BADGE), ("class:status", " ")]
-        if badge:
-            parts.append(("class:auto", badge))
-        parts.append(("class:flash" if flash["text"] else "class:status", set_cell_size(left, room)))
-        parts.append(("class:status", f" {status_right}"))
-        return parts
-
-    def suggestions():
-        return _suggestion_rows(buf)
-
-    def event_size():
-        return _need("prompt_toolkit.application", UI_FEATURE).get_app().output.get_size()
-
-    has_suggestions = filters.Condition(lambda: bool(buf.complete_state and buf.complete_state.completions))
-    editor = layout.Window(controls.BufferControl(buffer=buf), get_line_prefix=line_prefix, wrap_lines=True,
-                           height=layout.Dimension(min=1, max=10), dont_extend_height=True)
-    root = layout.HSplit([
-        Frame(editor),
-        layout.ConditionalContainer(layout.Window(controls.FormattedTextControl(suggestions), dont_extend_height=True), filter=has_suggestions),
-        layout.ConditionalContainer(layout.Window(controls.FormattedTextControl(status), height=1), filter=~has_suggestions),
-    ])
-    return _ui_app(root, kb, focus=editor).run()
-
-
 # =====================================================================
 # FULL-SCREEN VIEW (2.0): one screen with a top bar, the conversation, a docked input and key hints.
 # The view runs on the main thread; everything else (the session loop, tools, the model stream) runs on one
-# worker thread and reaches the view through the same functions the classic layout uses: console.print,
+# worker thread and reaches the view through the same functions the plain prompt uses: console.print,
 # _read_user_input, _ask_menu, _ask_line, _typed, _show_status_line and check_user_abort.
 # =====================================================================
 
-SCREEN = None            # the running _Screen, or None in the classic layout
+SCREEN = None            # the running _Screen, or None at the plain prompt
 MAX_TRANSCRIPT_LINES = 5000
 SIDE_PANEL_WIDTH = 32
 SIDE_PANEL_MIN_COLUMNS = 100
 SIDE_NOTES_MIN_ROWS = 3     # blank row, heading, and one row: how many rows of notes there are and where to read them
 SIDE_TODO_MIN_ROWS = 6      # blank row, heading, and four rows of the user's list, however long the plan above it is
-CLASSIC_UI = "--classic" in _ARGS
 # The full-screen view's own colors: an off-black ground with off-white text, so nothing is at full contrast,
 # and a second, slightly lighter shade for the bar, the side panel and the input box. Every color is given as
 # an exact value. The console's own sixteen are not used, because Windows PowerShell's shortcut redefines two of
@@ -15558,18 +15351,8 @@ def mouse_wanted() -> bool:
     return not (value is False or value == 0 or str(value).strip().lower() in ("false", "off", "no"))
 
 
-def _fullscreen_wanted() -> bool:
-    """The full-screen view is the default on a real console. --classic, EUSTACE_CLASSIC=1 or "ui": "classic" in
-    config.json keeps the previous scrolling layout, and so does anything that rules out the input box."""
-    if CLASSIC_UI or os.environ.get("EUSTACE_CLASSIC", "").strip() not in ("", "0"):
-        return False
-    if str(_read_config().get("ui", "")).strip().lower() == "classic":
-        return False
-    return _ui_enabled()
-
-
 def _typed() -> str:
-    """One typed line for the plain yes/no questions: input() in the classic layout, the docked line otherwise.
+    """One typed line for the plain yes/no questions: input() at the plain prompt, the docked line otherwise.
     A run with -p has nobody to type one, and what is piped in is the request, never an answer: every question
     gets the empty line, which each of them takes as no."""
     if HEADLESS:
@@ -15583,7 +15366,7 @@ def _typed() -> str:
 
 
 def _detail(markup: str) -> None:
-    """A line that only shows after Ctrl+O in the full-screen view; the classic layout does not print it."""
+    """A line that only shows after Ctrl+O in the full-screen view; the plain prompt does not print it."""
     if SCREEN is not None:
         SCREEN.transcript.tag = "detail"
         try:
@@ -15761,7 +15544,7 @@ def _paste_clipboard(buf, one_line: bool = False) -> str:
 
 
 def _suggestion_rows(buf) -> list[tuple[str, str]]:
-    """The completion list under an input box (shared by the classic box and the full-screen one)."""
+    """The completion list under the input box."""
     state = buf.complete_state
     items = state.completions if state else []
     current = state.complete_index if state and state.complete_index is not None else -1
@@ -15847,7 +15630,6 @@ class _Screen:
         completion = _need("prompt_toolkit.completion", UI_FEATURE)
         filters = _need("prompt_toolkit.filters", UI_FEATURE)
         Buffer = _need("prompt_toolkit.buffer", UI_FEATURE).Buffer
-        Frame = _need("prompt_toolkit.widgets", UI_FEATURE).Frame
         FileHistory = _need("prompt_toolkit.history", UI_FEATURE).FileHistory
         kb = _need("prompt_toolkit.key_binding", UI_FEATURE).KeyBindings()
 
@@ -16651,9 +16433,9 @@ def _set_console_input_mode(mode: int) -> None:
 
 
 def _run_fullscreen(session) -> None:
-    """Runs session() inside the full-screen view, then puts the classic console back."""
+    """Runs session() inside the full-screen view, then puts the plain console back."""
     global console, SCREEN
-    classic = console
+    plain = console
     screen = _Screen()
     SCREEN, console = screen, screen.console
     # The classic console keeps mouse drags for selecting text (Quick Edit) and never passes the wheel on while
@@ -16667,7 +16449,7 @@ def _run_fullscreen(session) -> None:
     try:
         screen.run(session)
     finally:
-        SCREEN, console = None, classic
+        SCREEN, console = None, plain
         try:
             sys.stderr.flush()
         finally:
@@ -16754,23 +16536,13 @@ def _read_user_input(messages: list[dict], prefill: str = "") -> str:
         text = SCREEN.read_input(prefill)
         _show_user_message(text, f"{datetime.now():%H:%M}")
         return text
-    if not _ui_enabled():
-        badge = ("[bold red]ADMIN[/bold red] " if ELEVATED else "") + ("[bold yellow]AUTO[/bold yellow] " if PERMISSION_MODE == "auto" else "")
-        console.print(f"\n{badge}[bold cyan]>[/bold cyan] ", end="")
-        return input()
-    home = os.path.expanduser("~")
-    cwd = os.getcwd()
-    folder = "~" + cwd[len(home):] if os.path.normcase(cwd).startswith(os.path.normcase(home)) else cwd
-    left = f"{short_model_label(MODEL)}{' · DEV' if DEV_MODE else ''} · {folder}"
-    console.print()
-    text = _prompt_box(left, _tokens_label(_estimate_tokens(messages)), prefill)
-    _show_user_message(text)   # the box erases itself; the message stays in the transcript
-    return text
-
+    badge = ("[bold red]ADMIN[/bold red] " if ELEVATED else "") + ("[bold yellow]AUTO[/bold yellow] " if PERMISSION_MODE == "auto" else "")
+    console.print(f"\n{badge}[bold cyan]>[/bold cyan] ", end="")
+    return input()
 
 def _show_user_message(text: str, when: str = "") -> None:
     """Something the user typed, in the conversation: under a rule (with the time, when it is known) and marked
-    in the full-screen view, after a > the way a plain prompt leaves it in the classic layout."""
+    in the full-screen view, after a > the way the plain prompt leaves it."""
     if SCREEN is None:
         console.print("[bold cyan]>[/bold cyan] " + escape(_sanitize_for_display(text)).replace("\n", "\n  "))
         return
@@ -16821,7 +16593,7 @@ def _cmd_help(state: dict, arg: str) -> None:
         "[dim]/undo takes back a request: the conversation goes back to before it and the files it changed are put back.\n"
         "It also lists files changed in other conversations in the last 7 days; changes made by shell commands are not covered.\n"
         "A skill's shortcut typed by itself asks for what it needs. eustace -p \"request\" answers one request without the window.\n"
-        "eustace --classic starts the layout from before 2.0, and EUSTACE_PLAIN=1 the plain prompt.\n"
+        "EUSTACE_PLAIN=1 starts the plain typed prompt instead of this view.\n"
         "\"mouse\": false in .eustace\\config.json gives drag-selecting back to the classic console and turns off the wheel.\n"
         f"{AI_NOTICE}[/dim]", (0, 2)))
 
@@ -16959,8 +16731,8 @@ def _cmd_save(state: dict, arg: str) -> None:
 
 
 def _can_pick() -> bool:
-    """True when a list can be chosen from with the arrow keys (the full-screen view or the classic input box)."""
-    return SCREEN is not None or _ui_enabled()
+    """True when a list can be chosen from with the arrow keys: in the full-screen view."""
+    return SCREEN is not None
 
 
 def _session_line(item: dict) -> str:
@@ -17303,7 +17075,7 @@ def _cmd_undo(state: dict, arg: str) -> None:
     count = int(a) if a else 1
     if not a and len(options) > 1:
         numbered = [(str(i), label) for i, label in enumerate(options, 1)]
-        if _ui_enabled():
+        if SCREEN is not None:
             picked = _ask_menu("Go back to before which request? Newer ones are undone with it.", numbered)
         else:
             console.print("[bold cyan]What can be taken back, newest first:[/bold cyan]")
@@ -17736,10 +17508,10 @@ def _ask_skill_details(skill: dict) -> str | None:
     lines = []
     for p in skill["parameters"]:
         question = p["ask"] + (f" (Enter: {p['default']})" if p["default"] else "" if p["required"] else " (Enter skips)")
-        if p["options"] and _ui_enabled():
+        if p["options"] and SCREEN is not None:
             picked = _ask_menu(question, [(str(i), o) for i, o in enumerate(p["options"])] + [("other", "Something else (type it)")])
             answer = "" if picked is None else _ask_line("Your answer: ") if picked == "other" else p["options"][int(picked)]
-        elif _ui_enabled():
+        elif SCREEN is not None:
             answer = _ask_line(question + " ")
         else:
             console.print(f"  [bold cyan]?[/bold cyan] {escape(question)}"
@@ -17852,7 +17624,7 @@ START_POINTERS = "[cyan]/tips[/cyan] [dim]shows what Eustace can do ·[/dim] [cy
 
 
 def _print_opening() -> None:
-    """What an empty conversation shows: the start screen, or the classic layout's few lines."""
+    """What an empty conversation shows: the start screen, or the plain prompt's few lines."""
     _print_where_things_stand() if SCREEN is None else _print_start_screen()
 
 
@@ -17920,7 +17692,7 @@ def _print_start_screen() -> None:
 
 
 def _print_banner() -> None:
-    """The classic layout's startup panel."""
+    """The plain prompt's startup panel."""
     if DEV_MODE:
         title_line = (
             f"[bold yellow]Eustace v{VERSION} — DEV MODE: public Gemini API[/bold yellow] "
@@ -17948,7 +17720,7 @@ def _print_banner() -> None:
 
 
 def _print_where_things_stand() -> None:
-    """Under the classic layout's panel, which has no side panel: the last conversation and the to-do list."""
+    """Under the plain prompt's panel, which has no side panel: the last conversation and the to-do list."""
     last = _last_conversation_line()
     if last:
         console.print(last, no_wrap=True, overflow="ellipsis")
@@ -18006,7 +17778,7 @@ def _submit(state: dict, user_input: str) -> bool | None:
 # does not need and the user should not have to think about: the API key, the account and PC names, the home
 # folder's path, email addresses, and everything typed or read (the audit log's arguments are not copied at all).
 SUPPORT_LOG_LINES = 80
-_SUPPORT_SHOWN = {"ui", "star", "tips", "event_log", "protect_key", "keep_days", "update_min_days", "headless_auto",
+_SUPPORT_SHOWN = {"star", "tips", "event_log", "protect_key", "keep_days", "update_min_days", "headless_auto",
                   "allow_network_instructions", "auto_compact_tokens", "compact_keep_tokens", "last_version"}
 _SUPPORT_SECRET = re.compile(r"(?<![A-Za-z0-9+/_-])(?=[A-Za-z0-9+/_-]*\d)(?=[A-Za-z0-9+/_-]*[A-Za-z])[A-Za-z0-9+/_-]{28,}={0,2}")
 _SUPPORT_EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
@@ -18080,7 +17852,7 @@ def _support_report() -> str:
     source, commit = _install_source()
     sections = [
         ("Eustace", [_describe_install(source, commit), f"started as: {sys.argv[0]}", f"Python {sys.version.split()[0]} at {sys.executable}",
-                     platform.platform(), f"window: {'full-screen' if _fullscreen_wanted() else 'classic'}, "
+                     platform.platform(), f"window: {'full-screen' if _ui_enabled() else 'plain prompt'}, "
                                           f"{console.width} columns",
                      f"running as Administrator: {'yes' if ELEVATED else 'no'}",
                      f"this PC belongs to a domain: {'yes' if _domain_joined() else 'no'}"]),
@@ -18138,7 +17910,7 @@ def _note_start() -> None:
 
 def _session() -> None:
     """One sitting: the opening screen, then requests until the user leaves. Runs on the worker thread in the
-    full-screen view and on the main thread in the classic layout."""
+    full-screen view and on the main thread at the plain prompt."""
     if SCREEN is None:
         _print_banner()
     state = {"messages": [{"role": "system", "content": build_system_prompt()}]}  # also loads skills, which may ask
@@ -18300,7 +18072,7 @@ def main():
     _refresh_star()     # the start screen is drawn before the first message is read
     _init_client()
     start_api_key_check()
-    if not _fullscreen_wanted():
+    if not _ui_enabled():   # the plain typed prompt
         _session()
         return
     try:
@@ -18309,7 +18081,7 @@ def main():
     except Exception as e:
         console.print(f"[bold red]The full-screen view stopped:[/bold red] {escape(type(e).__name__)}: {escape(str(e))}\n"
                       "Your conversation was saved after each reply; start Eustace and type /resume to pick it up.\n"
-                      "To use the previous layout instead, start it with:  [bold]eustace --classic[/bold]")
+                      "To use the plain typed prompt instead, set EUSTACE_PLAIN=1 before starting Eustace.")
         raise SystemExit(1)
 
 if __name__ == "__main__":

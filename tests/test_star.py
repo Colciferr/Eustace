@@ -15,7 +15,7 @@ from unittest import mock
 
 from rich.cells import cell_len
 
-from _harness import cli, ScriptedClient, RecordingApproval, sandbox, text, keys, output
+from _harness import cli, ScriptedClient, RecordingApproval, sandbox, text, typed, output
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FONT = os.path.join(ROOT, "fonts", cli.STAR_FONT_FILE)
@@ -89,13 +89,13 @@ class Ttf:
 
 @contextlib.contextmanager
 def star_font(mode=None):
-    """A sandbox whose console reports the Eustace Mono font and whose input box is usable."""
-    with sandbox() as (ws, home), keys() as pipe:
+    """A sandbox whose console reports the Eustace Mono font and can show the full-screen view."""
+    with sandbox() as (ws, home), mock.patch.object(cli, "_ui_enabled", lambda: True):
         cli._console_font_face = lambda: cli.STAR_FONT_FAMILY
         if mode is not None:
             with open(cli.CONFIG_PATH, "w", encoding="utf-8") as f:
                 json.dump({"star": mode}, f)
-        yield pipe
+        yield
 
 
 LIVE = [False, True]  # Rich hides and restores the cursor itself while a reply streams in
@@ -445,35 +445,18 @@ class AdoptFontTests(unittest.TestCase):
             self.assertTrue(cli._adopt_star_font())
 
     def test_startup_switches_before_anything_is_printed(self):
-        saved_init, saved_adopt = cli._init_client, cli._adopt_star_font
-        cli._init_client = lambda: None
         seen = []
-        try:
-            with star_font() as pipe:
-                cli.client = ScriptedClient()
-                cli._adopt_star_font = lambda: seen.append(output())
-                pipe.send_text("/exit" + ENTER)
-                cli.main()
-        finally:
-            cli._init_client, cli._adopt_star_font = saved_init, saved_adopt
+        with star_font(), mock.patch.object(cli, "_init_client", lambda: None), \
+                mock.patch.object(cli, "start_api_key_check", lambda: None), \
+                mock.patch.object(cli, "_run_fullscreen", lambda session: None), \
+                mock.patch.object(cli, "_adopt_star_font", lambda: seen.append(output())):
+            cli.main()
         self.assertEqual(seen, [""])
 
 
 class PromptTests(unittest.TestCase):
-    def test_the_prompt_and_the_transcript_keep_the_arrow_and_never_show_the_star(self):
-        import inspect
-        self.assertIn('[("class:prompt", "> ")]', inspect.getsource(cli._prompt_box))
-        self.assertFalse(any(name.startswith("star") for name in cli._UI_STYLE))
-        with star_font() as pipe:
-            pipe.send_text("what changed?" + ENTER)
-            self.assertEqual(cli._read_user_input([{"role": "system", "content": "s"}]), "what changed?")
-            self.assertTrue(cli._STAR["on"])
-            self.assertIn("> what changed?", output())
-            self.assertFalse(any(g in output() for g in GLYPHS))
-
     def test_a_font_change_is_noticed_at_the_next_message(self):
-        with star_font() as pipe:
-            pipe.send_text("one" + ENTER + "two" + ENTER)
+        with star_font(), typed("one", "two"):
             cli._read_user_input([])
             self.assertTrue(cli._STAR["on"])
             cli._console_font_face = lambda: "Consolas"
@@ -488,28 +471,10 @@ class PromptTests(unittest.TestCase):
 
 
 class ThinkingLineTests(unittest.TestCase):
+    """The status line at the plain prompt. The star turns only in the full-screen view (test_screen, test_look)."""
     MESSAGES = [{"role": "system", "content": "s"}, {"role": "user", "content": "go"}]
 
-    def turn(self, *rounds, width=120):
-        """Runs one turn with the star on; returns (everything printed, cursor calls)."""
-        with star_font():
-            cli.client = ScriptedClient(*rounds)
-            cli.APPROVAL_HANDLER = RecordingApproval()
-            cli.console = cli.Console(file=io.StringIO(), width=width, force_terminal=True, color_system="standard")
-            cursor = cursor_log()
-            cli._refresh_star()
-            cli.run_agent_turn([dict(m) for m in self.MESSAGES])
-            self.assertIsNone(cli._STAR["text"])
-            return output(), cursor
-
-    @staticmethod
-    def slow(seconds, *chunks):
-        def stream():
-            time.sleep(seconds)
-            yield from chunks
-        return stream
-
-    def test_without_the_star_the_line_is_unchanged(self):
+    def test_the_plain_prompt_shows_one_dim_line_and_no_star(self):
         with sandbox(client=ScriptedClient([text("ok")]), approval=RecordingApproval()):
             cursor = cursor_log()
             cli.run_agent_turn([dict(m) for m in self.MESSAGES])
@@ -522,95 +487,6 @@ class ThinkingLineTests(unittest.TestCase):
             cli.run_agent_turn([dict(m) for m in self.MESSAGES])
             self.assertEqual(cursor, [], "the plain line never touches the cursor")
 
-    def test_the_star_sits_where_the_t_was_and_the_text_moves_right(self):
-        out, cursor = self.turn([text("ok")])
-        self.assertIn(f"  \x1b[36m{cli.STAR_IDLE}\x1b[0m\x1b[2;36m Thinking... (press ESC or Ctrl+C to stop)\x1b[0m\r", out)
-        self.assertEqual(cursor, [False, True] + LIVE)
-
-    def test_it_animates_in_order_while_waiting_and_stops_at_the_first_chunk(self):
-        out, cursor = self.turn(self.slow(0.55, text("done")))
-        shown = [ch for ch in out if ch in GLYPHS]
-        self.assertGreaterEqual(len(shown), 4, "several frames in half a second")
-        self.assertLessEqual(len(shown), 8, "about one frame per 100 ms, not one per poll")
-        self.assertEqual(shown, [cli.star_frame(n) for n in range(len(shown))])
-        self.assertLess(out.rindex(shown[-1]), out.index("done"))
-        self.assertEqual(cursor, [False, True] + LIVE)
-
-    def test_each_frame_overwrites_the_last_instead_of_scrolling(self):
-        out, _ = self.turn(self.slow(0.35, text("done")), width=24)
-        waiting = out[:out.index("done")]
-        frames = [line for line in waiting.split("\r") if any(g in line for g in GLYPHS)]
-        self.assertGreaterEqual(len(frames), 3)
-        for frame in frames:
-            self.assertNotIn("\n", frame, "a wrapped status line scrolls the window on every frame")
-            self.assertLessEqual(cell_len(cli.Text.from_ansi(frame).plain), 23)
-
-    def test_escape_while_waiting_gives_the_cursor_back(self):
-        with star_font():
-            cli.client = ScriptedClient(self.slow(5, text("never")))
-            cli.console = cli.Console(file=io.StringIO(), width=120)
-            cursor = cursor_log()
-            cli._refresh_star()
-            polls = {"n": 0}
-
-            def abort():
-                polls["n"] += 1
-                if polls["n"] > 4:
-                    raise KeyboardInterrupt("Aborted via ESC key")
-            cli.check_user_abort = abort
-            messages = [dict(m) for m in self.MESSAGES]
-            cli.run_agent_turn(messages)
-            self.assertIn("Stopped by user", output())
-            self.assertIsNone(cli._STAR["text"])
-            self.assertEqual(cursor, [False, True])
-
-    def test_an_api_error_gives_the_cursor_back(self):
-        out, cursor = self.turn(RuntimeError("boom"))
-        self.assertIn("boom", out)
-        self.assertEqual(cursor, [False, True])
-
-    def test_a_failure_before_the_stream_starts_still_gives_the_cursor_back(self):
-        with star_font():
-            cli.console = cli.Console(file=io.StringIO(), width=120)
-            cursor = cursor_log()
-            cli._refresh_star()
-            with mock.patch.object(cli, "_StreamWorker", side_effect=RuntimeError("can't start new thread")):
-                cli.run_agent_turn([dict(m) for m in self.MESSAGES])
-            self.assertIn("can't start new thread", output())
-            self.assertIsNone(cli._STAR["text"])
-            self.assertEqual(cursor, [False, True])
-
-    def test_each_round_of_a_turn_starts_again_from_the_idle_star(self):
-        from _harness import call
-        out, cursor = self.turn([call("list_directory", "{}", id="c1")], [text("ok")])
-        self.assertEqual([ch for ch in out if ch in GLYPHS], [cli.STAR_IDLE, cli.STAR_IDLE])
-        self.assertEqual(cursor, [False, True] + [False, True] + LIVE)
-
-    def test_the_color_follows_dev_mode_and_elevation(self):
-        saved = cli.DEV_MODE
-        try:
-            with star_font():
-                cli.console = cli.Console(file=io.StringIO(), width=120, force_terminal=True, color_system="standard")
-                cli._refresh_star()
-                for elevated, dev, code in ((False, True, "33"), (True, False, "31")):
-                    cli.ELEVATED, cli.DEV_MODE = elevated, dev
-                    cli._show_status_line("Thinking...")
-                    cli._clear_status_line()
-                    self.assertIn(f"\x1b[{code}m{cli.STAR_IDLE}\x1b[0m\x1b[2;36m Thinking...", output())
-        finally:
-            cli.DEV_MODE = saved
-
-    def test_compacting_uses_the_same_line(self):
-        with star_font():
-            cli.client = ScriptedClient(self.slow(0.25, text("summary")))
-            cursor = cursor_log()
-            cli._refresh_star()
-            history = self.MESSAGES + [{"role": "assistant", "content": "hi"}]
-            cli.compact_messages([dict(m) for m in history])
-            self.assertIn(f"{cli.STAR_IDLE} Compacting conversation...", output())
-            self.assertIsNone(cli._STAR["text"])
-            self.assertEqual(cursor, [False, True])
-
     def test_ticks_do_nothing_when_no_status_line_is_showing(self):
         with star_font():
             cli._refresh_star()
@@ -618,16 +494,6 @@ class ThinkingLineTests(unittest.TestCase):
             cli._clear_status_line()
             cli._abandon_status_line()
             self.assertFalse(any(g in output() for g in GLYPHS))
-
-    def test_exit_with_the_line_still_showing_restores_the_cursor(self):
-        with star_font():
-            cursor = cursor_log()
-            cli._refresh_star()
-            cli._show_status_line("Thinking...")
-            cli._abandon_status_line()  # registered with atexit
-            self.assertEqual(cursor, [False, True])
-            cli._abandon_status_line()
-            self.assertEqual(cursor, [False, True])
 
 
 class FakeRegistry:

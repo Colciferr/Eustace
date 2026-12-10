@@ -409,7 +409,7 @@ class MenuWindowTests(unittest.TestCase):
             self.assertIn("↓", shown)
             self.assertEqual(shown.count("choice"), cli.MENU_ROWS)
 
-    def test_the_classic_menu_scrolls_and_can_start_on_a_choice(self):
+    def test_a_long_menu_scrolls_and_can_start_on_a_choice(self):
         options = [(f"k{i}", f"choice {i}") for i in range(1, 15)]   # more than nine: used to fail on the key "10"
         with sandbox(), keys(ENTER):
             self.assertEqual(cli._ask_menu("Which?", options, index=11), "k12")
@@ -578,8 +578,7 @@ class PickerTests(SessionCase):
         self.assertIn("reply about msl", json.dumps(box["messages"]))
 
     def test_with_nothing_saved_resume_says_so(self):
-        with sandbox(), mock.patch.object(cli, "_ui_enabled", lambda: True), \
-                mock.patch.object(cli, "_ask_menu", side_effect=AssertionError("no list to show")):
+        with sandbox(), keys(), mock.patch.object(cli, "_ask_menu", side_effect=AssertionError("no list to show")):
             box = {"messages": [{"role": "system", "content": "s"}]}
             cli._cmd_resume(box, "")
             self.assertIn("No saved sessions yet", output())

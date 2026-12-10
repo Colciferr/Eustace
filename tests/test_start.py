@@ -818,7 +818,7 @@ class FirstStartTests(unittest.TestCase):
         with contextlib.ExitStack() as stack:
             for name in names:
                 stack.enter_context(mock.patch.object(cli, name, lambda name=name: order.append(name)))
-            stack.enter_context(mock.patch.object(cli, "_fullscreen_wanted", lambda: False))
+            stack.enter_context(mock.patch.object(cli, "_ui_enabled", lambda: False))
             cli.main()
         self.assertEqual(order[:4], ["_setup_logging", "_check_start_command", "_adopt_window_title", "_ensure_star_font"])
         self.assertEqual(order[-1], "_session")

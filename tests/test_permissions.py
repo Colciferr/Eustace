@@ -341,10 +341,10 @@ class ModeSwitchTests(unittest.TestCase):
     def test_shift_tab_switches_auto_mode_in_the_input_box(self):
         with sandbox(), mode("default"):
             with keys(SHIFT_TAB, "hi", ENTER):
-                self.assertEqual(cli._prompt_box("m · ~", "~0 tokens"), "hi")
+                self.assertEqual(cli._read_user_input([]), "hi")
             self.assertEqual(cli.PERMISSION_MODE, "auto")
             with keys(SHIFT_TAB, "hi", ENTER):
-                cli._prompt_box("m · ~", "~0 tokens")
+                cli._read_user_input([])
             self.assertEqual(cli.PERMISSION_MODE, "default")
 
     def test_auto_command(self):
@@ -388,7 +388,7 @@ class ElevatedTests(unittest.TestCase):
         with sandbox():
             cli.ELEVATED = True
             with keys(SHIFT_TAB, "hi", ENTER):
-                self.assertEqual(cli._prompt_box("m · ~", "~0 tokens"), "hi")
+                self.assertEqual(cli._read_user_input([]), "hi")
             self.assertEqual(cli.PERMISSION_MODE, "default")
 
     def test_prompts_say_admin_and_rule_approvals_are_marked(self):

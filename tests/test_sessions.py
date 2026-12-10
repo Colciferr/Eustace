@@ -519,7 +519,7 @@ class MenuNoteTests(unittest.TestCase):
             self.assertLessEqual(cli.cell_len(row), max(room, 2), room)
             self.assertTrue(row.endswith("…"))
 
-    def test_the_classic_list_shows_the_note_of_the_highlighted_choice(self):
+    def test_the_list_shows_the_note_of_the_highlighted_choice(self):
         from test_ui import keys
         seen = []
         real = cli._menu_note_rows

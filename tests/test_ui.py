@@ -1,4 +1,4 @@
-"""The terminal UI: diff rendering, the approval menu, the input box, completions, and the plain fallback."""
+"""The terminal UI: diff rendering, the approval menu, the input box, completions, and the plain prompt."""
 import io
 import os
 import sys
@@ -6,7 +6,7 @@ import unittest
 
 from rich.console import Console
 
-from _harness import cli, ScriptedClient, RecordingApproval, sandbox, text, call, typed, keys, output
+from _harness import cli, ScriptedClient, sandbox, text, call, typed, keys, output
 
 DOWN, UP, ENTER, CTRL_C, CTRL_D, ALT_ENTER = "\x1b[B", "\x1b[A", "\r", "\x03", "\x04", "\x1b\r"
 
@@ -109,16 +109,6 @@ class MenuTests(unittest.TestCase):
         self.assertEqual(self.ask("v", allow_view=True), "view")
         self.assertIsNone(self.ask("v", CTRL_C))
 
-    def test_pending_keystrokes_are_discarded_before_the_menu_runs(self):
-        events = []
-        saved = cli._flush_console_input
-        cli._flush_console_input = lambda: events.append("flush")
-        try:
-            self.ask(DOWN, ENTER)
-        finally:
-            cli._flush_console_input = saved
-        self.assertEqual(events, ["flush"])
-
 
 class ApprovalMenuTests(unittest.TestCase):
     def handler(self, tool="write_file"):
@@ -192,7 +182,7 @@ class ApprovalMenuTests(unittest.TestCase):
 class InputBoxTests(unittest.TestCase):
     def box(self, *chunks):
         with sandbox(), keys(*chunks):
-            return cli._prompt_box("model · ~", "~0 tokens")
+            return cli._read_user_input([])
 
     def test_enter_sends(self):
         self.assertEqual(self.box("hello there", ENTER), "hello there")
@@ -219,7 +209,7 @@ class InputBoxTests(unittest.TestCase):
     def test_history_is_saved_inside_the_eustace_home(self):
         from prompt_toolkit.history import FileHistory
         with sandbox() as (_, home), keys("remember me", ENTER):
-            cli._prompt_box("m", "t")
+            cli._read_user_input([])
             path = os.path.join(home, "history")
             self.assertTrue(os.path.isfile(path))
             self.assertEqual(list(FileHistory(path).load_history_strings()), ["remember me"])
@@ -228,22 +218,7 @@ class InputBoxTests(unittest.TestCase):
         with sandbox(), keys("what changed?", ENTER):
             got = cli._read_user_input([{"role": "system", "content": "s"}])
             self.assertEqual(got, "what changed?")
-            self.assertIn("> what changed?", output())
-
-    def test_main_loop_runs_on_the_input_box(self):
-        saved_init, saved_model = cli._init_client, cli.MODEL
-        cli._init_client = lambda: None
-        try:
-            with sandbox(client=ScriptedClient([text("Hi.")]), approval=RecordingApproval()):
-                with keys("/status", ENTER, "hello", ENTER, "/exit", ENTER):
-                    cli.main()
-                out = output()
-        finally:
-            cli._init_client, cli.MODEL = saved_init, saved_model
-        self.assertIn("Session:", out)
-        self.assertIn("> hello", out)
-        self.assertIn("Hi.", out)
-        self.assertIn("Goodbye", out)
+            self.assertIn(" ▌ what changed?", output())   # marked as the user's, in the conversation
 
 
 class CompletionTests(unittest.TestCase):

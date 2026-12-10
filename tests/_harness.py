@@ -12,6 +12,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 from types import SimpleNamespace as NS
 
 sys.argv = ["cli"]  # never let unittest flags reach cli's flag parser
@@ -89,7 +90,7 @@ def sandbox(client=None, approval=None):
     names = ("console", "EUSTACE_HOME", "CONFIG_PATH", "AUDIT_LOG_PATH", "DENY_LIST_PATH", "SESSIONS_DIR",
              "GLOBAL_PROMPT_PATH", "client", "APPROVAL_HANDLER", "check_user_abort", "ELEVATED", "PERMISSION_MODE",
              "AGENTS_SKILLS_HOME", "SHIPPED_PROMPT_PATH", "_UPDATE_HOME", "_console_font_face", "_console_is_hosted",
-             "_install_star_font", "_read_console_font", "_set_console_font", "BUILTIN_SKILLS_DIRS", "CLASSIC_UI",
+             "_install_star_font", "_read_console_font", "_set_console_font", "BUILTIN_SKILLS_DIRS",
              "_ensure_star_font", "_console_lacks_star_font", "_check_start_command", "_read_console_title",
              "_set_console_title", "_event_log_wanted", "POLICY", "_on_network_drive")
     saved = {n: getattr(cli, n) for n in names if hasattr(cli, n)}
@@ -125,9 +126,8 @@ def sandbox(client=None, approval=None):
     cli._check_start_command = lambda: None         # a start may set up the typed command; never on this machine
     # the stand-in symbols depend on the window's font too; tests that want them say so (test_screen)
     cli._console_lacks_star_font = lambda: False
-    cli._STAR.update(on=False, text=None, frame=0, drawn=0.0, plain=False)
+    cli._STAR.update(on=False, plain=False)
     cli.AGENTS_SKILLS_HOME = os.path.join(home, ".agents", "skills")
-    cli.CLASSIC_UI = True  # the scrolling layout; tests of the full-screen view switch it on themselves (test_screen)
     cli.API_STATUS.update(state="unknown", detail="")
     cli.SERVICE.clear()      # what a service said about credits and the key in an earlier test
     cli.MODEL_INFO.clear()
@@ -160,7 +160,7 @@ def sandbox(client=None, approval=None):
         cli._TIPS.update(used=None, told=None, given=False)
         cli._TITLE_BEFORE.clear()
         cli._CARRIED.update(name=cli.AUTOSAVE_NAME, title="", continues="", written=None)
-        cli._STAR.update(on=False, text=None, frame=0, drawn=0.0, plain=False)
+        cli._STAR.update(on=False, plain=False)
         # a test that ran main() switched Eustace's log on; it must not outlive the test's home folder
         if cli._LOG_STATE["handler"] is not None:
             logging.getLogger().removeHandler(cli._LOG_STATE["handler"])
@@ -187,31 +187,88 @@ def typed(*lines):
 
 
 def output() -> str:
-    """Everything printed to the sandboxed console so far."""
-    return cli.console.file.getvalue()
+    """Everything printed so far: to the sandboxed console and, while keys() has the full-screen view up, to the
+    conversation it shows."""
+    said = cli.console.file.getvalue() if hasattr(cli.console.file, "getvalue") else ""
+    if cli.SCREEN is not None:
+        said = _KEYS.get("before", "") + cli.SCREEN.transcript.plain_text()
+    return said
+
+
+_KEYS: dict = {}
+
+
+def _settle(screen) -> None:
+    """Waits until the view has taken in what was just typed."""
+    for _ in range(2):
+        seen = threading.Event()
+        try:
+            screen.app.loop.call_soon_threadsafe(seen.set)
+        except Exception:
+            return
+        seen.wait(1)
+    time.sleep(0.02)
 
 
 @contextlib.contextmanager
 def keys(*chunks):
-    """Runs the interactive UI (input box, menus) against scripted keystrokes instead of a console.
+    """Runs the test's own code beside a live full-screen view (menus, the line prompt, the input box) that is fed
+    scripted keystrokes instead of a console. Each chunk is typed once the view is asking for something, so a
+    chunk answers the question the code under test has reached. What the view showed is added to output().
     Useful sequences: Enter "\\r", Down "\\x1b[B", Up "\\x1b[A", Alt+Enter "\\x1b\\r", Ctrl+C "\\x03", Ctrl+D "\\x04".
-    If a test's keys never finish the prompt, a watchdog sends Ctrl+C so the test fails instead of hanging."""
+    If a test's keys never answer a question, a watchdog closes the view so the test fails instead of hanging."""
     from prompt_toolkit.input import create_pipe_input
     from prompt_toolkit.output import DummyOutput
 
-    saved_io, saved_enabled = dict(cli._UI_IO), cli._ui_enabled
+    saved_io, saved_enabled, plain = dict(cli._UI_IO), cli._ui_enabled, cli.console
+    over = threading.Event()
     with create_pipe_input() as pipe:
-        for chunk in chunks:
-            pipe.send_text(chunk)
-        watchdog = threading.Timer(5.0, lambda: pipe.send_text("\x03\x03\x03\x04"))
-        watchdog.daemon = True
-        watchdog.start()
         cli._UI_IO.update(input=pipe, output=DummyOutput())
         cli._ui_enabled = lambda: True
+        _KEYS["before"] = plain.file.getvalue()
+        # what _run_fullscreen does, without taking stderr away from the test runner
+        screen = cli._Screen()
+        cli.SCREEN, cli.console = screen, screen.console
+        view = threading.Thread(target=lambda: screen.run(over.wait), daemon=True)
+        view.start()
+        end = time.monotonic() + 10
+        while not screen.app.is_running and time.monotonic() < end:
+            time.sleep(0.005)
+
+        def asking():
+            return screen.mode != "busy"
+
+        def typist():
+            for chunk in chunks:
+                end = time.monotonic() + 5
+                while not asking() and not over.is_set() and time.monotonic() < end:
+                    time.sleep(0.005)
+                if over.is_set() or not asking():
+                    return
+                request = screen._request
+                pipe.send_text(chunk)
+                _settle(screen)
+                if "\r" in chunk or chunk in ("\x03", "\x04"):   # it answers: wait for the next question, or the end
+                    end = time.monotonic() + 1
+                    while screen._request is request and asking() and not over.is_set() and time.monotonic() < end:
+                        time.sleep(0.005)
+
+        typing = threading.Thread(target=typist, daemon=True)
+        watchdog = threading.Timer(8.0, screen.close)
+        watchdog.daemon = True
+        typing.start()
+        watchdog.start()
         try:
             yield pipe
         finally:
             watchdog.cancel()
+            over.set()
+            typing.join(5)
+            screen.close()
+            view.join(5)
+            cli.SCREEN, cli.console = None, plain
+            plain.file.write(screen.transcript.plain_text())
+            _KEYS.clear()
             cli._UI_IO.clear()
             cli._UI_IO.update(saved_io)
             cli._ui_enabled = saved_enabled
