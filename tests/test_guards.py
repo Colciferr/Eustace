@@ -409,7 +409,8 @@ class ApiKeyEntryTests(unittest.TestCase):
         answers, clips = list(typed), list(clipboard)
         cli.console.input = lambda *a, **k: answers.pop(0)
         cli._clipboard_text_raw = lambda: clips.pop(0)
-        cli._merge_env_line = lambda path, key, value: written.append(value)
+        # the key is written encrypted for this account (2.18.0); what was saved is read back the way Eustace does
+        cli._merge_env_line = lambda path, key, value: written.append(cli._unwrap_key(value))
         try:
             return cli.ensure_api_key(), written
         finally:

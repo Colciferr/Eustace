@@ -7,6 +7,37 @@ on:
   workflow_call:   # the publish workflow runs these before anything goes to the package index
 
 jobs:
+  locked-dependencies:
+    # requirements-locked.txt names every package at one release, with the hash of each file. This installs
+    # from it alone (pip refuses a file whose hash is not listed, and anything not listed at all), then adds
+    # Eustace with no dependency lookup and runs it: the list is complete and it works.
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11', '3.14']
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065   # v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install only what the locked list names, by hash, then Eustace itself
+        shell: powershell
+        run: |
+          python -m pip install --require-hashes --only-binary :all: -r requirements-locked.txt
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python -m pip install --no-deps .
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python -m pip check
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Eustace starts on exactly those packages
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          $version = (python -m eustace --version) -join ""
+          $version
+          if ($version -notmatch "^Eustace v\d+\.\d+\.\d+$") { exit 1 }
+
   unit:
     runs-on: windows-latest
     strategy:
@@ -14,8 +45,8 @@ jobs:
       matrix:
         python: ['3.11', '3.14', '3.15']
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065   # v5
         with:
           python-version: ${{ matrix.python }}
       - name: Install dependencies
@@ -40,8 +71,8 @@ jobs:
       matrix:
         path-python: ['3.11', '3.14', '3.15']
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065   # v5
         with:
           python-version: ${{ matrix.path-python }}
       - name: Remove pipx so the installer's bootstrap path is the one tested
@@ -157,10 +188,10 @@ jobs:
     # this commit's setup.ps1 replaces such an install instead of adding a second one beside it.
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4
         with:
           fetch-depth: 0
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065   # v5
         with:
           python-version: '3.14'
       - name: Install 2.3.0, the last version named genai-cli, with its own setup.ps1
@@ -225,8 +256,8 @@ jobs:
     env:
       EUSTACE_UPDATE_NO_PAUSE: "1"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065   # v5
         with:
           python-version: '3.14'
       - name: Install with pipx from this commit, without putting pipx's folder on the PATH
@@ -426,8 +457,8 @@ jobs:
     env:
       EUSTACE_UPDATE_NO_PAUSE: "1"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065   # v5
         with:
           python-version: '3.14'
       - name: pip install --user from this commit
@@ -506,8 +537,8 @@ jobs:
     # are each named in plain words, logged, and leave the PowerShell window open.
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065   # v5
         with:
           python-version: '3.14'
       - name: Build this commit as a wheel for the block to find ahead of the release on PyPI
@@ -729,8 +760,8 @@ jobs:
     # package, and Eustace still has to start and reach its service.
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065   # v5
         with:
           python-version: '3.14'
       - name: Install this commit into an environment of its own
@@ -780,7 +811,7 @@ jobs:
     # route that needs no installer, for PCs that refuse the python.org one) and installs Eustace with it.
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4
       - name: Run setup.ps1 where no Python can be found
         shell: powershell
         run: |

@@ -355,6 +355,7 @@ class ConversationFileTests(_Conversations):
 
     def test_the_conversations_used_most_recently_are_kept_and_the_open_one_always(self):
         with sandbox():
+            cli._update_config(keep_days=0)   # this test is about how many are kept; their age has its own test
             for i in range(cli.MAX_AUTOSAVES + 3):
                 cli.AUTOSAVE_NAME = f"auto_20260101_{i:06d}"
                 path = cli.save_session(convo((f"topic {i}", "ok")), quiet=True)

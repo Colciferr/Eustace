@@ -1,6 +1,8 @@
 """eustace --update: resolving what to install, starting the installer window, and the persona offer afterwards."""
 import contextlib
+from datetime import datetime, timezone
 import io
+import json
 import os
 import subprocess
 import sys
@@ -356,11 +358,20 @@ def _pip_index(stdout=INDEX_OUT, returncode=0, stderr="", error=None):
     return run
 
 
+NOW = 1_800_000_000.0
+DAY = 86400
+
+
 @contextlib.contextmanager
-def _index(source=("index", ""), version="2.3.0", **pip):
+def _index(source=("index", ""), version="2.3.0", dates=None, min_days=3, **pip):
+    """dates: release -> days since it came out, as PyPI would report it (None: PyPI's record cannot be read)."""
+    dates = {release: NOW - days * DAY for release, days in (dates or {}).items()}
     with _patched(run=_pip_index(**pip)) as p, \
             mock.patch.object(cli, "_install_source", lambda: source), \
-            mock.patch.object(cli, "VERSION", version):
+            mock.patch.object(cli, "VERSION", version), \
+            mock.patch.object(cli, "_release_dates", lambda: dates), \
+            mock.patch.object(cli, "_update_min_days", lambda: min_days), \
+            mock.patch.object(cli.time, "time", lambda: NOW):
         yield p
 
 
@@ -435,6 +446,124 @@ class IndexUpdateTests(unittest.TestCase):
         with _index(stdout="eustace (2.4.0)\n") as p:
             self.assertEqual(cli._self_update([]), 0)
             self.assertEqual(p.popen.call_args[0][0][4], "eustace==2.4.0")
+
+
+class SettledReleaseTests(unittest.TestCase):
+    """A plain --update takes the newest release that has been out for a few days (2.18.0): a release that turns
+    out to be bad is found by the people who asked for it by name, before it reaches everyone else."""
+    AGES = {"2.10.0": 1, "2.4.0": 5, "2.3.0": 30, "2.2.0": 60}
+
+    def test_a_release_that_just_came_out_waits_and_the_one_before_is_installed(self):
+        with _index(version="2.3.0", dates=self.AGES) as p:
+            self.assertEqual(cli._self_update([]), 0)
+            self.assertEqual(p.popen.call_args[0][0][4], "eustace==2.4.0")
+            said = p.out.getvalue()
+            self.assertIn("v2.10.0, which has not been out for 3 days yet", said)
+            self.assertIn("eustace --update latest", said)
+            self.assertIn("Available: v2.4.0 on the package index (the newest release out for 3 days)", said)
+
+    def test_already_on_the_newest_settled_release_installs_nothing(self):
+        with _index(version="2.4.0", dates=self.AGES) as p:
+            self.assertEqual(cli._self_update([]), 0)
+            p.popen.assert_not_called()
+            self.assertIn("Nothing to install: this is the newest release that has been out for 3 days.", p.out.getvalue())
+            self.assertIn("eustace --update latest", p.out.getvalue())
+
+    def test_latest_takes_the_newest_whatever_its_age(self):
+        with _index(version="2.4.0", dates=self.AGES) as p:
+            self.assertEqual(cli._self_update(["latest"]), 0)
+            self.assertEqual(p.popen.call_args[0][0][4], "eustace==2.10.0")
+            self.assertNotIn("has not been out", p.out.getvalue())
+            self.assertEqual([c for c in p.run.calls if c[0][1] == "ls-remote"], [])   # "latest" is no branch
+
+    def test_latest_on_the_newest_says_up_to_date(self):   # what the release workflow checks
+        with _index(version="2.10.0", dates=self.AGES) as p:
+            self.assertEqual(cli._self_update(["latest"]), 0)
+            p.popen.assert_not_called()
+            self.assertIn("Already up to date.", p.out.getvalue())
+            self.assertIn("a release from the package index", p.out.getvalue())
+
+    def test_an_install_ahead_of_the_settled_release_is_not_taken_back(self):
+        with _index(version="2.10.0", dates=self.AGES) as p:   # got there with --update latest
+            self.assertEqual(cli._self_update([]), 0)
+            p.popen.assert_not_called()
+            self.assertIn("Already up to date.", p.out.getvalue())
+        with _index(version="2.10.0", dates={**self.AGES, "2.11.0": 0},
+                    stdout="eustace (2.11.0)\nAvailable versions: 2.11.0, 2.10.0, 2.4.0, 2.3.0\n") as p:
+            self.assertEqual(cli._self_update([]), 0)
+            p.popen.assert_not_called()
+            self.assertIn("Nothing to install", p.out.getvalue())
+
+    def test_a_named_release_is_installed_whatever_its_age(self):
+        with _index(version="2.3.0", dates=self.AGES) as p:
+            self.assertEqual(cli._self_update(["2.10.0"]), 0)
+            self.assertEqual(p.popen.call_args[0][0][4], "eustace==2.10.0")
+
+    def test_when_no_release_is_old_enough(self):
+        fresh = {"2.10.0": 0, "2.4.0": 1, "2.3.0": 2, "2.2.0": 2}
+        with _index(version="2.3.0", dates=fresh) as p:
+            self.assertEqual(cli._self_update([]), 0)
+            p.popen.assert_not_called()
+            self.assertIn("Nothing to install", p.out.getvalue())
+        with _index(source=("folder", ""), version="2.3.0", dates=fresh) as p:
+            self.assertEqual(cli._self_update([]), 0)
+            p.popen.assert_not_called()
+            self.assertIn("No release has been out for 3 days yet.", p.out.getvalue())
+
+    def test_when_pypi_cannot_say_how_old_releases_are_the_newest_is_taken_and_that_is_said(self):
+        with _index(version="2.3.0", dates=None) as p:
+            self.assertEqual(cli._self_update([]), 0)
+            self.assertEqual(p.popen.call_args[0][0][4], "eustace==2.10.0")
+            self.assertIn("Could not read from pypi.org when each release came out", p.out.getvalue())
+
+    def test_a_release_whose_date_is_missing_is_not_taken_for_settled(self):
+        with _index(version="2.3.0", dates={"2.4.0": 9, "2.3.0": 30}) as p:   # nothing known about 2.10.0
+            self.assertEqual(cli._self_update([]), 0)
+            self.assertEqual(p.popen.call_args[0][0][4], "eustace==2.4.0")
+
+    def test_zero_days_takes_every_release_at_once(self):
+        with _index(version="2.3.0", dates=self.AGES, min_days=0) as p:
+            self.assertEqual(cli._self_update([]), 0)
+            self.assertEqual(p.popen.call_args[0][0][4], "eustace==2.10.0")
+
+    def test_the_setting(self):
+        with tempfile.TemporaryDirectory() as home, mock.patch.object(cli, "_UPDATE_HOME", home):
+            self.assertEqual(cli._update_min_days(), cli.UPDATE_MIN_DAYS)
+            for value, days in ((0, 0), (10, 10), (-1, 3), ("5", 3), (True, 3), (9999, 3)):
+                with open(os.path.join(home, "config.json"), "w", encoding="utf-8") as f:
+                    json.dump({"update_min_days": value}, f)
+                self.assertEqual(cli._update_min_days(), days, value)
+            with open(os.path.join(home, "config.json"), "w", encoding="utf-8") as f:
+                f.write("[1, 2")
+            self.assertEqual(cli._update_min_days(), 3)
+
+    def test_release_dates_come_from_pypis_record_and_yanked_files_do_not_count(self):
+        record = {"releases": {
+            "2.4.0": [{"upload_time_iso_8601": "2026-12-01T10:00:00.000000Z", "yanked": False},
+                      {"upload_time_iso_8601": "2026-12-01T10:00:05.000000Z", "yanked": False}],
+            "2.5.0": [{"upload_time_iso_8601": "2026-12-02T10:00:00.000000Z", "yanked": True}],
+            "2.6.0": []}}
+
+        class Answer(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+        seen = {}
+
+        def urlopen(url, timeout=None):
+            seen.update(url=url, timeout=timeout)
+            return Answer(json.dumps(record).encode())
+        with mock.patch.object(cli.urllib.request, "urlopen", urlopen):
+            dates = cli._release_dates()
+        self.assertEqual(seen["url"], "https://pypi.org/pypi/eustace/json")
+        self.assertTrue(seen["timeout"])
+        self.assertEqual(list(dates), ["2.4.0"])
+        self.assertEqual(dates["2.4.0"], datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc).timestamp())
+        for broken in (OSError("no route"), ValueError("not json")):
+            with mock.patch.object(cli.urllib.request, "urlopen", mock.Mock(side_effect=broken)):
+                self.assertEqual(cli._release_dates(), {})
 
 
 class _Dist:

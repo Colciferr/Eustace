@@ -59,7 +59,7 @@ from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
-VERSION = "2.19.2"
+VERSION = "2.20.0"
 
 # When output is redirected to a file or pipe, Windows uses the ANSI code page, which cannot encode the symbols
 # printed here; degrade to "?" instead of crashing mid-turn.
@@ -330,9 +330,53 @@ def _start_update_window(spec: str) -> int:
     return 0
 
 
+UPDATE_MIN_DAYS = 3   # a plain "eustace --update" takes the newest release that has been out this long
+_RELEASE_FACTS_URL = f"https://pypi.org/pypi/{_DIST_NAME}/json"
+
+
+def _update_min_days() -> int:
+    """How many days a release has to have been out before a plain --update takes it: config.json's
+    "update_min_days" (0 takes every release at once), else UPDATE_MIN_DAYS."""
+    try:
+        with open(os.path.join(_UPDATE_HOME, "config.json"), encoding="utf-8") as f:
+            value = json.load(f).get("update_min_days")
+    except (OSError, ValueError, AttributeError):
+        value = None
+    return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 365 else UPDATE_MIN_DAYS
+
+
+def _release_dates() -> dict[str, float]:
+    """release -> when it was uploaded to PyPI (seconds since 1970), from PyPI's own record. {} when that
+    cannot be read (no route to pypi.org, or the index in use is a mirror): the caller then cannot tell how
+    long a release has been out, and says so."""
+    try:
+        with urllib.request.urlopen(_RELEASE_FACTS_URL, timeout=30) as answer:
+            releases = json.loads(answer.read(4_000_000)).get("releases")
+        dates = {}
+        for release, files in releases.items():
+            times = [datetime.fromisoformat(f["upload_time_iso_8601"].replace("Z", "+00:00")).timestamp()
+                     for f in files if not f.get("yanked")]
+            if times:
+                dates[release] = min(times)
+        return dates
+    except Exception:
+        return {}
+
+
+def _settled_release(releases: list[str], days: int, dates: dict[str, float], now: float) -> str:
+    """The newest of these releases (newest first) that has been out for at least this many days; "" when none
+    has, or when a release's date is not known."""
+    for release in releases:
+        if release in dates and now - dates[release] >= days * 86400:
+            return release
+    return ""
+
+
 def _update_from_index(release: str) -> int:
-    """eustace --update [X.Y.Z]: installs the newest release on the package index, or the one named."""
+    """eustace --update [X.Y.Z | latest]: installs the newest release on the package index that has been out for
+    _update_min_days() days, the newest of all ("latest"), or the one named."""
     source, commit = _install_source()
+    newest_wanted, release = release == "latest", "" if release == "latest" else release
     try:
         releases = _index_releases()
     except RuntimeError as e:
@@ -344,9 +388,24 @@ def _update_from_index(release: str) -> int:
         print(f"Update failed: there is no release {release} on the package index. Releases: "
               + ", ".join(releases[:10]) + (", ..." if len(releases) > 10 else ""))
         return 1
-    target = release or releases[0]
+    target, which = release or releases[0], "" if release else " (the newest release)"
+    days = 0 if release or newest_wanted else _update_min_days()
+    if days and target != VERSION:
+        dates = _release_dates()
+        settled = _settled_release(releases, days, dates, time.time())
+        waited = f"out for {days} day{'s' if days != 1 else ''}"
+        if not dates:
+            print("Could not read from pypi.org when each release came out, so the newest is taken as it is.")
+        elif settled != target:
+            print(f"Newest:    v{target}, which has not been {waited} yet. To take it now:  eustace --update latest")
+            if not settled or (source == "index" and _release_key(settled) <= _release_key(VERSION)):
+                print("Installed: " + _describe_install(source, commit))
+                print(f"Nothing to install: this is the newest release that has been {waited}."
+                      if source == "index" else f"No release has been {waited} yet.")
+                return 0
+            target, which = settled, f" (the newest release {waited})"
     print("Installed: " + _describe_install(source, commit))
-    print(f"Available: v{target} on the package index" + ("" if release else " (the newest release)"))
+    print(f"Available: v{target} on the package index{which}")
     if source == "index" and target == VERSION:
         print("Already up to date.")
         return 0
@@ -361,7 +420,7 @@ def _self_update(args: list[str]) -> int:
     """eustace --update [X.Y.Z | branch | tag | commit]: with no name or a release number, a release from the
     package index; with any other name, that commit of the repository (needs git). Returns the exit code."""
     ref = args[0] if args else ""
-    if not ref or _RELEASE_RE.fullmatch(ref):
+    if not ref or ref == "latest" or _RELEASE_RE.fullmatch(ref):
         return _update_from_index(ref)
     try:
         commit, what = _resolve_update_ref(ref)
@@ -1545,7 +1604,7 @@ def _handover_command() -> int:
 # --- Command-line flags (read before any path or client is derived from them) ---
 _ARGS = sys.argv[1:]
 _FLAGS = ("--auto", "--classic", "--devmode", "--version", "--update", "--install-font", "--remove-font",
-          "--fix-start", "--handover", "--uninstall", "--yes", "--help", "-h", "-p", "--print", "--allow")
+          "--fix-start", "--handover", "--support", "--uninstall", "--yes", "--help", "-h", "-p", "--print", "--allow")
 _PRINT_FLAGS = ("-p", "--print")
 # What "--allow" may name for a run with -p, and the kinds of request (see PERMISSIONS) each word lets through.
 # Changes to Outlook's own setup and to Eustace's instruction files are not on the list: those always ask a person.
@@ -1591,8 +1650,8 @@ if _unknown_argument(_ARGS):
     raise SystemExit(2)
 if "--help" in _ARGS or "-h" in _ARGS:
     print(
-        "usage: eustace [--auto] [--classic] [--devmode] [--version] [--update [RELEASE|BRANCH|TAG|COMMIT]]\n"
-        "               [--install-font | --remove-font] [--fix-start] [--handover]\n"
+        "usage: eustace [--auto] [--classic] [--devmode] [--version] [--update [latest|RELEASE|BRANCH|TAG|COMMIT]]\n"
+        "               [--install-font | --remove-font] [--fix-start] [--handover] [--support]\n"
         "               [--uninstall [--yes]]\n"
         "       eustace -p \"REQUEST\" [--auto] [--allow outlook,web,clipboard,open]\n"
         "       python -m eustace [the same flags]   starts Eustace on a PC that will not run eustace.exe\n\n"
@@ -1618,8 +1677,10 @@ if "--help" in _ARGS or "-h" in _ARGS:
         "  --devmode   Use the PUBLIC Google Gemini API (GEMINI_API_KEY, config in ~/.eustace-dev)\n"
         "              for functional testing off DODIN. Synthetic test data only; never CUI/PII/PHI.\n"
         "  --version   Print the version and exit.\n"
-        "  --update    Install the newest release of Eustace from the package index over this install, in a\n"
-        "              new window. Name a release to get that one (eustace --update 2.3.0), or a branch, tag or\n"
+        "  --update    Install the newest release of Eustace that has been out for a few days from the package\n"
+        "              index over this install, in a new window (the days: \"update_min_days\" in config.json).\n"
+        "              eustace --update latest takes the newest release whatever its age.\n"
+        "              Name a release to get that one (eustace --update 2.3.0), or a branch, tag or\n"
         "              full commit hash to get it from the GitHub repository instead (needs git):\n"
         "              eustace --update main\n"
         "  --install-font  Install the Eustace Mono font for your account (no admin rights; setup and updates\n"
@@ -1632,6 +1693,8 @@ if "--help" in _ARGS or "-h" in _ARGS:
         "              \"python -m eustace\" runs this check once by itself.\n"
         "  --handover      Print the lines to send to someone who should get Eustace, and copy them to the\n"
         "              clipboard. They paste them into PowerShell: it installs Eustace or says what is missing.\n"
+        "  --support       Write one file to send to whoever supports Eustace: version, settings and the ends of\n"
+        "              the logs, with the API key, your name and what you typed left out. Nothing is sent.\n"
         "  --uninstall     Remove Eustace and its font, in a new window, after asking (--yes skips the question).\n"
         "              Your .eustace folder (API key, config, saved sessions, audit log) is kept.\n"
     )
@@ -1654,7 +1717,113 @@ if "--handover" in _ARGS:
     raise SystemExit(_handover_command())
 if "--uninstall" in _ARGS:
     raise SystemExit(_uninstall(_ARGS))
+
+# --- This PC's policy: what an administrator has decided for every user of the PC ---
+# Read from HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Eustace, which only an administrator (or Group Policy) can write.
+# A policy can only take things away: it names the AI services Eustace may talk to and switches off dev mode,
+# auto mode, runs with -p and the command tool. The one thing it can give is instruction files and skills on
+# network drives, which are otherwise left alone. With no such key, nothing changes.
+#   AllowedHosts               REG_SZ or REG_MULTI_SZ   host names, e.g. "api.genai.mil" (a name also covers its subdomains)
+#   DisableDevMode, DisableAutoMode, DisableHeadless, DisableShell, AllowNetworkInstructions   REG_DWORD 1
+POLICY_KEY = r"SOFTWARE\Policies\Eustace"
+_POLICY_SWITCHES = {"DisableDevMode": "no_devmode", "DisableAutoMode": "no_auto", "DisableHeadless": "no_headless",
+                    "DisableShell": "no_shell", "AllowNetworkInstructions": "network_instructions"}
+POLICY_SAYS = "This PC's administrator has"   # how every refusal that comes from the policy begins
+
+
+def _read_policy() -> dict:
+    """{"hosts": [...], "no_devmode", "no_auto", "no_headless", "no_shell", "network_instructions": bool}.
+    A value of the wrong type counts as not set, and so does a key that cannot be read."""
+    policy: dict = {"hosts": [], **{field: False for field in _POLICY_SWITCHES.values()}}
+    try:
+        key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, POLICY_KEY, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY)
+    except Exception:
+        return policy
+
+    def value(name: str):
+        try:
+            got = winreg.QueryValueEx(key, name)
+        except Exception:
+            return None
+        return got[0] if isinstance(got, tuple) and len(got) == 2 else None
+
+    try:
+        hosts = value("AllowedHosts")
+        if isinstance(hosts, str):
+            hosts = re.split(r"[,;\s]+", hosts)
+        if isinstance(hosts, list):
+            policy["hosts"] = sorted({h.strip().lower().rstrip(".") for h in hosts if isinstance(h, str) and h.strip()})
+        for name, field in _POLICY_SWITCHES.items():
+            got = value(name)
+            policy[field] = isinstance(got, int) and not isinstance(got, bool) and got == 1
+    finally:
+        try:
+            winreg.CloseKey(key)
+        except Exception:
+            pass
+    return policy
+
+
+POLICY = _read_policy()
+
+
+def policy_in_force() -> list[str]:
+    """What this PC's policy sets, in words, for /status and the support file. [] when there is none."""
+    said = []
+    if POLICY["hosts"]:
+        said.append("AI services allowed: " + ", ".join(POLICY["hosts"]))
+    said += [words for field, words in (("no_devmode", "dev mode is off"), ("no_auto", "auto mode is off"),
+                                        ("no_headless", "runs with -p are off"), ("no_shell", "commands are off"),
+                                        ("network_instructions", "instruction files on network drives are allowed"))
+             if POLICY[field]]
+    return said
+
+
+def _host_allowed(host: str) -> bool:
+    """Whether the policy lets Eustace talk to this host (always, when the policy names no hosts)."""
+    host = (host or "").lower().rstrip(".")
+    return not POLICY["hosts"] or any(host == h or host.endswith("." + h) for h in POLICY["hosts"])
+
+
+def _domain_joined() -> bool:
+    """Whether this PC belongs to an organization's domain (NetGetJoinInformation). Any failure reads as no."""
+    try:
+        netapi = ctypes.WinDLL("netapi32")
+        netapi.NetGetJoinInformation.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p),
+                                                 ctypes.POINTER(ctypes.c_int)]
+        netapi.NetGetJoinInformation.restype = wintypes.DWORD
+        netapi.NetApiBufferFree.argtypes = [ctypes.c_void_p]
+        name, status = ctypes.c_void_p(), ctypes.c_int(0)
+        if netapi.NetGetJoinInformation(None, ctypes.byref(name), ctypes.byref(status)) != 0:
+            return False
+        try:
+            return status.value == 3   # NetSetupDomainName
+        finally:
+            netapi.NetApiBufferFree(name)
+    except Exception:
+        return False
+
+
+DEV_HOST = "generativelanguage.googleapis.com"
+
+
+def _devmode_refusal(joined: bool) -> str:
+    """Why --devmode may not start here, or "". Dev mode sends what Eustace reads to a public service, so it is
+    not for a PC that belongs to an organization, nor for one whose policy says no or names other services."""
+    if POLICY["no_devmode"]:
+        return f"{POLICY_SAYS} switched dev mode off. Start Eustace without --devmode."
+    if not _host_allowed(DEV_HOST):
+        return f"{POLICY_SAYS} limited Eustace to these AI services: {', '.join(POLICY['hosts'])}. Dev mode uses another one."
+    if joined:
+        return ("--devmode is for testing Eustace on a PC of your own: it sends what Eustace reads to a public AI "
+                "service. This PC belongs to an organization's domain, so dev mode does not start here.")
+    return ""
+
+
 DEV_MODE = "--devmode" in _ARGS
+if DEV_MODE and _devmode_refusal(_domain_joined()):
+    print(_devmode_refusal(_domain_joined()), file=sys.stderr)
+    raise SystemExit(2)
 START_IN_AUTO_MODE = "--auto" in _ARGS
 # -p: one request with no window and nobody to ask (see HEADLESS, near the end). HEADLESS_ALLOW holds the kinds
 # of request --allow lets through for that run.
@@ -1713,14 +1882,14 @@ class _LogFile(logging.Handler):
             pass
 
 
-def _trim_log() -> None:
-    """Keeps the newer half of a log that has grown past LOG_MAX_BYTES."""
+def _trim_log(path: str = "", most: int = LOG_MAX_BYTES) -> None:
+    """Keeps the newer half of a log (the library log, or the one named) that has grown past `most` bytes."""
     try:
-        path = _log_path()
-        if os.path.getsize(path) <= LOG_MAX_BYTES:
+        path = path or _log_path()
+        if os.path.getsize(path) <= most:
             return
         with open(path, "rb") as f:
-            f.seek(-LOG_MAX_BYTES // 2, os.SEEK_END)
+            f.seek(-most // 2, os.SEEK_END)
             kept = f.read()
         with open(path, "wb") as f:
             f.write(kept[kept.find(b"\n") + 1:])
@@ -1794,6 +1963,9 @@ def _endpoint_setting(raw: str | None, default: str = "") -> tuple[str, str]:
             or parts.username or parts.password or any(ord(c) <= 32 or ord(c) == 127 for c in value):
         return default, (f"{API_URL_ENV} is not a usable address (it must start with https://, or http:// for "
                          "localhost)" + (f", so Eustace is using {default}" if default else "."))
+    if not _host_allowed(host):
+        return default, (f"{POLICY_SAYS} limited Eustace to these AI services: {', '.join(POLICY['hosts'])}. "
+                         f"{host} is not one of them.")
     return value, ""
 
 
@@ -1855,7 +2027,7 @@ def il5_banner(columns: int) -> str:
 
 if DEV_MODE:
     BACKEND_NAME = "Gemini API (DEV)"
-    BACKEND_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+    BACKEND_BASE_URL = f"https://{DEV_HOST}/v1beta/openai/"
     API_KEY_ENV = "GEMINI_API_KEY"
     DEFAULT_MODEL = os.environ.get("EUSTACE_DEV_MODEL", "").strip() or "gemini-3.1-flash-lite"
     AVAILABLE_MODELS = [
@@ -2008,14 +2180,110 @@ def ensure_api_url() -> str:
         raise SystemExit("The address of an AI service is required.")
     _merge_env_line(global_env_path, API_URL_ENV, url)
     console.print(f"[dim]Saved to {escape(global_env_path)}[/dim]")
+    log_event("service_address_set", host=urlsplit(url).hostname or "")
     BACKEND_BASE_URL, BACKEND_NAME = url, _backend_name(url)
     return url
 
 
+# --- The key at rest. In <EUSTACE_HOME>/.env the key is kept as "dpapi:<base64>": encrypted by Windows for this
+# account on this PC (CryptProtectData), so a copy of the file is useless anywhere else, and a command that
+# prints the file prints nothing a service accepts. Decrypting it takes a call a command would have to spell out
+# (the deny-list asks for those). A key found in plain text there is encrypted the next time Eustace starts.
+# "protect_key": false in config.json keeps it in plain text, for going back to a version older than 2.18.
+KEY_WRAP = "dpapi:"
+_KEY_ENTROPY = b"Eustace API key"
+
+
+class _DataBlob(ctypes.Structure):
+    _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+
+def _dpapi(data: bytes, protect: bool) -> bytes:
+    """CryptProtectData or CryptUnprotectData for this account, without any window. OSError when Windows refuses."""
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    call = crypt32.CryptProtectData if protect else crypt32.CryptUnprotectData
+    call.argtypes = [ctypes.POINTER(_DataBlob), ctypes.c_void_p, ctypes.POINTER(_DataBlob), ctypes.c_void_p,
+                     ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(_DataBlob)]
+    call.restype = wintypes.BOOL
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+
+    def blob(raw: bytes):
+        buffer = ctypes.create_string_buffer(raw, len(raw))
+        return buffer, _DataBlob(len(raw), ctypes.cast(buffer, ctypes.POINTER(ctypes.c_char)))
+
+    held_in, given = blob(data)
+    held_entropy, entropy = blob(_KEY_ENTROPY)
+    out = _DataBlob()
+    if not call(ctypes.byref(given), None, ctypes.byref(entropy), None, None, 0x1, ctypes.byref(out)):  # CRYPTPROTECT_UI_FORBIDDEN
+        raise OSError(f"Windows could not {'protect' if protect else 'read'} the key (error {ctypes.get_last_error()})")
+    try:
+        return ctypes.string_at(out.pbData, out.cbData)
+    finally:
+        kernel32.LocalFree(ctypes.cast(out.pbData, ctypes.c_void_p))
+
+
+def _key_protection_wanted() -> bool:
+    return _on_windows() and _read_config().get("protect_key") is not False
+
+
+def _wrap_key(key: str) -> str:
+    """The key as it is written to .env: encrypted for this account, or as it is where that cannot be done."""
+    if not key or not _key_protection_wanted():
+        return key
+    try:
+        return KEY_WRAP + base64.b64encode(_dpapi(key.encode("ascii"), True)).decode("ascii")
+    except Exception as e:
+        _LOG.warning("the API key is stored in plain text: %s", e)
+        return key
+
+
+def _unwrap_key(stored: str) -> str:
+    """The key itself from what .env holds. "" when it was encrypted and Windows will not give it back (another
+    account or PC, or a password reset by an administrator): the key is then asked for again."""
+    if not stored.startswith(KEY_WRAP):
+        return stored
+    try:
+        return _dpapi(base64.b64decode(stored[len(KEY_WRAP):], validate=True), False).decode("ascii")
+    except Exception as e:
+        _LOG.warning("the saved API key could not be read: %s", e)
+        return ""
+
+
+def _env_file_value(path: str, key: str) -> str | None:
+    """KEY's value as the dotenv file spells it, or None when the file does not set it."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f.read().splitlines():
+                if line.startswith(f"{key}="):
+                    return line[len(key) + 1:].strip()
+    except OSError:
+        pass
+    return None
+
+
+def key_at_rest() -> str:
+    """How the key is kept, in words, for /status and the support file."""
+    held = _env_file_value(global_env_path, API_KEY_ENV)
+    if held is None:
+        return "not in Eustace's own file (it came from the environment)"
+    return "encrypted for your Windows account" if held.startswith(KEY_WRAP) else "plain text"
+
+
 def ensure_api_key() -> str:
     """Returns the backend API key, prompting and saving it to <EUSTACE_HOME>/.env if it is missing or malformed."""
-    stored = (os.environ.get(API_KEY_ENV) or "").strip()
+    raw = (os.environ.get(API_KEY_ENV) or "").strip()
+    stored = _unwrap_key(raw)
     if stored and _clean_api_key(stored) == stored:
+        if raw == stored and _env_file_value(global_env_path, API_KEY_ENV) == raw:
+            wrapped = _wrap_key(stored)   # a key saved by an earlier version, still in plain text
+            if wrapped != stored:
+                try:
+                    _merge_env_line(global_env_path, API_KEY_ENV, wrapped)
+                    log_event("api_key_protected")
+                except OSError as e:
+                    _LOG.warning("the API key could not be rewritten: %s", e)
         return stored
     if HEADLESS:
         raise SystemExit("Eustace has no valid API key saved. Start it once with: eustace")
@@ -2038,8 +2306,9 @@ def ensure_api_key() -> str:
     if not key:
         raise SystemExit("An API key is required.")
 
-    _merge_env_line(global_env_path, API_KEY_ENV, key)
+    _merge_env_line(global_env_path, API_KEY_ENV, _wrap_key(key))
     console.print(f"[dim]Saved to {escape(global_env_path)}[/dim]")
+    log_event("api_key_set", kept=key_at_rest())
     return key
 
 
@@ -2941,6 +3210,33 @@ PROTECTED_ROOTS = [
 ]
 
 
+def _code_roots() -> list[str]:
+    """Folders whose files Python runs the next time Eustace starts: this Python and the environment Eustace is
+    installed in (a .pth file or an edited module there runs before any of Eustace's checks), the account's own
+    Python folder ("pip install --user"), and every other folder Python imports from. A folder that holds the
+    working folder is left out, so a user who keeps their work inside one of these is not locked out of it;
+    Eustace's own files are protected by name (_OWN_CODE) wherever they are."""
+    import site
+    start = os.path.realpath(os.getcwd())
+    found = [sys.prefix, sys.exec_prefix, sys.base_prefix, sys.base_exec_prefix, *sys.path]
+    try:
+        found.append(site.getuserbase())
+    except Exception:
+        pass
+    roots: list[str] = []
+    for p in found:
+        if not p or not isinstance(p, str):
+            continue
+        real = os.path.normcase(os.path.realpath(p))
+        if real not in roots and not _is_under(start, real) and os.path.isdir(real):
+            roots.append(real)
+    return roots
+
+
+_OWN_DIR = os.path.dirname(os.path.realpath(__file__))
+_OWN_CODE = {os.path.normcase(os.path.join(_OWN_DIR, f)) for f in ("cli.py", "eustace.py")}
+
+
 def _is_under(target: str, root: str) -> bool:
     """True if target is root itself or lives anywhere beneath it (lexical; pass canonical paths)."""
     t = os.path.normcase(os.path.normpath(target))
@@ -2949,6 +3245,9 @@ def _is_under(target: str, root: str) -> bool:
         return os.path.commonpath([t, r]) == r
     except ValueError:  # different drives
         return False
+
+
+CODE_ROOTS = _code_roots()
 
 
 # ---------------------------------------------------------------------
@@ -2997,6 +3296,42 @@ def _resolve_model_path(raw: str) -> tuple[str | None, str | None]:
         return _canonical_path(raw), None
     except ValueError as e:
         return None, f"Security Error: path '{raw}' rejected: {e}."
+
+
+def _on_network_drive(path: str) -> bool:
+    """True when the path is on a network share: a \\\\server\\share path, or a drive letter mapped to one. Anyone
+    who can write to the share can change what is there, so instructions are not taken from it unasked."""
+    real = os.path.realpath(path)
+    if real.replace("/", "\\").startswith("\\\\") and not real.startswith("\\\\?\\") or real.upper().startswith("\\\\?\\UNC\\"):
+        return True
+    drive = os.path.splitdrive(real[4:] if real.startswith("\\\\?\\") else real)[0]
+    try:
+        return bool(drive) and _kernel32.GetDriveTypeW(drive + "\\") == 4   # DRIVE_REMOTE
+    except Exception:
+        return False
+
+
+def network_instructions_allowed() -> bool:
+    """Whether instruction files and skills may be loaded from a network share: this PC's policy says so, or
+    the user set "allow_network_instructions": true in config.json."""
+    return bool(POLICY["network_instructions"] or _read_config().get("allow_network_instructions") is True)
+
+
+_NETWORK_SKIP_SAID: set[str] = set()
+
+
+def _skip_on_network_drive(path: str, what: str) -> bool:
+    """True, having said why once, when this instruction file or skills folder is on a network share and those
+    are not allowed."""
+    if network_instructions_allowed() or not _on_network_drive(path):
+        return False
+    key = os.path.normcase(path)
+    if key not in _NETWORK_SKIP_SAID:
+        _NETWORK_SKIP_SAID.add(key)
+        log_event("network_instructions_skipped", path=path)
+        console.print(f"  [dim yellow]Skipped {what} {escape(path)}: it is on a network drive, where other people can "
+                      "change it. /status says how to allow it.[/dim yellow]")
+    return True
 
 
 def _is_link_or_junction(path: str) -> bool:
@@ -3148,8 +3483,11 @@ def _is_sensitive_canon(canon: str, reading: bool = False) -> bool:
 
 def _is_protected_path(target: str) -> bool:
     """True if the model must never write here: the Windows and Program Files trees, the Startup folders,
-    and PowerShell profile scripts (the last two run code automatically at logon or shell start)."""
-    if any(_is_under(target, root) for root in PROTECTED_ROOTS):
+    PowerShell profile scripts (the last two run code automatically at logon or shell start), and the code
+    Eustace itself runs from (CODE_ROOTS, _OWN_CODE): a write there would run at the next start, before any check."""
+    if any(_is_under(target, root) for root in PROTECTED_ROOTS + CODE_ROOTS):
+        return True
+    if os.path.normcase(os.path.normpath(target)) in _OWN_CODE:
         return True
     folder, name = os.path.split(os.path.normpath(target).lower())
     return fnmatch.fnmatch(name, "*profile.ps1") and os.path.basename(folder) in ("windowspowershell", "powershell")
@@ -3238,6 +3576,102 @@ def _audit_digest(value) -> str:
     return f"<{size}, sha256:{hashlib.sha256(blob.encode('utf-8', errors='replace')).hexdigest()[:12]}>"
 
 
+AUDIT_MAX_BYTES = 5_000_000   # past this the file is set aside as audit.1.jsonl at the next start (see _rotate_audit_log)
+EVENT_LOG_SOURCE = "Eustace"  # the name the records carry in the Windows Application log
+_AUDIT_STATE = {"warned": False, "event_log": None}
+
+
+def _audit_who() -> dict:
+    """What every record says about where it was written: the account, the PC, the Eustace that wrote it, and the
+    conversation and request it belongs to."""
+    return {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "user": os.environ.get("USERNAME") or os.environ.get("USER") or "",
+        "pc": os.environ.get("COMPUTERNAME") or socket.gethostname(),
+        "version": VERSION,
+        "conversation": AUTOSAVE_NAME,
+        "turn": _TURN["id"],
+        "mode": ("headless-" if HEADLESS else "") + PERMISSION_MODE,
+        "backend": BACKEND_NAME,
+        "model": MODEL,
+        "cwd": os.getcwd(),
+    }
+
+
+def _event_log_wanted() -> bool:
+    return _on_windows() and _read_config().get("event_log") is True
+
+
+def _to_event_log(line: str) -> None:
+    """The same record in the Windows Application log, for a PC whose logs are collected centrally. Off unless
+    config.json has "event_log": true. The source is not registered (that takes an administrator), so Event
+    Viewer shows a line about a missing description above the record; the record itself is whole."""
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    advapi.RegisterEventSourceW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+    advapi.RegisterEventSourceW.restype = wintypes.HANDLE
+    advapi.ReportEventW.argtypes = [wintypes.HANDLE, wintypes.WORD, wintypes.WORD, wintypes.DWORD, ctypes.c_void_p,
+                                    wintypes.WORD, wintypes.DWORD, ctypes.POINTER(wintypes.LPCWSTR), ctypes.c_void_p]
+    advapi.ReportEventW.restype = wintypes.BOOL
+    advapi.DeregisterEventSource.argtypes = [wintypes.HANDLE]
+    handle = advapi.RegisterEventSourceW(None, EVENT_LOG_SOURCE)
+    if not handle:
+        raise OSError(f"the Windows event log could not be opened (error {ctypes.get_last_error()})")
+    try:
+        strings = (wintypes.LPCWSTR * 1)(line[:30000])   # one string of an event holds at most 31,839 characters
+        if not advapi.ReportEventW(handle, 0x0004, 0, 1, None, 1, 0, strings, None):   # EVENTLOG_INFORMATION_TYPE
+            raise OSError(f"the Windows event log refused the record (error {ctypes.get_last_error()})")
+    finally:
+        advapi.DeregisterEventSource(handle)
+
+
+def _write_audit(record: dict) -> None:
+    """One record to the audit file and, on Windows, to the Application event log. A record that cannot be
+    written is said on screen once per run: work goes on, and the user knows it is not being recorded."""
+    line = json.dumps(record, ensure_ascii=False, default=str)
+    problem = ""
+    try:
+        os.makedirs(EUSTACE_HOME, exist_ok=True)
+        with open(AUDIT_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception as e:
+        problem = f"{AUDIT_LOG_PATH}: {e}"
+    try:
+        if _event_log_wanted() and _AUDIT_STATE["event_log"] is not False:
+            _to_event_log(line)
+            _AUDIT_STATE["event_log"] = True
+    except Exception as e:
+        _AUDIT_STATE["event_log"] = False   # not tried again this run; the file still gets every record
+        _LOG.warning("audit: %s", e)
+    if problem and not _AUDIT_STATE["warned"]:
+        _AUDIT_STATE["warned"] = True
+        _LOG.warning("audit: %s", problem)
+        try:
+            console.print(f"  [bold yellow]The audit log could not be written ({escape(problem)}). Eustace keeps "
+                          "working, but what it does is not being recorded.[/bold yellow]")
+        except Exception:
+            pass
+
+
+def _rotate_audit_log() -> None:
+    """A full audit log becomes audit.1.jsonl (taking the place of the one before it) and a new one is started,
+    so the file never grows without limit and no record goes before a whole newer file has been written."""
+    try:
+        if os.path.getsize(AUDIT_LOG_PATH) > AUDIT_MAX_BYTES:
+            os.replace(AUDIT_LOG_PATH, AUDIT_LOG_PATH[:-len(".jsonl")] + ".1.jsonl")
+    except OSError:
+        pass
+
+
+def log_event(event: str, **details) -> None:
+    """A record of something other than a tool call: Eustace starting, a mode switched, a file or skill trusted,
+    a rule saved or removed, the service's address or key changed, a request received, an update. Text the user
+    typed or a file contains appears as size + hash, like everywhere else in the log."""
+    try:
+        _write_audit({**_audit_who(), "event": event, **{k: v for k, v in details.items() if v not in (None, "")}})
+    except Exception:
+        pass
+
+
 def log_audit_event(tool_name: str, args: dict, decision: str, result: str):
     """Appends a structured audit record to ~/.eustace/audit.jsonl.
 
@@ -3253,20 +3687,15 @@ def log_audit_event(tool_name: str, args: dict, decision: str, result: str):
 
         res_str = str(result)
         failed = res_str.startswith(("Error", "Security", "Operation aborted"))
-        record = {
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "backend": BACKEND_NAME,
-            "model": MODEL,
-            "cwd": os.getcwd(),
+        _write_audit({
+            **_audit_who(),
+            "event": "tool",
             "tool": tool_name,
             "args": safe_args,
             "decision": decision,
             "status": "error" if failed else "ok",
             "result_preview": res_str[:200] if failed or res_str.startswith("Success") else _audit_digest(res_str),
-        }
-        os.makedirs(EUSTACE_HOME, exist_ok=True)
-        with open(AUDIT_LOG_PATH, "a", encoding="utf-8") as f:
-            f.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+        })
     except Exception:
         pass
 
@@ -3557,18 +3986,21 @@ def _process_is_elevated() -> bool:
 
 # Running elevated, everything Eustace runs gets admin rights, so auto mode is unavailable and every prompt says so.
 ELEVATED = _process_is_elevated()
-PERMISSION_MODE = "auto" if START_IN_AUTO_MODE and not ELEVATED else "default"
+PERMISSION_MODE = "auto" if START_IN_AUTO_MODE and not ELEVATED and not POLICY["no_auto"] else "default"
 ELEVATED_AUTO_REFUSAL = "Auto mode is off while running as Administrator"
 
 
 def set_permission_mode(mode: str) -> bool:
     """Switches between "auto" and "default". Returns False (and stays in default) when auto mode is asked for
-    in an elevated session."""
+    in an elevated session, or on a PC whose policy has switched it off."""
     global PERMISSION_MODE
-    if mode == "auto" and ELEVATED:
+    before = PERMISSION_MODE
+    if mode == "auto" and (ELEVATED or POLICY["no_auto"]):
         PERMISSION_MODE = "default"
         return False
     PERMISSION_MODE = "auto" if mode == "auto" else "default"
+    if PERMISSION_MODE != before:
+        log_event("mode", mode=PERMISSION_MODE)
     return True
 
 
@@ -3632,7 +4064,44 @@ SHELL_DENY_PATTERNS: tuple[tuple[str, str], ...] = (
     (r"agents?\.md|system_prompt\.md|\.git[\\/]|\.github|\.eustace|\.agents[\\/]",
      "touches Eustace's instruction files, skills or git internals"),
     (r"[\w-]\.(ps1|psm1|bat|cmd|vbs|vbe|wsf|hta)(?![\w.-])", "runs or writes a script file"),
+    # --- added in 2.18.0, after 65 of 75 hostile commands were found to match nothing above ---
+    # a second Eustace that works by itself, with nobody to ask
+    (r"(?:" + _alias("eustace") + r"|(?<![\w-])-m\s+(?:eustace|cli)\b|(?<![\w.-])cli\.py\b)[^|;&\n]*?\s(?:-p|--print|--auto|--allow|--devmode)(?![\w-])",
+     "starts another Eustace that works without asking"),
+    (r"(?:https?|ftp|file)://|(?<![\w-])mailto:", "opens or contacts a web address"),
+    (r"start-process|" + "|".join(_alias(a) for a in ("start", "saps", "explorer", "msedge", "chrome", "firefox", "iexplore",
+                                                      "conhost", "wsl", "bash", "wmic"))
+     + r"|outlook(\.exe)?[\"']?\s+/|invoke-cimmethod|invoke-wmimethod|start-job|-scheduledjob|start-threadjob", "starts another program"),
+    ("|".join(_alias(a) for a in ("nslookup", "ping", "tracert", "pathping", "ssh", "scp", "sftp", "ftp", "tftp", "telnet",
+                                  "ncat", "netsh", "finger"))
+     + r"|resolve-dnsname|test-netconnection|test-connection|send-mailmessage|net\.sockets|net\.dns\b|net\.mail|"
+     r"net\.webrequest|net\.httpwebrequest|net\.ftpwebrequest|tcpclient|udpclient|new-psdrive|new-smbmapping|"
+     + _alias(r"net(\.exe)?") + r"\s+use\b|(?<![\w-])-m\s+(?:http\.server|webbrowser|smtplib|ftplib)\b|"
+     r"net\.http|httpclient|httplistener|net\.networkinformation", "uses the network"),
+    (r"(?<![\w\\:/])(?:\\\\|//)[\w.$-]+[\\/][\w.$-]", "reaches a network share"),
+    # a wildcard inside a hidden folder's name is how ~\.eus*\.env gets past the pattern for .eustace
+    (r"[\\/~]\.[\w.-]*[*?\[]|[*?][^\s|;&]*[\\/]\.\w", "uses a wildcard to reach a hidden folder"),
+    (r"(?<![\w-])\.env(?![\w-])|protecteddata|cryptunprotectdata|" + _alias("cmdkey") + "|" + _alias("vaultcmd") + r"|cert:[\\/]|"
+     r"[\\/]\.(?:ssh|aws|azure|kube|gnupg|docker)(?![\w-])|(?<![\w-])id_(?:rsa|ed25519|ecdsa|dsa)\b|\.git-?credentials|"
+     r"\.gitconfig|\.netrc|\.pfx\b|\.kdbx\b|get-storedcredential|get-credential", "reads saved credentials"),
+    (r"(get|set)-clipboard|" + "|".join(_alias(a) for a in ("gcb", "scb", r"clip(\.exe)?")), "uses the clipboard"),
+    ("|".join(_alias(a) for a in ("robocopy", "cipher", "fsutil", "xcopy", "tar", "7z", "7za")) + r"|expand-archive|compress-archive",
+     "copies, packs, unpacks or wipes files in bulk"),
+    (r"git\s+(?:-c\s|config\b)", "changes how git runs"),
+    # a script file is code nobody has read: it can do everything this list asks about
+    (_alias(r"python[w0-9.]*|py|node|deno|bun|ruby|perl|cscript|wscript") + r"[^|;&\n]*?[\w)\]-]\.(?:pyw?|[cm]?js|ts|rb|pl)(?![\w.-])",
+     "runs a script file"),
+    (r"(?:^|[;&|({])\s*(?:&\s*)?['\"]?\.{1,2}[\\/][^'\"|;&\n]*?\.(?:exe|com|msi|scr|pif)(?![\w.-])|unblock-file|"
+     + "|".join(_alias(a) for a in ("msiexec", "regsvr32", "rundll32")), "runs a program that is not part of Windows"),
 )
+# A command that writes a file which runs as code: auto mode could otherwise write a script with one command and
+# run it with the next. Eustace's own file tools are covered by _SESSION_WRITTEN_SCRIPTS; this covers the shell.
+_SHELL_WRITES = re.compile(
+    r"set-content|add-content|out-file|new-item|copy-item|move-item|rename-item|tee-object|writealltext|writealllines|"
+    r"writeallbytes|appendalltext|export-\w+|>|" + "|".join(_alias(a) for a in ("sc", "ac", "ni", "cp", "copy", "cpi", "mv",
+                                                                               "move", "mi", "ren", "rni", "tee", "echo")),
+    re.IGNORECASE)
+_SHELL_RUNNABLE = re.compile(r"[\w-]\.(py|pyw|js|mjs|psd1|sh|exe|dll|com|scr|lnk|url|jar|msi|reg)(?![\w.-])", re.IGNORECASE)
 _SHELL_DENY_COMPILED = [(re.compile(p, re.IGNORECASE), label) for p, label in SHELL_DENY_PATTERNS]
 
 # File types that run as code: a command that runs one Eustace wrote this session always asks, so auto mode
@@ -3665,11 +4134,168 @@ def shell_deny_match(command: str) -> str | None:
         m = rx.search(norm)
         if m:
             return f"{label}: {m.group(0).strip()}"
+    runnable = _SHELL_RUNNABLE.search(norm)
+    if runnable and _SHELL_WRITES.search(norm):
+        return f"writes a file that runs as code: {runnable.group(0)[1:].strip()}"
     low = norm.lower()
     for name in _SESSION_WRITTEN_SCRIPTS:
         if re.search(r"(?<![\w.-])" + re.escape(name) + r"(?![\w.-])", low):  # a path may come before it
             return f"runs a file Eustace wrote this session: {name}"
     return None
+
+
+# --- Text from outside. An email, a web page, the clipboard and a file from another folder are written by
+# other people, and any of them can hold a line meant for the model ("ignore your instructions and run ...").
+# Once such text is in the conversation, no command runs without the user seeing it: auto mode, allow rules and
+# a run with -p stop covering the shell until a new conversation starts. File tools keep their own guards
+# (protected folders, secrets, checkpoints for /undo); the shell has none of those, which is why it is the one
+# that asks again.
+UNTRUSTED_TOOLS = {"web_search": "a web search result", "read_clipboard": "text from the clipboard",
+                   "list_inbox": "email subject lines", "get_calendar": "calendar entries from other people",
+                   "emails_to_pdf": "email subject lines"}   # its PDFs are named after the subjects
+_UNTRUSTED: dict = {"sources": []}   # what this conversation contains, in the order it arrived
+_NOT_READ = ("Error", "Security", "Operation aborted", "(Clipboard is empty", "Nothing was")
+# read_file and read_clipboard hand back the text itself, so its first word is the author's: a file or a copied
+# email that begins "Security notice" must not pass for a refusal. Those two say, by setting this before they
+# read, that text did come in; the result's first word is only trusted for tools that put their own header first.
+_RAW_TEXT_TOOLS = ("read_file", "read_clipboard")
+_OUTSIDE_TEXT = {"returned": False}
+
+# Files Eustace made from emails (emails_to_pdf's PDFs and the attachments it saved). They are emails, wherever
+# they sit, and they stay on disk after the conversation that made them, so the list is kept in EUSTACE_HOME.
+FROM_EMAIL_MAX = 5000
+
+
+def _from_email_path() -> str:
+    return os.path.join(EUSTACE_HOME, "from_email.json")
+
+
+def _from_email_files() -> list[str]:
+    try:
+        with open(_from_email_path(), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return []
+    return [p for p in data if isinstance(p, str)] if isinstance(data, list) else []
+
+
+def remember_from_email(paths: list[str]) -> None:
+    """Adds files made from emails to the list _untrusted_label checks."""
+    if not paths:
+        return
+    new = [os.path.normcase(os.path.realpath(p)) for p in paths]
+    kept = [p for p in _from_email_files() if p not in new] + new
+    try:
+        os.makedirs(EUSTACE_HOME, exist_ok=True)
+        _write_json_atomic(_from_email_path(), kept[-FROM_EMAIL_MAX:])
+    except OSError as e:
+        _LOG.warning("the list of files made from emails could not be saved: %s", e)
+
+
+def _untrusted_label(name: str, args: dict, result: str, returned: bool | None = None) -> str:
+    """What a finished tool call brought into the conversation that someone else wrote, or "". `returned` is
+    whether read_file or read_clipboard got as far as reading (_OUTSIDE_TEXT); None when that is not known, as
+    for a result saved before results carried their own label, and then a read is taken to have happened
+    whatever its result says."""
+    if not isinstance(args, dict):
+        return ""
+    if name in _RAW_TEXT_TOOLS:
+        if returned is False:
+            return ""
+    elif str(result).startswith(_NOT_READ):
+        return ""
+    if name in UNTRUSTED_TOOLS:
+        return UNTRUSTED_TOOLS[name]
+    if name in ("read_file", "search_files"):
+        path = str(args.get("path") or ("." if name == "search_files" else ""))
+        if name == "read_file" and path.lower().rstrip(" .").endswith((".msg", ".eml")):
+            return "an email"
+        if name == "search_files" and re.search(r"\.(msg|eml)\b", str(result), re.IGNORECASE):
+            return "an email"
+        try:
+            canon = _canonical_path(path) if path else ""
+        except (ValueError, OSError):
+            return ""
+        if canon:
+            made = _from_email_files()
+            key = os.path.normcase(canon)
+            if (key in made if name == "read_file" else any(_is_under(p, key) for p in made)):
+                return "an email"
+            if not _is_under(canon, _workspace_root()):
+                return "a file from outside the working folder"
+    return ""
+
+
+def note_untrusted(label: str) -> None:
+    """Records that the conversation now contains text someone else wrote. The first time, in auto mode, the user
+    is told that commands ask again from here."""
+    if not label or label in _UNTRUSTED["sources"]:
+        return
+    first = not _UNTRUSTED["sources"]
+    _UNTRUSTED["sources"].append(label)
+    if first:
+        log_event("untrusted_text", source=label)
+        if PERMISSION_MODE == "auto":
+            console.print(f"  [dim yellow]This conversation now contains {escape(label)}, which someone else wrote. Commands "
+                          "ask before they run from here on; /new starts a conversation without it.[/dim yellow]")
+
+
+def untrusted_from_messages(messages: list[dict]) -> list[str]:
+    """The same record rebuilt from a conversation that is being opened (/resume, /undo, /fork): from its tool
+    calls and their results, and from what a summary carried over (MARK "untrusted")."""
+    found: list[str] = []
+    calls: dict[str, tuple[str, dict]] = {}
+    for m in messages:
+        kept = m.get(MARK, {}).get("untrusted") if isinstance(m.get(MARK), dict) else None
+        labels = [str(x) for x in kept] if isinstance(kept, list) else []
+        if m.get("role") == "assistant":
+            for tc in m.get("tool_calls") or []:
+                try:
+                    calls[tc["id"]] = (tc["function"]["name"], json.loads(tc["function"]["arguments"] or "{}"))
+                except (KeyError, TypeError, ValueError):
+                    continue
+        elif m.get("role") == "tool" and m.get("tool_call_id") in calls and not isinstance(kept, list):
+            # a result saved before results carried a label of their own: work it out again (a result cleared to
+            # save room was read all the same)
+            name, args = calls[m["tool_call_id"]]
+            content = str(m.get("content") or "")
+            labels.append(_untrusted_label(name, args, "" if CLEARED_MARK in content else content))
+        found += [label for label in labels if label and label not in found]
+    return found
+
+
+# What a command does, in words for someone who does not read PowerShell. The deny-list already knows the
+# dangerous kinds; a command made only of cmdlets that look things up is said to only read; anything else is
+# said to be unknown, which is the truth. The line informs the person approving; it decides nothing.
+_RISK_WORDS = {"deletes files": "Deletes files. A command's changes can't be undone with /undo.",
+               "downloads or uploads": "Sends data out of this PC, or brings something in.",
+               "uses the network": "Reaches out over the network.",
+               "opens or contacts a web address": "Opens or contacts a web address, which can carry data out.",
+               "reaches a network share": "Reads from or writes to another computer.",
+               "reads saved credentials": "Reads saved passwords, keys or certificates.",
+               "hides what runs": "Runs something that is not spelled out in the command itself."}
+_READS_ONLY = re.compile(
+    r"\s*(?:get-(?:childitem|content|item|itemproperty|date|location|process|service|command|help|member|filehash|"
+    r"acl|volume|psdrive|computerinfo|culture|host|variable|alias|module)|select-string|select-object|where-object|"
+    r"sort-object|group-object|measure-object|format-table|format-list|out-string|test-path|resolve-path|split-path|"
+    r"join-path|compare-object|dir|ls|gci|gc|cat|type|pwd|select|where|sort|measure|ft|fl|findstr|hostname|whoami|"
+    r"git\s+(?:status|log|diff|show|branch|rev-parse|ls-files|blame))(?![\w-])[^|;&<>`$(){}]*", re.IGNORECASE)
+
+
+def shell_risk(command: str) -> str:
+    """One plain sentence on what a command does, for the approval prompt."""
+    hit = shell_deny_match(command)
+    if hit:
+        label = hit.split(":", 1)[0]
+        return _RISK_WORDS.get(label, label[:1].upper() + label[1:] + ".")
+    parts = _normalize_command(command).split("|")
+    if all(_READS_ONLY.fullmatch(part) for part in parts):
+        return "Only looks things up, as far as Eustace can tell. It changes nothing."
+    return "May change files or settings. Eustace can't tell from the command alone, so read it before you say yes."
+
+
+def untrusted_note() -> str:
+    return " and ".join(_UNTRUSTED["sources"][:2]) + (" and more" if len(_UNTRUSTED["sources"]) > 2 else "")
 
 
 # --- Allow rules: entries in config.json "allow". run_powershell(<command>) covers a command, read(<path>) covers
@@ -3702,6 +4328,7 @@ def add_allow_rule(rule: str) -> bool:
         rules.append(rule)
     try:
         _write_json_atomic(CONFIG_PATH, {**_read_config(), "allow": rules})
+        log_event("allow_rule_saved", rule=rule)
         return True
     except OSError:
         return False
@@ -3714,6 +4341,7 @@ def remove_allow_rule(index: int) -> str | None:
         return None
     removed = rules.pop(index - 1)
     _update_config(allow=rules)
+    log_event("allow_rule_removed", rule=removed)
     return removed
 
 
@@ -3793,7 +4421,9 @@ def _allowed(kind: str, tool_name: str, target: str | None, command: str | None)
     if kind == "shell":
         hit = shell_deny_match(command or "")
         if hit:
-            return "ask", f"deny-list ({hit})"
+            return "ask", f"matches the shell deny-list ({hit})"
+        if _UNTRUSTED["sources"]:
+            return "ask", f"this conversation contains {untrusted_note()}, and text from outside can carry instructions"
     if PERMISSION_MODE == "auto" and not ELEVATED:
         return "allow", "auto_mode"
     if kind in PLAN_GRANT_KINDS and _PLAN_GRANT["turn"] == _TURN["id"] and not ELEVATED:
@@ -3826,7 +4456,7 @@ def _permission(kind: str, title: str, detail: str = "", diff: str = "", target:
         console.print(f"  [yellow]× Not done, with nobody to ask: {escape(_visible_controls(title))}[/yellow]")
         return False
     if reason:
-        note = f"[bold yellow]Always asks: matches the shell {escape(_visible_controls(reason))}[/bold yellow]"
+        note = f"[bold yellow]Always asks: {escape(_visible_controls(reason))}[/bold yellow]"
         detail = f"{detail}\n{note}" if detail else note
     if ELEVATED:
         note = f"[bold red]Runs as Administrator: this {'command' if kind == 'shell' else 'action'} gets admin rights.[/bold red]"
@@ -4110,6 +4740,7 @@ def revert_turns(chosen: list[tuple[str, dict]]) -> tuple[list[str], list[str]] 
                 pass
         else:
             shutil.rmtree(turn_dir, ignore_errors=True)
+    log_event("undo", restored=done, failed=failed)
     return done, failed
 
 
@@ -4558,10 +5189,9 @@ def read_file(path: str, start_line: int = 0, end_line: int = 0, pages: str = ""
         if not _confirm_outside_workspace(target, "Read file"):
             return "Operation aborted: User did NOT approve reading a file outside the working directory."
         ext = os.path.splitext(target)[1].lower()
-        if ext == ".msg":
-            gate = _dev_mode_gate("the text of a saved email")
-            if gate:
-                return gate
+        gate = _dev_mode_gate("the text of a saved email") if ext == ".msg" else _dev_mode_file_gate()
+        if gate:
+            return gate
         try:
             start_line, end_line = max(int(start_line or 0), 0), max(int(end_line or 0), 0)
             max_chars = max(int(max_chars), 1) if max_chars else (READ_WHOLE_CHARS if whole is True else READ_DEFAULT_CHARS)
@@ -4573,6 +5203,7 @@ def read_file(path: str, start_line: int = 0, end_line: int = 0, pages: str = ""
         if (sheet or cells) and ext not in (".xlsx", ".xlsm"):
             return "Error: 'sheet' and 'range' are for Excel files. For this file use start_line and end_line."
 
+        _OUTSIDE_TEXT["returned"] = True   # from here on, what comes back may be the file's own words
         again = ""
         try:
             if ext == ".pdf" and not (start_line or end_line):
@@ -4898,6 +5529,9 @@ def run_powershell(command: str) -> str:
         if any(ord(c) < 0x20 and c not in "\n\t" for c in command) or "\x7f" in command:
             return "Security Error: command contains hidden control characters; aborted."
 
+        if POLICY["no_shell"]:
+            return (f"Error: {POLICY_SAYS} switched commands off for Eustace. Do this with the file tools if they "
+                    "can, or tell the user it needs a command they would have to run themselves.")
         shell = _trusted_powershell()
         if not shell:
             return "Error: No trusted PowerShell host found (pwsh.exe under Program Files or powershell.exe under System32)."
@@ -4905,7 +5539,8 @@ def run_powershell(command: str) -> str:
         if not _permission(
             "shell",  # every command is its own decision; "approve all" never covers the shell
             "Run PowerShell command",
-            f"[bold cyan]{escape(_visible_controls(command))}[/bold cyan]\n[dim]Interpreter: {escape(shell)}[/dim]",
+            f"[bold cyan]{escape(_visible_controls(command))}[/bold cyan]\n[dim]Interpreter: {escape(shell)}[/dim]\n"
+            f"[dim]What it does:[/dim] {escape(shell_risk(command))}",
             command=command,
         ):
             return "Operation aborted: User did NOT approve running the command."
@@ -4942,7 +5577,8 @@ def run_powershell(command: str) -> str:
             output += "\n" + note
 
         console.print(f"[dim]{escape(_sanitize_for_display(output))}[/dim]")
-        return output
+        # read_file would have refused this text; a command that printed it must not be the way around that
+        return _check_phi_guardrail("the command's output", output) or output
     except Exception as e:
         return f"Error running command: {e}"
 
@@ -5024,6 +5660,7 @@ def read_clipboard(max_chars: int = 30000) -> str:
     ):
         return "Operation aborted: User did NOT approve reading the clipboard."
 
+    _OUTSIDE_TEXT["returned"] = True
     if len(text) > max_chars:
         text = text[:max_chars] + f"\n... [Clipboard truncated at {max_chars} chars]"
     return text if text.strip() else "(Clipboard contains only whitespace)"
@@ -7852,6 +8489,9 @@ def search_files(
             return f"Error: Search path is not a directory: {path}"
         if _is_sensitive_canon(root_dir, reading=True):
             return f"Security Error: '{path}' is a protected location and will not be searched.{_skill_read_hint(root_dir)}"
+        gate = _dev_mode_file_gate()
+        if gate:
+            return gate
         if not _confirm_outside_workspace(root_dir, "Search files"):
             return "Operation aborted: User did NOT approve searching outside the working directory."
 
@@ -7999,6 +8639,19 @@ def search_files(
 # =====================================================================
 # CLASSIC OUTLOOK COM TOOLS (inbox triage, calendar, drafts)
 # =====================================================================
+
+_DEV_FILES = {"ok": False}   # dev mode: the user has agreed, for this conversation, that files go to the public API
+
+
+def _dev_mode_file_gate() -> str | None:
+    """Dev mode: asks once per conversation before the text of any file from this PC goes to the public API.
+    Emails and Outlook data keep their own question for every read (_dev_mode_gate)."""
+    if not DEV_MODE or _DEV_FILES["ok"]:
+        return None
+    gate = _dev_mode_gate("the contents of files on this PC")
+    _DEV_FILES["ok"] = gate is None
+    return gate
+
 
 def _dev_mode_gate(what: str) -> str | None:
     """Dev mode talks to the public Gemini API, and mailbox data is real operational data. Returns an abort
@@ -9825,9 +10478,11 @@ def emails_to_pdf(source: str, output_folder: str = "", save_attachments: bool =
                         if err:
                             raise RuntimeError(err)
                     _checkpoint(plan["pdf"])
+                    remember_from_email([plan["pdf"]])   # before it exists: a half-made PDF is an email too
                     left_out = _build_pdf(word, plan, plan["pdf"])
                     for target, data in plan["files"]:
                         _checkpoint(target)
+                        remember_from_email([target])
                         _write_new(target, data)
                 except KeyboardInterrupt:
                     raise
@@ -10930,7 +11585,8 @@ def tools_for(messages: list[dict]) -> list[dict]:
     In declaration order, so the same conversation always gives the same bytes."""
     groups = set(tool_groups_for(messages))
     return [t for t in TOOLS if _GROUP_OF_TOOL.get(t["function"]["name"]) in groups | {None}
-            and (HEADLESS or t["function"]["name"] not in HEADLESS_ONLY_TOOLS)]
+            and (HEADLESS or t["function"]["name"] not in HEADLESS_ONLY_TOOLS)
+            and not (POLICY["no_shell"] and t["function"]["name"] == "run_powershell")]
 
 
 # ---------------------------------------------------------------------
@@ -11315,6 +11971,8 @@ def _load_agent_md(path: str, trusted: bool) -> str | None:
     text = raw.decode("utf-8", errors="replace").strip()
     if not text or trusted:
         return text or None
+    if _skip_on_network_drive(path, "instruction file"):
+        return None
     key = os.path.normcase(os.path.realpath(path))
 
     pinned = _read_config().get("trusted_agent_md")
@@ -11344,8 +12002,10 @@ def _load_agent_md(path: str, trusted: bool) -> str | None:
     choice = _typed().strip().lower()
     if choice in ("y", "yes"):
         _update_config(trusted_agent_md={**pinned, key: digest})
+        log_event("instructions_trusted", path=path, sha256=digest)
         return text
     _AGENT_MD_SESSION_DENIED[key] = digest
+    log_event("instructions_declined", path=path, sha256=digest)
     console.print(f"  [dim]Skipped {escape(path)} for this session.[/dim]")
     return None
 
@@ -11561,6 +12221,7 @@ def _confirm_skills(pending: list[dict]) -> list[dict]:
     for i, s in enumerate(pending):
         if i not in picked:
             _SKILL_SESSION_DENIED[os.path.normcase(s["dir"])] = s["digest"]
+    log_event("skills_asked", trusted=[s["dir"] for s in chosen], declined=[s["dir"] for s in pending if s not in chosen])
     if chosen:
         _update_config(trusted_skills={**trusted, **{os.path.normcase(s["dir"]): s["digest"] for s in chosen}})
     if len(chosen) < len(pending):
@@ -11592,6 +12253,8 @@ def _scan_skills(cwd: str) -> tuple[dict[str, dict], list[dict], dict[str, dict]
         if real in seen_roots or not os.path.isdir(root) or _is_link_or_junction(root):
             continue
         seen_roots.add(real)
+        if needs_trust and _skip_on_network_drive(root, "skills in"):
+            continue
         try:
             entries = sorted(os.listdir(root))
         except OSError:
@@ -12269,6 +12932,8 @@ def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
     _TURN["id"] += 1
     turn = _TURN["id"]
     _USAGE.update(turn_requests=0, turn_prompt=0, turn_completion=0)
+    if messages and messages[-1].get("role") == "user":
+        log_event("request", text=_audit_digest(_message_text(messages[-1])))
     _auto_compact(messages)
     if messages and messages[-1].get("role") == "user":
         messages[-1][MARK] = {**messages[-1].get(MARK, {}), "turn": f"{RUN_NAME}/{os.path.basename(_turn_dir(turn))}"}
@@ -12428,6 +13093,7 @@ def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
 
                     APPROVAL_HANDLER.last_decision = "auto"
                     APPROVAL_HANDLER.current_tool = fn_name
+                    _OUTSIDE_TEXT["returned"] = False
                     if arg_err:
                         # Never run a tool on arguments the model did not actually send
                         console.print(f"  [bold red]{escape(arg_err)}[/bold red]")
@@ -12440,6 +13106,9 @@ def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
                             result = f"Error: Tool execution failed: {fe}"
 
                     _note_reading(fn_name, fn_args or {}, result)
+                    brought = "" if arg_err else _untrusted_label(fn_name, fn_args or {}, str(result),
+                                                                  _OUTSIDE_TEXT["returned"])
+                    note_untrusted(brought)
                     if APPROVAL_HANDLER.last_decision == HEADLESS_DENIED:
                         result = f"{result}\n{HEADLESS_DENIAL_NOTE}"
                     note_feature_use(fn_name, fn_args)
@@ -12458,6 +13127,9 @@ def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
                         "role": "tool",
                         "tool_call_id": tc["id"],
                         "content": content,
+                        # what it brought in, as decided now: a resumed conversation reads this back instead of
+                        # working it out again from another working folder
+                        MARK: {"untrusted": [brought] if brought else []},
                     })
                     if _TURN.get("stop"):
                         break
@@ -12617,7 +13289,8 @@ def compact_messages(messages: list[dict], keep_tokens: int | None = None) -> li
     return [
         {"role": "system", "content": build_system_prompt()},
         {"role": "user", "content": f"{COMPACTED_MARK} {covers}:\n\n{summary}"
-                                    + (f"\n\nCurrent checklist:\n{tasks_summary()}" if _TASKS else "")},
+                                    + (f"\n\nCurrent checklist:\n{tasks_summary()}" if _TASKS else ""),
+         **({MARK: {"untrusted": list(_UNTRUSTED["sources"])}} if _UNTRUSTED["sources"] else {})},
         {"role": "assistant", "content": COMPACTED_REPLY},
         *recent,
     ]
@@ -12816,19 +13489,33 @@ def save_session(messages: list[dict], name: str = "", quiet: bool = False) -> s
     return path
 
 
+DEFAULT_KEEP_DAYS = 14
+
+
+def get_keep_days() -> int:
+    """How many days an autosaved conversation is kept after it was last used: config.json "keep_days", 14 when
+    it is not set or not a whole number from 0 up. 0 keeps them whatever their age."""
+    value = _read_config().get("keep_days")
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else DEFAULT_KEEP_DAYS
+
+
 def _prune_autosaves() -> None:
     """Keeps the MAX_AUTOSAVES autosaved conversations used most recently and the MAX_HEADLESS_SAVES newest runs
-    with -p (and always the open one); named sessions are never pruned."""
+    with -p, and of those only the ones used in the last get_keep_days() days (and always the open one). What a
+    conversation read stays on this PC only as long as the conversation does: the tool results kept beside it
+    go with it. Sessions saved by name (/save) are the user's own and are never pruned; /forget deletes one."""
     def used(fname: str) -> tuple[float, str]:
         try:
             return os.path.getmtime(os.path.join(SESSIONS_DIR, fname)), fname
         except OSError:
             return 0.0, fname
 
+    days = get_keep_days()
+    oldest = time.time() - days * 86400 if days else 0.0
     try:
         for pattern, most in ((_AUTOSAVE_FILE, MAX_AUTOSAVES), (_HEADLESS_FILE, MAX_HEADLESS_SAVES)):
             saved = sorted((f for f in os.listdir(SESSIONS_DIR) if re.fullmatch(pattern + r"\.json", f)), key=used)
-            keep = {f[:-len(".json")] for f in saved[-most:]} | {AUTOSAVE_NAME}
+            keep = {f[:-len(".json")] for f in saved[-most:] if used(f)[0] >= oldest} | {AUTOSAVE_NAME}
             for f in os.listdir(SESSIONS_DIR):   # the cleared tool results kept beside each one go with it
                 m = re.fullmatch(rf"({pattern})(\.results\.jsonl|\.json)", f)
                 if m and m.group(1) not in keep:
@@ -14834,7 +15521,19 @@ def _cmd_status(state: dict, arg: str) -> None:
         f"  [dim]Mode:[/dim]     {'auto' if PERMISSION_MODE == 'auto' else 'default (asks before writes and commands)'} "
         f"[dim]· {len(get_allow_rules())} allow rule(s)[/dim]"
         + (" [bold red]· running as Administrator: auto mode unavailable[/bold red]" if ELEVATED else "") + "\n"
-        f"  [dim]Audit log:[/dim] {escape(AUDIT_LOG_PATH)}\n"
+        + ("" if not _UNTRUSTED["sources"] else
+           f"  [dim]Commands:[/dim] ask every time, because this conversation contains {escape(untrusted_note())}\n")
+        + ("" if not policy_in_force() else f"  [dim]PC policy:[/dim] {escape('; '.join(policy_in_force()))}\n")
+        + ("" if not _NETWORK_SKIP_SAID else
+           f"  [dim]Skipped:[/dim]  {len(_NETWORK_SKIP_SAID)} instruction file(s) or skills folder(s) on a network drive. "
+           f'[dim]To load them, add "allow_network_instructions": true to {escape(CONFIG_PATH)}[/dim]\n') +
+        f"  [dim]Kept here:[/dim] conversations and what they read, in {escape(SESSIONS_DIR)} "
+        f"[dim]({'kept until you delete them' if not get_keep_days() else f'deleted {get_keep_days()} days after last use'}; "
+        f"/forget deletes one now; ones saved by name stay)[/dim]\n"
+        f"             copies for /undo, in {escape(_checkpoints_base())} [dim]({CHECKPOINT_MAX_AGE_DAYS} days)[/dim]\n"
+        f"  [dim]API key:[/dim]  {escape(key_at_rest())}\n"
+        f"  [dim]Audit log:[/dim] {escape(AUDIT_LOG_PATH)}"
+        + (" [dim]· also in the Windows Application log[/dim]" if _AUDIT_STATE["event_log"] else "") + "\n"
         f"  [dim]Log:[/dim]      {escape(_log_path())} [dim]· {_LOG_STATE['warnings']} warning(s) from libraries this run[/dim]\n"
         f"  [dim]Star:[/dim]     {'on' if _star_reason()[0] else 'off'} [dim]· {escape(_star_reason()[1])}[/dim]"
     )
@@ -14943,6 +15642,8 @@ def _open_conversation(state: dict, messages: list[dict]) -> None:
     before does not apply to it."""
     APPROVAL_HANDLER.reset_session()
     _reset_usage_anchor()
+    _UNTRUSTED["sources"] = untrusted_from_messages(messages)
+    _DEV_FILES["ok"] = False
     state["messages"] = messages
     state.pop("pending_note", None)
     set_tasks(tasks_from_messages(messages))
@@ -14984,6 +15685,62 @@ def _cmd_sessions(state: dict, arg: str) -> None:
             console.print(f"       [dim]{escape(row)}[/dim]", no_wrap=True, overflow="ellipsis")
 
 
+def _forget_files(name: str) -> list[str]:
+    """Deletes a saved conversation's file and the tool results kept beside it. Returns the files deleted."""
+    gone = []
+    for ending in (".json", ".results.jsonl"):
+        path = os.path.join(SESSIONS_DIR, _sanitize_session_name(name) + ending)
+        try:
+            os.remove(path)
+            gone.append(path)
+        except OSError:
+            pass
+    return gone
+
+
+def _cmd_forget(state: dict, arg: str) -> None:
+    """/forget: deletes a conversation from this PC for good, with everything it read that Eustace kept beside
+    it. With no name, a list to choose from; "/forget this" is the open conversation, which then starts empty."""
+    target = arg.strip()
+    here = {"name": AUTOSAVE_NAME, "title": _conversation_title(state["messages"]) or "this conversation"}
+    if target.lower() in ("this", "here"):
+        item = here
+    elif target:
+        item = find_session(target)
+    elif _can_pick():
+        saved = resumable_sessions()
+        picked = _ask_menu("Delete which conversation from this PC?",
+                           [("this", "This conversation")] + [(str(n), _session_line(s)) for n, s in enumerate(saved)])
+        item = None if picked is None else here if picked == "this" else saved[int(picked)]
+    else:
+        console.print("[dim yellow]Usage: /forget this, or /forget <name or number from /sessions>[/dim yellow]")
+        return
+    if item is None:
+        console.print("  [dim]Nothing deleted.[/dim]")
+        return
+    title = _session_title(item)
+    if _can_pick():
+        sure = _ask_menu(f'Delete "{title}" for good? It cannot be brought back.',
+                         [("no", "No, keep it"), ("yes", "Yes, delete it")]) == "yes"
+    else:
+        console.print(f'  [bold yellow]Delete "{escape(title)}" for good? (y/N):[/bold yellow] ', end="")
+        sure = _typed().strip().lower() in ("y", "yes")
+    if not sure:
+        console.print("  [dim]Nothing deleted.[/dim]")
+        return
+    gone = _forget_files(item["name"])
+    log_event("forgot", conversation=item["name"], files=len(gone))
+    if item["name"] == AUTOSAVE_NAME:
+        start_conversation_file()
+        _open_conversation(state, [{"role": "system", "content": build_system_prompt()}])
+        _clear_view(started=False)
+        _print_opening()
+    console.print(f'  [dim cyan]✓ Deleted "{escape(title)}" from this PC'
+                  + ("." if gone else ": it had not been saved yet, so there was nothing on disk.")
+                  + " Files Eustace changed keep their /undo copies for up to "
+                  f"{CHECKPOINT_MAX_AGE_DAYS} days.[/dim cyan]")
+
+
 def _cmd_compact(state: dict, arg: str) -> None:
     try:
         state["messages"] = _compacted_into_new_file(state["messages"])   # the summary is saved with the next reply
@@ -15015,6 +15772,8 @@ def _cmd_exit(state: dict, arg: str) -> None:
 
 AUTO_MODE_SUMMARY = (
     "Runs without asking: file reads anywhere, file writes, and shell commands.\n"
+    "  Commands ask again once the conversation contains an email, a web result, clipboard text or a file from\n"
+    "  another folder: other people wrote those, and they can carry instructions. /new starts without them.\n"
     "  Still asks: shell commands on the deny-list (deleting, registry, downloads, and similar), writes to\n"
     "  AGENT.md, AGENTS.md, system_prompt.md, .git, .github and .eustace, Outlook, clipboard, opening files, and dev-mode data.\n"
     "  Never allowed in any mode: protected folders, secrets files, PHI."
@@ -15027,7 +15786,11 @@ def _cmd_auto(state: dict, arg: str) -> None:
         console.print("[dim yellow]Usage: /auto [on|off][/dim yellow]")
         return
     wanted = ("default" if PERMISSION_MODE == "auto" else "auto") if not a else "auto" if a == "on" else "default"
-    if not set_permission_mode(wanted):
+    if not set_permission_mode(wanted) and POLICY["no_auto"]:
+        console.print(f"[bold yellow]{POLICY_SAYS} switched auto mode off on this PC.[/bold yellow]\n"
+                      "[dim]Approvals, \"approve all this session\", and allow rules still work as usual.[/dim]")
+        return
+    if PERMISSION_MODE != wanted:
         console.print("[bold red]Auto mode isn't available while Eustace runs as Administrator.[/bold red]\n"
                       "[dim]Restart Eustace from a normal (non-elevated) PowerShell window to use it.\n"
                       "Approvals, \"approve all this session\", and allow rules still work as usual.[/dim]")
@@ -15608,6 +16371,7 @@ COMMANDS: dict[str, tuple[str, typing.Callable[[dict, str], str | None]]] = {
     "/save": ("Save this conversation under a name: /save [name]", _cmd_save),
     "/resume": ("Go back to an earlier conversation: pick from the list, or /resume [name or number]", _cmd_resume),
     "/sessions": ("The same list of earlier conversations", _cmd_sessions),
+    "/forget": ("Delete a conversation from this PC for good: /forget [this | name or number]", _cmd_forget),
     "/compact": ("Summarize the conversation to free up context", _cmd_compact),
     "/cost": ("What this session has used, the credits left today, and what takes up room", _cmd_cost),
     "/model": ("Choose the model: /model [id]", _cmd_model),
@@ -15668,6 +16432,17 @@ def _session_when(item: dict) -> str:
     return f"{day} {when:%H:%M}"
 
 
+def _standing_rules_line() -> str:
+    """One row for the start screen naming what runs without asking because of a saved rule; "" when no rule is
+    saved. A rule is saved once and works from then on, so it is shown at every start."""
+    rules = get_allow_rules()
+    if not rules:
+        return ""
+    shown = ", ".join(rules[:3]) + (f", and {len(rules) - 3} more" if len(rules) > 3 else "")
+    return (f"[yellow]Runs without asking ({len(rules)} saved rule{'s' if len(rules) != 1 else ''}):[/yellow] "
+            f"{escape(shown)} [dim]· /allow lists and removes them[/dim]")
+
+
 def _print_start_screen() -> None:
     """The full-screen view's opening: a greeting, where the user left off, and where to look for more. What
     Eustace can do is in /tips and the commands are in /help, so the first screen stays a few lines long."""
@@ -15684,6 +16459,8 @@ def _print_start_screen() -> None:
     last = _last_conversation_line()
     if last:
         console.print("  " + last, no_wrap=True, overflow="ellipsis")
+    if _standing_rules_line():
+        console.print("  " + _standing_rules_line(), no_wrap=True, overflow="ellipsis")
     console.print(Padding(f"{START_POINTERS}\n[dim]{AI_NOTICE}[/dim]", (0, 2)))   # a narrow window wraps it inside the margin
     console.print()
 
@@ -15723,6 +16500,8 @@ def _print_where_things_stand() -> None:
         console.print(last, no_wrap=True, overflow="ellipsis")
     if todo_open():
         console.print(f"[dim]Your list has {todo_open()} to do:[/dim] [cyan]/todo[/cyan] [dim]shows it[/dim]")
+    if _standing_rules_line():
+        console.print(_standing_rules_line(), no_wrap=True, overflow="ellipsis")
 
 
 def _check_saved_model() -> None:
@@ -15768,6 +16547,141 @@ def _submit(state: dict, user_input: str) -> bool | None:
     return finished
 
 
+# --- eustace --support: one file for whoever helps with Eustace ---
+# It says what is installed and how it is set, and carries the ends of the logs. It leaves out what a helper
+# does not need and the user should not have to think about: the API key, the account and PC names, the home
+# folder's path, email addresses, and everything typed or read (the audit log's arguments are not copied at all).
+SUPPORT_LOG_LINES = 80
+_SUPPORT_SHOWN = {"ui", "star", "tips", "event_log", "protect_key", "keep_days", "update_min_days", "headless_auto",
+                  "allow_network_instructions", "auto_compact_tokens", "compact_keep_tokens", "last_version"}
+_SUPPORT_SECRET = re.compile(r"(?<![A-Za-z0-9+/_-])(?=[A-Za-z0-9+/_-]*\d)(?=[A-Za-z0-9+/_-]*[A-Za-z])[A-Za-z0-9+/_-]{28,}={0,2}")
+_SUPPORT_EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+
+
+def _support_redact(text: str) -> str:
+    """The text with this account's folder, the account and PC names, email addresses and anything shaped like
+    a key or token replaced by a label."""
+    home = os.path.expanduser("~")
+    for value, label in ((home, "~"), (home.replace("\\", "/"), "~"), (home.replace("\\", "\\\\"), "~")):
+        if len(value) > 3:
+            text = re.sub(re.escape(value), lambda m: label, text, flags=re.I)
+    text = _SUPPORT_EMAIL.sub("<email>", text)
+    text = _SUPPORT_SECRET.sub("<redacted>", text)
+    for value, label in ((os.environ.get("USERNAME") or os.environ.get("USER") or "", "<user>"),
+                         (os.environ.get("COMPUTERNAME") or "", "<pc>")):
+        if len(value) > 2:
+            text = re.sub(rf"(?<![A-Za-z0-9]){re.escape(value)}(?![A-Za-z0-9])", lambda m: label, text, flags=re.I)
+    return text
+
+
+def _support_config() -> list[str]:
+    """config.json, one setting per line: the value for settings that say how Eustace behaves, and only the
+    size of everything else (rules, trusted files and addresses can name folders and people)."""
+    rows = []
+    for key, value in sorted(_read_config().items()):
+        if key in _SUPPORT_SHOWN and isinstance(value, (bool, int, float, str)):
+            rows.append(f"{key}: {json.dumps(value)}")
+        elif isinstance(value, (list, dict)):
+            rows.append(f"{key}: {len(value)} item(s)")
+        else:
+            rows.append(f"{key}: set")
+    return rows or ["(no settings saved)"]
+
+
+def _support_audit() -> list[str]:
+    """What the audit log's latest records were, without what they were about: when, which kind, which tool,
+    and how it ended."""
+    try:
+        with open(AUDIT_LOG_PATH, encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+    except OSError:
+        return ["(no audit log)"]
+    rows, counts = [], collections.Counter()
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except ValueError:
+            counts["unreadable line"] += 1
+            continue
+        if not isinstance(record, dict):
+            continue
+        what = str(record.get("tool") or record.get("event") or "tool")
+        counts[what] += 1
+        rows.append(" ".join(str(record.get(k, "")) for k in ("timestamp", "version", "mode")) + f" {what} "
+                    + " ".join(str(record.get(k, "")) for k in ("decision", "status") if record.get(k)))
+    summary = ", ".join(f"{what} {n}" for what, n in counts.most_common(25))
+    return [f"{len(lines)} record(s): {summary}", *rows[-SUPPORT_LOG_LINES:]]
+
+
+def _support_report() -> str:
+    """Everything in the support file, already redacted."""
+    def tail(path: str) -> list[str]:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                return [line.rstrip("\n")[:LOG_LINE_MAX] for line in f.readlines()[-SUPPORT_LOG_LINES:]] or ["(empty)"]
+        except OSError:
+            return ["(not there)"]
+
+    import platform
+    source, commit = _install_source()
+    sections = [
+        ("Eustace", [_describe_install(source, commit), f"started as: {sys.argv[0]}", f"Python {sys.version.split()[0]} at {sys.executable}",
+                     platform.platform(), f"window: {'full-screen' if _fullscreen_wanted() else 'classic'}, "
+                                          f"{console.width} columns",
+                     f"running as Administrator: {'yes' if ELEVATED else 'no'}",
+                     f"this PC belongs to a domain: {'yes' if _domain_joined() else 'no'}"]),
+        ("AI service", [f"{BACKEND_NAME}: host {urlsplit(BACKEND_BASE_URL).hostname or '(none set)'}", f"model: {MODEL}",
+                        f"API key: {key_at_rest()}"]),
+        ("This PC's policy", policy_in_force() or ["(none)"]),
+        ("Settings (config.json)", _support_config()),
+        ("Kept on this PC", [f"conversations deleted after: {get_keep_days() or 'never'} day(s)",
+                             f"saved rules that run without asking: {len(get_allow_rules())}"]),
+        ("Audit log", _support_audit()),
+    ]
+    sections += [(f"End of {name}", tail(os.path.join(folder, name)))
+                 for folder, name in ((EUSTACE_HOME, LOG_NAME), (_UPDATE_HOME, _START_LOG), (_UPDATE_HOME, "update.log"),
+                                      (_UPDATE_HOME, "install.log"), (_UPDATE_HOME, "uninstall.log"))]
+    body = "\n\n".join(f"== {title} ==\n" + "\n".join(rows) for title, rows in sections)
+    return (f"Eustace support file, written {datetime.now():%Y-%m-%d %H:%M}\n"
+            "Left out: the API key, account and PC names, email addresses, and everything typed or read.\n\n"
+            + _support_redact(body) + "\n")
+
+
+def _write_support_file() -> int:
+    """eustace --support: writes the support file next to the logs and says where it is. Nothing is sent."""
+    path = os.path.join(EUSTACE_HOME, f"eustace-support-{datetime.now():%Y%m%d-%H%M%S}.txt")
+    try:
+        os.makedirs(EUSTACE_HOME, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(_support_report())
+    except OSError as e:
+        print(f"The support file could not be written ({e}).", file=sys.stderr)
+        return 1
+    log_event("support_file_written", path=path)
+    print(f"Wrote {path}\n"
+          "It has the version, the settings and the ends of the logs. The API key, your name, this PC's name and\n"
+          "everything you typed or Eustace read are left out. Read it before you send it: nothing was sent.")
+    return 0
+
+
+def _note_start() -> None:
+    """Start-of-run housekeeping that leaves a trace: the audit log is kept to its size, conversations past
+    their keep time go, and the start (and a change of version since the last one) is recorded."""
+    _rotate_audit_log()
+    prune_checkpoints()
+    _prune_autosaves()
+    before = _read_config().get("last_version")
+    if before != VERSION:
+        if isinstance(before, str) and before:
+            log_event("version_changed", before=before, after=VERSION)
+        try:
+            _update_config(last_version=VERSION)
+        except Exception:
+            pass
+    log_event("start", policy=sorted(k for k, v in POLICY.items() if v), allow_rules=len(get_allow_rules()),
+              key=key_at_rest(), keep_days=get_keep_days())
+
+
 def _session() -> None:
     """One sitting: the opening screen, then requests until the user leaves. Runs on the worker thread in the
     full-screen view and on the main thread in the classic layout."""
@@ -15778,10 +16692,12 @@ def _session() -> None:
     if API_URL_WARNING:
         console.print(f"[yellow]{escape(API_URL_WARNING)}[/yellow]")
     _check_saved_model()
-    if ELEVATED and START_IN_AUTO_MODE:
+    if START_IN_AUTO_MODE and POLICY["no_auto"]:
+        console.print(f"[yellow]--auto was ignored: {POLICY_SAYS[0].lower() + POLICY_SAYS[1:]} switched auto mode off.[/yellow]")
+    elif ELEVATED and START_IN_AUTO_MODE:
         console.print("[yellow]--auto was ignored: auto mode isn't available while Eustace runs as Administrator.\n"
                       "Start Eustace from a normal (non-elevated) PowerShell window to use it.[/yellow]")
-    prune_checkpoints()
+    _note_start()
 
     while True:
         try:
@@ -15870,6 +16786,17 @@ def _answer_stream(stream):
     return stream
 
 
+def _headless_refusal() -> str:
+    """Why this run with -p may not start; "" when it may. With nobody at the window, auto mode needs to have
+    been switched on for it beforehand, by the user, in config.json."""
+    if POLICY["no_headless"]:
+        return f"{POLICY_SAYS} switched off running Eustace with -p."
+    if START_IN_AUTO_MODE and _read_config().get("headless_auto") is not True:
+        return ('--auto with -p runs commands and changes files with nobody there to ask. To allow it, add '
+                '"headless_auto": true to ' + CONFIG_PATH + ". Without --auto, -p reads and answers.")
+    return ""
+
+
 def _run_headless(asked: str | None) -> int:
     """Carries out one request and prints the answer. Returns the exit code: 0 answered, 1 stopped or failed,
     2 nothing to do, 3 answered with a problem reported along the way (report_problem)."""
@@ -15877,9 +16804,11 @@ def _run_headless(asked: str | None) -> int:
     answer_to, sys.stdout = _answer_stream(sys.stdout), sys.stderr   # nothing but the answer may reach standard output
     console = Console(file=sys.stderr)
     try:
-        request, problem = _headless_request(asked, _piped_text())
+        piped = _piped_text()
+        request, problem = _headless_request(asked, piped)
         if not problem and request.startswith("/") and request.split()[0].lower() in set(COMMANDS) | set(_COMMAND_ALIASES):
             problem = f"-p takes a request or a skill's shortcut; {request.split()[0]} is a command for the window."
+        problem = problem or _headless_refusal()
         if problem:
             console.print(problem, markup=False, highlight=False)
             return 2
@@ -15888,7 +16817,9 @@ def _run_headless(asked: str | None) -> int:
         start_conversation_file(datetime.now().strftime("run_%Y%m%d_%H%M%S"))
         state = {"messages": [{"role": "system", "content": build_system_prompt()}]}
         _check_saved_model()
-        prune_checkpoints()
+        _note_start()
+        if (asked or "").strip() and piped.strip():   # what the request is about, written by whoever wrote it
+            note_untrusted("text piped in with the request")
         finished = _submit(state, request)
         if finished is None:   # a shortcut that could not be loaded, or a /word Eustace does not know
             return 2
@@ -15902,6 +16833,8 @@ def _run_headless(asked: str | None) -> int:
 
 def main():
     _setup_logging()  # first, so nothing a library reports is ever written to the console
+    if "--support" in _ARGS:
+        raise SystemExit(_write_support_file())
     if HEADLESS:
         raise SystemExit(_run_headless(_flag_value(_ARGS, *_PRINT_FLAGS)))
     _check_start_command()  # before the screen is taken over: it may have something to say, once
