@@ -114,16 +114,16 @@ class UninstallTests(unittest.TestCase):
                     self.assertEqual(command, [r"C:\Python314\python.exe", "-m", "pipx", "uninstall", "eustace"])
                     self.assertIn("pipx uninstall eustace", hint)
 
-    def test_an_install_made_under_the_old_name_is_removed_by_its_folder_name(self):
-        # pipx finds an environment by its folder; one made as genai-cli keeps that folder after an update
+    def test_a_pipx_environment_is_removed_by_its_folder_name(self):
+        # pipx finds an environment by its folder, whatever it is called (pipx install --suffix)
         with tempfile.TemporaryDirectory() as tmp:
-            env = os.path.join(tmp, "genai-cli")
+            env = os.path.join(tmp, "eustace-work")
             os.makedirs(env)
             open(os.path.join(env, "pipx_metadata.json"), "w").close()
             with mock.patch.object(cli.sys, "prefix", env):
                 command, hint = cli._uninstall_command()
-            self.assertEqual(command[-2:], ["uninstall", "genai-cli"])
-            self.assertIn("pipx uninstall genai-cli", hint)
+            self.assertEqual(command[-2:], ["uninstall", "eustace-work"])
+            self.assertIn("pipx uninstall eustace-work", hint)
 
     def test_the_flag_is_documented_and_handled_before_a_session_starts(self):
         cli_py = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cli.py")

@@ -600,7 +600,6 @@ class InstallSourceTests(unittest.TestCase):
             ({"eustace": _Dist(folder)}, (("folder", ""), "")),
             ({"eustace": _Dist("not json")}, (("folder", ""), "")),
             ({}, (("folder", ""), "")),  # a source checkout
-            ({"genai-cli": _Dist(git)}, (("folder", ""), "")),  # the name before 2.4 is no longer looked up
         ]
         for table, expected in cases:
             with self.subTest(table=list(table)):

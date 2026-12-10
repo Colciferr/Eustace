@@ -85,7 +85,7 @@ class BlockTextTests(unittest.TestCase):
         self.assertIn("WaitForExit(20000)", self.text)
         self.assertIn("taskkill.exe", self.text)
         steps = re.findall(r'\bStep "[^\n]*?(?:"|\$install) (\d+)\)?\)?(?: \{| \| Out-Null)?$', self.text, re.M)
-        self.assertEqual(steps, ["10", "5", "30", "30"])  # minutes: pipx, the old name's removal, update, install
+        self.assertEqual(steps, ["10", "30", "30"])  # minutes: pipx, update, install
         self.assertEqual(self.text.count("& $py -m"), 3)  # the three that only ask pipx a question
         self.assertIn("It had not finished in the time allowed and was stopped", self.text)
         # a dropped download is tried again without the person pasting anything, and only a dropped download

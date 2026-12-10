@@ -185,9 +185,6 @@
   $venvs = "$(& $py -m pipx environment --value PIPX_LOCAL_VENVS 2>$null | Select-Object -Last 1)".Trim()
   if (-not $venvs) { Give-Up "pipx is installed but does not answer."; return }
   $pipxLogs = "$(& $py -m pipx environment --value PIPX_LOG_DIR 2>$null | Select-Object -Last 1)".Trim()  # read by Step
-  if (Test-Path (Join-Path $venvs "genai-cli")) {
-    Step "Removing an older install of Eustace (your settings are kept)..." "-m pipx uninstall genai-cli" 5 | Out-Null
-  }
   # An Eustace that works is updated in place, so a download that fails leaves it as it was. Anything else
   # (none yet, or one that no longer starts) is installed from nothing.
   $run = Join-Path $venvs "eustace\Scripts\python.exe"
