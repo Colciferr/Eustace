@@ -3,8 +3,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-# The name on the package index (pipx install eustace). Existing installs made under the old name, genai-cli,
-# move to this one on their next update (see _retire_old_dists in cli.py).
+# The name on the package index (pipx install eustace).
 name = "eustace"
 dynamic = ["version"]
 description = "Office-work AI agent for the Windows console: local files, Word, Excel, PowerPoint, PDF, and Outlook"
@@ -22,7 +21,7 @@ classifiers = [
 ]
 dependencies = [
     # No OpenAI SDK: it needs pydantic_core and jiter, compiled parts nobody signs, which application control
-    # refuses to load. cli.py talks to the service itself (ServiceClient), with the standard library.
+    # refuses to load. Eustace talks to the service itself (ServiceClient), with the standard library.
     "python-dotenv",
     "truststore",
     "rich",
@@ -49,14 +48,17 @@ Issues = "https://github.com/Colciferr/Eustace/issues"
 [project.scripts]
 eustace = "cli:main"
 
-# cli is the program. eustace is three lines that start it, so "python -m eustace" works on a PC that refuses
-# to run eustace.exe (see "The start command" in cli.py).
+# The eustace package is the program, and "python -m eustace" starts it on a PC that refuses to run eustace.exe
+# (see eustace/install/startcmd.py). cli is the name the start command, the tests, and older installs import.
 [tool.setuptools]
-py-modules = ["cli", "eustace"]
+py-modules = ["cli"]
+
+[tool.setuptools.packages.find]
+include = ["eustace", "eustace.*"]
 
 # The persona ships with the package (to <prefix>/share/eustace) so "eustace --update" can offer its changes.
 # The star font ships the same way so "eustace --install-font" works on a PC with no access to the repository.
-# The starter skills ship the same way; Eustace loads them from there (see BUILTIN_SKILLS_DIRS in cli.py).
+# The starter skills ship the same way; Eustace loads them from there (see BUILTIN_SKILLS_DIRS).
 [tool.setuptools.data-files]
 "share/eustace" = ["system_prompt.md", "install-block.ps1", "requirements-locked.txt", "fonts/EustaceMono-Regular.ttf", "fonts/OFL.txt"]
 "share/eustace/skills/briefing" = ["skills/briefing/SKILL.md"]
@@ -65,6 +67,6 @@ py-modules = ["cli", "eustace"]
 "share/eustace/skills/project-management" = ["skills/project-management/SKILL.md"]
 "share/eustace/skills/summarize" = ["skills/summarize/SKILL.md"]
 
-# Single source of truth: VERSION in cli.py (read statically, without importing the module)
+# Single source of truth: VERSION in eustace/core/base.py (read statically, without importing the module)
 [tool.setuptools.dynamic]
-version = {attr = "cli.VERSION"}
+version = {attr = "eustace.core.base.VERSION"}

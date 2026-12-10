@@ -53,12 +53,6 @@ jobs:
         run: python -m pip install .
       - name: Create an Eustace home so the junction tests have a protected target
         run: New-Item -ItemType Directory -Force "$HOME\.eustace" | Out-Null
-      - name: Fetch the star font as it was before 30 Nov 2026, to test an install that still has it
-        shell: cmd
-        run: |
-          git fetch --depth=1 origin d333abd2ad74dfcb2dfacf5ce37f6f86b054e431
-          git show d333abd2ad74dfcb2dfacf5ce37f6f86b054e431:fonts/EustaceMono-Regular.ttf > "%RUNNER_TEMP%\EustaceMono-old.ttf"
-          echo EUSTACE_OLD_FONT=%RUNNER_TEMP%\EustaceMono-old.ttf>> "%GITHUB_ENV%"
       - name: Unit tests
         run: python -m unittest discover -s tests -v
 
@@ -182,70 +176,6 @@ jobs:
           if ($venvs) { Write-Host "The pipx environment is still there."; exit 1 }
           if (-not (Test-Path "$settings\system_prompt.md")) { Write-Host "The settings folder was touched."; exit 1 }
 
-  old-name:
-    # An install made before Eustace was on the package index is named genai-cli. Install the last such version
-    # with its own setup.ps1, update it to this commit, and check it now answers to the new name; then check that
-    # this commit's setup.ps1 replaces such an install instead of adding a second one beside it.
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065   # v5
-        with:
-          python-version: '3.14'
-      - name: Install 2.3.0, the last version named genai-cli, with its own setup.ps1
-        shell: powershell
-        run: |
-          git worktree add "$env:RUNNER_TEMP\old" 918cee4
-          powershell -ExecutionPolicy Bypass -File "$env:RUNNER_TEMP\old\setup.ps1"
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          $venvs = (python -m pipx environment --value PIPX_LOCAL_VENVS | Select-Object -Last 1).Trim()
-          if (-not (Test-Path (Join-Path $venvs "genai-cli"))) { Write-Host "Expected a genai-cli environment."; exit 1 }
-      - name: eustace --update moves it to this commit and the new name
-        shell: powershell
-        env:
-          EUSTACE_UPDATE_NO_PAUSE: "1"
-        run: |
-          $env:PATH = "$env:USERPROFILE\.local\bin;$env:PATH"
-          eustace --update $env:GITHUB_SHA
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          $log = "$env:USERPROFILE\.eustace\update.log"
-          for ($i = 0; $i -lt 120 -and -not (Test-Path $log); $i++) { Start-Sleep -Seconds 5 }
-          if (-not (Test-Path $log)) { Write-Host "The update window never finished."; exit 1 }
-          Get-Content $log
-          if (-not (Select-String -Path $log -Pattern "exit=0" -Quiet)) { exit 1 }
-          Start-Sleep -Seconds 10
-          $version = (eustace --version) -join ""
-          $version
-          $want = (Select-String -Path cli.py -Pattern '^VERSION = "(.+)"').Matches[0].Groups[1].Value
-          if ($version -ne "Eustace v$want") { Write-Host "Expected v$want."; exit 1 }
-          $venvs = (python -m pipx environment --value PIPX_LOCAL_VENVS | Select-Object -Last 1).Trim()
-          $py = Join-Path $venvs "genai-cli\Scripts\python.exe"
-          $names = (& $py -m pip list --format=freeze --disable-pip-version-check) -join "`n"
-          if ($names -notmatch "(?m)^eustace( @ |==)") { Write-Host "eustace is not installed:`n$names"; exit 1 }
-          if ($names -match "(?mi)^genai[-_]cli") { Write-Host "genai-cli is still recorded:`n$names"; exit 1 }
-          $meta = Get-Content (Join-Path $venvs "genai-cli\pipx_metadata.json") -Raw | ConvertFrom-Json
-          if ($meta.main_package.package -ne "eustace") { Write-Host "pipx still says $($meta.main_package.package)"; exit 1 }
-          # pipx itself still reads the environment
-          python -m pipx list
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          # the moved install knows the commit it came from, so asking for it again installs nothing
-          $again = (eustace --update $env:GITHUB_SHA) -join "`n"
-          $again
-          if ($again -notmatch "Already up to date") { exit 1 }
-      - name: This commit's setup.ps1 replaces the old-named environment
-        shell: powershell
-        run: |
-          powershell -ExecutionPolicy Bypass -File .\setup.ps1
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          $venvs = (python -m pipx environment --value PIPX_LOCAL_VENVS | Select-Object -Last 1).Trim()
-          if (Test-Path (Join-Path $venvs "genai-cli")) { Write-Host "The genai-cli environment is still there."; exit 1 }
-          if (-not (Test-Path (Join-Path $venvs "eustace"))) { Write-Host "No eustace environment."; exit 1 }
-          $env:PATH = "$env:USERPROFILE\.local\bin;$env:PATH"
-          eustace --version
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-
   no-exe:
     # A PC that refuses to run eustace.exe (what application control does on some work PCs). Windows itself
     # refuses here: the account is denied the right to execute the file. Eustace has to start through Python,
@@ -273,7 +203,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           if (-not (Test-Path "$env:PIPX_BIN_DIR\eustace.exe")) { Write-Host "pipx did not put eustace.exe in $env:PIPX_BIN_DIR"; exit 1 }
           $venvs = (python -m pipx environment --value PIPX_LOCAL_VENVS | Select-Object -Last 1).Trim()
-          $want = (Select-String -Path cli.py -Pattern '^VERSION = "(.+)"').Matches[0].Groups[1].Value
+          $want = (Select-String -Path eustace\core\base.py -Pattern '^VERSION = "(.+)"').Matches[0].Groups[1].Value
           "EUSTACE_PY=$venvs\eustace\Scripts\python.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "EUSTACE_WANT=Eustace v$want" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           # the checks below, as a script: what a newly opened Windows PowerShell window does with "eustace"
@@ -466,7 +396,7 @@ jobs:
         run: |
           python -m pip install --user .
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          $want = (Select-String -Path cli.py -Pattern '^VERSION = "(.+)"').Matches[0].Groups[1].Value
+          $want = (Select-String -Path eustace\core\base.py -Pattern '^VERSION = "(.+)"').Matches[0].Groups[1].Value
           "EUSTACE_WANT=Eustace v$want" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: python -P -m eustace runs the installed copy and finds its data files
         shell: powershell
@@ -548,7 +478,7 @@ jobs:
           python -m build --wheel --outdir "$env:RUNNER_TEMP\wheels"
           if ($LASTEXITCODE -ne 0) { exit 1 }
           python -m pip uninstall -y pipx
-          $want = (Select-String -Path cli.py -Pattern '^VERSION = "(.+)"').Matches[0].Groups[1].Value
+          $want = (Select-String -Path eustace\core\base.py -Pattern '^VERSION = "(.+)"').Matches[0].Groups[1].Value
           "EUSTACE_WANT=Eustace v$want" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "PIPX_HOME=$env:USERPROFILE\pipx" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "PIPX_BIN_DIR=$env:USERPROFILE\.local\bin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
@@ -794,7 +724,7 @@ jobs:
         shell: powershell
         working-directory: ${{ runner.temp }}
         run: |
-          $want = (Select-String -Path "$env:GITHUB_WORKSPACE\cli.py" -Pattern '^VERSION = "(.+)"').Matches[0].Groups[1].Value
+          $want = (Select-String -Path "$env:GITHUB_WORKSPACE\eustace\core\base.py" -Pattern '^VERSION = "(.+)"').Matches[0].Groups[1].Value
           $says = (& $env:EUSTACE_PY -P -m eustace --version) -join ""
           if ($says -ne "Eustace v$want") { Write-Host $says; exit 1 }
           & $env:EUSTACE_PY -P "$env:GITHUB_WORKSPACE\tests\startup_guard.py"
@@ -835,7 +765,7 @@ jobs:
           if ($out -match "through winget") { Write-Host "The installer was tried as well."; exit 1 }
           # pipx set up its own pip from the copy inside Python: no second download of pip to be refused
           if ($out -notmatch "creating shared libraries" -or $out -match "upgrading shared libraries|Trying once more") { Write-Host "pipx downloaded pip again."; exit 1 }
-          $want = (Select-String -Path cli.py -Pattern '^VERSION = "(.+)"').Matches[0].Groups[1].Value
+          $want = (Select-String -Path eustace\core\base.py -Pattern '^VERSION = "(.+)"').Matches[0].Groups[1].Value
           $venvs = "$(& $exe -m pipx environment --value PIPX_LOCAL_VENVS | Select-Object -Last 1)".Trim()
           $says = "$(& "$venvs\eustace\Scripts\python.exe" -P -m eustace --version | Select-Object -Last 1)"
           if ($says -ne "Eustace v$want") { Write-Host "The install says: $says"; exit 1 }

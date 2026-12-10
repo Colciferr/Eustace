@@ -1,0 +1,434 @@
+"""Self-update (eustace --update) and what runs after an update."""
+
+from datetime import datetime
+import difflib
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+import eustace.core.base  # noqa: F401  (the module before this one: see eustace/__init__.py)
+from eustace import core, install
+
+# --- Self-update (eustace --update) ---
+# Defined and handled before anything below is configured, so an update still works when the config, the API key
+# or a dependency is broken. Nothing here is a model tool.
+UPDATE_REPO_URL = "https://github.com/Colciferr/eustace.git"
+_DIST_NAME = "eustace"  # the name in pyproject.toml, and on the package index
+# "eustace --update 2.4.0" names a release on the package index; any other name is a branch, tag or commit in git
+_RELEASE_RE = re.compile(r"\d+\.\d+\.\d+")
+# system_prompt.md as installed with this version (pyproject.toml data-files). setup.ps1 copies the persona to
+# ~/.eustace once; this copy is what a later update compares that one against.
+
+
+def _in_user_site() -> bool:
+    """True when this program was installed with "pip install --user" (into the account's own site-packages,
+    with no environment of its own) instead of by pipx or into a virtual environment."""
+    import site
+    try:
+        user_site = os.path.normcase(os.path.realpath(site.getusersitepackages()))
+        here = os.path.normcase(os.path.dirname(os.path.realpath(core.base.CLI_FILE)))
+    except Exception:
+        return False
+    return here == user_site
+
+
+def _share_root() -> str:
+    """The folder this install's data files are in (pyproject.toml data-files). pip puts them under the
+    environment's folder, or under the account's Python folder for a "pip install --user"."""
+    import site
+    base = sys.prefix
+    if _in_user_site():
+        try:
+            base = site.getuserbase()
+        except Exception:
+            pass
+    return os.path.join(base, "share", "eustace")
+
+
+SHIPPED_PROMPT_PATH = os.path.join(_share_root(), "system_prompt.md")
+_UPDATE_HOME = os.path.join(os.path.expanduser("~"), ".eustace")
+_UPDATE_REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,99}")
+
+# Runs in its own console window after this process has exited: Windows will not replace eustace.exe while it
+# is running. argv: pid to wait for, pip requirement, old version, hash of the old shipped persona, and "user"
+# when this install is a "pip install --user" one (the new version then has to go to the same place).
+_UPDATE_HELPER = r"""
+import ctypes, datetime, os, subprocess, sys, time
+pid, spec, old_version, old_hash = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+try:
+    k32 = ctypes.windll.kernel32
+    handle = k32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+    if handle:
+        k32.WaitForSingleObject(handle, 60000)
+        k32.CloseHandle(handle)
+except Exception:
+    pass
+time.sleep(1)
+os.environ.setdefault("PIP_DEFAULT_TIMEOUT", "180")  # the same patience setup.ps1 gives slow, scanned networks
+os.environ.setdefault("PIP_RETRIES", "10")
+print("== Eustace update ==")
+print("Installing", spec)
+pip = [sys.executable, "-m", "pip", "install", "--disable-pip-version-check"]
+if sys.argv[5:6] == ["user"]:
+    pip.append("--user")  # without it pip would put a second copy in Python's own folder, behind the old one
+if "==" in spec:
+    # a release from the index: pip's remembered list of releases may be older than the one being asked for
+    pip.append("--no-cache-dir")
+# 1. anything this version newly depends on, while the working install is still in place
+# 2. Eustace itself. pip leaves a package alone when its version number is unchanged, even for a newer commit,
+#    so the reinstall is forced (and limited to Eustace by --no-deps).
+code = 1
+for step in (pip + [spec], pip + ["--upgrade", "--force-reinstall", "--no-deps", spec]):
+    for attempt in range(3):
+        code = subprocess.call(step)
+        if code == 0:
+            break
+        time.sleep(3)
+    if code != 0:
+        break
+try:
+    with open(os.path.join(os.getcwd(), "update.log"), "a", encoding="utf-8") as log:
+        log.write("%s %s exit=%d\n" % (datetime.datetime.now().isoformat(timespec="seconds"), spec, code))
+except OSError:
+    pass
+if code == 0:
+    subprocess.call([sys.executable, "-m", "cli", "--post-update", old_version, old_hash])
+else:
+    print()
+    print("[!!] The update did not install. Eustace v%s is still in place." % old_version)
+    print("     Close every other Eustace window and run  eustace --update  again.")
+    print("     If the error above is a timeout, run it again: finished downloads are cached.")
+if not os.environ.get("EUSTACE_UPDATE_NO_PAUSE"):
+    try:
+        input("\nPress Enter to close this window.")
+    except EOFError:
+        pass
+sys.exit(code)
+"""
+
+
+def _install_source() -> tuple[str, str]:
+    """Where this install came from: ("index", "") for a release from the package index, ("git", commit) for a
+    commit of the repository, ("folder", "") for a folder (setup.ps1) or a source checkout. pip records a direct
+    install's origin in direct_url.json; a release from the index has none."""
+    import importlib.metadata
+    here = os.path.normcase(os.path.realpath(core.base.CLI_FILE))
+    try:
+        dist = importlib.metadata.distribution(_DIST_NAME)
+        # the record must be this program's own: a source checkout can hold a build's leftover eustace.egg-info
+        if os.path.normcase(os.path.realpath(str(dist.locate_file("cli.py")))) != here:
+            return "folder", ""
+    except Exception:
+        return "folder", ""  # not installed: run from a checkout
+    try:
+        text = dist.read_text("direct_url.json")
+        if not text:
+            return "index", ""
+        commit = str(json.loads(text).get("vcs_info", {}).get("commit_id") or "")
+    except Exception:
+        return "folder", ""
+    return ("git", commit) if commit else ("folder", "")
+
+
+def _installed_commit() -> str:
+    """The git commit this install was built from, or "" (a release from the index, a folder, or a checkout)."""
+    source, commit = _install_source()
+    return commit if source == "git" else ""
+
+
+def _release_key(version: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in re.findall(r"\d+", version)[:3])
+
+
+def _index_releases() -> list[str]:
+    """The releases of Eustace on the package index, newest first, as this install's pip sees them (so a pip.ini
+    pointing at a mirror is honored). RuntimeError with a message for the user when the index cannot be read."""
+    try:
+        # --no-cache-dir: pip keeps the index's list of releases for ten minutes, so an update asked for just
+        # after an earlier look would be offered the release before the newest one
+        out = subprocess.run([sys.executable, "-m", "pip", "index", "versions", _DIST_NAME,
+                              "--disable-pip-version-check", "--no-cache-dir"],
+                             capture_output=True, text=True, timeout=120, cwd=_quiet_cwd(),
+                             stdin=subprocess.DEVNULL, env=dict(os.environ, PIP_DEFAULT_TIMEOUT=os.environ.get(
+                                 "PIP_DEFAULT_TIMEOUT", "60")))
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("the package index did not answer within 2 minutes.")
+    except OSError as e:
+        raise RuntimeError(f"pip could not be started ({e}).")
+    if out.returncode != 0:
+        detail = (out.stderr or out.stdout or "").strip()
+        if "no matching distribution" in detail.lower():
+            raise RuntimeError(f"there is no release of {_DIST_NAME} on the package index yet.")
+        last = detail.splitlines()[-1:] or ["no details"]
+        raise RuntimeError(f"could not read the package index ({last[0]}).")
+    listed = re.search(r"^Available versions:\s*(.+)$", out.stdout, re.M)
+    releases = [v.strip() for v in listed.group(1).split(",")] if listed else []
+    if not releases:
+        newest = re.search(rf"^{re.escape(_DIST_NAME)} \(([^)]+)\)", out.stdout, re.M | re.I)
+        releases = [newest.group(1)] if newest else []
+    releases = [v for v in releases if _RELEASE_RE.fullmatch(v)]
+    if not releases:
+        raise RuntimeError("the package index answered, but listed no release.")
+    return sorted(releases, key=_release_key, reverse=True)
+
+
+def _quiet_cwd() -> str:
+    """A folder to run pip and git in that is not the user's project: Windows starts a program named without a
+    path from the current folder first."""
+    try:
+        os.makedirs(_UPDATE_HOME, exist_ok=True)
+        return _UPDATE_HOME
+    except OSError:
+        return tempfile.gettempdir()
+
+
+def _git_exe() -> str | None:
+    """git.exe from an absolute PATH folder. Windows looks in the current folder before PATH when a program is
+    started by bare name, and the current folder is whatever project Eustace was opened in."""
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        folder = folder.strip().strip('"')
+        if folder and os.path.isabs(folder):
+            for name in ("git.exe", "git"):
+                candidate = os.path.join(folder, name)
+                if os.path.isfile(candidate):
+                    return candidate
+    return None
+
+
+def _resolve_update_ref(ref: str) -> tuple[str, str]:
+    """(commit, description) for a branch, tag or full commit hash in the Eustace repository; RuntimeError
+    with a message for the user otherwise."""
+    if not _UPDATE_REF_RE.fullmatch(ref) or ".." in ref:
+        raise RuntimeError(f"'{ref}' is not a branch, tag or commit name.")
+    git = _git_exe()
+    if not git:
+        raise RuntimeError("git was not found on PATH. Install Git for Windows, or update by downloading the "
+                           "repository and running setup.ps1.")
+    try:
+        out = subprocess.run([git, "ls-remote", UPDATE_REPO_URL, f"refs/heads/{ref}", f"refs/tags/{ref}",
+                              f"refs/tags/{ref}^{{}}"], capture_output=True, text=True, timeout=60,
+                             cwd=os.path.dirname(git), stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"{UPDATE_REPO_URL} did not answer within 60 seconds.")
+    except OSError as e:
+        raise RuntimeError(f"git could not be started ({e}).")
+    if out.returncode != 0:
+        reason = (out.stderr or "").strip().splitlines()[-1:] or ["no details"]
+        raise RuntimeError(f"could not reach {UPDATE_REPO_URL} ({reason[0]}).")
+    found = {}
+    for line in out.stdout.splitlines():
+        commit, _, name = line.partition("\t")
+        if re.fullmatch(r"[0-9a-f]{40}", commit) and name:
+            found[name.strip()] = commit
+    # an annotated tag lists its own object and, with ^{}, the commit it points at: the commit is the one to use
+    for name, kind in ((f"refs/heads/{ref}", "branch"), (f"refs/tags/{ref}^{{}}", "tag"), (f"refs/tags/{ref}", "tag")):
+        if name in found:
+            return found[name], f"{kind} {ref}"
+    if re.fullmatch(r"[0-9a-f]{40}", ref):
+        return ref, "commit"
+    raise RuntimeError(f"there is no branch or tag named '{ref}' in {UPDATE_REPO_URL}.")
+
+
+def _persona_text(path: str) -> str | None:
+    """A persona file's text with line endings and the BOM normalized, or None when it cannot be read."""
+    try:
+        with open(path, "r", encoding="utf-8-sig") as f:
+            return "\n".join(f.read().splitlines()).strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _persona_hash(text: str | None) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest() if text is not None else "-"
+
+
+def _describe_install(source: str, commit: str) -> str:
+    return {"index": f"Eustace v{core.base.VERSION} (a release from the package index)",
+            "git": f"Eustace v{core.base.VERSION} (commit {commit[:7]})"}.get(
+        source, f"Eustace v{core.base.VERSION} (installed from a folder; commit unknown)")
+
+
+def _start_update_window(spec: str) -> int:
+    """Opens the installer window for a pip requirement. Returns the exit code."""
+    os.makedirs(_UPDATE_HOME, exist_ok=True)
+    try:
+        subprocess.Popen(
+            [sys.executable, "-c", _UPDATE_HELPER, str(os.getpid()), spec, core.base.VERSION,
+             _persona_hash(_persona_text(SHIPPED_PROMPT_PATH))] + (["user"] if _in_user_site() else []),
+            cwd=_UPDATE_HOME,  # not the project folder: pip starts git by bare name (see _git_exe)
+            creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0), close_fds=True)
+    except OSError as e:
+        print(f"Update failed: the installer could not be started ({e}).")
+        return 1
+    print("Updating in a new window. Close any other Eustace windows, and start Eustace again when it finishes.")
+    return 0
+
+
+UPDATE_MIN_DAYS = 3   # a plain "eustace --update" takes the newest release that has been out this long
+_RELEASE_FACTS_URL = f"https://pypi.org/pypi/{_DIST_NAME}/json"
+
+
+def _update_min_days() -> int:
+    """How many days a release has to have been out before a plain --update takes it: config.json's
+    "update_min_days" (0 takes every release at once), else UPDATE_MIN_DAYS."""
+    try:
+        with open(os.path.join(_UPDATE_HOME, "config.json"), encoding="utf-8") as f:
+            value = json.load(f).get("update_min_days")
+    except (OSError, ValueError, AttributeError):
+        value = None
+    return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 365 else UPDATE_MIN_DAYS
+
+
+def _release_dates() -> dict[str, float]:
+    """release -> when it was uploaded to PyPI (seconds since 1970), from PyPI's own record. {} when that
+    cannot be read (no route to pypi.org, or the index in use is a mirror): the caller then cannot tell how
+    long a release has been out, and says so."""
+    try:
+        with urllib.request.urlopen(_RELEASE_FACTS_URL, timeout=30) as answer:
+            releases = json.loads(answer.read(4_000_000)).get("releases")
+        dates = {}
+        for release, files in releases.items():
+            times = [datetime.fromisoformat(f["upload_time_iso_8601"].replace("Z", "+00:00")).timestamp()
+                     for f in files if not f.get("yanked")]
+            if times:
+                dates[release] = min(times)
+        return dates
+    except Exception:
+        return {}
+
+
+def _settled_release(releases: list[str], days: int, dates: dict[str, float], now: float) -> str:
+    """The newest of these releases (newest first) that has been out for at least this many days; "" when none
+    has, or when a release's date is not known."""
+    for release in releases:
+        if release in dates and now - dates[release] >= days * 86400:
+            return release
+    return ""
+
+
+def _update_from_index(release: str) -> int:
+    """eustace --update [X.Y.Z | latest]: installs the newest release on the package index that has been out for
+    _update_min_days() days, the newest of all ("latest"), or the one named."""
+    source, commit = _install_source()
+    newest_wanted, release = release == "latest", "" if release == "latest" else release
+    try:
+        releases = _index_releases()
+    except RuntimeError as e:
+        print(f"Update failed: {e}")
+        if source != "index":
+            print("To install a commit from GitHub instead, name a branch:  eustace --update main")
+        return 1
+    if release and release not in releases:
+        print(f"Update failed: there is no release {release} on the package index. Releases: "
+              + ", ".join(releases[:10]) + (", ..." if len(releases) > 10 else ""))
+        return 1
+    target, which = release or releases[0], "" if release else " (the newest release)"
+    days = 0 if release or newest_wanted else _update_min_days()
+    if days and target != core.base.VERSION:
+        dates = _release_dates()
+        settled = _settled_release(releases, days, dates, time.time())
+        waited = f"out for {days} day{'s' if days != 1 else ''}"
+        if not dates:
+            print("Could not read from pypi.org when each release came out, so the newest is taken as it is.")
+        elif settled != target:
+            print(f"Newest:    v{target}, which has not been {waited} yet. To take it now:  eustace --update latest")
+            if not settled or (source == "index" and _release_key(settled) <= _release_key(core.base.VERSION)):
+                print("Installed: " + _describe_install(source, commit))
+                print(f"Nothing to install: this is the newest release that has been {waited}."
+                      if source == "index" else f"No release has been {waited} yet.")
+                return 0
+            target, which = settled, f" (the newest release {waited})"
+    print("Installed: " + _describe_install(source, commit))
+    print(f"Available: v{target} on the package index{which}")
+    if source == "index" and target == core.base.VERSION:
+        print("Already up to date.")
+        return 0
+    if source == "index" and not release and _release_key(target) < _release_key(core.base.VERSION):
+        print(f"This install is newer than the newest release. To go back to v{target}:  eustace --update {target}")
+        return 0
+    # a commit or folder install at the same version number is still replaced: the release is what was asked for
+    return _start_update_window(f"{_DIST_NAME}=={target}")
+
+
+def _self_update(args: list[str]) -> int:
+    """eustace --update [X.Y.Z | branch | tag | commit]: with no name or a release number, a release from the
+    package index; with any other name, that commit of the repository (needs git). Returns the exit code."""
+    ref = args[0] if args else ""
+    if not ref or ref == "latest" or _RELEASE_RE.fullmatch(ref):
+        return _update_from_index(ref)
+    try:
+        commit, what = _resolve_update_ref(ref)
+    except RuntimeError as e:
+        print(f"Update failed: {e}")
+        return 1
+    have = _installed_commit()
+    print("Installed: " + _describe_install(*(("git", have) if have else (_install_source()[0], ""))))
+    print(f"Available: {what} at commit {commit[:7]}" if what != "commit" else f"Available: commit {commit[:7]}")
+    if have == commit:
+        print("Already up to date.")
+        return 0
+    return _start_update_window(f"git+{UPDATE_REPO_URL}@{commit}")
+
+
+def _post_update(args: list[str]) -> int:
+    """Run by the update window with the new version: reports it, and offers the new system_prompt.md when this
+    version ships a different one. The user's copy in ~/.eustace is never replaced without a yes, unless it is
+    the previous version's copy with no changes of the user's own."""
+    old_version, old_shipped_hash = (list(args) + ["", "-"])[:2]
+    commit = _installed_commit()
+    at = f" (commit {commit[:7]})" if commit else ""
+    if old_version and old_version != core.base.VERSION:
+        print(f"\n[ok] Eustace updated: v{old_version} -> v{core.base.VERSION}{at}")
+    elif commit:
+        print(f"\n[ok] Eustace v{core.base.VERSION} is now at commit {commit[:7]}")
+    else:
+        print(f"\n[ok] Eustace v{core.base.VERSION} is installed.")
+    try:
+        install.font._install_star_font(brief=True)  # the font travels with every version; an update keeps it current
+    except Exception as e:
+        print(f"[!!] Could not check the star font ({e}).")
+
+    mine_path = os.path.join(_UPDATE_HOME, "system_prompt.md")
+    mine, shipped = _persona_text(mine_path), _persona_text(SHIPPED_PROMPT_PATH)
+    if mine is None or shipped is None or mine == shipped or _persona_hash(shipped) == old_shipped_hash:
+        return 0  # no persona of the user's, nothing shipped, already the same, or unchanged by this update
+
+    def replace() -> bool:
+        try:
+            shutil.copyfile(SHIPPED_PROMPT_PATH, mine_path)
+            return True
+        except OSError as e:
+            print(f"[!!] Could not write {mine_path} ({e}).")
+            return False
+
+    if _persona_hash(mine) == old_shipped_hash:
+        if replace():
+            print(f"[ok] system_prompt.md updated to this version's (yours had no changes of your own): {mine_path}")
+        return 0
+
+    print(f"\nThis version ships a different system_prompt.md than yours ({mine_path}).")
+    print("Lines starting with - are only in yours; lines starting with + are only in the new one:\n")
+    for line in difflib.unified_diff(mine.splitlines(), shipped.splitlines(), "yours", "new", lineterm="", n=1):
+        print("  " + line)
+    try:
+        answer = input("\nReplace yours with the new one? Yours is kept as system_prompt.md.bak. [y/N] ")
+    except EOFError:
+        answer = ""
+    if answer.strip().lower() in ("y", "yes"):
+        try:
+            shutil.copyfile(mine_path, mine_path + ".bak")
+        except OSError as e:
+            print(f"[!!] Could not write the backup ({e}); your file was left alone.")
+            return 0
+        if replace():
+            print("[ok] Replaced. Your previous file is system_prompt.md.bak.")
+    else:
+        print("Kept yours. The new one is at " + SHIPPED_PROMPT_PATH)
+    return 0

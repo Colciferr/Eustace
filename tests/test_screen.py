@@ -1,4 +1,5 @@
 """The full-screen view (2.0), the API key indicator, and the endpoint setting."""
+from unittest import mock
 import json
 import os
 import re
@@ -6,7 +7,7 @@ import threading
 import time
 import unittest
 
-from _harness import cli, ScriptedClient, RecordingApproval, sandbox, text, call, typed, output
+from _harness import cli, ScriptedClient, RecordingApproval, sandbox, text, call, typed, output, program_source, program_files
 
 ENTER, DOWN, ESC, CTRL_C, CTRL_D, CTRL_O, PAGE_UP, PAGE_DOWN, SHIFT_TAB = "\r", "\x1b[B", "\x1b", "\x03", "\x04", "\x0f", "\x1b[5~", "\x1b[6~", "\x1b[Z"
 
@@ -32,12 +33,11 @@ def fullscreen(session, script):
     from prompt_toolkit.input import create_pipe_input
     from prompt_toolkit.output import DummyOutput
 
-    saved_io, saved_enabled, saved_classic = dict(cli._UI_IO), cli._ui_enabled, cli.CLASSIC_UI
+    saved_io, saved_enabled = dict(cli._UI_IO), cli._ui_enabled
     result = {}
     with create_pipe_input() as pipe:
         cli._UI_IO.update(input=pipe, output=DummyOutput())
         cli._ui_enabled = lambda: True
-        cli.CLASSIC_UI = False
         failures = []
 
         def driver():
@@ -62,7 +62,7 @@ def fullscreen(session, script):
             thread.join(5)
             cli._UI_IO.clear()
             cli._UI_IO.update(saved_io)
-            cli._ui_enabled, cli.CLASSIC_UI = saved_enabled, saved_classic
+            cli._ui_enabled = saved_enabled
         if failures:
             raise failures[0]
     return result["screen"].transcript.plain_text(), result["screen"]
@@ -120,27 +120,16 @@ class FullScreenSessionTests(unittest.TestCase):
         self.assertNotIn("╭", shown.split("hello there")[1])  # and no box
         self.assertIn("Goodbye", shown)
 
-    def test_main_uses_the_view_unless_classic_is_asked_for(self):
-        with sandbox():
-            saved = cli._ui_enabled
-            cli._ui_enabled = lambda: True
-            try:
-                cli.CLASSIC_UI = False
-                self.assertTrue(cli._fullscreen_wanted())
-                cli._update_config(ui="classic")
-                self.assertFalse(cli._fullscreen_wanted())
-                cli._update_config(ui="")
-                os.environ["EUSTACE_CLASSIC"] = "1"
-                try:
-                    self.assertFalse(cli._fullscreen_wanted())
-                finally:
-                    del os.environ["EUSTACE_CLASSIC"]
-                cli.CLASSIC_UI = True
-                self.assertFalse(cli._fullscreen_wanted())
-                cli.CLASSIC_UI, cli._ui_enabled = False, lambda: False   # no real console: the plain prompt
-                self.assertFalse(cli._fullscreen_wanted())
-            finally:
-                cli._ui_enabled = saved
+    def test_main_uses_the_view_on_a_real_console_and_the_plain_prompt_otherwise(self):
+        ran = []
+        with sandbox(), mock.patch.object(cli, "_init_client", lambda: None), \
+                mock.patch.object(cli, "start_api_key_check", lambda: None), \
+                mock.patch.object(cli, "_session", lambda: ran.append("plain")), \
+                mock.patch.object(cli, "_run_fullscreen", lambda session: ran.append("view")):
+            for real_console, shown in ((True, "view"), (False, "plain")):
+                with mock.patch.object(cli, "_ui_enabled", lambda: real_console):
+                    cli.main()
+                self.assertEqual(ran.pop(), shown)
 
     def test_tool_approval_menu_and_details_toggle(self):
         client = ScriptedClient([call("write_file", json.dumps({"path": "a.txt", "content": "x"}), id="w")], [text("Saved.")])
@@ -486,9 +475,9 @@ class EndpointSettingTests(unittest.TestCase):
         self.assertEqual(cli.API_URL_ENV, "EUSTACE_API_URL")
         self.assertFalse(hasattr(cli, "DEFAULT_API_URL"))
         here = os.path.dirname(os.path.abspath(__file__))
-        for name in ("cli.py", "setup.ps1", "system_prompt.md", "pyproject.toml"):
-            with open(os.path.join(here, "..", name), encoding="utf-8") as f:
-                self.assertIsNone(re.search(r"https?://[\w.-]*genai\.mil", f.read(), re.I), name)
+        for path in program_files() + [os.path.join(here, "..", name) for name in ("setup.ps1", "system_prompt.md", "pyproject.toml")]:
+            with open(path, encoding="utf-8") as f:
+                self.assertIsNone(re.search(r"https?://[\w.-]*genai\.mil", f.read(), re.I), path)
 
     def test_the_service_is_named_from_its_address(self):
         self.assertEqual(cli._backend_name("https://api.anything.genai.mil/v1"), "GenAI.mil")
@@ -1757,8 +1746,7 @@ class PlainSymbolTests(unittest.TestCase):
                              set("╭╮╰╯"))
 
     def test_the_start_screen_already_knows_the_font(self):
-        with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cli.py"), encoding="utf-8") as f:
-            body = f.read()
+        body = program_source()
         body = body[body.index("def main():"):]
         self.assertLess(body.index("_adopt_star_font()"), body.index("_refresh_star()"))
         self.assertLess(body.index("_refresh_star()"), body.index("_run_fullscreen(_session)"))

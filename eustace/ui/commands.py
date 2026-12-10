@@ -1,0 +1,840 @@
+"""Reading what the user types, and the slash commands."""
+
+from datetime import datetime
+import json
+import os
+import re
+from rich.cells import cell_len, set_cell_size
+from rich.markup import escape
+from rich.padding import Padding
+from rich.panel import Panel
+from rich.rule import Rule
+from rich.segment import Segment
+from rich.style import Style
+from rich.table import Table
+from rich.text import Text
+
+import eustace.ui.screen  # noqa: F401  (the module before this one: see eustace/__init__.py)
+from eustace import agent, core, security, service, toolset, ui
+
+
+class _UserMessage:
+    """What the user typed, as the full-screen view shows it: a bar in the accent color down its left edge and,
+    in the soft theme, the panel's shade behind it. It is the only marked thing in the conversation, so the eye
+    finds the user's messages when scrolling back, and everything between two of them is Eustace."""
+
+    def __init__(self, text: str):
+        self.text = text
+
+    def __rich_console__(self, rich_console, options):
+        shade = Style(bgcolor=ui.screen.THEME["panel"]) if ui.screen.get_theme() == "soft" else Style()
+        bar = Style.parse(f"bold {ui.star._accent()}") + shade
+        inner = options.update(width=max(options.max_width - 4, 10))
+        for line in rich_console.render_lines(Text(self.text), inner, style=shade, pad=True):
+            yield Segment(" ")
+            yield Segment("▌ ", bar)
+            yield from line
+            yield Segment.line()
+
+
+def _estimate_tokens(messages: list[dict]) -> int:
+    """Size of the conversation in tokens. Once the service has reported the size of a request, that count is
+    the starting point and only what changed since is estimated (about four characters per token); before
+    that, all of it is an estimate."""
+    chars = agent.cost._message_chars(messages)
+    if agent.cost._USAGE["anchor_tokens"]:
+        return max(agent.cost._USAGE["anchor_tokens"] + (chars - agent.cost._USAGE["anchor_chars"]) // 4, chars // 8)
+    return chars // 4
+
+
+def _tokens_label(n: int) -> str:
+    """'~84.0k / 100.0k tokens': the conversation's size against the size at which it is summarized."""
+    limit = agent.trim.get_compact_threshold()
+    return f"~{_short_count(n)}" + (f" / {limit // 1000}k" if limit >= 1000 else "") + " tokens"
+
+
+FOLDER_ROOM = 34   # cells the top row gives the working folder before the middle of its path is left out
+
+
+def _short_folder(room: int = FOLDER_ROOM) -> str:
+    """The working folder for the top row: under the user's own folder it starts with ~ (never the account's
+    name), and a path too long for the row keeps its start and its last folders, with … for what is between."""
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        return "a folder that is gone"   # deleted or disconnected while Eustace was running
+    home = os.path.expanduser("~").rstrip("\\/")
+    under_home = os.path.normcase(cwd) == os.path.normcase(home) or os.path.normcase(cwd).startswith(os.path.normcase(home) + os.sep)
+    shown = "~" + cwd[len(home):] if under_home else cwd
+    if cell_len(shown) <= room:
+        return shown
+    pieces = [p for p in shown.split(os.sep) if p]
+    lead = pieces[0] if shown[:1] != os.sep else ""
+    kept: list[str] = []
+    for piece in reversed(pieces[1:]):
+        if kept and cell_len(os.sep.join([lead, "…", piece] + kept)) > room:
+            break
+        kept.insert(0, piece)
+    short = os.sep.join([lead, "…"] + kept)
+    while cell_len(short) > room and len(short) > 2:   # one folder name longer than the row: its end is kept
+        short = "…" + short[2:]
+    return short
+
+
+def _short_count(n: int) -> str:
+    return f"{n / 1000:.1f}k" if n >= 1000 else str(n)
+
+
+def _read_user_input(messages: list[dict], prefill: str = "") -> str:
+    """One message from the user: the input box on a real console, a plain prompt otherwise. prefill is put in
+    the box to change or send as it is (a request /undo took back); the plain prompt has no way to offer it."""
+    ui.status._refresh_star()
+    security.checkpoints._TURN["tokens"] = _estimate_tokens(messages)   # the top row's size; every change to the conversation ends here
+    if ui.screen.SCREEN is not None:
+        text = ui.screen.SCREEN.read_input(prefill)
+        _show_user_message(text, f"{datetime.now():%H:%M}")
+        return text
+    badge = ("[bold red]ADMIN[/bold red] " if security.permissions.ELEVATED else "") + ("[bold yellow]AUTO[/bold yellow] " if security.permissions.PERMISSION_MODE == "auto" else "")
+    core.term.console.print(f"\n{badge}[bold cyan]>[/bold cyan] ", end="")
+    return input()
+
+def _show_user_message(text: str, when: str = "") -> None:
+    """Something the user typed, in the conversation: under a rule (with the time, when it is known) and marked
+    in the full-screen view, after a > the way the plain prompt leaves it."""
+    if ui.screen.SCREEN is None:
+        core.term.console.print("[bold cyan]>[/bold cyan] " + escape(security.paths._sanitize_for_display(text)).replace("\n", "\n  "))
+        return
+    core.term.console.print()
+    core.term.console.print(Rule(Text(f" {when} ", style=ui.screen.THEME["dim"]) if when else "", align="right", style=ui.screen.THEME["line"]))
+    core.term.console.print(_UserMessage(security.paths._sanitize_for_display(text)))
+
+
+class _Quit(Exception):
+    """Raised by /exit to leave the main loop."""
+
+
+HELP_KEYS = (
+    ("Enter", "Send"),
+    ("Alt+Enter, or \\ at the end", "Add a line"),
+    ("Up, Down", "Earlier requests"),
+    ("@", "Complete a file path"),
+    ("ESC or Ctrl+C", "Stop a reply"),
+    ("Typing while Eustace works", "Enter sends it into the request under way"),
+    ("Shift+Tab", "Switch auto mode"),
+    ("Ctrl+O", "Show or hide details"),
+    ("Ctrl+B", "Show or hide the side panel"),
+    ("Mouse wheel, PgUp, PgDn", "Scroll (also Ctrl+Up, Ctrl+Down)"),
+    ("Shift while dragging", "Select text in Windows Terminal; /copy is easier"),
+)
+
+
+def _skill_help(name: str) -> str:
+    """A skill's row in /help: what it does, then how it is run."""
+    what = toolset.plan._clean_line(str(agent.skills.SKILLS[name].get("description") or ""), 90).rstrip(".")
+    return (what + ". " if what else "") + f"Type /{name} and your request"
+
+
+def _cmd_help(state: dict, arg: str) -> None:
+    table = Table(box=None, show_header=False, padding=(0, 2, 0, 2))
+    table.add_row("[dim]COMMANDS[/dim]", "")
+    for name, (desc, _) in ui.tips.COMMANDS.items():
+        table.add_row(f"[cyan]{escape(name)}[/cyan]", escape(desc))  # "[name]" in a description is text, not markup
+    for name in agent.skills.SKILLS:
+        table.add_row(f"[cyan]/{escape(name)}[/cyan]", escape(_skill_help(name)))
+    table.add_row("", "")
+    table.add_row("[dim]KEYS[/dim]", "")
+    for key, does in HELP_KEYS:
+        table.add_row(escape(key), escape(does))
+    core.term.console.print(table)
+    core.term.console.print()
+    core.term.console.print(Padding(
+        "[dim]/undo takes back a request: the conversation goes back to before it and the files it changed are put back.\n"
+        "It also lists files changed in other conversations in the last 7 days; changes made by shell commands are not covered.\n"
+        "A skill's shortcut typed by itself asks for what it needs. eustace -p \"request\" answers one request without the window.\n"
+        "EUSTACE_PLAIN=1 starts the plain typed prompt instead of this view.\n"
+        "\"mouse\": false in .eustace\\config.json gives drag-selecting back to the classic console and turns off the wheel.\n"
+        f"{ui.tips.AI_NOTICE}[/dim]", (0, 2)))
+
+
+def _message_text(message: dict) -> str:
+    content = message.get("content")
+    if isinstance(content, list):   # parts: keep the text ones
+        content = "\n".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text")
+    return content if isinstance(content, str) else ""
+
+
+def _cmd_copy(state: dict, arg: str) -> None:
+    """/copy puts Eustace's last reply on the clipboard; /copy all, everything shown in the conversation."""
+    if arg.strip().lower() == "all":
+        # panels are padded to the window's width with spaces; none of that belongs on the clipboard
+        text = "\n".join(row.rstrip() for row in ui.screen.SCREEN.transcript.plain_text().split("\n")) if ui.screen.SCREEN is not None else "\n\n".join(
+            _message_text(m) for m in state["messages"] if m.get("role") in ("user", "assistant") and _message_text(m).strip())
+        what = "the conversation"
+    elif arg.strip():
+        core.term.console.print("[yellow]Use /copy for the last reply, or /copy all for the whole conversation.[/yellow]")
+        return
+    else:
+        text = next((_message_text(m) for m in reversed(state["messages"])
+                     if m.get("role") == "assistant" and _message_text(m).strip()), "")
+        what = "the last reply"
+    text = text.strip()
+    if not text:
+        core.term.console.print("[dim]There is nothing to copy yet.[/dim]")
+        return
+    failure = toolset.desktop._set_clipboard_text(text)
+    if failure:
+        core.term.console.print(f"[red]Could not copy {what}: {escape(failure)}[/red]")
+    else:
+        core.term.console.print(f"[green]✓ Copied {what} ({len(text):,} characters). Ctrl+V pastes it.[/green]")
+
+
+def _largest_items(messages: list[dict], count: int = 5) -> list[tuple[int, str]]:
+    """The biggest things in the conversation, as (characters, what it is)."""
+    calls, items = {}, []
+    for m in messages:
+        role = m.get("role")
+        if role == "assistant":
+            for tc in m.get("tool_calls") or []:
+                fn = tc.get("function") or {}
+                calls[tc.get("id", "")] = agent.trim._call_label(fn.get("name", ""), fn.get("arguments", ""))
+                items.append((len(fn.get("arguments") or ""), "what Eustace sent to " + calls[tc.get("id", "")]))
+        size = len(str(m.get("content") or ""))
+        if role == "tool":
+            items.append((size, "result of " + calls.get(m.get("tool_call_id", ""), "a tool")))
+        elif role == "system":
+            items.append((size, "Eustace's instructions (sent with every request)"))
+        elif role == "user":
+            items.append((size, "your message: " + toolset.plan._clean_line(_message_text(m), 50)))
+        elif role == "assistant" and size:
+            items.append((size, "Eustace's reply: " + toolset.plan._clean_line(_message_text(m), 50)))
+    return sorted(items, key=lambda item: item[0], reverse=True)[:count]
+
+
+def _credit_lines() -> list[str]:
+    """What the service has said about the day's credits and this model's price, for /cost. Empty for a service
+    that says nothing of the kind."""
+    out = []
+    if service.limits.credits_label():
+        out.append(f"{core.backend.BACKEND_NAME}: {service.limits.credits_label()}.")
+    if service.limits.SERVICE.get("spent"):
+        out.append(f"Your key has used about {_short_count(int(service.limits.SERVICE['spent']))} credits since Eustace started.")
+    if service.limits.SERVICE.get("credits_used"):
+        out.append(f"The service priced its last answer at {_short_count(int(service.limits.SERVICE['credits_used']))} credits.")
+    if service.keystatus.weights_label(core.models.MODEL):
+        out.append(f"{core.models.short_model_label(core.models.MODEL)} counts each token against your credits {service.keystatus.weights_label(core.models.MODEL)}; "
+                   "/model shows the others.")
+    limits = [f"{_short_count(int(service.limits.SERVICE[key]))} {unit}" for key, unit in (("tokens_limit", "tokens"), ("requests_limit", "requests"))
+              if service.limits.SERVICE.get(key)]
+    if limits:
+        out.append(f"Per-minute limits: {' and '.join(limits)}.")
+    return out
+
+
+def _cmd_cost(state: dict, arg: str) -> None:
+    """/cost: what this session has used, and what is taking up room in the conversation."""
+    def line(requests: int, prompt: int, completion: int) -> str:
+        return (f"{requests} request{'' if requests == 1 else 's'} to the model · {_short_count(prompt)} tokens sent · "
+                f"{_short_count(completion)} received")
+    exact = agent.cost._USAGE["real"]
+    groups, sent = agent.groups.tool_groups_for(state["messages"]), agent.groups.tools_for(state["messages"])
+    every = [t for t in toolset.registry.TOOLS if t["function"]["name"] not in (toolset.report.WINDOW_ONLY_TOOLS if core.env.HEADLESS else toolset.report.HEADLESS_ONLY_TOOLS)]
+    core.term.console.print(
+        f"  [dim]Last request you made:[/dim] {line(agent.cost._USAGE['turn_requests'], agent.cost._USAGE['turn_prompt'], agent.cost._USAGE['turn_completion'])}\n"
+        f"  [dim]Since Eustace started:[/dim] {line(agent.cost._USAGE['requests'], agent.cost._USAGE['prompt'], agent.cost._USAGE['completion'])}\n"
+        f"  [dim]The conversation now:[/dim]  {_tokens_label(_estimate_tokens(state['messages']))}"
+        + (" [dim](summarized by itself past the second number)[/dim]" if agent.trim.get_compact_threshold() else "") + "\n"
+        f"  [dim]Every request also carries a list of tools, about {_short_count(agent.cost._tools_tokens(sent))} tokens now"
+        f"{' (with ' + ', '.join(groups) + ')' if groups else ''}; all {len(every)} tools would be {_short_count(agent.cost._tools_tokens(every))}.[/dim]\n"
+        + "".join(f"  [dim]{escape(line)}[/dim]\n" for line in _credit_lines())
+        + ("  [dim]Token counts are the service's own.[/dim]" if exact else
+           "  [dim]Token counts are estimates (about four characters each): the service has not sent its own.[/dim]"))
+    items = [(size, what) for size, what in _largest_items(state["messages"]) if size]
+    if items:
+        core.term.console.print("  [dim]Largest things in the conversation (each is sent again with every request):[/dim]")
+        for size, what in items:
+            core.term.console.print(f"    {_short_count(size):>7} characters  {escape(security.paths._visible_controls(what))}")
+
+
+def _cmd_status(state: dict, arg: str) -> None:
+    turns = sum(1 for m in state["messages"] if m.get("role") == "user")
+    core.term.console.print(
+        f"  [dim]Model:[/dim]    {escape(core.models.MODEL)} [dim]({escape(core.backend.BACKEND_NAME)})[/dim]\n"
+        f"  [dim]Endpoint:[/dim] {escape(core.backend.BACKEND_BASE_URL)} [dim]· {escape(service.limits.api_label())}[/dim]\n"
+        + (f"  [dim]Credits:[/dim]  {escape(service.limits.credits_label())}\n" if service.limits.credits_label() else "") +
+        f"  [dim]Folder:[/dim]   {escape(os.getcwd())}\n"
+        f"  [dim]Session:[/dim]  {escape(agent.sessions._conversation_title(state['messages']) or 'new conversation')} [dim]({escape(agent.sessions.AUTOSAVE_NAME)} · {turns} turns, {_tokens_label(_estimate_tokens(state['messages']))}; /cost has more)[/dim]\n"
+        f"  [dim]Mode:[/dim]     {'auto' if security.permissions.PERMISSION_MODE == 'auto' else 'default (asks before writes and commands)'} "
+        f"[dim]· {len(security.permissions.get_allow_rules())} allow rule(s)[/dim]"
+        + (" [bold red]· running as Administrator: auto mode unavailable[/bold red]" if security.permissions.ELEVATED else "") + "\n"
+        + ("" if not security.permissions._UNTRUSTED["sources"] else
+           f"  [dim]Commands:[/dim] ask every time, because this conversation contains {escape(security.permissions.untrusted_note())}\n")
+        + ("" if not core.policy.policy_in_force() else f"  [dim]PC policy:[/dim] {escape('; '.join(core.policy.policy_in_force()))}\n")
+        + ("" if not security.paths._NETWORK_SKIP_SAID else
+           f"  [dim]Skipped:[/dim]  {len(security.paths._NETWORK_SKIP_SAID)} instruction file(s) or skills folder(s) on a network drive. "
+           f'[dim]To load them, add "allow_network_instructions": true to {escape(core.env.CONFIG_PATH)}[/dim]\n') +
+        f"  [dim]Kept here:[/dim] conversations and what they read, in {escape(agent.sessions.SESSIONS_DIR)} "
+        f"[dim]({'kept until you delete them' if not agent.sessions.get_keep_days() else f'deleted {agent.sessions.get_keep_days()} days after last use'}; "
+        f"/forget deletes one now; ones saved by name stay)[/dim]\n"
+        f"             copies for /undo, in {escape(security.checkpoints._checkpoints_base())} [dim]({security.checkpoints.CHECKPOINT_MAX_AGE_DAYS} days)[/dim]\n"
+        f"  [dim]API key:[/dim]  {escape(core.key.key_at_rest())}\n"
+        f"  [dim]Audit log:[/dim] {escape(security.guard.AUDIT_LOG_PATH)}"
+        + (" [dim]· also in the Windows Application log[/dim]" if security.paths._AUDIT_STATE["event_log"] else "") + "\n"
+        f"  [dim]Log:[/dim]      {escape(core.log._log_path())} [dim]· {core.log._LOG_STATE['warnings']} warning(s) from libraries this run[/dim]\n"
+        f"  [dim]Star:[/dim]     {'on' if ui.status._star_reason()[0] else 'off'} [dim]· {escape(ui.status._star_reason()[1])}[/dim]"
+    )
+
+
+def _cmd_save(state: dict, arg: str) -> None:
+    agent.sessions.save_session(state["messages"], name=arg or datetime.now().strftime("session_%Y%m%d_%H%M"))
+
+
+def _can_pick() -> bool:
+    """True when a list can be chosen from with the arrow keys: in the full-screen view."""
+    return ui.screen.SCREEN is not None
+
+
+def _session_line(item: dict) -> str:
+    """A saved conversation in one line: what was first asked, how much was asked, and when it was last used."""
+    title = ui.startscreen._session_title(item)
+    title = title if cell_len(title) <= 48 else set_cell_size(title, 47).rstrip() + "…"
+    turns = item.get("turn_count", 0)
+    return (f"{title}  ·  {turns} request{'' if turns == 1 else 's'} · {ui.startscreen._session_when(item)}"
+            + (" · full version, before it was summarized" if item.get("summarized_later") else ""))
+
+
+def _session_note(item: dict) -> str:
+    """What the list says under a highlighted conversation: where it left off, and the folder it was in."""
+    rows = []
+    if item.get("last_request") and item.get("turn_count", 0) > 1:
+        rows.append(f"Last asked:   {item['last_request']}")
+    if item.get("last_reply"):
+        rows.append(f"Eustace said: {item['last_reply']}")
+    if item.get("cwd"):
+        rows.append(f"Folder:       {security.paths._visible_controls(item['cwd'])}")
+    return "\n".join(rows)
+
+
+def _pick_session() -> dict | None:
+    """/resume and /sessions: the saved conversations as a list to choose from with the arrow keys, most recently
+    used first, with where the highlighted one left off shown under the list. The conversation that is open is
+    not in it. Returns the chosen one, or None."""
+    saved = agent.sessions.resumable_sessions()
+    if not saved:
+        core.term.console.print("[dim yellow]No saved sessions yet.[/dim yellow]" if not agent.sessions.list_saved_sessions() else
+                      "[dim yellow]No earlier session to resume.[/dim yellow]")
+        return None
+    picked = ui.widgets._ask_menu("Resume which conversation?", [(str(n), _session_line(item)) for n, item in enumerate(saved)],
+                       index=0, notes={str(n): _session_note(item) for n, item in enumerate(saved)})
+    if picked is None:
+        core.term.console.print("  [dim]Nothing resumed.[/dim]")
+        return None
+    return saved[int(picked)]
+
+
+REPLAY_REQUESTS = 30   # how many of a resumed conversation's requests are drawn again (the model gets all of them)
+
+
+def _clear_view(started: bool) -> None:
+    """Empties the window for another conversation. started: whether that conversation has anything in it yet
+    (the full-screen view keeps its side panel off the start screen)."""
+    if ui.screen.SCREEN is not None:
+        ui.screen.SCREEN.transcript.clear()
+        ui.screen.SCREEN.scroll, ui.screen.SCREEN.started = 0, started
+        ui.screen.SCREEN.set_preview("")
+    else:
+        core.term.console.clear()
+
+
+def _replay_conversation(messages: list[dict]) -> None:
+    """Draws a saved conversation the way it looked when it was held: what was asked, what Eustace answered, and
+    one line for each thing it did (under Ctrl+O in the full-screen view). The results of what it did are not
+    drawn, and neither are messages Eustace wrote to itself."""
+    asked = [i for i, m in enumerate(messages) if m.get("role") == "user" and agent.sessions._typed_request(m)]
+    first = asked[-REPLAY_REQUESTS] if len(asked) > REPLAY_REQUESTS else 0
+    if first:
+        earlier = len(asked) - REPLAY_REQUESTS
+        core.term.console.print(f"  [dim]{earlier} earlier request{'' if earlier == 1 else 's'} in this conversation "
+                      f"{'is' if earlier == 1 else 'are'} not shown. Eustace still has {'it' if earlier == 1 else 'them'}.[/dim]")
+    for m in messages[first:]:
+        role, text = m.get("role"), _message_text(m)
+        if role == "user":
+            typed = agent.sessions._typed_request(m)
+            if typed:
+                _show_user_message(typed)
+            elif text.startswith(agent.sessions.COMPACTED_MARK):
+                core.term.console.print("  [dim]Everything before this point was summarized to keep the conversation small. "
+                              "Eustace is working from the summary.[/dim]")
+        elif role == "assistant":
+            if text.strip() and text != agent.sessions.COMPACTED_REPLY:
+                agent.calls._show_reply(text)
+            for call in m.get("tool_calls") or []:
+                name = call["function"]["name"]
+                try:
+                    args = json.loads(call["function"].get("arguments") or "{}")
+                except (TypeError, ValueError):
+                    args = {}
+                if name in agent.calls.SELF_DESCRIBING_TOOLS:
+                    continue
+                args = args if isinstance(args, dict) else {}
+                if ui.screen.SCREEN is None:
+                    core.term.console.print(f"  [yellow]●[/yellow] {agent.calls._summarize_args(name, args)}")
+                else:
+                    ui.screen._detail(f"  [yellow]●[/yellow] {agent.calls._summarize_args(name, args, plain=True)}")
+
+
+def _open_conversation(state: dict, messages: list[dict]) -> None:
+    """Makes messages the conversation Eustace is in: what was approved, measured, listed and noted for the one
+    before does not apply to it."""
+    security.paths.APPROVAL_HANDLER.reset_session()
+    agent.cost._reset_usage_anchor()
+    security.permissions._UNTRUSTED["sources"] = security.permissions.untrusted_from_messages(messages)
+    toolset.outlook._DEV_FILES["ok"] = False
+    state["messages"] = messages
+    state.pop("pending_note", None)
+    toolset.plan.set_tasks(toolset.plan.tasks_from_messages(messages))
+    toolset.notes.set_pad(toolset.notes.pad_from_messages(messages))
+    toolset.todo._TODO["seen"] = None   # the user's list stays; what the model has read of it belonged to the other conversation
+    security.checkpoints._TURN["request"] = ""
+    security.checkpoints._ACTIVITY.update(using=[], changed=[])
+
+
+def _cmd_resume(state: dict, arg: str) -> None:
+    item = _pick_session() if not arg.strip() and _can_pick() else agent.sessions.find_session(arg)
+    restored = agent.sessions.load_session(item) if item else None
+    if restored is None:
+        return
+    if re.fullmatch(agent.sessions._AUTOSAVE_FILE, item["name"]):
+        # an autosaved conversation carries on in its own file, so it stays one entry in the list
+        agent.sessions.start_conversation_file(item["name"], title=item["title"], continues=item["continues"])
+    else:
+        agent.sessions.start_conversation_file(title=item["title"])   # a session saved by name stays as it was saved
+    _open_conversation(state, restored)
+    _clear_view(started=True)
+    _replay_conversation(restored)
+    core.term.console.print()
+    core.term.console.print(Rule(Text(" resumed ", style="dim"), align="right", style="dim"))
+    core.term.console.print(f"  [dim cyan]✓ Picked up \"{escape(ui.startscreen._session_title(item))}\" (last used {escape(ui.startscreen._session_when(item))}). "
+                  "Everything above is from before.[/dim cyan]")
+
+
+def _cmd_sessions(state: dict, arg: str) -> None:
+    if _can_pick():
+        return _cmd_resume(state, "")
+    saved = agent.sessions.resumable_sessions()
+    if not saved:
+        core.term.console.print("[dim yellow]No saved sessions yet.[/dim yellow]")
+        return
+    core.term.console.print("[bold cyan]Saved conversations[/bold cyan] [dim](type /resume and a number)[/dim]")
+    for idx, item in enumerate(saved, start=1):
+        core.term.console.print(f"  [bold]{idx}.[/bold] {escape(_session_line(item))}", no_wrap=True, overflow="ellipsis")
+        for row in _session_note(item).splitlines()[:2]:
+            core.term.console.print(f"       [dim]{escape(row)}[/dim]", no_wrap=True, overflow="ellipsis")
+
+
+def _forget_files(name: str) -> list[str]:
+    """Deletes a saved conversation's file and the tool results kept beside it. Returns the files deleted."""
+    gone = []
+    for ending in (".json", ".results.jsonl"):
+        path = os.path.join(agent.sessions.SESSIONS_DIR, agent.sessions._sanitize_session_name(name) + ending)
+        try:
+            os.remove(path)
+            gone.append(path)
+        except OSError:
+            pass
+    return gone
+
+
+def _cmd_forget(state: dict, arg: str) -> None:
+    """/forget: deletes a conversation from this PC for good, with everything it read that Eustace kept beside
+    it. With no name, a list to choose from; "/forget this" is the open conversation, which then starts empty."""
+    target = arg.strip()
+    here = {"name": agent.sessions.AUTOSAVE_NAME, "title": agent.sessions._conversation_title(state["messages"]) or "this conversation"}
+    if target.lower() in ("this", "here"):
+        item = here
+    elif target:
+        item = agent.sessions.find_session(target)
+    elif _can_pick():
+        saved = agent.sessions.resumable_sessions()
+        picked = ui.widgets._ask_menu("Delete which conversation from this PC?",
+                           [("this", "This conversation")] + [(str(n), _session_line(s)) for n, s in enumerate(saved)])
+        item = None if picked is None else here if picked == "this" else saved[int(picked)]
+    else:
+        core.term.console.print("[dim yellow]Usage: /forget this, or /forget <name or number from /sessions>[/dim yellow]")
+        return
+    if item is None:
+        core.term.console.print("  [dim]Nothing deleted.[/dim]")
+        return
+    title = ui.startscreen._session_title(item)
+    if _can_pick():
+        sure = ui.widgets._ask_menu(f'Delete "{title}" for good? It cannot be brought back.',
+                         [("no", "No, keep it"), ("yes", "Yes, delete it")]) == "yes"
+    else:
+        core.term.console.print(f'  [bold yellow]Delete "{escape(title)}" for good? (y/N):[/bold yellow] ', end="")
+        sure = ui.screen._typed().strip().lower() in ("y", "yes")
+    if not sure:
+        core.term.console.print("  [dim]Nothing deleted.[/dim]")
+        return
+    gone = _forget_files(item["name"])
+    security.paths.log_event("forgot", conversation=item["name"], files=len(gone))
+    if item["name"] == agent.sessions.AUTOSAVE_NAME:
+        agent.sessions.start_conversation_file()
+        _open_conversation(state, [{"role": "system", "content": agent.trim.build_system_prompt()}])
+        _clear_view(started=False)
+        ui.tips._print_opening()
+    core.term.console.print(f'  [dim cyan]✓ Deleted "{escape(title)}" from this PC'
+                  + ("." if gone else ": it had not been saved yet, so there was nothing on disk.")
+                  + " Files Eustace changed keep their /undo copies for up to "
+                  f"{security.checkpoints.CHECKPOINT_MAX_AGE_DAYS} days.[/dim cyan]")
+
+
+def _cmd_compact(state: dict, arg: str) -> None:
+    try:
+        state["messages"] = agent.compact._compacted_into_new_file(state["messages"])   # the summary is saved with the next reply
+        core.term.console.print("[dim cyan]✓ Context compacted into a summary, with the latest exchanges kept as they were. "
+                      "The full conversation is saved; /resume lists it.[/dim cyan]")
+    except Exception as e:
+        core.term.console.print(f"[bold red]Compact failed:[/bold red] {escape(str(e))}")
+
+
+def _cmd_new(state: dict, arg: str) -> None:
+    """/new (and /clear): an empty conversation on an empty screen. The one before it keeps its file."""
+    had = any(m.get("role") != "system" for m in state["messages"])
+    agent.sessions.start_conversation_file()
+    _open_conversation(state, [{"role": "system", "content": agent.trim.build_system_prompt()}])
+    _clear_view(started=False)
+    ui.tips._print_opening()
+    core.term.console.print("  [dim cyan]✓ New conversation." + (" The one before is saved: type /resume to go back to it." if had else "")
+                  + "[/dim cyan]")
+
+
+def _cmd_model(state: dict, arg: str) -> None:
+    agent.sessions.select_model_interactive(arg)
+    state["messages"][0]["content"] = agent.trim.build_system_prompt()
+
+
+def _cmd_exit(state: dict, arg: str) -> None:
+    raise _Quit
+
+
+AUTO_MODE_SUMMARY = (
+    "Runs without asking: file reads anywhere, file writes, and shell commands.\n"
+    "  Commands ask again once the conversation contains an email, a web result, clipboard text or a file from\n"
+    "  another folder: other people wrote those, and they can carry instructions. /new starts without them.\n"
+    "  Still asks: shell commands on the deny-list (deleting, registry, downloads, and similar), writes to\n"
+    "  AGENT.md, AGENTS.md, system_prompt.md, .git, .github and .eustace, Outlook, clipboard, opening files, and dev-mode data.\n"
+    "  Never allowed in any mode: protected folders, secrets files, PHI."
+)
+
+
+def _cmd_auto(state: dict, arg: str) -> None:
+    a = arg.strip().lower()
+    if a not in ("", "on", "off"):
+        core.term.console.print("[dim yellow]Usage: /auto [on|off][/dim yellow]")
+        return
+    wanted = ("default" if security.permissions.PERMISSION_MODE == "auto" else "auto") if not a else "auto" if a == "on" else "default"
+    if not security.permissions.set_permission_mode(wanted) and core.policy.POLICY["no_auto"]:
+        core.term.console.print(f"[bold yellow]{core.policy.POLICY_SAYS} switched auto mode off on this PC.[/bold yellow]\n"
+                      "[dim]Approvals, \"approve all this session\", and allow rules still work as usual.[/dim]")
+        return
+    if security.permissions.PERMISSION_MODE != wanted:
+        core.term.console.print("[bold red]Auto mode isn't available while Eustace runs as Administrator.[/bold red]\n"
+                      "[dim]Restart Eustace from a normal (non-elevated) PowerShell window to use it.\n"
+                      "Approvals, \"approve all this session\", and allow rules still work as usual.[/dim]")
+        return
+    if security.permissions.PERMISSION_MODE == "auto":
+        core.term.console.print(f"[bold yellow]Auto mode on.[/bold yellow] [dim]{AUTO_MODE_SUMMARY}[/dim]")
+    else:
+        core.term.console.print("[dim cyan]Auto mode off: Eustace asks before writes and commands again.[/dim cyan]")
+
+
+_TURN_KEY = re.compile(r"auto_\d{8}_\d{6}/turn_\d{5}")
+
+
+def _undo_points(messages: list[dict]) -> list[dict]:
+    """The requests of the open conversation that /undo can go back to before, newest first: where each starts
+    in messages, what was typed, and the record of the files it changed (its checkpoint folder and manifest;
+    None when it changed none, or the record is gone). A message typed while Eustace worked is part of the
+    request it was sent into, and what a summary replaced can no longer be gone back to."""
+    points = []
+    for i, m in enumerate(messages):
+        mark = m.get(agent.cost.MARK) if isinstance(m.get(agent.cost.MARK), dict) else {}
+        if m.get("role") != "user" or mark.get("steer") or not agent.sessions._typed_request(m).strip():
+            continue
+        key = mark.get("turn") if isinstance(mark.get("turn"), str) else ""
+        # the key comes from a saved file: it is used as a folder's name only in the shape Eustace gives it
+        turn_dir = os.path.join(security.checkpoints._checkpoints_base(), *key.split("/")) if _TURN_KEY.fullmatch(key) else None
+        manifest = security.checkpoints._load_manifest(turn_dir) if turn_dir else None
+        points.append({"index": i, "request": agent.sessions._typed_request(m), "turn_dir": turn_dir if manifest else None,
+                       "manifest": manifest if manifest and manifest["files"] else None})
+    return points[::-1]
+
+
+def _point_label(point: dict) -> str:
+    request = toolset.plan._clean_line(next((line for line in point["request"].splitlines() if line.strip()), ""), 60)
+    n = len(point["manifest"]["files"]) if point["manifest"] else 0
+    return f"\u201c{request}\u201d  ({f'{n} file' + ('s' if n != 1 else '') if n else 'no files changed'})"
+
+
+def _rewind(state: dict, points: list[dict]) -> None:
+    """Takes back these requests of the open conversation (the newest ones, newest first): the files they
+    changed are put back after one confirmation, the conversation goes back to before the oldest of them, and
+    what was typed for that one is put in the input box. The conversation as it was keeps its file."""
+    messages, outcome = state["messages"], ([], [])
+    turns = [(p["turn_dir"], p["manifest"]) for p in points if p["manifest"]]
+    if turns:
+        outcome = security.checkpoints.revert_turns(turns)
+        if outcome is None:
+            core.term.console.print("[dim]Undo cancelled.[/dim]")
+            return
+    title, continues = agent.sessions._conversation_title(messages), agent.sessions._carried_continues()
+    kept = messages[:points[-1]["index"]]
+    still_about = any(m.get("role") == "user" for m in kept)   # a request, or the summary of earlier ones
+    if agent.sessions.save_session(messages, quiet=True):
+        agent.sessions.start_conversation_file(title=title if still_about else "", continues=continues if still_about else "")
+    state["messages"] = kept
+    state.pop("pending_note", None)
+    state["prefill"] = points[-1]["request"]
+    toolset.plan.set_tasks(toolset.plan.tasks_from_messages(kept))
+    toolset.notes.set_pad(toolset.notes.pad_from_messages(kept))
+    agent.cost._reset_usage_anchor()
+    toolset.todo._TODO["seen"] = None
+    security.checkpoints._ACTIVITY.update(using=[], changed=[])
+    _clear_view(started=still_about)
+    _replay_conversation(kept) if still_about else ui.tips._print_opening()
+    security.checkpoints._print_reverted(*outcome)
+    n = len(points)
+    core.term.console.print(f"  [dim cyan]✓ Took back {'your last request' if n == 1 else f'your last {n} requests'}: Eustace no "
+                  f"longer remembers {'it' if n == 1 else 'them'}. "
+                  + ("What you typed is back in the box to change or send again. " if _can_pick() else "")
+                  + "The conversation as it was is saved: /resume lists it.[/dim cyan]")
+
+
+def _cmd_undo(state: dict, arg: str) -> None:
+    """/undo: takes back the latest request, or offers a list to go further back when there is more than one
+    thing to take back. Taking back a request of the open conversation puts back the files it changed and
+    rewinds the conversation to before it. File changes from other conversations (the last 7 days) are listed
+    after those; undoing one of them only puts files back. /undo N goes back to before the N-th on the list."""
+    a = arg.strip()
+    if a and not a.isdigit():
+        core.term.console.print("[dim yellow]Usage: /undo \\[number][/dim yellow]")
+        return
+    points = _undo_points(state.get("messages") or [])
+    own = {os.path.normcase(p["turn_dir"]) for p in points if p["turn_dir"]}
+    points = points[:9]
+    history = security.checkpoints.checkpoint_history()
+    # (number in history, entry) of each change on record that is not one of this conversation's requests
+    others = [(n, entry) for n, entry in enumerate(history, 1) if os.path.normcase(entry[0]) not in own]
+    options = [_point_label(p) for p in points] + \
+              [security.checkpoints._change_label(m) + ("  · another conversation" if points else "") for _, (_, m) in others]
+    if not options:
+        core.term.console.print("[dim yellow]Nothing to undo: this conversation has no request to take back, and Eustace has "
+                      f"no file changes on record from the last {security.checkpoints.CHECKPOINT_MAX_AGE_DAYS} days.[/dim yellow]")
+        return
+    count = int(a) if a else 1
+    if not a and len(options) > 1:
+        numbered = [(str(i), label) for i, label in enumerate(options, 1)]
+        if ui.screen.SCREEN is not None:
+            picked = ui.widgets._ask_menu("Go back to before which request? Newer ones are undone with it.", numbered)
+        else:
+            core.term.console.print("[bold cyan]What can be taken back, newest first:[/bold cyan]")
+            for key, label in numbered:
+                core.term.console.print(f"  [bold]{key}.[/bold] {escape(label)}")
+            core.term.console.print("  [bold yellow]Go back to before which one? Newer ones are undone with it. "
+                          "(Enter = 1, 0 = cancel):[/bold yellow] ", end="")
+            answer = ui.screen._typed().strip()
+            picked = None if answer == "0" else answer or "1"
+        if not picked or not picked.isdigit() or not 1 <= int(picked) <= len(options):
+            core.term.console.print("[dim]Undo cancelled.[/dim]")
+            return
+        count = int(picked)
+    if not 1 <= count <= len(options):
+        core.term.console.print(f"[dim yellow]There are {len(options)} change(s) on record; /undo with no number lists them.[/dim yellow]")
+        return
+    if count <= len(points):
+        _rewind(state, points[:count])
+        return
+    # A change from another conversation: it and every newer change on record are put back, and the open
+    # conversation stays as it is, so the model is told what happened to the files.
+    note = security.checkpoints.undo_changes(others[count - len(points) - 1][0], history)
+    if note:
+        state["pending_note"] = (state.get("pending_note", "") + "\n" + note).strip()
+
+
+def _cmd_fork(state: dict, arg: str) -> None:
+    """/fork: the conversation up to here keeps its file, and it carries on in a copy. A side question can then
+    run without filling the main line: /resume goes back to where the fork was made."""
+    title, continues = agent.sessions._conversation_title(state["messages"]), agent.sessions._carried_continues()
+    if not agent.sessions.save_session(state["messages"], quiet=True):
+        core.term.console.print("[dim yellow]Nothing to fork yet: the conversation is empty.[/dim yellow]")
+        return
+    agent.sessions.start_conversation_file(title=title if title.endswith(agent.sessions.FORK_SUFFIX) else toolset.plan._clean_line(title, 70 - len(agent.sessions.FORK_SUFFIX)) + agent.sessions.FORK_SUFFIX,
+                            continues=continues)
+    agent.sessions.save_session(state["messages"], quiet=True)
+    core.term.console.print("  [dim cyan]✓ Forked. You are in a copy now; the conversation up to here is saved under the same "
+                  "name, and /resume goes back to it.[/dim cyan]")
+
+
+def _cmd_key(state: dict, arg: str) -> None:
+    """/key: asks the service whether the API key works right now."""
+    service.keystatus._set_api_status("checking")
+    ui.status._show_status_line("Checking the API key...")
+    try:
+        found, detail = service.keystatus.check_api_key()
+    finally:
+        ui.status._clear_status_line()
+    service.keystatus._set_api_status(found, detail)
+    label = service.limits.api_label()
+    if found == "ok":
+        core.term.console.print(f"  [green]✓ {escape(label)}[/green] [dim]({escape(core.backend.BACKEND_NAME)})[/dim]")
+        if service.limits.credits_label():
+            core.term.console.print(f"  [dim]{escape(service.limits.credits_label())}[/dim]")
+    else:
+        core.term.console.print(f"  [bold yellow]● {escape(label)}[/bold yellow]" + (f" [dim]({escape(detail)})[/dim]" if detail else ""))
+        if found == "locked":
+            core.term.console.print(f"  [yellow]{escape(service.keystatus.locked_help())}[/yellow]")
+
+
+def _cmd_tasks(state: dict, arg: str) -> None:
+    if not toolset.plan._TASKS:
+        core.term.console.print("[dim]No checklist yet. Eustace makes one when you approve a plan.[/dim]")
+        return
+    done = sum(t["status"] == "done" for t in toolset.plan._TASKS)
+    core.term.console.print(Panel(toolset.plan._render_tasks(toolset.plan._TASKS), title=f"[cyan]Progress {done}/{len(toolset.plan._TASKS)}[/cyan]", title_align="left",
+                        border_style="dim cyan", box=ui.status._panel_box(), padding=(0, 1)))
+
+
+def _cmd_scratchpad(state: dict, arg: str) -> None:
+    """/scratchpad: Eustace's notes in full, and the user's say over them: fold them away, bring them back, or
+    wipe them. None of it is a request to the model; it is told of a wipe with the next request."""
+    word = arg.strip().lower()
+    if word not in ("", "show", "hide", "clear"):
+        core.term.console.print("[dim yellow]Usage: /scratchpad \\[hide|show|clear][/dim yellow]")
+        return
+    if word in ("hide", "show"):
+        core.config._update_config(scratchpad_hidden=word == "hide")
+        toolset.notes._PAD_VIEW.update(hidden=word == "hide", config=core.env.CONFIG_PATH)
+    if word == "hide":
+        core.term.console.print("  [dim cyan]✓ Eustace's notes are folded away. It still keeps them, and /scratchpad show brings "
+                      "them back.[/dim cyan]")
+    elif word == "clear":
+        if not toolset.notes._PAD:
+            core.term.console.print("  [dim]There are no notes to clear.[/dim]")
+            return
+        toolset.notes.set_pad({})
+        last = state["messages"][-1]   # the conversation from here on starts with no notes, in its saved file too
+        last[agent.cost.MARK] = {**(last.get(agent.cost.MARK) if isinstance(last.get(agent.cost.MARK), dict) else {}), "pad": {}}
+        state["pending_note"] = (state.get("pending_note", "") + "\nthe user cleared your scratchpad notes").strip()
+        agent.sessions.save_session(state["messages"], quiet=True)
+        core.term.console.print("  [dim cyan]✓ Eustace's notes are cleared.[/dim cyan]")
+    elif toolset.notes._PAD:
+        core.term.console.print(toolset.notes._pad_panel(toolset.notes._PAD, "Eustace's notes"))
+        if not word:
+            core.term.console.print("  [dim]/scratchpad hide folds them away in the side panel, and /scratchpad clear wipes them.[/dim]")
+    else:
+        core.term.console.print("  [dim]No notes yet. During longer work Eustace writes what it is assuming, what it has found, "
+                      "and what it still has to ask here.[/dim]")
+
+
+TODO_USAGE = (
+    "/todo                      show your list\n"
+    "/todo call the clinic      add an item (/todo add ... does the same)\n"
+    "/todo done 2               check off item 2; several at once: /todo done 2 4-6\n"
+    "/todo done clinic          the same, by a few of the item's words\n"
+    "/todo reopen 2             uncheck it\n"
+    "/todo edit 2 new wording   reword item 2\n"
+    "/todo remove 2             take it off the list\n"
+    "/todo move 5 1             put item 5 at the top\n"
+    "/todo clear                remove everything checked off\n"
+    "/todo undo                 take back the last change"
+)
+_TODO_WORDS = {"add": "add", "done": "done", "check": "done", "reopen": "reopen", "uncheck": "reopen", "undone": "reopen",
+               "edit": "edit", "remove": "remove", "delete": "remove", "rm": "remove", "move": "move", "clear": "clear",
+               "undo": "undo"}
+
+
+def _number_spans(words: list[str]) -> list[int] | None:
+    """["2", "4-6"] as [2, 4, 5, 6]; None when there are no words or any of them is neither a number nor a span."""
+    out: list[int] = []
+    for word in words:
+        span = re.fullmatch(r"(\d{1,3})(?:-(\d{1,3}))?", word.strip(","))
+        if not span:
+            return None
+        first = int(span.group(1))
+        out += range(first, int(span.group(2) or first) + 1)
+    return out or None
+
+
+def _cmd_todo(state: dict, arg: str) -> None:
+    """/todo: the user's own list, shown and changed without a request to the model."""
+    usage = lambda: core.term.console.print("\n".join(f"  [dim]{escape(line)}[/dim]" for line in TODO_USAGE.splitlines()))
+    arg = arg.strip()
+    if not arg:
+        toolset.todo._print_todos()
+        core.term.console.print("  [dim]/todo help lists what you can type here.[/dim]")
+        return
+    word, _, rest = arg.partition(" ")
+    rest, action = rest.strip(), _TODO_WORDS.get(word.lower())
+    if action is None:
+        # Anything else is something to do. A lone word, or a word and numbers, is more likely a slip of the
+        # commands above ("/todo dnoe 3"), so it gets the list of them and is not added.
+        if not rest or _number_spans(rest.split()) is not None:
+            usage()
+            return
+        action, rest = "add", arg
+    texts, numbers, words = [], [], []
+    if action == "add":
+        texts = [rest]
+    elif action == "edit":
+        first, _, wording = rest.partition(" ")
+        numbers, texts = _number_spans([first]) or [], [wording]
+    elif action == "move":
+        numbers = _number_spans(rest.split()) or []
+    elif action in ("done", "reopen", "remove"):
+        numbers = _number_spans(rest.split()) or []
+        words = [rest] if rest and not numbers else []
+    elif rest:   # clear and undo take nothing
+        usage()
+        return
+    made, note = toolset.todo.change_todos(action, texts=texts, numbers=numbers, words=words)
+    if made:
+        toolset.todo._show_todo_change(note, undoable=action in ("remove", "clear"))
+    else:
+        core.term.console.print(f"  [yellow]Your list was not changed: {escape(note)}.[/yellow] [dim]/todo help lists what you can type.[/dim]")
+
+
+def _cmd_permissions(state: dict, arg: str) -> None:
+    word, _, rest = arg.strip().partition(" ")
+    if word.lower() == "remove":
+        if not rest.strip().isdigit():
+            core.term.console.print("[dim yellow]Usage: /permissions remove <number>[/dim yellow]")
+            return
+        removed = security.permissions.remove_allow_rule(int(rest.strip()))
+        if removed is None:
+            core.term.console.print("[bold red]No rule with that number.[/bold red] [dim]/permissions lists them.[/dim]")
+        else:
+            core.term.console.print(f"[dim cyan]✓ Removed {escape(security.paths._visible_controls(removed))}[/dim cyan]")
+        return
+    if word:
+        core.term.console.print("[dim yellow]Usage: /permissions, or /permissions remove <number>[/dim yellow]")
+        return
+    switch = ("  [red](auto mode unavailable: running as Administrator)[/red]" if security.permissions.ELEVATED
+              else "  [dim](Shift+Tab or /auto to switch)[/dim]")
+    core.term.console.print(f"  [dim]Mode:[/dim] {'[bold yellow]auto[/bold yellow]' if security.permissions.PERMISSION_MODE == 'auto' else 'default'}{switch}")
+    session = sorted(getattr(security.paths.APPROVAL_HANDLER, "approved_tools", ()))
+    if session:
+        core.term.console.print("  [dim]Allowed for this session (until Eustace closes, /new, or /resume):[/dim] "
+                      + ", ".join(f"[cyan]{escape(t)}[/cyan]" for t in session))
+    rules = security.permissions._config_list("allow")
+    if not rules:
+        core.term.console.print("  [dim]No allow rules. Choose \"Yes, and always allow\" in an approval to add one.[/dim]")
+    for i, rule in enumerate(rules, start=1):
+        bad = "" if security.permissions._RULE_RE.match(rule) else "  [bold red](not a valid rule; ignored)[/bold red]"
+        core.term.console.print(f"  [bold]{i}.[/bold] [cyan]{escape(security.paths._visible_controls(rule))}[/cyan]{bad}")
+    extra = security.permissions._config_list("shell_deny")
+    if extra:
+        valid = {p for p, _ in ((rx.pattern, l) for rx, l in security.permissions._user_shell_deny())}
+        core.term.console.print("  [dim]Your extra shell deny patterns:[/dim]")
+        for pat in extra:
+            note = "" if pat in valid else "  [bold red](invalid regular expression; ignored)[/bold red]"
+            core.term.console.print(f"    {escape(security.paths._visible_controls(pat))}{note}")
+    core.term.console.print(f"  [dim]Rules live in {escape(core.env.CONFIG_PATH)} under \"allow\". Remove one with /permissions remove <number>.[/dim]")

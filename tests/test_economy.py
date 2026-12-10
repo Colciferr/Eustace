@@ -1,12 +1,11 @@
 """2.8.0: what keeps a day of use cheap. Reading a file in parts, searching by pattern, counting what is sent,
 clearing old tool results, and summarizing the conversation before it grows too large."""
-import inspect
 import json
 import os
 import unittest
 from types import SimpleNamespace as NS
 
-from _harness import cli, ScriptedClient, RecordingApproval, sandbox, text, call, output
+from _harness import cli, ScriptedClient, RecordingApproval, sandbox, text, call, output, program_source
 
 
 def usage_chunk(prompt, completion):
@@ -718,7 +717,7 @@ class PrefixTests(Base):
         for phrase in ("start_line", "`whole`", "not part of the file"):
             self.assertIn(phrase.strip("`"), described["read_file"])
             self.assertNotIn(phrase, prompt)
-        self.assertIn("Call it again if you need what it said", inspect.getsource(cli))
+        self.assertIn("Call it again if you need what it said", program_source())
 
 
 if __name__ == "__main__":

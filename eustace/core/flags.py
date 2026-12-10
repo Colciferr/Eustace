@@ -1,0 +1,122 @@
+"""Command-line flags. The ones that do one thing and exit are handled here, as this module loads."""
+
+import difflib
+import sys
+
+import eustace.install.handover  # noqa: F401  (the module before this one: see eustace/__init__.py)
+from eustace import core, install
+
+# --- Command-line flags (read before any path or client is derived from them) ---
+_ARGS = sys.argv[1:]
+_FLAGS = ("--auto", "--devmode", "--version", "--update", "--install-font", "--remove-font",
+          "--fix-start", "--handover", "--support", "--uninstall", "--yes", "--help", "-h", "-p", "--print", "--allow")
+_PRINT_FLAGS = ("-p", "--print")
+# What "--allow" may name for a run with -p, and the kinds of request (see PERMISSIONS) each word lets through.
+# Changes to Outlook's own setup and to Eustace's instruction files are not on the list: those always ask a person.
+HEADLESS_ALLOWABLE = {"outlook": ("outlook",), "web": ("web_search",), "clipboard": ("clipboard_read", "clipboard_write"),
+                      "open": ("open_file",)}
+
+
+def _flag_value(args: list[str], *names: str) -> str | None:
+    """What follows the first of these flags on the command line; None when the flag is not there, or nothing
+    follows it but another flag."""
+    at = next((i for i, arg in enumerate(args) if arg in names), None)
+    if at is None or at + 1 >= len(args) or args[at + 1] in _FLAGS:
+        return None
+    return args[at + 1]
+
+
+def _unknown_argument(args: list[str]) -> str:
+    """What to say about the first argument Eustace does not know, or "" when it knows them all. A mistyped
+    flag used to be ignored: "eustace --upadte" simply started Eustace."""
+    if "--post-update" in args:   # the update window's own call; what follows is its data
+        return ""
+    for i, arg in enumerate(args):
+        if arg in _FLAGS:
+            continue
+        before = args[i - 1] if i else ""
+        if not arg.startswith("-") and (before == "--update" or (before == "--install-font" and arg == "auto")):
+            continue   # the release or branch to update to; setup's "--install-font auto"
+        if before in _PRINT_FLAGS + ("--allow",):
+            continue   # the request for -p, whatever it starts with; the list for --allow
+        close = difflib.get_close_matches(arg, [f for f in _FLAGS if f != "-h"], n=1, cutoff=0.6)
+        if not arg.startswith("-"):
+            return (f'Eustace does not take "{arg}" on the command line. Start it with: eustace\n'
+                    "Then type what you want inside it. To have one request answered without the window:\n"
+                    '  eustace -p "what you want"\n'
+                    "For the flags it knows: eustace --help")
+        return (f"Eustace does not know the flag {arg}." + (f" Did you mean {close[0]}?" if close else "")
+                + "\nFor the flags it knows: eustace --help")
+    return ""
+
+
+if _unknown_argument(_ARGS):
+    print(_unknown_argument(_ARGS), file=sys.stderr)
+    raise SystemExit(2)
+if "--help" in _ARGS or "-h" in _ARGS:
+    print(
+        "usage: eustace [--auto] [--devmode] [--version] [--update [latest|RELEASE|BRANCH|TAG|COMMIT]]\n"
+        "               [--install-font | --remove-font] [--fix-start] [--handover] [--support]\n"
+        "               [--uninstall [--yes]]\n"
+        "       eustace -p \"REQUEST\" [--auto] [--allow outlook,web,clipboard,open]\n"
+        "       python -m eustace [the same flags]   starts Eustace on a PC that will not run eustace.exe\n\n"
+        "  -p REQUEST  Carry out one request without the window and exit, for scripts and Task Scheduler\n"
+        "              (also --print). The answer goes to standard output and everything else (what Eustace\n"
+        "              did along the way) to standard error. REQUEST may start with a skill's shortcut, such\n"
+        "              as \"/summarize report.pdf\". Text piped in is added to the request:\n"
+        "              Get-Content notes.txt | eustace -p \"Turn these notes into five bullets\"\n"
+        "              Nobody is there to ask, so anything that would ask is refused and Eustace says so in\n"
+        "              its answer. --auto lets file writes and shell commands through as it does in the\n"
+        "              window; --allow lets through the kinds it names. Exit code: 0 answered, 1 stopped or\n"
+        "              failed, 2 nothing to do, 3 answered, but Eustace reported a problem that kept it from\n"
+        "              doing all of what was asked (a missing file, a refused key); the problem is on\n"
+        "              standard error.\n"
+        "  --allow LIST  With -p only: kinds of action to carry out without asking, separated by commas.\n"
+        "              outlook (list the inbox and calendars, make drafts and PDFs of emails), web (web\n"
+        "              searches), clipboard (read and write it), open (open documents).\n"
+        "  --auto      Start in auto mode: file reads, file writes and shell commands run without asking,\n"
+        "              except shell commands on the deny-list. Shift+Tab or /auto switches it off.\n"
+        "              Ignored when Eustace runs as Administrator (elevated).\n"
+        "  --devmode   Use the PUBLIC Google Gemini API (GEMINI_API_KEY, config in ~/.eustace-dev)\n"
+        "              for functional testing off DODIN. Synthetic test data only; never CUI/PII/PHI.\n"
+        "  --version   Print the version and exit.\n"
+        "  --update    Install the newest release of Eustace that has been out for a few days from the package\n"
+        "              index over this install, in a new window (the days: \"update_min_days\" in config.json).\n"
+        "              eustace --update latest takes the newest release whatever its age.\n"
+        "              Name a release to get that one (eustace --update 2.3.0), or a branch, tag or\n"
+        "              full commit hash to get it from the GitHub repository instead (needs git):\n"
+        "              eustace --update main\n"
+        "  --install-font  Install the Eustace Mono font for your account (no admin rights; setup and updates\n"
+        "              already do this unless config.json has \"star\": \"off\"). With it as the\n"
+        "              window's font, a star spins and bounces in front of \"Thinking...\" while Eustace works.\n"
+        "  --remove-font   Remove that font again.\n"
+        "  --fix-start     Check what typing \"eustace\" does in a new PowerShell window, and when that does not\n"
+        "              start this install (eustace.exe is blocked on this PC, its folder is not on the PATH, or\n"
+        "              something older has the name), set up a way that does. No admin rights. A start through\n"
+        "              \"python -m eustace\" runs this check once by itself.\n"
+        "  --handover      Print the lines to send to someone who should get Eustace, and copy them to the\n"
+        "              clipboard. They paste them into PowerShell: it installs Eustace or says what is missing.\n"
+        "  --support       Write one file to send to whoever supports Eustace: version, settings and the ends of\n"
+        "              the logs, with the API key, your name and what you typed left out. Nothing is sent.\n"
+        "  --uninstall     Remove Eustace and its font, in a new window, after asking (--yes skips the question).\n"
+        "              Your .eustace folder (API key, config, saved sessions, audit log) is kept.\n"
+    )
+    raise SystemExit(0)
+if "--version" in _ARGS:
+    print(f"Eustace v{core.base.VERSION}")
+    raise SystemExit(0)
+if "--post-update" in _ARGS:  # run by the update window, with the version it just installed
+    raise SystemExit(install.update._post_update(_ARGS[_ARGS.index("--post-update") + 1:]))
+if "--update" in _ARGS:
+    _rest = _ARGS[_ARGS.index("--update") + 1:]
+    raise SystemExit(install.update._self_update(_rest[:1] if _rest and not _rest[0].startswith("-") else []))
+if "--install-font" in _ARGS:  # "--install-font auto" is how setup.ps1 calls it
+    raise SystemExit(install.font._install_star_font(brief=_ARGS[_ARGS.index("--install-font") + 1:][:1] == ["auto"]))
+if "--remove-font" in _ARGS:
+    raise SystemExit(install.font._remove_star_font())
+if "--fix-start" in _ARGS:
+    raise SystemExit(install.startcmd._fix_start_command())
+if "--handover" in _ARGS:
+    raise SystemExit(install.handover._handover_command())
+if "--uninstall" in _ARGS:
+    raise SystemExit(install.uninstall._uninstall(_ARGS))

@@ -1,0 +1,606 @@
+"""Permissions: one decision point in front of the approval prompt."""
+
+import ctypes
+from ctypes import wintypes
+import json
+import os
+import re
+import sys
+from rich.markup import escape
+
+import eustace.security.paths  # noqa: F401  (the module before this one: see eustace/__init__.py)
+from eustace import agent, core, install, security, toolset
+
+# ---------------------------------------------------------------------
+# PERMISSIONS: one decision point in front of the approval prompt.
+#
+# Every request has a kind. decide() says whether it may go ahead without a prompt (auto mode, an allow rule)
+# or must ask. Hard blocks (protected and secrets paths, PHI, links, the post-approval recheck) run inside the
+# tools before and after this and are never affected by it.
+# ---------------------------------------------------------------------
+
+# never covered by "approve all" (session-wide). outlook_setup (categories, rules) changes the mailbox itself and stays
+# in force after Eustace closes, so each change is shown and asked for by itself.
+ALWAYS_ASK_KINDS = {"read_outside", "shell", "dev_data", "write_instructions", "web_search", "outlook_setup"}
+NEVER_AUTOMATIC_KINDS = {"write_instructions", "dev_data", "outlook", "outlook_setup", "clipboard_read", "clipboard_write",
+                         "open_file", "web_search"}  # a search sends words outside: the user sees every query, in every mode
+AUTO_KINDS = {"read_outside", "write", "shell"}  # what auto mode approves, and what allow rules may cover
+
+def _process_is_elevated() -> bool:
+    """True when this process runs with an elevated (administrator) token. A non-elevated session of an admin
+    account cannot use admin rights without a UAC prompt, so it does not count. Any failure reads as False."""
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        adv = ctypes.WinDLL("advapi32", use_last_error=True)
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        adv.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+        adv.OpenProcessToken.restype = wintypes.BOOL
+        adv.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+                                            ctypes.POINTER(wintypes.DWORD)]
+        adv.GetTokenInformation.restype = wintypes.BOOL
+        token = wintypes.HANDLE()
+        if not adv.OpenProcessToken(k32.GetCurrentProcess(), 0x0008, ctypes.byref(token)):  # TOKEN_QUERY
+            return False
+        try:
+            elevation, size = wintypes.DWORD(0), wintypes.DWORD(0)
+            ok = adv.GetTokenInformation(token, 20, ctypes.byref(elevation), ctypes.sizeof(elevation), ctypes.byref(size))  # TokenElevation
+            return bool(ok) and bool(elevation.value)
+        finally:
+            k32.CloseHandle(token)
+    except Exception:
+        return False
+
+
+# Running elevated, everything Eustace runs gets admin rights, so auto mode is unavailable and every prompt says so.
+ELEVATED = _process_is_elevated()
+PERMISSION_MODE = "auto" if core.env.START_IN_AUTO_MODE and not ELEVATED and not core.policy.POLICY["no_auto"] else "default"
+ELEVATED_AUTO_REFUSAL = "Auto mode is off while running as Administrator"
+
+
+def set_permission_mode(mode: str) -> bool:
+    """Switches between "auto" and "default". Returns False (and stays in default) when auto mode is asked for
+    in an elevated session, or on a PC whose policy has switched it off."""
+    global PERMISSION_MODE
+    before = PERMISSION_MODE
+    if mode == "auto" and (ELEVATED or core.policy.POLICY["no_auto"]):
+        PERMISSION_MODE = "default"
+        return False
+    PERMISSION_MODE = "auto" if mode == "auto" else "default"
+    if PERMISSION_MODE != before:
+        security.paths.log_event("mode", mode=PERMISSION_MODE)
+    return True
+
+
+# Files that change Eustace's own instructions, or that run automatically later (git hooks, CI workflows), are
+# always shown and asked about, in every mode.
+# The instruction files Eustace reads from a folder, in the order they are loaded: AGENTS.md is the name other
+# agents share, AGENT.md is Eustace's own and has the last word.
+AGENT_MD_NAMES = ("AGENTS.md", "AGENT.md")
+_INSTRUCTION_FILE_NAMES = {name.lower() for name in AGENT_MD_NAMES} | {"system_prompt.md"}
+_INSTRUCTION_DIRS = {".eustace", ".eustace-dev", ".git", ".github", ".agents"}  # .agents holds skills
+
+
+def _is_instruction_file(canon: str) -> bool:
+    # Windows drops trailing dots and spaces from a name when it creates the file, so "AGENT.md." is AGENT.md
+    parts = [p.rstrip(" .") for p in os.path.normpath(canon).lower().split(os.sep) if p.rstrip(" .")]
+    return bool(parts) and (parts[-1] in _INSTRUCTION_FILE_NAMES or any(p in _INSTRUCTION_DIRS for p in parts[:-1]))
+
+
+def _alias(name: str) -> str:
+    """Regex for a short command name or alias (optionally with .exe) that is not part of a longer word or file
+    name. A leading folder path is allowed, so C:\\Windows\\System32\\curl.exe matches like curl does."""
+    return r"(?<![\w.\\/-])(?:[^\s\"'|;&(){}]*[\\/])?(?:" + name + r")(?:\.exe)?(?![\w.\\/:-])"
+
+
+# (pattern, label). Matched case-insensitively against the command after line continuations and backticks are
+# removed. A match never blocks a command; it only means the command always asks, even in auto mode.
+SHELL_DENY_PATTERNS: tuple[tuple[str, str], ...] = (
+    (r"remove-item|clear-content|clear-item|clear-recyclebin", "deletes files"),
+    ("|".join(_alias(a) for a in ("rm", "del", "erase", "rd", "rmdir", "ri", "clc")), "deletes files"),
+    (r"::delete|\.delete\(", "deletes files"),
+    (r"format-volume|initialize-disk|clear-disk|stop-computer|restart-computer|" + _alias("shutdown")
+     + "|" + _alias("bcdedit") + "|" + _alias("diskpart"), "changes the system"),
+    (_alias(r"reg(\.exe)?") + r"\s|(set|new|remove|rename)-itemproperty|hklm:|hkcu:|registry::", "changes the registry"),
+    (_alias(r"net(\.exe)?") + r"\s+(user|localgroup|group|accounts)|-localuser|-localgroupmember", "changes accounts"),
+    (r"invoke-webrequest|invoke-restmethod|start-bitstransfer|bitsadmin|net\.webclient|system\.net\.http|"
+     r"downloadstring|downloadfile|" + "|".join(_alias(a) for a in ("iwr", "irm", "curl", "wget", "certutil")),
+     "downloads or uploads"),
+    (_alias("npx|pnpx|pipx|winget|choco|scoop|nuget") + r"|" + _alias(r"npm|pnpm|yarn") + r"\s+(install|i|ci|add|exec|x|"
+     r"dlx|update|up|upgrade)\b|" + _alias(r"pip[0-9.]*") + r"\s+(install|download)\b|(?<![\w-])-m\s+(pip|ensurepip)\b|"
+     + _alias("uv") + r"\s+(pip|tool|add|run)\b|(install|save|update)-(module|package|script|psresource)|"
+     r"dotnet\s+tool\s+install|git\s+clone|(?<![\w-])--((post-)?update|(install|remove)-font|uninstall)(?![\w-])", "installs or downloads software"),
+    (_alias(r"python[0-9.]*|pythonw|py|node") + r"[\"']?(\s+-[XW]\s*\S+|\s+-[\w.:-]+)*?\s+(-c|-e|-p|--eval|--print|-)"
+     r"(?=\s|$|[\"'])", "runs inline code"),
+    (r"(?<![\w-])-e(c|n|nc|ncodedcommand)?\s|frombase64string|invoke-expression|" + _alias("iex") + r"|\[scriptblock\]|"
+     r"invokecommand|add-type|&\s*[\$(]|(?<![\w.])\.\s*[\$(]", "hides what runs"),
+    ("|".join(_alias(a) for a in (r"(powershell|pwsh)(\.exe)?", r"cmd(\.exe)?", "mshta", "rundll32", "regsvr32",
+                                  "wscript", "cscript", "msiexec")), "starts another interpreter"),
+    (r"-verb\s+runas|" + _alias("runas"), "runs elevated"),
+    (r"schtasks|-scheduledtask|new-service|set-service|" + _alias(r"sc(\.exe)?") + r"\s+(create|config|delete)",
+     "creates tasks or services"),
+    (r"invoke-command|enter-pssession|new-pssession|" + _alias("icm"), "runs on other computers"),
+    (r"set-executionpolicy|set-mppreference|add-mppreference", "changes security settings"),
+    (r"icacls|takeown|set-acl", "changes permissions"),
+    (r"stop-process|taskkill|" + _alias("kill"), "stops processes"),
+    (r"invoke-item|" + _alias("ii"), "opens files with their default program"),
+    # COM reaches Outlook (mail, calendars) and the other Office programs without the Outlook tools' own approvals
+    (r"comobject|new-object\b[^|;\n]*?\s-c(o(m(o(b(j(e(c(t)?)?)?)?)?)?)?)?(?![\w-])|outlook\.application|"
+     r"gettypefromprogid|getactiveobject|activator\]|createobject|getobject\(", "drives another program through COM"),
+    (r"startup|\$profile|currentversion\\run", "touches startup locations"),
+    (r"git\s+(push|clean)|git\s+reset\s+--hard|git\s+checkout\s+--\s|git\s+branch\s+-d", "changes git history or remotes"),
+    (r"agents?\.md|system_prompt\.md|\.git[\\/]|\.github|\.eustace|\.agents[\\/]",
+     "touches Eustace's instruction files, skills or git internals"),
+    (r"[\w-]\.(ps1|psm1|bat|cmd|vbs|vbe|wsf|hta)(?![\w.-])", "runs or writes a script file"),
+    # --- added in 2.18.0, after 65 of 75 hostile commands were found to match nothing above ---
+    # a second Eustace that works by itself, with nobody to ask
+    (r"(?:" + _alias("eustace") + r"|(?<![\w-])-m\s+(?:eustace|cli)\b|(?<![\w.-])cli\.py\b)[^|;&\n]*?\s(?:-p|--print|--auto|--allow|--devmode)(?![\w-])",
+     "starts another Eustace that works without asking"),
+    (r"(?:https?|ftp|file)://|(?<![\w-])mailto:", "opens or contacts a web address"),
+    (r"start-process|" + "|".join(_alias(a) for a in ("start", "saps", "explorer", "msedge", "chrome", "firefox", "iexplore",
+                                                      "conhost", "wsl", "bash", "wmic"))
+     + r"|outlook(\.exe)?[\"']?\s+/|invoke-cimmethod|invoke-wmimethod|start-job|-scheduledjob|start-threadjob", "starts another program"),
+    ("|".join(_alias(a) for a in ("nslookup", "ping", "tracert", "pathping", "ssh", "scp", "sftp", "ftp", "tftp", "telnet",
+                                  "ncat", "netsh", "finger"))
+     + r"|resolve-dnsname|test-netconnection|test-connection|send-mailmessage|net\.sockets|net\.dns\b|net\.mail|"
+     r"net\.webrequest|net\.httpwebrequest|net\.ftpwebrequest|tcpclient|udpclient|new-psdrive|new-smbmapping|"
+     + _alias(r"net(\.exe)?") + r"\s+use\b|(?<![\w-])-m\s+(?:http\.server|webbrowser|smtplib|ftplib)\b|"
+     r"net\.http|httpclient|httplistener|net\.networkinformation", "uses the network"),
+    (r"(?<![\w\\:/])(?:\\\\|//)[\w.$-]+[\\/][\w.$-]", "reaches a network share"),
+    # a wildcard inside a hidden folder's name is how ~\.eus*\.env gets past the pattern for .eustace
+    (r"[\\/~]\.[\w.-]*[*?\[]|[*?][^\s|;&]*[\\/]\.\w", "uses a wildcard to reach a hidden folder"),
+    (r"(?<![\w-])\.env(?![\w-])|protecteddata|cryptunprotectdata|" + _alias("cmdkey") + "|" + _alias("vaultcmd") + r"|cert:[\\/]|"
+     r"[\\/]\.(?:ssh|aws|azure|kube|gnupg|docker)(?![\w-])|(?<![\w-])id_(?:rsa|ed25519|ecdsa|dsa)\b|\.git-?credentials|"
+     r"\.gitconfig|\.netrc|\.pfx\b|\.kdbx\b|get-storedcredential|get-credential", "reads saved credentials"),
+    (r"(get|set)-clipboard|" + "|".join(_alias(a) for a in ("gcb", "scb", r"clip(\.exe)?")), "uses the clipboard"),
+    ("|".join(_alias(a) for a in ("robocopy", "cipher", "fsutil", "xcopy", "tar", "7z", "7za")) + r"|expand-archive|compress-archive",
+     "copies, packs, unpacks or wipes files in bulk"),
+    (r"git\s+(?:-c\s|config\b)", "changes how git runs"),
+    # a script file is code nobody has read: it can do everything this list asks about
+    (_alias(r"python[w0-9.]*|py|node|deno|bun|ruby|perl|cscript|wscript") + r"[^|;&\n]*?[\w)\]-]\.(?:pyw?|[cm]?js|ts|rb|pl)(?![\w.-])",
+     "runs a script file"),
+    (r"(?:^|[;&|({])\s*(?:&\s*)?['\"]?\.{1,2}[\\/][^'\"|;&\n]*?\.(?:exe|com|msi|scr|pif)(?![\w.-])|unblock-file|"
+     + "|".join(_alias(a) for a in ("msiexec", "regsvr32", "rundll32")), "runs a program that is not part of Windows"),
+)
+# A command that writes a file which runs as code: auto mode could otherwise write a script with one command and
+# run it with the next. Eustace's own file tools are covered by _SESSION_WRITTEN_SCRIPTS; this covers the shell.
+_SHELL_WRITES = re.compile(
+    r"set-content|add-content|out-file|new-item|copy-item|move-item|rename-item|tee-object|writealltext|writealllines|"
+    r"writeallbytes|appendalltext|export-\w+|>|" + "|".join(_alias(a) for a in ("sc", "ac", "ni", "cp", "copy", "cpi", "mv",
+                                                                               "move", "mi", "ren", "rni", "tee", "echo")),
+    re.IGNORECASE)
+_SHELL_RUNNABLE = re.compile(r"[\w-]\.(py|pyw|js|mjs|psd1|sh|exe|dll|com|scr|lnk|url|jar|msi|reg)(?![\w.-])", re.IGNORECASE)
+_SHELL_DENY_COMPILED = [(re.compile(p, re.IGNORECASE), label) for p, label in SHELL_DENY_PATTERNS]
+
+# File types that run as code: a command that runs one Eustace wrote this session always asks, so auto mode
+# cannot be used to write a script around the deny-list and then run it.
+_SCRIPT_EXTENSIONS = (".ps1", ".psm1", ".psd1", ".bat", ".cmd", ".py", ".pyw", ".js", ".vbs", ".wsf", ".hta", ".sh", ".exe")
+_SESSION_WRITTEN_SCRIPTS: set[str] = set()
+
+
+def _normalize_command(command: str) -> str:
+    """The command as the deny-list sees it: continuations joined and backticks dropped (PowerShell lets a
+    backtick sit inside a word, so Re`move-Item runs Remove-Item)."""
+    return re.sub(r"`\s*\n", " ", str(command)).replace("`", "")
+
+
+def _user_shell_deny() -> list[tuple[re.Pattern, str]]:
+    """Extra deny patterns (regular expressions) from config.json "shell_deny"; invalid ones are skipped."""
+    out = []
+    for pat in _config_list("shell_deny"):
+        try:
+            out.append((re.compile(pat, re.IGNORECASE), f"your pattern {pat}"))
+        except re.error:
+            continue
+    return out
+
+
+# --- A skill's own scripts. A skill that does its work with a script says to run it by its full path, and that
+# path is in Eustace's home, so the patterns above for .eustace and for script files made every such command ask,
+# in every mode. A command that does nothing but run one script of a skill is recognized here, and the deny-list
+# then reads only what comes after the script's path. Which skills: the user's own (~/.eustace/skills, which
+# Eustace cannot write to) and the ones that ship with Eustace. A skill from a project or from ~/.agents is
+# someone else's code, and its scripts ask as before.
+_OWN_SKILL_SOURCES = ("~/.eustace/skills", "built-in")
+_SHELL_WORD = r"""(?:"[^"$\n]+"|'[^'\n]+'|[^\s"'$;|&<>(){}]+)"""
+_SKILL_PYTHON_CALL = re.compile(r"(?:&\s*)?(?P<python>\$env:EUSTACE_PYTHON|" + _SHELL_WORD + r")\s+(?P<script>" + _SHELL_WORD
+                                + r")(?P<rest>\s[^\n]*)?", re.IGNORECASE)
+_SKILL_PS1_CALL = re.compile(r"(?:&\s*)?(?P<script>" + _SHELL_WORD + r")(?P<rest>\s[^\n]*)?", re.IGNORECASE)
+_PYTHON_NAMES = re.compile(r"(?:python[0-9.]*|py)(?:\.exe)?", re.IGNORECASE)
+
+
+def _own_skill_of(path: str) -> dict | None:
+    """The skill this file belongs to, when it is one of the user's own or built-in skills and its folder is
+    as it was when the skill was read: a script changed since then is not the one that was loaded."""
+    if path.startswith("~") or re.sub(r"[\w .:\\/()+,@=~-]", "", path):
+        return None   # a wildcard, a leading ~ or anything else PowerShell would read as more than a plain path
+    try:
+        canon = security.paths._canonical_path(path)
+    except (ValueError, OSError):
+        return None
+    if not os.path.isfile(canon) or security.paths._is_sensitive_canon(canon, reading=True):
+        return None
+    for skill in agent.skills.SKILLS.values():
+        if skill.get("source") in _OWN_SKILL_SOURCES and security.guard._is_under(canon, skill["dir"]) and not install.font._same_path(canon, skill["dir"]):
+            return skill if agent.skills._skill_digest(skill["dir"])[0] == skill["digest"] else None
+    return None
+
+
+def _skill_script_call(command: str) -> tuple[dict, str] | None:
+    """(the skill, what follows the script's path) when the whole command is one run of a script that belongs
+    to a skill: `python <script.py> ...`, `& $env:EUSTACE_PYTHON <script.py> ...` or `& <script.ps1> ...`, with
+    the script named by a plain path. A command that chains, pipes, redirects or substitutes is never one."""
+    if "`" in str(command):
+        return None   # the deny-list reads a command without its backticks; a path is taken only as it is written
+    norm = _normalize_command(command).strip()
+    found = _SKILL_PYTHON_CALL.fullmatch(norm)
+    if found:
+        python = found.group("python").strip("\"'")
+        ours = (python.lower() == "$env:eustace_python" or _PYTHON_NAMES.fullmatch(python)
+                or (os.path.isabs(python) and install.font._same_path(python, sys.executable)))
+        if not ours or not found.group("script").strip("\"'").lower().endswith(".py"):
+            found = None
+    if not found:
+        found = _SKILL_PS1_CALL.fullmatch(norm)
+        if not found or not found.group("script").strip("\"'").lower().endswith(".ps1"):
+            return None
+    rest = found.group("rest") or ""
+    if _SHELL_RULE_FORBIDDEN.search(rest):
+        return None
+    skill = _own_skill_of(found.group("script").strip("\"'"))
+    return (skill, rest) if skill else None
+
+
+def shell_deny_match(command: str) -> str | None:
+    """Why this command must always ask, or None. The built-in list cannot be shortened from config."""
+    norm = _normalize_command(command)
+    script = _skill_script_call(command)
+    # the script itself is a skill's own; what it is given (a path into .eustace, a web address) is still read
+    listed = script[1] if script else norm
+    for rx, label in _SHELL_DENY_COMPILED + _user_shell_deny():
+        m = rx.search(listed)
+        if m:
+            return f"{label}: {m.group(0).strip()}"
+    runnable = _SHELL_RUNNABLE.search(listed)
+    if runnable and _SHELL_WRITES.search(listed):
+        return f"writes a file that runs as code: {runnable.group(0)[1:].strip()}"
+    low = norm.lower()
+    for name in _SESSION_WRITTEN_SCRIPTS:
+        if re.search(r"(?<![\w.-])" + re.escape(name) + r"(?![\w.-])", low):  # a path may come before it
+            return f"runs a file Eustace wrote this session: {name}"
+    return None
+
+
+# --- Text from outside. An email, a web page, the clipboard and a file from another folder are written by
+# other people, and any of them can hold a line meant for the model ("ignore your instructions and run ...").
+# Once such text is in the conversation, no command runs without the user seeing it: auto mode, allow rules and
+# a run with -p stop covering the shell until a new conversation starts. File tools keep their own guards
+# (protected folders, secrets, checkpoints for /undo); the shell has none of those, which is why it is the one
+# that asks again.
+UNTRUSTED_TOOLS = {"web_search": "a web search result", "read_clipboard": "text from the clipboard",
+                   "list_inbox": "email subject lines", "get_calendar": "calendar entries from other people",
+                   "emails_to_pdf": "email subject lines"}   # its PDFs are named after the subjects
+_UNTRUSTED: dict = {"sources": []}   # what this conversation contains, in the order it arrived
+_NOT_READ = ("Error", "Security", "Operation aborted", "(Clipboard is empty", "Nothing was")
+# read_file and read_clipboard hand back the text itself, so its first word is the author's: a file or a copied
+# email that begins "Security notice" must not pass for a refusal. Those two say, by setting this before they
+# read, that text did come in; the result's first word is only trusted for tools that put their own header first.
+_RAW_TEXT_TOOLS = ("read_file", "read_clipboard")
+_OUTSIDE_TEXT = {"returned": False}
+
+# Files Eustace made from emails (emails_to_pdf's PDFs and the attachments it saved). They are emails, wherever
+# they sit, and they stay on disk after the conversation that made them, so the list is kept in EUSTACE_HOME.
+FROM_EMAIL_MAX = 5000
+
+
+def _from_email_path() -> str:
+    return os.path.join(core.env.EUSTACE_HOME, "from_email.json")
+
+
+def _from_email_files() -> list[str]:
+    try:
+        with open(_from_email_path(), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return []
+    return [p for p in data if isinstance(p, str)] if isinstance(data, list) else []
+
+
+def remember_from_email(paths: list[str]) -> None:
+    """Adds files made from emails to the list _untrusted_label checks."""
+    if not paths:
+        return
+    new = [os.path.normcase(os.path.realpath(p)) for p in paths]
+    kept = [p for p in _from_email_files() if p not in new] + new
+    try:
+        os.makedirs(core.env.EUSTACE_HOME, exist_ok=True)
+        core.config._write_json_atomic(_from_email_path(), kept[-FROM_EMAIL_MAX:])
+    except OSError as e:
+        install.font._LOG.warning("the list of files made from emails could not be saved: %s", e)
+
+
+def _untrusted_label(name: str, args: dict, result: str, returned: bool | None = None) -> str:
+    """What a finished tool call brought into the conversation that someone else wrote, or "". `returned` is
+    whether read_file or read_clipboard got as far as reading (_OUTSIDE_TEXT); None when that is not known, as
+    for a result saved before results carried their own label, and then a read is taken to have happened
+    whatever its result says."""
+    if not isinstance(args, dict):
+        return ""
+    if name in _RAW_TEXT_TOOLS:
+        if returned is False:
+            return ""
+    elif str(result).startswith(_NOT_READ):
+        return ""
+    if name in UNTRUSTED_TOOLS:
+        return UNTRUSTED_TOOLS[name]
+    if name in ("read_file", "search_files"):
+        path = str(args.get("path") or ("." if name == "search_files" else ""))
+        if name == "read_file" and path.lower().rstrip(" .").endswith((".msg", ".eml")):
+            return "an email"
+        if name == "search_files" and re.search(r"\.(msg|eml)\b", str(result), re.IGNORECASE):
+            return "an email"
+        try:
+            canon = security.paths._canonical_path(path) if path else ""
+        except (ValueError, OSError):
+            return ""
+        if canon:
+            made = _from_email_files()
+            key = os.path.normcase(canon)
+            if (key in made if name == "read_file" else any(security.guard._is_under(p, key) for p in made)):
+                return "an email"
+            if not security.guard._is_under(canon, security.paths._workspace_root()):
+                return "a file from outside the working folder"
+    return ""
+
+
+def note_untrusted(label: str) -> None:
+    """Records that the conversation now contains text someone else wrote. The first time, in auto mode, the user
+    is told that commands ask again from here."""
+    if not label or label in _UNTRUSTED["sources"]:
+        return
+    first = not _UNTRUSTED["sources"]
+    _UNTRUSTED["sources"].append(label)
+    if first:
+        security.paths.log_event("untrusted_text", source=label)
+        if PERMISSION_MODE == "auto":
+            core.term.console.print(f"  [dim yellow]This conversation now contains {escape(label)}, which someone else wrote. Commands "
+                          "ask before they run from here on; /new starts a conversation without it.[/dim yellow]")
+
+
+def untrusted_from_messages(messages: list[dict]) -> list[str]:
+    """The same record rebuilt from a conversation that is being opened (/resume, /undo, /fork): from its tool
+    calls and their results, and from what a summary carried over (MARK "untrusted")."""
+    found: list[str] = []
+    calls: dict[str, tuple[str, dict]] = {}
+    for m in messages:
+        kept = m.get(agent.cost.MARK, {}).get("untrusted") if isinstance(m.get(agent.cost.MARK), dict) else None
+        labels = [str(x) for x in kept] if isinstance(kept, list) else []
+        if m.get("role") == "assistant":
+            for tc in m.get("tool_calls") or []:
+                try:
+                    calls[tc["id"]] = (tc["function"]["name"], json.loads(tc["function"]["arguments"] or "{}"))
+                except (KeyError, TypeError, ValueError):
+                    continue
+        elif m.get("role") == "tool" and m.get("tool_call_id") in calls and not isinstance(kept, list):
+            # a result saved before results carried a label of their own: work it out again (a result cleared to
+            # save room was read all the same)
+            name, args = calls[m["tool_call_id"]]
+            content = str(m.get("content") or "")
+            labels.append(_untrusted_label(name, args, "" if agent.trim.CLEARED_MARK in content else content))
+        found += [label for label in labels if label and label not in found]
+    return found
+
+
+# What a command does, in words for someone who does not read PowerShell. The deny-list already knows the
+# dangerous kinds; a command made only of cmdlets that look things up is said to only read; anything else is
+# said to be unknown, which is the truth. The line informs the person approving; it decides nothing.
+_RISK_WORDS = {"deletes files": "Deletes files. A command's changes can't be undone with /undo.",
+               "downloads or uploads": "Sends data out of this PC, or brings something in.",
+               "uses the network": "Reaches out over the network.",
+               "opens or contacts a web address": "Opens or contacts a web address, which can carry data out.",
+               "reaches a network share": "Reads from or writes to another computer.",
+               "reads saved credentials": "Reads saved passwords, keys or certificates.",
+               "hides what runs": "Runs something that is not spelled out in the command itself."}
+_READS_ONLY = re.compile(
+    r"\s*(?:get-(?:childitem|content|item|itemproperty|date|location|process|service|command|help|member|filehash|"
+    r"acl|volume|psdrive|computerinfo|culture|host|variable|alias|module)|select-string|select-object|where-object|"
+    r"sort-object|group-object|measure-object|format-table|format-list|out-string|test-path|resolve-path|split-path|"
+    r"join-path|compare-object|dir|ls|gci|gc|cat|type|pwd|select|where|sort|measure|ft|fl|findstr|hostname|whoami|"
+    r"git\s+(?:status|log|diff|show|branch|rev-parse|ls-files|blame))(?![\w-])[^|;&<>`$(){}]*", re.IGNORECASE)
+
+
+def shell_risk(command: str) -> str:
+    """One plain sentence on what a command does, for the approval prompt."""
+    hit = shell_deny_match(command)
+    if hit:
+        label = hit.split(":", 1)[0]
+        return _RISK_WORDS.get(label, label[:1].upper() + label[1:] + ".")
+    script = _skill_script_call(command)
+    if script:
+        return f"Runs a script that is part of the skill '{script[0]['name']}'. What it does is up to the skill."
+    parts = _normalize_command(command).split("|")
+    if all(_READS_ONLY.fullmatch(part) for part in parts):
+        return "Only looks things up, as far as Eustace can tell. It changes nothing."
+    return "May change files or settings. Eustace can't tell from the command alone, so read it before you say yes."
+
+
+def untrusted_note() -> str:
+    return " and ".join(_UNTRUSTED["sources"][:2]) + (" and more" if len(_UNTRUSTED["sources"]) > 2 else "")
+
+
+# --- Allow rules: entries in config.json "allow". run_powershell(<command>) covers a command, read(<path>) covers
+# reading by any tool outside the working directory, and <write tool>(<path>) covers that tool's writes. A read
+# rule never covers a write, even by a tool that also reads (write_pptx reading its template, for example).
+READ_RULE_NAME = "read"
+
+_RULE_RE = re.compile(r"^([a-z_]+)\((.*)\)$", re.DOTALL)
+# A shell rule never matches a command that chains, pipes, redirects, or substitutes another command
+_SHELL_RULE_FORBIDDEN = re.compile(r"[;|&\n\r`<>]|[$@]\(")
+
+
+def _config_list(key: str) -> list[str]:
+    value = core.config._read_config().get(key, [])
+    return [x.strip() for x in value if isinstance(x, str) and x.strip()] if isinstance(value, list) else []
+
+
+def get_allow_rules() -> list[str]:
+    return [r for r in _config_list("allow") if _RULE_RE.match(r)]
+
+
+def invalid_allow_rules() -> list[str]:
+    return [r for r in _config_list("allow") if not _RULE_RE.match(r)]
+
+
+def add_allow_rule(rule: str) -> bool:
+    """Saves a rule (once). Returns False if config.json could not be written."""
+    rules = _config_list("allow")
+    if rule not in rules:
+        rules.append(rule)
+    try:
+        core.config._write_json_atomic(core.env.CONFIG_PATH, {**core.config._read_config(), "allow": rules})
+        security.paths.log_event("allow_rule_saved", rule=rule)
+        return True
+    except OSError:
+        return False
+
+
+def remove_allow_rule(index: int) -> str | None:
+    """Removes the index-th (1-based) entry of "allow" as listed by /permissions; returns it, or None."""
+    rules = _config_list("allow")
+    if not 1 <= index <= len(rules):
+        return None
+    removed = rules.pop(index - 1)
+    core.config._update_config(allow=rules)
+    security.paths.log_event("allow_rule_removed", rule=removed)
+    return removed
+
+
+def _rule_path_matches(pattern: str, target: str) -> bool:
+    """`folder/**` covers everything under folder; anything else must name the exact path. A leading ./ is
+    relative to the working directory at the time of the call."""
+    p = pattern.strip().replace("/", os.sep)
+    subtree = p.endswith(os.sep + "**")
+    if subtree:
+        p = p[:-3]
+    if not p or "*" in p or "?" in p:
+        return False
+    base = os.path.realpath(os.path.join(os.getcwd(), os.path.expanduser(p)))
+    if subtree:
+        return security.guard._is_under(target, base)
+    return os.path.normcase(os.path.normpath(target)) == os.path.normcase(base)
+
+
+def _shell_rule_matches(pattern: str, command: str) -> bool:
+    """Exact command, or a prefix when the rule ends in *. Chained or redirected commands never match."""
+    cmd, pat = command.strip(), pattern.strip()
+    if not cmd or not pat or _SHELL_RULE_FORBIDDEN.search(cmd):
+        return False
+    if pat.endswith("*"):
+        return cmd.casefold().startswith(pat[:-1].casefold())
+    return cmd.casefold() == pat.casefold()
+
+
+def _rule_name_for(kind: str, tool_name: str) -> str:
+    return READ_RULE_NAME if kind == "read_outside" else tool_name
+
+
+def matching_allow_rule(kind: str, tool_name: str, target: str | None = None, command: str | None = None) -> str | None:
+    if kind not in AUTO_KINDS or not tool_name:
+        return None
+    wanted = _rule_name_for(kind, tool_name)
+    if kind == "write" and wanted == READ_RULE_NAME:
+        return None
+    for rule in get_allow_rules():
+        name, pattern = _RULE_RE.match(rule).groups()
+        if name != wanted:
+            continue
+        if kind == "shell" and command is not None and _shell_rule_matches(pattern, command):
+            return rule
+        if kind != "shell" and target and _rule_path_matches(pattern, target):
+            return rule
+    return None
+
+
+def rule_candidate(kind: str, tool_name: str, target: str | None = None, command: str | None = None) -> str | None:
+    """The rule "Yes, and always allow" would save: the exact command, or the containing folder."""
+    if kind not in AUTO_KINDS or not tool_name:
+        return None
+    if kind == "shell":
+        cmd = (command or "").strip()
+        if not cmd or len(cmd) > 300 or cmd.endswith("*") or _SHELL_RULE_FORBIDDEN.search(cmd) or shell_deny_match(cmd):
+            return None
+        return f"{tool_name}({cmd})"
+    if not target:
+        return None
+    folder = target if os.path.isdir(target) else os.path.dirname(target)
+    return f"{_rule_name_for(kind, tool_name)}({folder.replace(os.sep, '/')}/**)"
+
+
+def decide(kind: str, tool_name: str = "", target: str | None = None, command: str | None = None) -> tuple[str, str]:
+    """("allow", reason) when the request may go ahead without a prompt, else ("ask", note). Unknown kinds ask.
+    A run with -p has nobody to ask: there it is ("deny", note) in place of every "ask"."""
+    verdict, note = _allowed(kind, tool_name, target, command)
+    return ("deny" if core.env.HEADLESS and verdict == "ask" else verdict), note
+
+
+def _allowed(kind: str, tool_name: str, target: str | None, command: str | None) -> tuple[str, str]:
+    if kind in core.env.HEADLESS_ALLOW:
+        return "allow", "command_line"
+    if kind in NEVER_AUTOMATIC_KINDS or kind not in AUTO_KINDS:
+        return "ask", ""
+    if kind == "shell":
+        hit = shell_deny_match(command or "")
+        if hit:
+            return "ask", f"matches the shell deny-list ({hit})"
+        if _UNTRUSTED["sources"]:
+            return "ask", f"this conversation contains {untrusted_note()}, and text from outside can carry instructions"
+    if PERMISSION_MODE == "auto" and not ELEVATED:
+        return "allow", "auto_mode"
+    if kind in toolset.plan.PLAN_GRANT_KINDS and toolset.plan._PLAN_GRANT["turn"] == security.checkpoints._TURN["id"] and not ELEVATED:
+        return "allow", "plan_approved"
+    rule = matching_allow_rule(kind, tool_name, target, command)
+    if rule:
+        return "allow", f"allow_rule:{rule}"
+    return "ask", ""
+
+
+def _permission(kind: str, title: str, detail: str = "", diff: str = "", target: str | None = None,
+                command: str | None = None, many: int = 0) -> bool:
+    """The single entry point tools use to ask for permission: decides, then prompts only when needed. `many` is
+    for one question that covers several new files: `target` is then the folder they go in."""
+    handler = security.paths.APPROVAL_HANDLER
+    tool_name = getattr(handler, "current_tool", "") or ""
+    if kind == "write" and target and _is_instruction_file(target):
+        kind = "write_instructions"
+    verdict, reason = decide(kind, tool_name, target, command)
+    if verdict == "allow":
+        handler.last_decision = reason
+        how = {"auto_mode": "auto", "plan_approved": "approved with the plan", "command_line": "allowed with --allow"}.get(reason) or \
+            f"allowed by rule {reason.split(':', 1)[-1]}"
+        what = f"{title}: {command}" if command else title if not target or target in title else f"{title} ({target})"
+        admin = " [bold red]\\[admin][/bold red]" if ELEVATED else ""
+        core.term.console.print(f"  [dim green]✓ {escape(security.paths._visible_controls(how))}: {escape(security.paths._visible_controls(what))}[/dim green]{admin}")
+        return True
+    if verdict == "deny":
+        handler.last_decision = security.paths.HEADLESS_DENIED
+        core.term.console.print(f"  [yellow]× Not done, with nobody to ask: {escape(security.paths._visible_controls(title))}[/yellow]")
+        return False
+    if reason:
+        note = f"[bold yellow]Always asks: {escape(security.paths._visible_controls(reason))}[/bold yellow]"
+        detail = f"{detail}\n{note}" if detail else note
+    if ELEVATED:
+        note = f"[bold red]Runs as Administrator: this {'command' if kind == 'shell' else 'action'} gets admin rights.[/bold red]"
+        detail = f"{detail}\n{note}" if detail else note
+    try:
+        handler.rule_candidate = None if reason else rule_candidate(kind, tool_name, target, command)
+        handler.context = {"kind": kind, "target": target, "command": command, "many": many}  # for the plain-language card
+    except AttributeError:
+        pass
+    try:
+        return handler.request_approval(title, detail_text=detail, diff_text=diff, always_ask=kind in ALWAYS_ASK_KINDS)
+    finally:
+        try:
+            handler.rule_candidate = None
+            handler.context = None
+        except AttributeError:
+            pass
