@@ -362,7 +362,9 @@ class UntrustedTextGapTests(unittest.TestCase):
 class CodeRootWriteTests(unittest.TestCase):
     def test_the_code_eustace_runs_from_cannot_be_written(self):
         import site
-        for p in (cli.__file__, os.path.join(os.path.dirname(os.path.realpath(cli.__file__)), "eustace.py"),
+        package = os.path.join(os.path.dirname(os.path.realpath(cli.__file__)), "eustace")
+        for p in (cli.__file__, package, os.path.join(package, "__main__.py"), os.path.join(package, "core", "base.py"),
+                  os.path.join(package, "toolset", "new_module.py"),
                   os.path.join(sys.prefix, "Lib", "site-packages", "evil.pth"),
                   os.path.join(sys.base_prefix, "Lib", "os.py")):
             with self.subTest(path=p):

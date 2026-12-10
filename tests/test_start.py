@@ -1005,22 +1005,25 @@ class UserInstallTests(unittest.TestCase):
 
 
 class PackagingTests(unittest.TestCase):
-    def test_the_package_ships_the_eustace_module_beside_cli(self):
+    def test_the_package_ships_cli_and_the_eustace_package_beside_it(self):
         with open(os.path.join(REPO, "pyproject.toml"), encoding="utf-8") as f:
-            self.assertIn('py-modules = ["cli", "eustace"]', f.read())
+            packaging = f.read()
+        self.assertIn('py-modules = ["cli"]', packaging)
+        self.assertIn('include = ["eustace", "eustace.*"]', packaging)
 
     def _import_eustace(self, cwd, first, safe_path=False):
-        """Runs eustace.py as "python -m eustace" would import it, with the given folder as the one Python was
-        started in and `first` at the head of the module path. Returns (what it imported as main, the path left)."""
-        with open(os.path.join(REPO, "eustace.py"), encoding="utf-8") as f:
+        """Runs eustace/__main__.py as "python -m eustace" would import it, with the given folder as the one Python
+        was started in and `first` at the head of the module path. Returns (what it imported as main, the path left)."""
+        entry = os.path.join(REPO, "eustace", "__main__.py")
+        with open(entry, encoding="utf-8") as f:
             source = f.read()
-        scope = {"__name__": "eustace", "__file__": os.path.join(REPO, "eustace.py")}  # imported, not run
+        scope = {"__name__": "eustace.__main__", "__file__": entry}  # imported, not run
         saved_path, saved_cwd = list(sys.path), os.getcwd()
         os.chdir(cwd)
         try:
             sys.path.insert(0, first)
             with mock.patch.object(sys, "flags", NS(safe_path=safe_path)):
-                exec(compile(source, "eustace.py", "exec"), scope)
+                exec(compile(source, entry, "exec"), scope)
             return scope["main"], list(sys.path)
         finally:
             os.chdir(saved_cwd)
@@ -1058,7 +1061,7 @@ class PackagingTests(unittest.TestCase):
             for name in ("cli.py", "rich.py", "openai.py"):
                 with open(os.path.join(work, name), "w") as f:
                     f.write("print('PLANTED'); raise SystemExit(7)\n")
-            env = dict(os.environ, PYTHONPATH=REPO)  # stands in for the install: eustace.py is found there
+            env = dict(os.environ, PYTHONPATH=REPO)  # stands in for the install: the eustace package is found there
             for flags in ([], ["-P"]):
                 done = subprocess.run([sys.executable] + flags + ["-m", "eustace", "--version"], cwd=work, env=env,
                                       capture_output=True, text=True, timeout=120)

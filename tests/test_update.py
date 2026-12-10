@@ -582,7 +582,7 @@ class InstallSourceTests(unittest.TestCase):
             for dist in table.values():
                 dist.site = site
             with mock.patch.object(importlib.metadata, "distribution", _dists(table)), \
-                    mock.patch.object(cli, "__file__", running_from or os.path.join(site, "cli.py")):
+                    mock.patch.object(cli, "CLI_FILE", running_from or os.path.join(site, "cli.py")):
                 return cli._install_source(), cli._installed_commit()
 
     def test_a_record_that_is_not_this_programs_own_is_ignored(self):

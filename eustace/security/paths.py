@@ -1,0 +1,711 @@
+"""Path canonicalization, the audit log, and the approval prompt."""
+
+import ctypes
+from ctypes import wintypes
+from datetime import datetime, timezone
+import difflib
+import fnmatch
+import hashlib
+import json
+import os
+import shutil
+import socket
+import stat
+from rich.markup import escape
+from rich.panel import Panel
+from rich.text import Text
+
+import eustace.security.guard  # noqa: F401  (the module before this one: see eustace/__init__.py)
+from eustace import agent, core, install, security, toolset, ui
+
+# ---------------------------------------------------------------------
+# Path canonicalization: every model-supplied path is reduced to the single
+# identity the filesystem call will use before any guard looks at it.
+# ---------------------------------------------------------------------
+
+_DEVICE_PREFIXES = ("\\\\?\\", "\\\\.\\", "//?/", "//./")
+
+
+def _canonical_path(raw: str) -> str:
+    """Returns the real, resolved path for a model-supplied spelling, or raises ValueError.
+
+    Rejects NT device prefixes (\\\\?\\, \\\\.\\), every UNC spelling (\\\\server\\share, incl. loopback admin
+    shares and \\\\.\\pipe\\), and NTFS alternate data streams (':' after the drive). realpath then
+    re-anchors 8.3 short names, directory junctions and symlinks. A result that still carries a device
+    prefix (reserved names such as 'nul', or paths too long to canonicalize) is rejected. A result on a
+    UNC share is accepted only when the caller used a mapped drive letter and the result stays under
+    that drive's real root.
+    """
+    s = str(raw)
+    if not s.strip():
+        raise ValueError("empty path")
+    if s.startswith(("\\\\", "//")) or s.startswith(_DEVICE_PREFIXES):
+        raise ValueError("UNC and device-namespace paths (\\\\server\\share, \\\\?\\, \\\\.\\) are not permitted")
+    absolute = os.path.abspath(s)
+    drive, rest = os.path.splitdrive(absolute)
+    if ":" in rest:
+        raise ValueError("NTFS alternate data streams (':' inside the path) are not permitted")
+    canon = os.path.realpath(absolute)
+    if canon.startswith(("\\\\?\\", "\\\\.\\")):
+        raise ValueError("path is unsupported (reserved device name, or too long to canonicalize)")
+    if canon.startswith("\\\\"):
+        # Mapped network drive (H:\x resolves to \\server\share\x). Stay within the drive the caller used.
+        if not (len(drive) == 2 and drive[1] == ":"):
+            raise ValueError("path resolves to a network location")
+        drive_root = os.path.realpath(drive + "\\")
+        if not drive_root.startswith("\\\\") or not security.guard._is_under(canon, drive_root):
+            raise ValueError("path resolves to a network location outside the mapped drive")
+    return canon
+
+
+def _resolve_model_path(raw: str) -> tuple[str | None, str | None]:
+    """(canonical_path, None) or (None, 'Security Error: ...') for a model-supplied path."""
+    try:
+        return _canonical_path(raw), None
+    except ValueError as e:
+        return None, f"Security Error: path '{raw}' rejected: {e}."
+
+
+def _on_network_drive(path: str) -> bool:
+    """True when the path is on a network share: a \\\\server\\share path, or a drive letter mapped to one. Anyone
+    who can write to the share can change what is there, so instructions are not taken from it unasked."""
+    real = os.path.realpath(path)
+    if real.replace("/", "\\").startswith("\\\\") and not real.startswith("\\\\?\\") or real.upper().startswith("\\\\?\\UNC\\"):
+        return True
+    drive = os.path.splitdrive(real[4:] if real.startswith("\\\\?\\") else real)[0]
+    try:
+        return bool(drive) and toolset.desktop._kernel32.GetDriveTypeW(drive + "\\") == 4   # DRIVE_REMOTE
+    except Exception:
+        return False
+
+
+def network_instructions_allowed() -> bool:
+    """Whether instruction files and skills may be loaded from a network share: this PC's policy says so, or
+    the user set "allow_network_instructions": true in config.json."""
+    return bool(core.policy.POLICY["network_instructions"] or core.config._read_config().get("allow_network_instructions") is True)
+
+
+_NETWORK_SKIP_SAID: set[str] = set()
+
+
+def _skip_on_network_drive(path: str, what: str) -> bool:
+    """True, having said why once, when this instruction file or skills folder is on a network share and those
+    are not allowed."""
+    if network_instructions_allowed() or not _on_network_drive(path):
+        return False
+    key = os.path.normcase(path)
+    if key not in _NETWORK_SKIP_SAID:
+        _NETWORK_SKIP_SAID.add(key)
+        log_event("network_instructions_skipped", path=path)
+        core.term.console.print(f"  [dim yellow]Skipped {what} {escape(path)}: it is on a network drive, where other people can "
+                      "change it. /status says how to allow it.[/dim yellow]")
+    return True
+
+
+def _is_link_or_junction(path: str) -> bool:
+    """True only for NTFS symlinks and directory junctions (not OneDrive placeholders or AppExecLink stubs)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return getattr(st, "st_reparse_tag", 0) in (stat.IO_REPARSE_TAG_SYMLINK, stat.IO_REPARSE_TAG_MOUNT_POINT)
+
+
+def _has_link_component(canon: str) -> bool:
+    """True if the path or any ancestor (down to the drive root) is a symlink or junction."""
+    curr = canon
+    while True:
+        if _is_link_or_junction(curr):
+            return True
+        parent = os.path.dirname(curr)
+        if parent == curr:
+            return False
+        curr = parent
+
+
+def _workspace_root() -> str:
+    return os.path.realpath(os.getcwd())
+
+
+def _visible_controls(text: str) -> str:
+    """Makes every control character except newline and tab visible (\\xNN) so what is shown is what runs."""
+    out = []
+    for ch in str(text):
+        o = ord(ch)
+        if ch in "\n\t" or (0x20 <= o < 0x7F) or o >= 0xA0:
+            out.append(ch)
+        else:
+            out.append(f"\\x{o:02x}")
+    return "".join(out)
+
+
+def _sanitize_for_display(text: str) -> str:
+    """Normalizes CRLF then exposes any remaining control/escape characters before rendering model or tool text."""
+    return _visible_controls(str(text).replace("\r\n", "\n"))
+
+
+def _mark_of_the_web(path: str) -> None:
+    """Best-effort Zone.Identifier (ZoneId=3) so Office opens model-authored documents in Protected View."""
+    try:
+        with open(path + ":Zone.Identifier", "wb") as f:
+            f.write(b"[ZoneTransfer]\r\nZoneId=3\r\n")
+    except OSError:
+        pass
+
+
+def _head_lines(text: str, limit: int) -> str:
+    """The first `limit` lines of text, with an explicit count of what was left out. Approval previews use
+    this so a cut-off preview never looks like the whole content."""
+    lines = str(text).replace("\r\n", "\n").split("\n")
+    if len(lines) <= limit:
+        return "\n".join(lines)
+    return "\n".join(lines[:limit]) + f"\n... (+{len(lines) - limit} more lines not shown)"
+
+
+def _trusted_powershell() -> str | None:
+    """Locates a PowerShell host by absolute path, never from the current directory."""
+    candidates = []
+    pf = os.environ.get("ProgramFiles")
+    if pf:
+        candidates.append(os.path.join(pf, "PowerShell", "7", "pwsh.exe"))
+    sysroot = os.environ.get("SystemRoot", r"C:\Windows")
+    candidates.append(os.path.join(sysroot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"))
+    for c in candidates:
+        if os.path.isabs(c) and os.path.isfile(c):
+            return c
+    # Last resort: PATH lookup. shutil.which on Windows searches the cwd first unless
+    # NoDefaultCurrentDirectoryInExePath is set, so refuse anything relative or inside the workspace.
+    ws = _workspace_root()
+    for name in ("pwsh", "powershell"):
+        found = shutil.which(name)
+        if found and os.path.isabs(found) and not security.guard._is_under(os.path.realpath(found), ws):
+            return found
+    return None
+
+
+_deny_cache: tuple = (None, None, frozenset())  # (path, mtime, patterns)
+
+
+def _load_custom_deny_patterns() -> frozenset[str]:
+    """Optional user/unit-defined deny patterns from ~/.eustace/deny_paths.txt. Called for every path checked
+    (thousands of times per search), so the parsed file is reused until its modification time changes."""
+    global _deny_cache
+    try:
+        mtime = os.stat(security.guard.DENY_LIST_PATH).st_mtime_ns
+    except OSError:
+        return frozenset()
+    if _deny_cache[:2] != (security.guard.DENY_LIST_PATH, mtime):
+        try:
+            with open(security.guard.DENY_LIST_PATH, "r", encoding="utf-8-sig") as f:
+                lines = (line.strip() for line in f)
+                patterns = frozenset(line for line in lines if line and not line.startswith("#"))
+        except OSError:
+            return frozenset()
+        _deny_cache = (security.guard.DENY_LIST_PATH, mtime, patterns)
+    return _deny_cache[2]
+
+
+def _in_loaded_skill(canon: str) -> bool:
+    """True for the folder of a skill loaded in this session, and for anything inside it."""
+    return any(security.guard._is_under(canon, s["dir"]) for s in agent.skills.SKILLS.values())
+
+
+def _skills_root_of(canon: str) -> str | None:
+    """The skills folder (~/.eustace/skills and the like) that a path is in, if any."""
+    return next((root for root, _, _ in agent.skills._skill_roots(os.getcwd()) if security.guard._is_under(canon, root)), None)
+
+
+def _skill_read_hint(canon: str) -> str:
+    """What to say in place of a bare refusal when a read tool is pointed into a skills folder it may not
+    read: the skill there is not loaded, and looking for another way in only wastes the user's credits."""
+    root = _skills_root_of(canon)
+    if root is None or _in_loaded_skill(canon):
+        return ""
+    rel = os.path.relpath(canon, root)
+    folder = "" if rel in (".", "") else rel.split(os.sep)[0]
+    if not folder:
+        return (" Skills are not browsed as files: the Skills list in your instructions names the ones loaded, "
+                "and load_skill reads one.")
+    return (f" The skill in '{folder}' is not loaded in this session, so its files are not read. Call "
+            f"load_skill(\"{folder}\"): it looks for the skill again and says why if it cannot be loaded. Do "
+            "not look for another way to read it.")
+
+
+def _is_sensitive_canon(canon: str, reading: bool = False) -> bool:
+    """Lexical guard for an ALREADY canonical path: secrets patterns, deny list, credential dirs, Eustace homes.
+    `reading` is for the tools that only read: the files of a skill loaded in this session are then allowed
+    although they are in Eustace's home, because a skill's scripts, templates and reference files are there to
+    be used. Secrets patterns and the deny list apply to them all the same, and nothing may write there."""
+    name = os.path.basename(canon)
+    norm_target = os.path.normcase(os.path.normpath(canon))
+    all_patterns = security.guard.SENSITIVE_PATTERNS | _load_custom_deny_patterns()
+    for pat in all_patterns:
+        if fnmatch.fnmatch(name.lower(), pat.lower()) or fnmatch.fnmatch(norm_target, pat.lower()):
+            return True
+    if any(security.guard._is_under(canon, d) for d in security.guard.SENSITIVE_DIRS):
+        return True
+    if reading and _in_loaded_skill(canon):
+        return False
+    return any(security.guard._is_under(canon, h) for h in security.guard.PROTECTED_HOMES)
+
+
+def _is_protected_path(target: str) -> bool:
+    """True if the model must never write here: the Windows and Program Files trees, the Startup folders,
+    PowerShell profile scripts (the last two run code automatically at logon or shell start), and the code
+    Eustace itself runs from (CODE_ROOTS, _OWN_CODE): a write there would run at the next start, before any check."""
+    if any(security.guard._is_under(target, root) for root in security.guard.PROTECTED_ROOTS + security.guard.CODE_ROOTS):
+        return True
+    if any(security.guard._is_under(target, own) for own in security.guard._OWN_CODE):
+        return True
+    folder, name = os.path.split(os.path.normpath(target).lower())
+    return fnmatch.fnmatch(name, "*profile.ps1") and os.path.basename(folder) in ("windowspowershell", "powershell")
+
+
+def _recheck_after_approval(canon: str, writing: bool = True) -> str | None:
+    """Re-validates an approved destination immediately before the sink; returns an error string to abort."""
+    try:
+        again = _canonical_path(canon)
+    except ValueError as e:
+        return f"Security Error: destination no longer canonicalizes after approval ({e}); operation aborted."
+    if os.path.normcase(again) != os.path.normcase(canon):
+        return "Security Error: destination changed between approval and execution; operation aborted."
+    if (writing and _is_protected_path(canon)) or _is_sensitive_canon(canon):
+        return "Security Error: destination became protected after approval; operation aborted."
+    if _has_link_component(canon):
+        return "Security Error: destination passes through a symlink or junction; operation aborted."
+    return None
+
+
+def _guard_write(path: str, ext: tuple[str, ...] = ()) -> tuple[str | None, str | None]:
+    """(canonical target, None) when the model may write to `path`, else (None, error for the model).
+    `ext` lists the accepted extensions; the first is appended when the path has none of them. Every tool
+    that writes goes through here, so they all apply the same checks to the same canonical path."""
+    target, err = _resolve_model_path(path)
+    if not err and ext and not target.lower().endswith(ext):
+        target, err = _resolve_model_path(target + ext[0])  # resolve again: the final name may be a link
+    if err:
+        return None, err
+    if _is_protected_path(target):
+        return None, "Security Error: Writing to system folders is strictly prohibited."
+    if _is_sensitive_canon(target):
+        return None, f"Security Error: Writing to protected path '{path}' is prohibited."
+    return target, None
+
+
+def _approve_and_recheck(target: str, title: str, detail: str = "", diff: str = "", writing: bool = True) -> str | None:
+    """Asks for permission, then re-validates the target right before the caller acts on it. A write is
+    checkpointed for /undo once it is cleared. Returns None to go ahead or the message to hand back to the model."""
+    if not security.permissions._permission("write" if writing else "open_file", title, detail, diff, target=target):
+        return "Operation aborted: User did NOT approve this action."
+    err = _recheck_after_approval(target, writing)
+    if err is None and writing:
+        security.checkpoints._checkpoint(target)
+    return err
+
+
+def _confirm_outside_workspace(canon: str, action: str) -> bool:
+    """Reads inside the working directory stay approval-free; anything else needs permission like a write."""
+    ws = _workspace_root()
+    if security.guard._is_under(canon, ws) or _in_loaded_skill(canon):   # a loaded skill's own files are part of its instructions
+        return True
+    return security.permissions._permission(
+        "read_outside",
+        f"{action} outside the working directory",
+        f"[dim]Path:      {escape(_visible_controls(canon))}\nWorkspace: {escape(ws)}[/dim]",
+        target=canon,
+    )
+
+
+def _check_phi_guardrail(target: str, content: str = "") -> str | None:
+    """Returns a security error string if the filename or content appears to contain PHI."""
+    name = os.path.basename(target).lower()
+    if any(fnmatch.fnmatch(name, pat) for pat in security.guard.PHI_FILENAME_PATTERNS):
+        return (
+            f"Security Policy Block: '{name}' matches a Protected Health Information (PHI) "
+            "filename pattern. Processing PHI (such as medical records) is strictly prohibited."
+        )
+    if content and security.guard.PHI_CONTENT_REGEX.search(content):
+        return (
+            f"Security Policy Block: '{name}' contains Protected Health Information (PHI) "
+            "markers. While CUI and PII are authorized, processing PHI is strictly prohibited."
+        )
+    return None
+
+
+_AUDIT_CONTENT_KEYS = {"content", "old_text", "new_text", "text", "html_body", "body"}
+
+
+def _audit_digest(value) -> str:
+    """Size and short hash of a value: enough to correlate log entries without storing the data itself."""
+    if isinstance(value, str):
+        blob, size = value, f"{len(value)} chars"
+    else:
+        blob, size = json.dumps(value, sort_keys=True, default=str), f"{type(value).__name__}, {len(value)} items"
+    return f"<{size}, sha256:{hashlib.sha256(blob.encode('utf-8', errors='replace')).hexdigest()[:12]}>"
+
+
+AUDIT_MAX_BYTES = 5_000_000   # past this the file is set aside as audit.1.jsonl at the next start (see _rotate_audit_log)
+EVENT_LOG_SOURCE = "Eustace"  # the name the records carry in the Windows Application log
+_AUDIT_STATE = {"warned": False, "event_log": None}
+
+
+def _audit_who() -> dict:
+    """What every record says about where it was written: the account, the PC, the Eustace that wrote it, and the
+    conversation and request it belongs to."""
+    return {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "user": os.environ.get("USERNAME") or os.environ.get("USER") or "",
+        "pc": os.environ.get("COMPUTERNAME") or socket.gethostname(),
+        "version": core.base.VERSION,
+        "conversation": agent.sessions.AUTOSAVE_NAME,
+        "turn": security.checkpoints._TURN["id"],
+        "mode": ("headless-" if core.env.HEADLESS else "") + security.permissions.PERMISSION_MODE,
+        "backend": core.backend.BACKEND_NAME,
+        "model": core.models.MODEL,
+        "cwd": os.getcwd(),
+    }
+
+
+def _event_log_wanted() -> bool:
+    return install.startcmd._on_windows() and core.config._read_config().get("event_log") is True
+
+
+def _to_event_log(line: str) -> None:
+    """The same record in the Windows Application log, for a PC whose logs are collected centrally. Off unless
+    config.json has "event_log": true. The source is not registered (that takes an administrator), so Event
+    Viewer shows a line about a missing description above the record; the record itself is whole."""
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    advapi.RegisterEventSourceW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+    advapi.RegisterEventSourceW.restype = wintypes.HANDLE
+    advapi.ReportEventW.argtypes = [wintypes.HANDLE, wintypes.WORD, wintypes.WORD, wintypes.DWORD, ctypes.c_void_p,
+                                    wintypes.WORD, wintypes.DWORD, ctypes.POINTER(wintypes.LPCWSTR), ctypes.c_void_p]
+    advapi.ReportEventW.restype = wintypes.BOOL
+    advapi.DeregisterEventSource.argtypes = [wintypes.HANDLE]
+    handle = advapi.RegisterEventSourceW(None, EVENT_LOG_SOURCE)
+    if not handle:
+        raise OSError(f"the Windows event log could not be opened (error {ctypes.get_last_error()})")
+    try:
+        strings = (wintypes.LPCWSTR * 1)(line[:30000])   # one string of an event holds at most 31,839 characters
+        if not advapi.ReportEventW(handle, 0x0004, 0, 1, None, 1, 0, strings, None):   # EVENTLOG_INFORMATION_TYPE
+            raise OSError(f"the Windows event log refused the record (error {ctypes.get_last_error()})")
+    finally:
+        advapi.DeregisterEventSource(handle)
+
+
+def _write_audit(record: dict) -> None:
+    """One record to the audit file and, on Windows, to the Application event log. A record that cannot be
+    written is said on screen once per run: work goes on, and the user knows it is not being recorded."""
+    line = json.dumps(record, ensure_ascii=False, default=str)
+    problem = ""
+    try:
+        os.makedirs(core.env.EUSTACE_HOME, exist_ok=True)
+        with open(security.guard.AUDIT_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception as e:
+        problem = f"{security.guard.AUDIT_LOG_PATH}: {e}"
+    try:
+        if _event_log_wanted() and _AUDIT_STATE["event_log"] is not False:
+            _to_event_log(line)
+            _AUDIT_STATE["event_log"] = True
+    except Exception as e:
+        _AUDIT_STATE["event_log"] = False   # not tried again this run; the file still gets every record
+        install.font._LOG.warning("audit: %s", e)
+    if problem and not _AUDIT_STATE["warned"]:
+        _AUDIT_STATE["warned"] = True
+        install.font._LOG.warning("audit: %s", problem)
+        try:
+            core.term.console.print(f"  [bold yellow]The audit log could not be written ({escape(problem)}). Eustace keeps "
+                          "working, but what it does is not being recorded.[/bold yellow]")
+        except Exception:
+            pass
+
+
+def _rotate_audit_log() -> None:
+    """A full audit log becomes audit.1.jsonl (taking the place of the one before it) and a new one is started,
+    so the file never grows without limit and no record goes before a whole newer file has been written."""
+    try:
+        if os.path.getsize(security.guard.AUDIT_LOG_PATH) > AUDIT_MAX_BYTES:
+            os.replace(security.guard.AUDIT_LOG_PATH, security.guard.AUDIT_LOG_PATH[:-len(".jsonl")] + ".1.jsonl")
+    except OSError:
+        pass
+
+
+def log_event(event: str, **details) -> None:
+    """A record of something other than a tool call: Eustace starting, a mode switched, a file or skill trusted,
+    a rule saved or removed, the service's address or key changed, a request received, an update. Text the user
+    typed or a file contains appears as size + hash, like everywhere else in the log."""
+    try:
+        _write_audit({**_audit_who(), "event": event, **{k: v for k, v in details.items() if v not in (None, "")}})
+    except Exception:
+        pass
+
+
+def log_audit_event(tool_name: str, args: dict, decision: str, result: str):
+    """Appends a structured audit record to ~/.eustace/audit.jsonl.
+
+    The log records what was done, not the data it touched: file contents, document values and tool output
+    appear only as size + hash. Paths, commands, and error text are kept verbatim."""
+    try:
+        safe_args = {}
+        for k, v in args.items():
+            if isinstance(v, (dict, list)) or (isinstance(v, str) and (k in _AUDIT_CONTENT_KEYS or (len(v) > 200 and k != "command"))):
+                safe_args[k] = _audit_digest(v)
+            else:
+                safe_args[k] = v
+
+        res_str = str(result)
+        failed = res_str.startswith(("Error", "Security", "Operation aborted"))
+        _write_audit({
+            **_audit_who(),
+            "event": "tool",
+            "tool": tool_name,
+            "args": safe_args,
+            "decision": decision,
+            "status": "error" if failed else "ok",
+            "result_preview": res_str[:200] if failed or res_str.startswith("Success") else _audit_digest(res_str),
+        })
+    except Exception:
+        pass
+
+
+def build_unified_diff(old_text: str, new_text: str, path: str) -> str:
+    """Generates a unified diff string between old_text and new_text."""
+    lines = list(difflib.unified_diff(
+        old_text.splitlines(),
+        new_text.splitlines(),
+        fromfile=f"a/{os.path.basename(path)}",
+        tofile=f"b/{os.path.basename(path)}",
+        n=3,
+        lineterm="",
+    ))
+    # Lines are compared without their endings (joining them with endings ran the last two together when the
+    # text had no final newline), so say explicitly when the only difference left is that final newline.
+    if old_text and new_text and old_text.endswith("\n") != new_text.endswith("\n"):
+        lines.append("\\ Final newline " + ("removed" if old_text.endswith("\n") else "added"))
+    return "\n".join(lines)
+
+
+class CLIApprovalHandler:
+    """Approval prompt with a diff preview: an arrow-key menu on a real console, a typed letter otherwise.
+    "Approve all" covers further calls of the *same tool* for the rest of the session (until Eustace closes, /new, or
+    /resume); requests marked always_ask (shell commands, access outside the working directory, dev-mode data
+    warnings, instruction files) are never covered by it. Callers go through _permission(), which decides first
+    whether the prompt is needed at all (auto mode, allow rules)."""
+
+    def __init__(self):
+        self.approved_tools: set[str] = set()
+        self.current_tool = ""   # set by the agent loop before each tool runs
+        self.last_decision = "auto"
+        self.last_feedback = ""  # what the user typed when denying with "tell Eustace what to do instead"
+        self.rule_candidate = None  # set by _permission(): the allow rule "Yes, and always allow" would save
+        self.context = None         # set by _permission(): {"kind", "target", "command"} of the request
+
+    def reset_turn(self):
+        self.last_decision = "auto"
+
+    def reset_session(self):
+        """A new conversation (/new, /resume) forgets what was approved for the old one."""
+        self.approved_tools.clear()
+        self.last_decision = "auto"
+
+    def request_approval(self, action_title: str, detail_text: str = "", diff_text: str = "", always_ask: bool = False) -> bool:
+        # Bind the display to the bytes that will act: control characters (CR, ESC, VT, FF...) that rich
+        # would silently drop or the terminal would interpret are made visible before anything is rendered.
+        action_title = _visible_controls(action_title)
+        if not always_ask and self.current_tool in self.approved_tools:
+            self.last_decision = "approved_all_session"
+            core.term.console.print(f"  [dim green]✓ Auto-approved ({escape(self.current_tool)} this session): {escape(action_title)}[/dim green]")
+            return True
+
+        self.last_feedback = ""
+        rows = ui.widgets._diff_rows(_visible_controls(diff_text.replace("\r\n", "\n"))) if diff_text else []
+        hidden = len(rows) - DIFF_PREVIEW_LINES
+        width = max(core.term.console.width - 4, 40)
+        if rows:
+            body = ui.widgets._render_diff(rows[:DIFF_PREVIEW_LINES], width)
+            if hidden > 0:
+                body.append(f"\n... ({hidden} more diff lines; press V to view all of them)", style="dim")
+        else:
+            body = detail_text or escape(action_title)
+
+        can_approve_all = not always_ask and bool(self.current_tool)
+        rule = self.rule_candidate
+        interactive = ui.screen.SCREEN is not None
+        keys = "[bold yellow]\\[Y][/bold yellow] Approve   [bold yellow]\\[N][/bold yellow] Deny"
+        if can_approve_all:
+            keys += f"   [bold yellow]\\[A][/bold yellow] Approve all {escape(self.current_tool)} this session"
+        if rule:
+            keys += f"   [bold yellow]\\[R][/bold yellow] Always allow {escape(_visible_controls(rule))}"
+        if hidden > 0:
+            keys += "   [bold yellow]\\[V][/bold yellow] View Full Diff"
+
+        cut = False
+        core.term.console.print()
+        if ui.screen.SCREEN is not None and self.context:
+            cut = self._plain_card(action_title, detail_text, diff_text)
+        else:
+            if rows and detail_text:
+                core.term.console.print(f"  {detail_text}")
+            core.term.console.print(
+                Panel(
+                    body,
+                    title=f"[bold yellow]! Approval Required: {escape(action_title)}[/bold yellow]",
+                    subtitle=None if interactive else keys,
+                    border_style="yellow",
+                    box=ui.status._panel_box(),
+                    padding=(0, 1),
+                )
+            )
+
+        while True:
+            choice = (self._ask_menu(can_approve_all, hidden > 0 or cut, rule) if interactive
+                      else self._ask_typed(can_approve_all, hidden > 0 or cut, rule))
+            if choice != "view":
+                break
+            core.term.console.print(ui.widgets._render_diff(rows, max(core.term.console.width, 40)))
+
+        if choice == "rule":
+            saved = security.permissions.add_allow_rule(rule)
+            core.term.console.print(f"  [dim green]✓ Approved, and {'saved' if saved else 'could not save'} the rule "
+                          f"{escape(_visible_controls(rule))}[/dim green]")
+            self.last_decision = "approved_rule_saved" if saved else "approved_user"
+            return True
+        if choice == "all":
+            self.approved_tools.add(self.current_tool)
+            self.last_decision = "approved_all_session"
+            return True
+        if choice == "yes":
+            self.last_decision = "approved_user"
+            return True
+
+        self.last_decision = "denied_user"
+        return False
+
+    PLAIN_PREVIEW_LINES = 6
+
+    def _plain_card(self, action_title: str, detail_text: str, diff_text: str) -> bool:
+        """The full-screen view's approval card: what will happen, in plain words, with a short preview. Nothing
+        is left out that the plain prompt's panel shows: the file's folder is named, a command is shown whole, every
+        warning in detail_text is printed, and V shows every changed line. Returns whether the preview was cut."""
+        more = 0
+        kind, target, command = (self.context.get(k) for k in ("kind", "target", "command"))
+        name = _visible_controls(os.path.basename(target or "")) or _visible_controls(target or "")
+        where = _visible_controls(security.checkpoints._friendly_folder(os.path.dirname(target))) if target else ""
+        body = Text()
+        if kind == "write" and target and self.context.get("many"):
+            many = self.context["many"]
+            head = "Save these files?" if many != 1 else "Save this file?"
+            body.append(f"Eustace wants to save {many} new file{'s' if many != 1 else ''} in ")
+            body.append(_visible_controls(security.checkpoints._friendly_folder(target)), style="bold")
+            body.append(".\n")
+            body.append("Nothing you have will be replaced. You can undo it afterwards.", style="dim")
+        elif kind in ("write", "write_instructions") and target:
+            exists = os.path.isfile(target)
+            head = "Change this file?" if exists else "Save this file?"
+            body.append(f"Eustace wants to {'change' if exists else 'create'} ")
+            body.append(name, style="bold")
+            body.append(f" in {where}.\n")
+            body.append("You can put it back afterwards with /undo." if exists else
+                        "It's a new file, so nothing you have will be replaced. You can undo it afterwards.", style="dim")
+            if kind == "write_instructions":
+                body.append("\nThis file changes how Eustace behaves or runs by itself later, so it always asks.", style="yellow")
+        elif kind == "shell":
+            head = "Run this command?"
+            body.append(_visible_controls(command or action_title), style="bold")
+            body.append("\nWhat a command changes can't be put back with /undo.", style="dim")
+        elif kind == "read_outside":
+            head = "Look outside your working folder?"
+            body.append(f"{action_title.replace(' outside the working directory', '')}: ")
+            body.append(name, style="bold")
+            body.append(f" in {where}." if where else ".")
+        elif kind == "web_search":
+            head = "Search the web?"
+            body.append("Eustace wants to search for:\n")
+            body.append(_visible_controls(command or ""), style="bold")
+            body.append("\nThese words leave this PC for a public web search. Check that they hold nothing sensitive.", style="dim")
+        elif kind == "open_file":
+            head = "Open this?"
+            body.append("Eustace wants to open ")
+            body.append(name, style="bold")
+            body.append(f" in {where}, in the program Windows uses for it.")
+        elif kind == "outlook_setup":
+            head = "Change your Outlook setup?"
+            body.append("Eustace wants to: ")
+            body.append(_visible_controls(action_title), style="bold")
+        else:
+            head = "Allow this?"
+            body.append(action_title)
+        lines = diff_text.replace("\r\n", "\n").split("\n") if diff_text else []
+        added = [ln[1:] for ln in lines if ln.startswith("+") and not ln.startswith("+++")]
+        removed = [ln[1:] for ln in lines if ln.startswith("-") and not ln.startswith("---")]
+        if added or removed:
+            if removed:
+                body.append(f"\n\n{len(added)} line{'s' if len(added) != 1 else ''} added, {len(removed)} removed:", style="dim")
+            else:
+                body.append("\n\nIt starts like this:" if len(added) > self.PLAIN_PREVIEW_LINES else "\n\nWhat it will say:", style="dim")
+            shown = ([("- ", ln, "red") for ln in removed] + [("+ ", ln, "green") for ln in added]) if removed \
+                else [("", ln, "") for ln in added]
+            for mark, ln, style in shown[:self.PLAIN_PREVIEW_LINES]:
+                body.append("\n  " + mark + _visible_controls(ln)[:200], style=style)
+            more = len(shown) - self.PLAIN_PREVIEW_LINES
+            if more > 0:
+                body.append(f"\n  ... and {more} more line{'s' if more != 1 else ''} (press V to see every change)", style="dim")
+        core.term.console.print(Panel(body, title=f"[bold yellow]{head}[/bold yellow]", title_align="left", border_style="yellow",
+                            box=ui.status._panel_box(), padding=(0, 1)))
+        if detail_text:
+            core.term.console.print(f"  {detail_text}")
+        if target:
+            ui.screen._detail(f"  [dim]{escape(_visible_controls(action_title))}[/dim]")
+        return more > 0
+
+    def _ask_typed(self, can_approve_all: bool, can_view: bool, rule: str | None = None) -> str:
+        """Plain typed prompt (no real console, EUSTACE_PLAIN=1, or prompt_toolkit unavailable)."""
+        options = ["y", "n"] + (["a"] if can_approve_all else []) + (["r"] if rule else []) + (["v"] if can_view else [])
+        core.term.console.print(f"  [bold yellow]Choice ({'/'.join(options)}) \\[default: N]:[/bold yellow] ", end="")
+        # Whole-word answers only: stray typed-ahead text that merely starts with "y" must not approve
+        answer = ui.screen._typed().strip().lower()
+        if answer in ("v", "view") and can_view:
+            return "view"
+        if answer in ("a", "all") and can_approve_all:
+            return "all"
+        if answer in ("r", "rule") and rule:
+            return "rule"
+        return "yes" if answer in ("y", "yes") else "no"
+
+    def _ask_menu(self, can_approve_all: bool, can_view: bool, rule: str | None = None) -> str:
+        """Arrow-key menu. Choosing "tell Eustace what to do instead" denies the action and records the user's
+        words in last_feedback, which the agent loop passes to the model with the tool result."""
+        plain = ui.screen.SCREEN is not None and bool(self.context)
+        kind = (self.context or {}).get("kind")
+        yes = {"write": "Yes, save it", "write_instructions": "Yes, save it", "shell": "Yes, run it",
+               "web_search": "Yes, search"}.get(kind, "Yes") if plain else "Yes"
+        options = [("yes", yes)]
+        if can_approve_all:
+            options.append(("all", "Yes, and don't ask again for this kind of change this session" if plain
+                            else f"Yes, and don't ask again for {self.current_tool} this session"))
+        options.append(("tell", "No, and tell Eustace what to do instead"))
+        if rule:  # last, so the numbers of the existing choices never move (3 stays "No" where it was)
+            options.append(("rule", f"Yes, and always allow {_visible_controls(rule)}"))
+        choice = ui.widgets._ask_menu("Do you want to proceed?", options, allow_view=can_view)
+        if choice == "tell":
+            self.last_feedback = ui.widgets._ask_line("What should Eustace do instead? ")
+            core.term.console.print(f"  [dim]× Denied{': ' + escape(_sanitize_for_display(self.last_feedback)) if self.last_feedback else ''}[/dim]")
+            return "no"
+        core.term.console.print({"yes": "  [dim green]✓ Approved[/dim green]", "all": f"  [dim green]✓ Approved, and for further {escape(self.current_tool)} calls this session[/dim green]",
+                       "view": "", None: "  [dim]× Denied[/dim]"}.get(choice, ""))
+        return choice or "no"
+
+
+DIFF_PREVIEW_LINES = 100
+# A run with -p has nobody to ask. What would have asked is refused, and the model is told why, so it finishes
+# what it can and says what it left undone instead of trying another way in.
+HEADLESS_DENIED = "denied_nobody_to_ask"
+HEADLESS_DENIAL_NOTE = (
+    "Nobody is here to approve this: Eustace is carrying out one request by itself, with no window. Do not try "
+    "it again or look for another way to do the same thing. Finish what needs no approval, and say in your "
+    "answer what was left undone and that it needed approval.")
+HEADLESS_NO_ANSWER = (
+    "Nobody is here to answer: Eustace is carrying out one request by itself, with no window. Use your best "
+    "judgment, and say in your answer what you assumed.")
+
+APPROVAL_HANDLER = CLIApprovalHandler()

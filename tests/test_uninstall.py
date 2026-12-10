@@ -10,7 +10,7 @@ import unittest
 from types import SimpleNamespace as NS
 from unittest import mock
 
-from _harness import cli
+from _harness import cli, program_source
 
 
 @contextlib.contextmanager
@@ -129,8 +129,7 @@ class UninstallTests(unittest.TestCase):
         cli_py = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cli.py")
         shown = subprocess.run([sys.executable, cli_py, "--help"], capture_output=True, text=True, timeout=120)
         self.assertIn("--uninstall", shown.stdout)
-        with open(cli_py, encoding="utf-8") as f:
-            source = f.read()
+        source = program_source()
         self.assertLess(source.index('if "--uninstall" in _ARGS'), source.index("DEV_MODE = "))
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertIsNotNone(cli.shell_deny_match("eustace --uninstall --yes"))

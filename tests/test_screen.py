@@ -7,7 +7,7 @@ import threading
 import time
 import unittest
 
-from _harness import cli, ScriptedClient, RecordingApproval, sandbox, text, call, typed, output
+from _harness import cli, ScriptedClient, RecordingApproval, sandbox, text, call, typed, output, program_source, program_files
 
 ENTER, DOWN, ESC, CTRL_C, CTRL_D, CTRL_O, PAGE_UP, PAGE_DOWN, SHIFT_TAB = "\r", "\x1b[B", "\x1b", "\x03", "\x04", "\x0f", "\x1b[5~", "\x1b[6~", "\x1b[Z"
 
@@ -475,9 +475,9 @@ class EndpointSettingTests(unittest.TestCase):
         self.assertEqual(cli.API_URL_ENV, "EUSTACE_API_URL")
         self.assertFalse(hasattr(cli, "DEFAULT_API_URL"))
         here = os.path.dirname(os.path.abspath(__file__))
-        for name in ("cli.py", "setup.ps1", "system_prompt.md", "pyproject.toml"):
-            with open(os.path.join(here, "..", name), encoding="utf-8") as f:
-                self.assertIsNone(re.search(r"https?://[\w.-]*genai\.mil", f.read(), re.I), name)
+        for path in program_files() + [os.path.join(here, "..", name) for name in ("setup.ps1", "system_prompt.md", "pyproject.toml")]:
+            with open(path, encoding="utf-8") as f:
+                self.assertIsNone(re.search(r"https?://[\w.-]*genai\.mil", f.read(), re.I), path)
 
     def test_the_service_is_named_from_its_address(self):
         self.assertEqual(cli._backend_name("https://api.anything.genai.mil/v1"), "GenAI.mil")
@@ -1746,8 +1746,7 @@ class PlainSymbolTests(unittest.TestCase):
                              set("╭╮╰╯"))
 
     def test_the_start_screen_already_knows_the_font(self):
-        with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cli.py"), encoding="utf-8") as f:
-            body = f.read()
+        body = program_source()
         body = body[body.index("def main():"):]
         self.assertLess(body.index("_adopt_star_font()"), body.index("_refresh_star()"))
         self.assertLess(body.index("_refresh_star()"), body.index("_run_fullscreen(_session)"))

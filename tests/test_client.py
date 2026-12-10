@@ -12,7 +12,7 @@ import time
 import unittest
 from unittest import mock
 
-from _harness import cli
+from _harness import cli, program_source
 
 FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures")
 
@@ -563,9 +563,7 @@ class NoCompiledPartsTests(unittest.TestCase):
             wanted = [line.strip().strip('",').lower() for line in f if line.startswith('    "')]
         for name in ("openai", "pydantic", "pydantic-core", "pydantic_core", "jiter", "httpx"):
             self.assertFalse([w for w in wanted if w.split("<")[0].split(">")[0].split("!")[0].split("=")[0].strip() == name], name)
-        with open(os.path.join(repo, "cli.py"), encoding="utf-8") as f:
-            source = f.read()
-        self.assertNotRegex(source, r"(?m)^\s*(from|import) (openai|pydantic|httpx|jiter)\b")
+        self.assertNotRegex(program_source(), r"(?m)^\s*(from|import) (openai|pydantic|httpx|jiter)\b")
 
 
 if __name__ == "__main__":

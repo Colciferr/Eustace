@@ -16,8 +16,24 @@ import time
 from types import SimpleNamespace as NS
 
 sys.argv = ["cli"]  # never let unittest flags reach cli's flag parser
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, REPO)
 import cli  # noqa: E402
+import eustace  # noqa: E402
+
+
+def program_files() -> list[str]:
+    """The files the program is made of: every module of the eustace package in the order they load, then cli.py."""
+    return [os.path.join(REPO, "eustace", *name.split(".")) + ".py" for name in eustace.MODULES] + [os.path.join(REPO, "cli.py")]
+
+
+def program_source() -> str:
+    """The program's whole text, in the order it runs when Eustace starts."""
+    parts = []
+    for path in program_files():
+        with open(path, encoding="utf-8") as f:
+            parts.append(f.read())
+    return "\n".join(parts)
 
 
 def text(s: str):

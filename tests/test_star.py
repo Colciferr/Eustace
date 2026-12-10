@@ -15,7 +15,7 @@ from unittest import mock
 
 from rich.cells import cell_len
 
-from _harness import cli, ScriptedClient, RecordingApproval, sandbox, text, typed, output
+from _harness import cli, ScriptedClient, RecordingApproval, sandbox, text, typed, output, program_source
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FONT = os.path.join(ROOT, "fonts", cli.STAR_FONT_FILE)
@@ -186,10 +186,9 @@ class FontFileTests(unittest.TestCase):
 
     def test_every_symbol_eustace_prints_is_in_the_font(self):
         # Seven symbols used to be in neither Consolas nor Cascadia Mono and showed as boxes. Anything added to
-        # cli.py later has to be a character the font can draw.
+        # the program later has to be a character the font can draw.
         cmap = Ttf(FONT).cmap()
-        with open(os.path.join(ROOT, "cli.py"), encoding="utf-8") as f:
-            used = {ch for ch in f.read() if ord(ch) > 126}
+        used = {ch for ch in program_source() if ord(ch) > 126}
         used.discard("\ufeff")  # a byte-order mark Eustace strips from files it reads; never printed
         self.assertEqual(sorted(ch for ch in used if ord(ch) not in cmap), [])
 
@@ -792,8 +791,7 @@ class InstallTests(unittest.TestCase):
                 self.assertEqual(printed.getvalue(), "")
 
     def test_the_font_check_comes_before_the_window_font_is_chosen(self):
-        with open(os.path.join(ROOT, "cli.py"), encoding="utf-8") as f:
-            source = f.read()
+        source = program_source()
         body = source[source.index("def main():"):]
         self.assertLess(body.index("_ensure_star_font()"), body.index("_adopt_star_font()"))
         self.assertLess(body.index("_setup_logging()"), body.index("_ensure_star_font()"))
@@ -846,8 +844,7 @@ class InstallTests(unittest.TestCase):
         shown = subprocess.run([sys.executable, cli_py, "--help"], capture_output=True, text=True, timeout=120)
         self.assertIn("--install-font", shown.stdout)
         self.assertIn("--remove-font", shown.stdout)
-        with open(cli_py, encoding="utf-8") as f:
-            source = f.read()
+        source = program_source()
         # both are handled where --update is: before the API client, the config or the console exist
         self.assertLess(source.index('if "--install-font" in _ARGS'), source.index("DEV_MODE = "))
         self.assertLess(source.index('if "--remove-font" in _ARGS'), source.index("DEV_MODE = "))

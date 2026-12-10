@@ -9,7 +9,7 @@ from unittest import mock
 
 from rich.console import Console
 
-from _harness import cli, ScriptedClient, RecordingApproval, sandbox, text, call, output
+from _harness import cli, ScriptedClient, RecordingApproval, sandbox, text, call, output, program_source
 from test_screen import fullscreen, bare_screen, mode, wait_for, ENTER, DOWN, ESC, CTRL_D
 from test_ui import keys
 
@@ -658,9 +658,7 @@ class ClassicPanelTests(unittest.TestCase):
             self.assertTrue(set("┌┐└┘") <= set(str(cli._panel_box())))
 
     def test_no_panel_asks_for_rounded_corners_outright(self):
-        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        with open(os.path.join(root, "cli.py"), encoding="utf-8") as f:
-            self.assertNotIn("box=box.ROUNDED", f.read())
+        self.assertNotIn("box=box.ROUNDED", program_source())
 
 
 class PersonaTests(unittest.TestCase):
