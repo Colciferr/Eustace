@@ -59,7 +59,7 @@ from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
-VERSION = "2.21.0"
+VERSION = "2.21.1"
 
 # When output is redirected to a file or pipe, Windows uses the ANSI code page, which cannot encode the symbols
 # printed here; degrade to "?" instead of crashing mid-turn.
@@ -4127,15 +4127,74 @@ def _user_shell_deny() -> list[tuple[re.Pattern, str]]:
     return out
 
 
+# --- A skill's own scripts. A skill that does its work with a script says to run it by its full path, and that
+# path is in Eustace's home, so the patterns above for .eustace and for script files made every such command ask,
+# in every mode. A command that does nothing but run one script of a skill is recognized here, and the deny-list
+# then reads only what comes after the script's path. Which skills: the user's own (~/.eustace/skills, which
+# Eustace cannot write to) and the ones that ship with Eustace. A skill from a project or from ~/.agents is
+# someone else's code, and its scripts ask as before.
+_OWN_SKILL_SOURCES = ("~/.eustace/skills", "built-in")
+_SHELL_WORD = r"""(?:"[^"$\n]+"|'[^'\n]+'|[^\s"'$;|&<>(){}]+)"""
+_SKILL_PYTHON_CALL = re.compile(r"(?:&\s*)?(?P<python>\$env:EUSTACE_PYTHON|" + _SHELL_WORD + r")\s+(?P<script>" + _SHELL_WORD
+                                + r")(?P<rest>\s[^\n]*)?", re.IGNORECASE)
+_SKILL_PS1_CALL = re.compile(r"(?:&\s*)?(?P<script>" + _SHELL_WORD + r")(?P<rest>\s[^\n]*)?", re.IGNORECASE)
+_PYTHON_NAMES = re.compile(r"(?:python[0-9.]*|py)(?:\.exe)?", re.IGNORECASE)
+
+
+def _own_skill_of(path: str) -> dict | None:
+    """The skill this file belongs to, when it is one of the user's own or built-in skills and its folder is
+    as it was when the skill was read: a script changed since then is not the one that was loaded."""
+    if re.sub(r"[\w .:\\/()+,@=-]", "", path):
+        return None   # a wildcard, a ~ or anything else PowerShell would read as more than a plain path
+    try:
+        canon = _canonical_path(path)
+    except (ValueError, OSError):
+        return None
+    if not os.path.isfile(canon) or _is_sensitive_canon(canon, reading=True):
+        return None
+    for skill in SKILLS.values():
+        if skill.get("source") in _OWN_SKILL_SOURCES and _is_under(canon, skill["dir"]) and not _same_path(canon, skill["dir"]):
+            return skill if _skill_digest(skill["dir"])[0] == skill["digest"] else None
+    return None
+
+
+def _skill_script_call(command: str) -> tuple[dict, str] | None:
+    """(the skill, what follows the script's path) when the whole command is one run of a script that belongs
+    to a skill: `python <script.py> ...`, `& $env:EUSTACE_PYTHON <script.py> ...` or `& <script.ps1> ...`, with
+    the script named by a plain path. A command that chains, pipes, redirects or substitutes is never one."""
+    if "`" in str(command):
+        return None   # the deny-list reads a command without its backticks; a path is taken only as it is written
+    norm = _normalize_command(command).strip()
+    found = _SKILL_PYTHON_CALL.fullmatch(norm)
+    if found:
+        python = found.group("python").strip("\"'")
+        ours = (python.lower() == "$env:eustace_python" or _PYTHON_NAMES.fullmatch(python)
+                or (os.path.isabs(python) and _same_path(python, sys.executable)))
+        if not ours or not found.group("script").strip("\"'").lower().endswith(".py"):
+            found = None
+    if not found:
+        found = _SKILL_PS1_CALL.fullmatch(norm)
+        if not found or not found.group("script").strip("\"'").lower().endswith(".ps1"):
+            return None
+    rest = found.group("rest") or ""
+    if _SHELL_RULE_FORBIDDEN.search(rest):
+        return None
+    skill = _own_skill_of(found.group("script").strip("\"'"))
+    return (skill, rest) if skill else None
+
+
 def shell_deny_match(command: str) -> str | None:
     """Why this command must always ask, or None. The built-in list cannot be shortened from config."""
     norm = _normalize_command(command)
+    script = _skill_script_call(command)
+    # the script itself is a skill's own; what it is given (a path into .eustace, a web address) is still read
+    listed = script[1] if script else norm
     for rx, label in _SHELL_DENY_COMPILED + _user_shell_deny():
-        m = rx.search(norm)
+        m = rx.search(listed)
         if m:
             return f"{label}: {m.group(0).strip()}"
-    runnable = _SHELL_RUNNABLE.search(norm)
-    if runnable and _SHELL_WRITES.search(norm):
+    runnable = _SHELL_RUNNABLE.search(listed)
+    if runnable and _SHELL_WRITES.search(listed):
         return f"writes a file that runs as code: {runnable.group(0)[1:].strip()}"
     low = norm.lower()
     for name in _SESSION_WRITTEN_SCRIPTS:
@@ -4288,6 +4347,9 @@ def shell_risk(command: str) -> str:
     if hit:
         label = hit.split(":", 1)[0]
         return _RISK_WORDS.get(label, label[:1].upper() + label[1:] + ".")
+    script = _skill_script_call(command)
+    if script:
+        return f"Runs a script that is part of the skill '{script[0]['name']}'. What it does is up to the skill."
     parts = _normalize_command(command).split("|")
     if all(_READS_ONLY.fullmatch(part) for part in parts):
         return "Only looks things up, as far as Eustace can tell. It changes nothing."
@@ -10661,6 +10723,7 @@ def _skill_load(name: str, file: str = "") -> tuple[str, bool]:
                   f"path; run scripts by their full path.]\n\n")
         if skill.get("parameters"):
             rows = "\n".join(f"- {p['label']}: {p['ask']}" + (" (needed before starting)" if p["required"] else "")
+                             + (f" Options: {'; '.join(p['options'])}." if p["options"] else "")
                              + (f" Usually: {p['default']}." if p["default"] else "") for p in skill["parameters"])
             text += ("\n\n## Details this skill works from\nTake each from the request when it is there. Ask with "
                      f"`ask_user` only for one that is needed before starting and missing.\n{rows}")
@@ -10865,6 +10928,13 @@ def _validate_tasks(raw) -> tuple[list[dict], str | None]:
 PLAN_APPROVED = "The user approved the plan"
 
 
+def _plan_notes_nudge() -> str:
+    """One sentence at the end of an approved plan's result: the scratchpad tool arrives with the plan, and a
+    model that is not told so here tends to leave it unused. Not said in a run with -p, which has no panel."""
+    return "" if HEADLESS else (" At each milestone, put what you found and what you are assuming in your notes "
+                                "with scratchpad, so the user can follow along.")
+
+
 def _ask_plan(can_skip_prompts: bool) -> tuple[str, str]:
     """(choice, what the user typed) with choice in go, go_files, change, cancel."""
     if _ui_enabled():
@@ -10918,7 +10988,7 @@ def propose_plan(summary: str, steps: list[str]) -> str:
         APPROVAL_HANDLER.last_decision = "auto_mode"
         set_tasks(pending)
         return (f"{PLAN_APPROVED} (auto mode is on). Carry it out, and keep the checklist current with update_tasks; "
-                "it starts with every step pending.")
+                "it starts with every step pending." + _plan_notes_nudge())
 
     if HEADLESS:
         set_tasks(pending)
@@ -10943,11 +11013,11 @@ def propose_plan(summary: str, steps: list[str]) -> str:
                       "(commands, email, and calendar still do)[/dim green]")
         return (f"{PLAN_APPROVED}, and said file reads and saves for this request need no further approval. "
                 "Commands, email, calendar, and clipboard actions still ask. Carry it out, and keep the "
-                "checklist current with update_tasks; it starts with every step pending.")
+                "checklist current with update_tasks; it starts with every step pending." + _plan_notes_nudge())
     APPROVAL_HANDLER.last_decision = "approved_user"
     console.print("  [dim green]✓ Plan approved[/dim green]")
     return (f"{PLAN_APPROVED}. Carry it out; each change still asks for the user's approval. Keep the checklist "
-            "current with update_tasks; it starts with every step pending.")
+            "current with update_tasks; it starts with every step pending." + _plan_notes_nudge())
 
 
 @tool(

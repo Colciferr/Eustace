@@ -1,6 +1,7 @@
 """Plan approval, the progress checklist, and /undo across requests and runs."""
 import json
 import os
+import re
 import unittest
 
 from _harness import cli, ScriptedClient, RecordingApproval, sandbox, text, call, typed, output, keys
@@ -135,6 +136,33 @@ class ProposePlanTests(_TurnState):
             self.assertIn("auto: plan accepted", output())
         self.assertTrue(result.startswith(cli.PLAN_APPROVED))
         self.assertEqual(len(cli._TASKS), 3)
+
+    def test_an_approved_plan_points_at_the_notes_once_and_plainly(self):
+        """2.21.1: the scratchpad tool arrives with the plan, so the result that starts the work says when to use
+        it. One sentence, no capitals for emphasis, and not in a run with -p, where the tool is never sent."""
+        nudge = cli._plan_notes_nudge()
+        self.assertIn("scratchpad", nudge)
+        self.assertEqual(nudge.count("."), 1)
+        self.assertLess(len(nudge), 140)
+        self.assertEqual(re.findall(r"\b[A-Z]{2,}\b", nudge), [])
+        with sandbox(approval=RecordingApproval()):
+            for mode, answers in (("auto", ()), ("default", ("y",)), ("default", ("f",))):
+                cli.PERMISSION_MODE = mode
+                self.new_turn()
+                with typed(*answers):
+                    result = cli.propose_plan("Summary.", STEPS)
+                self.assertTrue(result.startswith(cli.PLAN_APPROVED) and result.endswith(nudge), result)
+            self.new_turn()
+            with typed(""):
+                self.assertNotIn("scratchpad", cli.propose_plan("Summary.", STEPS))   # cancelled: no work, no notes
+            saved = cli.HEADLESS
+            cli.HEADLESS, cli.PERMISSION_MODE = True, "auto"
+            try:
+                self.new_turn()
+                self.assertNotIn("scratchpad", cli.propose_plan("Summary.", STEPS))
+                self.assertEqual(cli._plan_notes_nudge(), "")
+            finally:
+                cli.HEADLESS = saved
 
     def test_bad_plans_are_refused_before_anything_is_shown(self):
         with sandbox(approval=RecordingApproval()):
