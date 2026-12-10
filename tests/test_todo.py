@@ -237,8 +237,7 @@ class ToolTests(unittest.TestCase):
         with sandbox():
             cli.change_todos("add", texts=THREE)
             prompt = cli.build_system_prompt()
-        for phrase in ("# The user's to-do list", "`update_todo_list`", "It is not your checklist", "only when the user's latest message is about their to-dos",
-                       "do not write it out again"):
+        for phrase in ("# The user's to-do list", "`update_todo_list`", "It is not your checklist", "do not write the list out again"):
             self.assertIn(phrase, prompt)
         self.assertNotIn("Call the clinic", prompt)   # the list is never in the instructions: they stay the same bytes
 

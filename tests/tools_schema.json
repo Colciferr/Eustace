@@ -135,7 +135,7 @@
     "type": "function",
     "function": {
       "name": "run_powershell",
-      "description": "Run a PowerShell command on the user's local PC in the current working directory (e.g. git, pytest, builds, dir). Returns exit code, stdout and stderr. The user must manually approve every command, so keep each one purposeful.",
+      "description": "Run a PowerShell command on the user's local PC in the current working directory (file management, conversions, the occasional script). Returns exit code, stdout and stderr. The user may be asked to approve the command and sees it when asked.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -775,7 +775,7 @@
     "type": "function",
     "function": {
       "name": "manage_outlook_rules",
-      "description": "List the user's Classic Outlook mail rules, create a rule for arriving mail, switch a rule on or off, or remove one. A new rule needs at least one condition (when several are given, all must fit) and can tag the mail with categories, move it to a folder, or both. Always list first so a rule is not made twice. Rules that forward, redirect, or delete mail, and rules about specific people, cannot be made here.",
+      "description": "List the user's Classic Outlook mail rules, create a rule for arriving mail, switch a rule on or off, or remove one. A new rule needs at least one condition (when several are given, all must fit) and can tag the mail with categories, move it to a folder, or both. List first: a rule whose name is taken is refused. Rules that forward, redirect, or delete mail, and rules about specific people, cannot be made here.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -884,7 +884,7 @@
     "type": "function",
     "function": {
       "name": "load_skill",
-      "description": "Load a skill's full instructions (its SKILL.md), or a file the skill points to. Call it when a request matches a skill in the Skills list, before starting the work.",
+      "description": "Load a skill's full instructions (its SKILL.md), or a file the skill points to. Call it when a request matches a skill in the Skills list, or the user names a skill, before starting the work. A skill added or changed since Eustace started is found too. When a skill cannot be loaded, Eustace ends the turn and tells the user why: the work is not done without it unless the user then says to.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -907,7 +907,7 @@
     "type": "function",
     "function": {
       "name": "propose_plan",
-      "description": "Show the user a plan and wait for their answer before starting work with three or more steps, or work that saves files, drafts emails, or creates calendar events. Nothing may be changed until it is approved.",
+      "description": "Show the user a plan and wait for their answer. Nothing may be changed until it is approved.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1034,7 +1034,7 @@
     "type": "function",
     "function": {
       "name": "ask_user",
-      "description": "Ask the user a question and wait for the answer. Use it when a request is missing a detail that changes the result (which document, audience, length, format), offering likely answers as options. Needs no approval.",
+      "description": "Ask the user a question and wait for the answer, offering likely answers as options. Needs no approval.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1059,8 +1059,27 @@
   {
     "type": "function",
     "function": {
+      "name": "report_problem",
+      "description": "Report something that kept this request from being done as asked: a file that is not there, a key or a permission that was refused, a tool that gave back nothing or an error. Nobody is watching this run, so this is how whoever set it up finds out: the report goes to the run's error output and log, and the run ends with exit code 3. Afterwards do what can still be done, and say in your answer what was left out.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "problem": {
+            "type": "string",
+            "description": "What went wrong and what it kept you from doing, in one or two plain sentences. Name the file, folder, or tool."
+          }
+        },
+        "required": [
+          "problem"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
       "name": "load_tools",
-      "description": "Load a group of tools that is not in your tool list yet. You can call them from your next reply on. Groups: documents (create or change Word, Excel and PowerPoint files: write_docx, fill_docx_template, update_excel, write_pptx, edit_pptx); outlook (the inbox, the calendar, draft emails, emails to PDF: list_inbox, open_email, create_draft_email, emails_to_pdf, print_email_to_pdf, list_calendars, get_calendar); outlook_rules (Outlook mail rules and color categories: manage_outlook_rules, manage_outlook_categories); projects (a project's record and tracker spreadsheets: project_status, update_project, insert_tracker_row, update_tracker_row). When a request needs one of these and it is not in your list, load its group first; never say something cannot be done before checking here. Load only what the request needs.",
+      "description": "Load a group of tools that is not in your tool list yet. You can call them from your next reply on. Groups: documents (create or change Word, Excel and PowerPoint files: write_docx, fill_docx_template, update_excel, write_pptx, edit_pptx); outlook (the inbox, the calendar, draft emails, emails to PDF: list_inbox, open_email, create_draft_email, emails_to_pdf, print_email_to_pdf, list_calendars, get_calendar); outlook_rules (Outlook mail rules and color categories: manage_outlook_rules, manage_outlook_categories); projects (a project's record and tracker spreadsheets: project_status, update_project, insert_tracker_row, update_tracker_row). Load only what the request needs.",
       "parameters": {
         "type": "object",
         "properties": {

@@ -226,7 +226,8 @@ class ChecklistTests(_TurnState):
         with sandbox(approval=RecordingApproval()):
             prompt = cli.build_system_prompt()
         self.assertIn("propose_plan", prompt)
-        self.assertIn("not technical", prompt)
+        self.assertIn("not programmers", prompt)
+        self.assertIn("need no plan", prompt)
 
 
 class UndoAcrossRequestsTests(_TurnState):

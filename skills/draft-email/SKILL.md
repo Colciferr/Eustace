@@ -14,7 +14,7 @@ parameters:
 Eustace can't read email bodies or recipients (Outlook security), and it never sends email.
 
 1. If this is a reply and the user hasn't given you the original, ask them to open the email, select the text, copy it (Ctrl+C), and tell you when it's done. Then call `read_clipboard`.
-2. If anything that changes the email is unclear, ask with `ask_user`, one question at a time, at most two:
+2. If anything that changes the email is unclear, ask with `ask_user`:
    - the goal (inform, ask for something, decline, follow up);
    - the tone, with options such as "Formal", "Friendly but professional", "Short and direct".
 3. Write the email:

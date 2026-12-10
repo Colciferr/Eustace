@@ -75,7 +75,7 @@ Eustace opens in a full-screen view. `eustace --classic` starts the older scroll
 * **Clipboard and web:** read or fill the clipboard, and search the web for public information.
 
 ## Agent Skills
-Eustace supports [Agent Skills](https://agentskills.io): folders of instructions it loads only when a task needs them. Each skill is a folder with a `SKILL.md` file. That file starts with a `name` (lowercase letters, digits, and hyphens, matching the folder name) and a `description` of when to use it.
+Eustace supports [Agent Skills](https://agentskills.io): folders of instructions it loads only when a task needs them. Each skill is a folder with a `SKILL.md` file. That file starts with a `name` (lowercase letters, digits, and hyphens) and a `description` of when to use it.
 
 * **Where to put skills:**
   * `~/.eustace/skills/<name>/` loads without asking.

@@ -1,4 +1,5 @@
 """Helping users who are new to AI: clarifying questions, starter skills, example requests, and stated limits."""
+import json
 import os
 import re
 import unittest
@@ -99,8 +100,8 @@ class FirstImpressionTests(unittest.TestCase):
     def test_the_system_prompt_asks_first_speaks_plainly_and_states_limits(self):
         with sandbox():
             prompt = cli.build_system_prompt()
-        for phrase in ("Ask before guessing", "`ask_user`", "Speak plainly", "which file",
-                       "Email bodies and recipients can't be read", "Emails are never sent", "No opening web pages", "`web_search`",
+        for phrase in ("Ask before guessing", "`ask_user`", "not tools, code, paths", "which file",
+                       "An email's text can't be read", "Emails are never sent", "SharePoint sites can't be opened", "`web_search`",
                        "Pictures and screenshots can't be seen", "tell the user which part"):
             self.assertIn(phrase, prompt)
 
@@ -151,9 +152,24 @@ class ToolRestraintTests(unittest.TestCase):
     def test_the_instructions_say_when_not_to_use_tools(self):
         with sandbox():
             prompt = cli.build_system_prompt()
-        for phrase in ("When to Use Tools", "no tool calls", "did not ask for", "asked a direct question"):
+        for phrase in ("When to Use Tools", "only when the user's latest message asks", "did not ask for", "asked a direct question"):
             self.assertIn(phrase, prompt)
         self.assertNotIn("Proactively", prompt)
+
+    def test_the_instructions_say_why_and_shout_nothing(self):
+        """2.19.0: the sections Eustace adds to the persona hold what the model cannot know and the lines it may
+        not cross, each with its reason. How a tool is called is said by the tool, once. Nothing is in capitals
+        to make it louder, and nothing asks for work to be checked twice."""
+        added = cli.TOOL_USE_GUIDANCE + cli.PLAN_GUIDANCE + cli.TODO_GUIDANCE + cli.ECONOMY_GUIDANCE
+        described = " ".join(json.dumps(t["function"]) for t in cli.TOOLS)
+        with open(os.path.join(ROOT, "system_prompt.md"), encoding="utf-8") as f:
+            persona = f.read()
+        for text in (added, described, persona, cli.FALLBACK_SYSTEM_PROMPT, cli._skills_prompt_section({"x": {"name": "x", "description": "d"}})):
+            self.assertEqual(re.findall(r"\b(?:IMPORTANT|MUST|CRITICAL|ALWAYS|NEVER|NOT|STRICTLY)\b", text), [])
+            self.assertEqual(re.findall(r"(?i)double[- ]check|step by step|think (?:hard|carefully)|be (?:extra |very )?careful", text), [])
+        self.assertLess(len(added), 3600, "the instructions grew: say it in the tool's description, or in its result when it happens")
+        for reason in ("costs credits", "because the query leaves this PC", "so the user can check it", "already on their screen"):
+            self.assertIn(reason, added)
 
     def test_the_inbox_and_calendar_tools_say_when_to_use_them(self):
         described = {t["function"]["name"]: t["function"]["description"] for t in cli.TOOLS}

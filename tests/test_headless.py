@@ -145,6 +145,53 @@ class AnswerTests(unittest.TestCase):
             self.assertTrue(sent.endswith("\n\nWeek: this week"), sent[-80:])
 
 
+class ReportProblemTests(unittest.TestCase):
+    """2.19.0: nobody watches a -p run, so the model has a way to say that the request could not be done as asked
+    where a script can see it: standard error, the run's log, and exit code 3."""
+
+    def test_a_reported_problem_reaches_standard_error_the_log_and_the_exit_code(self):
+        client = ScriptedClient([call("read_file", '{"path": "report.pdf"}', id="c1")],
+                                [call("report_problem", '{"problem": "report.pdf is not in the working folder,\\nso nothing was summarized."}', id="c2")],
+                                [text("I could not find report.pdf, so there is no summary.")])
+        with stderr_captured() as err, headless(client) as (ws, home, answer):
+            self.assertEqual(cli._run_headless("summarize report.pdf"), cli.EXIT_PROBLEM)
+            self.assertEqual(cli.EXIT_PROBLEM, 3)
+            self.assertEqual(answer.getvalue(), "I could not find report.pdf, so there is no summary.\n")   # the answer is still the answer
+            self.assertIn("Problem: report.pdf is not in the working folder, so nothing was summarized.", " ".join(err.getvalue().split()))
+            self.assertIn("report_problem", [t["function"]["name"] for t in client.requests[0]["tools"]])
+            with open(cli.AUDIT_LOG_PATH, encoding="utf-8") as f:
+                logged = [json.loads(line) for line in f if line.strip()]
+            self.assertIn("report_problem", [entry.get("tool") for entry in logged])
+            said = client.requests[2]["messages"][-1]["content"]
+            self.assertTrue(said.startswith("Reported."), said)
+
+    def test_a_run_with_no_problem_still_exits_with_0_and_the_next_run_starts_clean(self):
+        with stderr_captured(), headless(ScriptedClient([call("report_problem", '{"problem": "x is missing"}', id="c1")], [text("No x.")])):
+            self.assertEqual(cli._run_headless("read x"), 3)
+        with stderr_captured(), headless(ScriptedClient([text("Hello.")])):
+            self.assertEqual(cli._run_headless("say hello"), 0)
+
+    def test_a_stopped_run_is_still_1(self):
+        client = ScriptedClient([call("report_problem", '{"problem": "x is missing"}', id="c1")], RuntimeError("the service went away"))
+        with stderr_captured(), headless(client):
+            self.assertEqual(cli._run_headless("read x"), 1)
+
+    def test_the_window_never_carries_the_tool_and_a_call_there_reports_nothing(self):
+        described = {t["function"]["name"]: t["function"] for t in cli.TOOLS}
+        self.assertIn("exit code 3", described["report_problem"]["description"])
+        self.assertEqual(described["report_problem"]["parameters"]["required"], ["problem"])
+        with sandbox():
+            asked = [{"role": "system", "content": "s"}, {"role": "user", "content": "email the project briefing, then add a mail rule"}]
+            self.assertNotIn("report_problem", [t["function"]["name"] for t in cli.tools_for(asked)])
+            before = list(cli._PROBLEMS)
+            self.assertIn("Tell them about it in your reply", cli.report_problem("x is missing"))
+            self.assertEqual(cli._PROBLEMS, before)
+            self.assertNotIn("report_problem", cli.build_system_prompt())     # the window's instructions do not grow for it
+        with headless(ScriptedClient()):
+            self.assertTrue(cli.report_problem("  ").startswith("Error"))
+            self.assertIn("report_problem", [t["function"]["name"] for t in cli.tools_for(asked)])
+
+
 class NobodyToAskTests(unittest.TestCase):
     def test_a_write_is_refused_and_the_model_is_told_why(self):
         client = ScriptedClient([call("write_file", json.dumps({"path": "a.txt", "content": "x"}), id="w")],
@@ -285,6 +332,7 @@ class CommandLineTests(unittest.TestCase):
         said = subprocess.run([sys.executable, os.path.join(here, "cli.py"), "--help"], capture_output=True, text=True).stdout
         self.assertIn("-p REQUEST", said)
         self.assertIn("--allow LIST", said)
+        self.assertIn("3 answered, but Eustace reported a problem", said)
         bad = subprocess.run([sys.executable, os.path.join(here, "cli.py"), "--allow", "outlook"], capture_output=True, text=True)
         self.assertEqual(bad.returncode, 2)
         self.assertIn("--allow goes with -p", bad.stderr)

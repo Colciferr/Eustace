@@ -32,7 +32,7 @@ class GroupTableTests(unittest.TestCase):
         grouped = [name for spec in cli.TOOL_GROUPS.values() for name in spec["tools"]]
         self.assertEqual(len(grouped), len(set(grouped)))
         self.assertLessEqual(set(grouped), set(cli.AVAILABLE_FUNCTIONS))
-        self.assertEqual(sorted(set(cli.AVAILABLE_FUNCTIONS) - set(grouped)), sorted(EVERYDAY))
+        self.assertEqual(sorted(set(cli.AVAILABLE_FUNCTIONS) - set(grouped) - cli.HEADLESS_ONLY_TOOLS), sorted(EVERYDAY))
 
     def test_load_tools_tells_the_model_every_group_and_every_tool_in_it(self):
         schema = next(t["function"] for t in cli.TOOLS if t["function"]["name"] == "load_tools")
@@ -51,7 +51,7 @@ class GroupTableTests(unittest.TestCase):
     def test_all_groups_together_are_the_whole_list_in_its_order(self):
         everything = asked("email the project briefing, then add a mail rule")
         self.assertEqual(cli.tool_groups_for(everything), list(cli.TOOL_GROUPS))
-        self.assertEqual(cli.tools_for(everything), cli.TOOLS)
+        self.assertEqual(cli.tools_for(everything), [t for t in cli.TOOLS if t["function"]["name"] not in cli.HEADLESS_ONLY_TOOLS])
 
     def test_a_plain_request_carries_well_under_half_of_the_list(self):
         sent = cli.tools_for(asked("what is in this folder?"))
