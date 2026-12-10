@@ -813,7 +813,7 @@ class SupportFileTests(unittest.TestCase):
         key = "sk-" + "c3d4" * 12
         with sandbox() as (ws, home), mock.patch.dict(os.environ, {"USERNAME": "pat.lee", "COMPUTERNAME": "WS-0042"}), \
                 mock.patch.object(cli.os.path, "expanduser", lambda p: p.replace("~", os.path.dirname(home), 1)):
-            write_config(home, keep_days=7, ui="classic", allow=["read(C:\\Users\\pat.lee\\Budget\\**)"],
+            write_config(home, keep_days=7, star="off", allow=["read(C:\\Users\\pat.lee\\Budget\\**)"],
                          trusted_agent_md={"c:\\work\\agent.md": "0" * 64}, saved_model="some-model")
             with open(os.path.join(home, cli.LOG_NAME), "w", encoding="utf-8") as f:
                 f.write(f"WARNING request failed for pat.lee on WS-0042 with key {key}\n"
@@ -824,7 +824,7 @@ class SupportFileTests(unittest.TestCase):
             report = cli._support_report()
             for gone in (key, "pat.lee", "WS-0042", "sam.jones", "roster.xlsx", "Budget", os.path.dirname(home)):
                 self.assertNotIn(gone, report, gone)
-            for there in (f"Eustace v{cli.VERSION}", "keep_days: 7", 'ui: "classic"', "allow: 1 item(s)",
+            for there in (f"Eustace v{cli.VERSION}", "keep_days: 7", 'star: "off"', "allow: 1 item(s)",
                           "trusted_agent_md: 1 item(s)", "saved_model: set", "run_powershell approved ok", "<redacted>",
                           "<user>", "<pc>", "<email>", "== End of eustace.log ==", "(not there)", "API key:"):
                 self.assertIn(there, report, there)
