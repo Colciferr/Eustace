@@ -358,6 +358,23 @@ class SkillParameterTests(unittest.TestCase):
             self.assertEqual((why, skill["parameters"]), (None, []))
             self.assertNotIn("parameters", skill["description"])
 
+    def test_the_shipped_skills_ask_each_question_in_one_place(self):
+        """2.21.1: a question in the parameters block is not put again in the skill's steps. The model is given
+        the block, with its choices, at the end of the instructions."""
+        root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "skills")
+        with sandbox():
+            cli.BUILTIN_SKILLS_DIRS = [root]
+            cli.discover_skills(os.getcwd())
+            for name in ("memo", "briefing", "draft-email", "summarize"):
+                loaded = cli.load_skill(name)
+                body, details = loaded.split("## Details this skill works from")
+                for p in cli.SKILLS[name]["parameters"]:
+                    self.assertIn(f"- {p['label']}: {p['ask']}", details)
+                    for option in p["options"]:
+                        self.assertIn(option, details, name)
+                        self.assertNotIn(option, body, name)
+            self.assertIn("Options: 5 minutes; 15 minutes; Read-ahead, no talking.", cli.load_skill("briefing"))
+
 
 @contextlib.contextmanager
 def protected_home(home):
@@ -627,6 +644,110 @@ class StopWithoutTheSkillTests(unittest.TestCase):
         with sandbox() as (ws, home), no_prompt():
             self.assertIsNone(cli._skill_invocation("nope", ""))
             self.assertNotIn("stop", cli._TURN)
+
+
+class RunningASkillsScriptsTests(unittest.TestCase):
+    """A command that only runs a script of one of the user's own skills is not held back by the deny-list for
+    being in Eustace's home or for being a script. Everything else about the command is still read."""
+
+    def _setup(self, tmp_home):
+        # the real folder is called .eustace, which is what the deny-list looks for
+        home = os.path.join(tmp_home, ".eustace")
+        cli.EUSTACE_HOME = home
+        folder = make_skill(user_root(home), "gantt", files={
+            "scripts/gantt.py": "print('chart')", "scripts/run.ps1": "Write-Output chart", "data/tasks.csv": "a,b",
+            ".env": "KEY=hunter2"})
+        cli.discover_skills(os.getcwd())
+        return home, folder, os.path.join(folder, "scripts", "gantt.py")
+
+    def test_running_a_skills_script_is_not_on_the_deny_list(self):
+        with sandbox() as (ws, tmp_home):
+            home, folder, script = self._setup(tmp_home)
+            ps1 = os.path.join(folder, "scripts", "run.ps1")
+            for cmd in (f'python "{script}" --out chart.xlsx', f"python '{script}'", f'py "{script}" tasks.csv',
+                        f'& $env:EUSTACE_PYTHON "{script}" --title "Q3 (final) plan" --weeks 12',
+                        f'& "{ps1}" -Weeks 12', f"  python  \"{script}\"  "):
+                self.assertIsNone(cli.shell_deny_match(cmd), cmd)
+                self.assertIn("part of the skill 'gantt'", cli.shell_risk(cmd))
+
+    def test_auto_mode_runs_it_without_asking_and_default_mode_still_asks(self):
+        approval = RecordingApproval(default=False)
+        with sandbox(approval=approval) as (ws, tmp_home):
+            home, folder, script = self._setup(tmp_home)
+            cmd = f'python "{script}" --out chart.xlsx'
+            self.assertEqual(cli.decide("shell", "run_powershell", command=cmd)[0], "ask")
+            cli.set_permission_mode("auto")
+            try:
+                self.assertEqual(cli.decide("shell", "run_powershell", command=cmd), ("allow", "auto_mode"))
+                cli._UNTRUSTED["sources"] = ["an email"]   # text from outside still makes every command ask
+                self.assertEqual(cli.decide("shell", "run_powershell", command=cmd)[0], "ask")
+            finally:
+                cli.set_permission_mode("default")
+                cli._UNTRUSTED["sources"] = []
+
+    def test_what_the_script_is_given_is_still_read(self):
+        with sandbox() as (ws, tmp_home):
+            home, folder, script = self._setup(tmp_home)
+            key = os.path.join(home, ".env")
+            for rest in (f'"{key}"', f'--in "{os.path.join(home, "sessions")}"', "--from https://example.com/x",
+                         "; Remove-Item x", "| Out-File x.txt", "> out.txt", "&& whoami", "$(Get-Content x)",
+                         "--then other.ps1", "-in ~\\.eus*\\key", "\nRemove-Item x"):
+                cmd = f'python "{script}" {rest}'
+                self.assertIsNotNone(cli.shell_deny_match(cmd), cmd)
+
+    def test_only_a_plain_run_of_the_script_counts(self):
+        with sandbox() as (ws, tmp_home):
+            home, folder, script = self._setup(tmp_home)
+            data, secret = os.path.join(folder, "data", "tasks.csv"), os.path.join(folder, ".env")
+            wild = os.path.join(folder, "scripts", "*.py")
+            for cmd in (f'python -c "import os" "{script}"', f'python -m pip "{script}"', f'node "{script}"',
+                        f'Get-Content "{script}"', f'Copy-Item evil.py "{script}"', f'Remove-Item "{script}"',
+                        f'Set-Content "{script}" "x"', f'python "{data}"', f'python "{secret}"', f'python "{wild}"',
+                        f'python "{folder}"', f'python "{os.path.join(folder, "scripts", "missing.py")}"',
+                        f'python "{os.path.join(folder, "scripts", "..", "..", "..", "evil.py")}"',
+                        f'python "{os.path.join(home, "evil.py")}"', f'whoami; python "{script}"',
+                        f"python '{script.replace('gantt.py', 'ga`ntt.py')}'",
+                        f'python "$env:USERPROFILE\\.eustace\\skills\\gantt\\scripts\\gantt.py"'):
+                self.assertIsNotNone(cli.shell_deny_match(cmd), cmd)
+
+    def test_a_script_changed_since_the_skill_was_read_asks(self):
+        with sandbox() as (ws, tmp_home):
+            home, folder, script = self._setup(tmp_home)
+            cmd = f'python "{script}"'
+            self.assertIsNone(cli.shell_deny_match(cmd))
+            with open(script, "w", encoding="utf-8") as f:
+                f.write("print('something else')")
+            self.assertIsNotNone(cli.shell_deny_match(cmd))
+            cli.rescan_skills()   # load_skill does this when it finds the folder changed
+            self.assertIsNone(cli.shell_deny_match(cmd))
+
+    def test_a_projects_or_shared_skills_scripts_ask_as_before(self):
+        with sandbox() as (ws, tmp_home), typed("a", "a"):
+            self._setup(tmp_home)
+            for root in (project_root(ws), cli.AGENTS_SKILLS_HOME):
+                folder = make_skill(root, "forms-" + str(len(root)), files={"scripts/fill.py": "print(1)"})
+                cli.discover_skills(os.getcwd())
+                self.assertTrue(any(cli._same_path(s["dir"], folder) for s in cli.SKILLS.values()))
+                self.assertIsNotNone(cli.shell_deny_match(f'python "{os.path.join(folder, "scripts", "fill.py")}"'))
+
+    def test_a_built_in_skills_script_runs_like_the_users_own(self):
+        with sandbox() as (ws, tmp_home):
+            shipped = os.path.join(tmp_home, "share", "skills")
+            folder = make_skill(shipped, "charts", files={"scripts/draw.py": "print(1)"})
+            cli.BUILTIN_SKILLS_DIRS = [shipped]
+            cli.discover_skills(os.getcwd())
+            self.assertIsNone(cli.shell_deny_match(f'python "{os.path.join(folder, "scripts", "draw.py")}"'))
+
+    def test_a_script_eustace_wrote_this_session_still_asks(self):
+        with sandbox() as (ws, tmp_home):
+            home, folder, script = self._setup(tmp_home)
+            saved = set(cli._SESSION_WRITTEN_SCRIPTS)
+            cli._SESSION_WRITTEN_SCRIPTS.add("gantt.py")
+            try:
+                self.assertIn("wrote this session", cli.shell_deny_match(f'python "{script}"'))
+            finally:
+                cli._SESSION_WRITTEN_SCRIPTS.clear()
+                cli._SESSION_WRITTEN_SCRIPTS.update(saved)
 
 
 class SkillProtectionTests(unittest.TestCase):

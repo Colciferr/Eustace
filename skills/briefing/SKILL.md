@@ -14,10 +14,7 @@ parameters:
 ---
 # Build a briefing
 
-1. Ask with `ask_user`, unless the request says so:
-   - who the audience is (options such as "Flight leadership", "Squadron commander", "Working group");
-   - how long they have (options such as "5 minutes", "15 minutes", "Read-ahead, no talking").
-   Plan about one slide per two minutes, and never more than 10 slides unless asked.
+1. Size the deck from the time the audience has: about one slide per two minutes, and never more than 10 slides unless asked.
 2. Ask whether there's an office template (.potx or a past .pptx) to use, and use it when there is.
 3. Read the source documents or notes. Keep a list of where each fact came from.
 4. Lay out the deck:

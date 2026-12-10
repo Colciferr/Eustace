@@ -11,8 +11,8 @@ parameters:
 ---
 # Summarize documents
 
-1. Find the documents. If the user named a folder or files, list or search there. If they didn't, ask which ones with `ask_user`, offering the likely folders (Downloads, Documents, Desktop) as options.
-2. Unless the request already says so, ask one question with `ask_user`: who the summary is for, with options such as "Just me", "My supervisor", "The commander", "A briefing slide". Pick the length from the answer: a few bullets for slides, about one page for leadership, more detail for the user themselves.
+1. Find the documents: list or search the folder or files the user named.
+2. Pick the length from who the summary is for: a few bullets for slides, about one page for leadership, more detail for the user themselves. When the request doesn't say, write about one page.
 3. Read each document. If a result says it was truncated, read the rest in parts, or tell the user which part you used.
 4. Write the summary:
    - Lead with the bottom line: what the reader needs to know or do.

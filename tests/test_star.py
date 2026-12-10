@@ -1099,6 +1099,221 @@ with open(RESULT, "w", encoding="utf-8") as f:
 '''
 
 
+class WindowsTerminalTests(unittest.TestCase):
+    """2.21.1: in Windows Terminal Eustace leaves a settings file that gives the PowerShell profiles the star's
+    font, and the star is on only when everything says the tab is drawn with it."""
+    PS, PS7, CMD = "61c54bbd-c2c6-5271-96e7-009a87ff44bf", "574e775e-4f2a-5b96-ac1e-a2962a402336", "0caa0dad-35be-5f56-a8ff-afceeeaa6101"
+
+    @contextlib.contextmanager
+    def pc(self, profile=PS, terminal=True, installed=True, settings="{}", starts=(), config=None):
+        """A user's AppData with Windows Terminal's settings in it, and this process as a tab of it."""
+        env = {"WT_SESSION": "1", "WT_PROFILE_ID": "{" + profile.upper() + "}"} if terminal else {}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"LOCALAPPDATA": tmp, **env}), \
+                mock.patch.object(cli, "_UPDATE_HOME", os.path.join(tmp, ".eustace")), \
+                mock.patch.object(cli, "SHIPPED_FONT_PATH", FONT), \
+                mock.patch.object(cli, "_registered_font_path", lambda: cli._user_font_path() if installed else None), \
+                mock.patch.object(cli, "_process_starts", lambda exe: None if starts is None else list(starts)):
+            if not terminal:
+                os.environ.pop("WT_SESSION", None)
+                os.environ.pop("WT_PROFILE_ID", None)
+            os.makedirs(cli._UPDATE_HOME)
+            if config is not None:
+                with open(os.path.join(cli._UPDATE_HOME, "config.json"), "w", encoding="utf-8") as f:
+                    json.dump(config, f)
+            if installed:
+                os.makedirs(os.path.dirname(cli._user_font_path()))
+                open(cli._user_font_path(), "wb").close()
+            if settings is not None:
+                path = os.path.join(tmp, "Packages", cli._WT_PACKAGES[0], "LocalState", "settings.json")
+                os.makedirs(os.path.dirname(path))
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(settings)
+            cli._WT_STAR.clear()
+            try:
+                yield tmp
+            finally:
+                cli._WT_STAR.clear()
+
+    def written(self, age=0.0):
+        """Eustace's file, in place since `age` seconds ago."""
+        self.assertTrue(cli._sync_wt_fragment())
+        when = time.time() - age
+        os.utime(cli._wt_fragment_path(), (when, when))
+        return when
+
+    def test_the_file_names_the_two_powershell_profiles_and_only_the_font(self):
+        with self.pc() as tmp:
+            self.assertTrue(cli._sync_wt_fragment())
+            path = os.path.join(tmp, "Microsoft", "Windows Terminal", "Fragments", "Eustace", "eustace.json")
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            self.assertEqual(data, {"profiles": [{"updates": "{" + guid + "}", "font": {"face": "Eustace Mono"}}
+                                                 for guid in (self.PS, self.PS7)]})
+            self.assertEqual(os.listdir(os.path.dirname(path)), ["eustace.json"])
+            self.assertTrue(cli._WT_STAR.pop("wrote"))       # the user is told once, when the window opens
+            self.assertTrue(cli._sync_wt_fragment())
+            self.assertNotIn("wrote", cli._WT_STAR)
+            self.assertIn("eustace --remove-font", cli.WT_FONT_NOTE)
+
+    def test_a_file_that_is_right_keeps_its_date_and_a_wrong_one_is_replaced(self):
+        with self.pc():
+            when = self.written(age=3600)
+            self.assertTrue(cli._sync_wt_fragment())
+            self.assertAlmostEqual(os.stat(cli._wt_fragment_path()).st_mtime, when, delta=1)
+            with open(cli._wt_fragment_path(), "w", encoding="utf-8") as f:
+                f.write("{}")
+            os.utime(cli._wt_fragment_path(), (when, when))
+            self.assertTrue(cli._sync_wt_fragment())
+            self.assertTrue(cli._wt_fragment_in_place())
+            self.assertGreater(os.stat(cli._wt_fragment_path()).st_mtime, when + 60)
+
+    def test_nothing_is_written_outside_windows_terminal_without_the_font_or_when_the_star_is_off(self):
+        for kwargs in ({"terminal": False}, {"installed": False}, {"config": {"star": "off"}}):
+            with self.pc(**kwargs) as tmp:
+                self.assertFalse(cli._sync_wt_fragment(), kwargs)
+                self.assertFalse(os.path.exists(os.path.join(tmp, "Microsoft", "Windows Terminal")), kwargs)
+        with self.pc() as tmp:
+            cli._font_removed_mark(write=True)     # the user ran --remove-font
+            self.assertFalse(cli._sync_wt_fragment())
+            self.assertFalse(os.path.exists(os.path.join(tmp, "Microsoft", "Windows Terminal")))
+
+    def test_a_failure_to_write_is_not_an_error(self):
+        with self.pc() as tmp:
+            with open(os.path.join(tmp, "Microsoft", "Windows Terminal"), "w") as f:   # a file where the folder would go
+                f.write("x")
+            with self.assertLogs("eustace", level="WARNING"):
+                self.assertFalse(cli._sync_wt_fragment())
+
+    def test_removing_takes_the_file_and_its_folder_and_leaves_other_apps_alone(self):
+        with self.pc() as tmp:
+            self.written()
+            fragments = os.path.join(tmp, "Microsoft", "Windows Terminal", "Fragments")
+            os.makedirs(os.path.join(fragments, "Git"))
+            self.assertTrue(cli._remove_wt_fragment())
+            self.assertEqual(os.listdir(fragments), ["Git"])
+            self.assertFalse(cli._remove_wt_fragment())   # nothing there: nothing to say
+
+    def test_remove_font_takes_the_file_with_it(self):
+        with self.pc(), mock.patch.object(cli, "winreg", FakeRegistry()), \
+                mock.patch.object(cli, "_announce_font", lambda path, add: 1), \
+                contextlib.redirect_stdout(io.StringIO()) as printed:
+            self.written()
+            self.assertEqual(cli._remove_star_font(), 0)
+            self.assertFalse(os.path.exists(cli._wt_fragment_path()))
+            self.assertIn("Windows Terminal goes back to its own font", printed.getvalue())
+            self.assertFalse(cli._sync_wt_fragment())   # and a start does not bring it back
+
+    def test_settings_with_comments_and_trailing_commas_are_read(self):
+        read = cli._json_with_comments
+        self.assertEqual(read('// top\n{\n  "a": "x // not a comment, /* nor this */", /* c */\n  "b": [1, 2,],\n}\n'),
+                         {"a": "x // not a comment, /* nor this */", "b": [1, 2]})
+        self.assertEqual(read(r'{"path": "C:\\Users\\me\\", "q": "say \"hi\", ]"}'), {"path": "C:\\Users\\me\\", "q": 'say "hi", ]'})
+        for broken in ("", "{", "not json", '{"a": /* never closed', '{"a": "never closed'):
+            self.assertIsNone(read(broken), broken)
+
+    def test_what_the_users_settings_say_about_the_profiles_font(self):
+        font = lambda settings, guid=self.PS: cli._wt_user_font(settings, guid)
+        entry = {"guid": "{" + self.PS.upper() + "}", "name": "Windows PowerShell"}
+        self.assertEqual(font({}), ("", False))
+        self.assertEqual(font({"profiles": {"defaults": {}, "list": [entry]}}), ("", False))
+        self.assertEqual(font({"profiles": {"list": [{**entry, "font": {"face": "Consolas"}}]}}), ("Consolas", False))
+        self.assertEqual(font({"profiles": [{**entry, "fontFace": "Fira Code"}]}), ("Fira Code", False))      # the old spellings
+        self.assertEqual(font({"profiles": {"defaults": {"font": {"face": "Consolas"}}, "list": [entry]}}), ("Consolas", False))
+        self.assertEqual(font({"profiles": {"defaults": {"font": {"face": "Consolas"}},
+                                            "list": [{**entry, "font": {"face": "Eustace Mono"}}]}}), ("Eustace Mono", False))
+        self.assertEqual(font({"profiles": {"defaults": {"font": {"size": 14}}, "list": [{**entry, "font": {"size": 12}}]}}), ("", False))
+        self.assertEqual(font({"profiles": {"list": [{"guid": "{" + self.CMD + "}", "font": {"face": "Consolas"}}]}}), ("", False))
+        self.assertEqual(font({"disabledProfileSources": ["Windows.Terminal.Wsl", "eustace"]}), ("", True))
+        for odd in (None, [], "x", {"profiles": 3}, {"profiles": {"defaults": [], "list": []}}, {"profiles": {"list": {}}},
+                    {"profiles": [{**entry, "font": "Consolas"}]}, {"profiles": [{**entry, "font": {"face": 3}}]}):
+            self.assertIsNone(font(odd)[0], odd)
+
+    def test_the_star_is_on_once_every_terminal_was_opened_after_the_file_was_written(self):
+        now = time.time()
+        with self.pc(starts=(now - 60, now - 30)):
+            self.written(age=3600)
+            self.assertEqual(cli._wt_font_applies(), (True, "Windows Terminal draws Windows PowerShell tabs with Eustace Mono"))
+        with self.pc(profile=self.PS7, starts=(now - 60,)):
+            self.written(age=3600)
+            self.assertEqual(cli._wt_font_applies(), (True, "Windows Terminal draws PowerShell tabs with Eustace Mono"))
+
+    def test_the_star_stays_off_whenever_the_font_is_not_certain(self):
+        now = time.time()
+        own_font = '{"profiles": {"list": [{"guid": "{%s}", "font": {"face": "Consolas"}}]}}' % self.PS
+        all_fonts = '{"profiles": {"defaults": {"font": {"face": "Fira Code"}}}}'
+        cases = (
+            ({"starts": (now - 7200, now - 30)}, "was open before the font was set"),        # one window is older than the file
+            ({"starts": ()}, "could not be told when Windows Terminal was opened"),          # e.g. a Terminal under another name
+            ({"starts": None}, "could not be told when Windows Terminal was opened"),
+            ({"starts": (now - 30,), "profile": self.CMD}, "PowerShell profiles only"),
+            ({"starts": (now - 30,), "settings": None}, "settings were not found"),
+            ({"starts": (now - 30,), "settings": "{ this is not json"}, "settings could not be read"),
+            ({"starts": (now - 30,), "settings": own_font}, "give this profile the font Consolas"),
+            ({"starts": (now - 30,), "settings": all_fonts}, "give this profile the font Fira Code"),
+            ({"starts": (now - 30,), "settings": '{"disabledProfileSources": ["Eustace"]}'}, "switched off in Windows Terminal"),
+        )
+        for kwargs, why in cases:
+            with self.pc(**kwargs):
+                self.written(age=3600)
+                on, said = cli._wt_font_applies()
+                self.assertFalse(on, kwargs)
+                self.assertIn(why, said)
+        with self.pc(starts=(now - 30,)):                 # the file is not there yet
+            self.assertIn("not set for Windows Terminal yet", cli._wt_font_applies()[1])
+            self.assertFalse(cli._wt_font_applies()[0])
+        with self.pc(starts=(now - 30,)):                 # the file was written a moment ago, in this very tab
+            self.written(age=0)
+            self.assertFalse(cli._wt_font_applies()[0])
+        with self.pc(starts=(now - 30,)):                 # the font went missing
+            self.written(age=3600)
+            os.remove(cli._user_font_path())
+            self.assertIn("is not installed", cli._wt_font_applies()[1])
+        with self.pc(starts=(now - 30,), terminal=False):  # some other hosted terminal
+            self.assertEqual(cli._wt_font_applies()[0], False)
+            self.assertIn("this terminal's font cannot be checked", cli._wt_font_applies()[1])
+
+    def test_a_font_the_user_set_in_terminal_themselves_needs_no_file_and_any_profile_will_do(self):
+        mine = '{"profiles": {"defaults": {"font": {"face": "eustace mono"}}}} // set by hand'
+        with self.pc(profile=self.CMD, settings=mine, starts=None):
+            self.assertEqual(cli._wt_font_applies()[0], True)
+
+    def test_a_second_terminal_whose_settings_differ_keeps_the_star_off(self):
+        now = time.time()
+        with self.pc(starts=(now - 30,)) as tmp:
+            self.written(age=3600)
+            preview = os.path.join(tmp, "Packages", cli._WT_PACKAGES[1], "LocalState", "settings.json")
+            os.makedirs(os.path.dirname(preview))
+            with open(preview, "w", encoding="utf-8") as f:
+                f.write('{"profiles": {"defaults": {"fontFace": "Consolas"}}}')
+            self.assertFalse(cli._wt_font_applies()[0])
+
+    def test_status_and_the_thinking_line_follow_it_and_it_is_worked_out_once(self):
+        now = time.time()
+        asked = []
+        with sandbox(), self.pc(starts=(now - 30,)), star_font():
+            self.written(age=3600)
+            cli._console_is_hosted = lambda: True
+            real = cli._wt_font_applies
+            with mock.patch.object(cli, "_wt_font_applies", lambda: asked.append(1) or real()):
+                self.assertEqual(cli._star_reason(), (True, "Windows Terminal draws Windows PowerShell tabs with Eustace Mono"))
+                self.assertTrue(cli._refresh_star())
+                self.assertEqual(len(asked), 1)
+            with mock.patch.object(cli, "_wt_font_applies", mock.Mock(side_effect=OSError("x"))):
+                cli._WT_STAR.clear()
+                self.assertEqual(cli._star_reason()[0], False)     # a check that fails is a no
+            cli._update_config(star="off")
+            cli._WT_STAR.clear()
+            self.assertEqual(cli._star_reason()[0], False)
+
+    @unittest.skipUnless(os.name == "nt", "asks Windows about running processes")
+    def test_windows_says_when_a_running_program_was_started(self):
+        starts = cli._process_starts(os.path.basename(sys.executable))
+        self.assertTrue(starts)
+        now = time.time()
+        self.assertTrue(any(now - 3600 < s <= now + 1 for s in starts), (starts, now))
+        self.assertEqual(cli._process_starts("no-such-program-eustace.exe"), [])
+
+
 @unittest.skipUnless(os.environ.get("GITHUB_ACTIONS"), "installs a font for the current user; only on a CI runner")
 class RealConsoleTests(unittest.TestCase):
     """On a stock Windows runner: a font installed for one user, without admin rights, is usable by the classic

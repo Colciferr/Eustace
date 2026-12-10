@@ -291,7 +291,7 @@ class Wide:
 
 
 class Short:
-    rows, columns = 11, 130
+    rows, columns = 8, 130
 
 
 class Narrow:
@@ -308,7 +308,9 @@ class ToolTests(Base):
     def test_a_small_chart_goes_in_the_side_panel_and_a_large_one_in_the_conversation(self):
         with sandbox(), bare_screen() as screen:
             self.on_screen(screen)
+            self.assertFalse(screen.side_shown())                           # nothing to show yet: the chart brings the panel up
             small = cli.chart(**QUOTE)
+            self.assertTrue(screen.side_shown())
             self.assertTrue(small.startswith(cli.CHART_IN_PANEL + ", under Quote by line item."), small)
             self.assertIn("✓ Chart in the side panel: Quote by line item", screen.transcript.plain_text())
             self.assertNotIn("$21,400", screen.transcript.plain_text())    # drawn once
