@@ -49,7 +49,7 @@ class GroupTableTests(unittest.TestCase):
             self.assertNotIn(f"`{name}`", prompt, "the instructions rely on a tool that is not always sent")
 
     def test_all_groups_together_are_the_whole_list_in_its_order(self):
-        everything = asked("email the project briefing, then add a mail rule")
+        everything = asked("email the project briefing, then add a mail rule, and keep a scratchpad")
         self.assertEqual(cli.tool_groups_for(everything), list(cli.TOOL_GROUPS))
         self.assertEqual(cli.tools_for(everything), [t for t in cli.TOOLS if t["function"]["name"] not in cli.HEADLESS_ONLY_TOOLS])
 
@@ -76,6 +76,7 @@ class WhatCallsForAGroupTests(unittest.TestCase):
             ("make a rule that files mail from Sam", ["outlook", "outlook_rules"]),
             ("color-code my inbox by category", ["outlook", "outlook_rules"]),
             ("put the meeting notes in a memo and email it", ["documents", "outlook"]),
+            ("keep a scratch pad of what you find", ["scratchpad"]),
         ):
             self.assertEqual(self.groups(said), expected, said)
 
@@ -120,6 +121,18 @@ class WhatCallsForAGroupTests(unittest.TestCase):
                                     ('{"group": ', []), ('[]', []), ('{"group": ["documents"]}', ["documents"])):
             self.assertEqual(cli.tool_groups_for(asked("go") + called("load_tools", arguments)), expected, arguments)
 
+    def test_notes_come_with_the_first_plan_or_checklist_and_not_before(self):
+        """2.20.0: the scratchpad is for work long enough to have a plan, so a conversation of questions never
+        carries it, and a run with nobody reading along never does."""
+        self.assertEqual(cli.tool_groups_for(asked("what is in this folder?") + called("read_file")), [])
+        for first in ("propose_plan", "update_tasks"):
+            self.assertEqual(cli.tool_groups_for(asked("tidy these notes") + called(first)), ["scratchpad"], first)
+        planned = asked("tidy these notes") + called("propose_plan")
+        self.assertIn("scratchpad", names(cli.tools_for(planned)))
+        with unittest.mock.patch.object(cli, "HEADLESS", True):
+            self.assertNotIn("scratchpad", names(cli.tools_for(planned)))
+            self.assertIn("report_problem", names(cli.tools_for(planned)))
+
     def test_a_tool_that_was_called_keeps_its_group(self):
         """A saved conversation that is taken up again, and the turns a summary leaves, still have their tools."""
         self.assertEqual(cli.tool_groups_for(asked("go") + called("get_calendar")), ["outlook"])
@@ -144,7 +157,7 @@ class LoadToolsTests(unittest.TestCase):
         for group in ("spreadsheets", "", "documents, nope"):
             said = cli.load_tools(group)
             self.assertTrue(said.startswith("Error"), said)
-            self.assertIn("documents, outlook, outlook_rules, projects", said)
+            self.assertIn("documents, outlook, outlook_rules, projects, scratchpad", said)
 
     def test_the_group_is_in_the_next_request_of_the_same_turn(self):
         client = ScriptedClient([call("load_tools", '{"group": "projects"}', id="c1")], [text("ready")])

@@ -973,6 +973,29 @@
   {
     "type": "function",
     "function": {
+      "name": "scratchpad",
+      "description": "Write a section of your notes in the side panel, where the user reads along while you work: what you are assuming, what you have found so far, questions to ask at the end, the numbers, dates and names you are relying on. A wrong assumption gets caught there before you build on it. Writing a section again replaces it. The notes stay when the conversation is summarized, so put there what you would otherwise have to read again. Update them at a milestone (a document read, a decision made), in the same reply as your other tool calls: not after every step, and not as a step of its own. At most 6 sections of 10 lines; the panel is 30 characters wide, so keep the rows of a table or chart within that. Needs no approval.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "section": {
+            "type": "string",
+            "description": "The section's name, a word or two: Assumptions, Findings, Open questions, Key facts."
+          },
+          "content": {
+            "type": "string",
+            "description": "The section's whole text: short lines, or a small table or text chart. Empty removes the section."
+          }
+        },
+        "required": [
+          "section"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
       "name": "update_todo_list",
       "description": "Change or read the user's own to-do list, which is saved on this PC and shown on their screen. Use it only when the user asks for a to-do list or action items, asks to add, check off, change, or remove something on their list, or asks what is on it. Never change it on your own. Needs no approval. Returns the list.",
       "parameters": {
@@ -1079,13 +1102,13 @@
     "type": "function",
     "function": {
       "name": "load_tools",
-      "description": "Load a group of tools that is not in your tool list yet. You can call them from your next reply on. Groups: documents (create or change Word, Excel and PowerPoint files: write_docx, fill_docx_template, update_excel, write_pptx, edit_pptx); outlook (the inbox, the calendar, draft emails, emails to PDF: list_inbox, open_email, create_draft_email, emails_to_pdf, print_email_to_pdf, list_calendars, get_calendar); outlook_rules (Outlook mail rules and color categories: manage_outlook_rules, manage_outlook_categories); projects (a project's record and tracker spreadsheets: project_status, update_project, insert_tracker_row, update_tracker_row). Load only what the request needs.",
+      "description": "Load a group of tools that is not in your tool list yet. You can call them from your next reply on. Groups: documents (create or change Word, Excel and PowerPoint files: write_docx, fill_docx_template, update_excel, write_pptx, edit_pptx); outlook (the inbox, the calendar, draft emails, emails to PDF: list_inbox, open_email, create_draft_email, emails_to_pdf, print_email_to_pdf, list_calendars, get_calendar); outlook_rules (Outlook mail rules and color categories: manage_outlook_rules, manage_outlook_categories); projects (a project's record and tracker spreadsheets: project_status, update_project, insert_tracker_row, update_tracker_row); scratchpad (notes the user reads beside the conversation during long work). Load only what the request needs.",
       "parameters": {
         "type": "object",
         "properties": {
           "group": {
             "type": "string",
-            "description": "The group to load: documents, outlook, outlook_rules, or projects. Several can be given, separated by commas."
+            "description": "The group to load: documents, outlook, outlook_rules, projects, or scratchpad. Several can be given, separated by commas."
           }
         },
         "required": [
