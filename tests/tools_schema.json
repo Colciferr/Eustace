@@ -884,7 +884,7 @@
     "type": "function",
     "function": {
       "name": "load_skill",
-      "description": "Load a skill's full instructions (its SKILL.md), or a file the skill points to. Call it when a request matches a skill in the Skills list, before starting the work.",
+      "description": "Load a skill's full instructions (its SKILL.md), or a file the skill points to. Call it when a request matches a skill in the Skills list, or the user names a skill, before starting the work. A skill added or changed since Eustace started is found too. When a skill cannot be loaded, Eustace ends the turn and tells the user why: the work is not done without it unless the user then says to.",
       "parameters": {
         "type": "object",
         "properties": {

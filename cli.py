@@ -59,7 +59,7 @@ from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
-VERSION = "2.19.1"
+VERSION = "2.19.2"
 
 # When output is redirected to a file or pipe, Windows uses the ANSI code page, which cannot encode the symbols
 # printed here; degrade to "?" instead of crashing mid-turn.
@@ -3102,8 +3102,37 @@ def _load_custom_deny_patterns() -> frozenset[str]:
     return _deny_cache[2]
 
 
-def _is_sensitive_canon(canon: str) -> bool:
-    """Lexical guard for an ALREADY canonical path: secrets patterns, deny list, credential dirs, Eustace homes."""
+def _in_loaded_skill(canon: str) -> bool:
+    """True for the folder of a skill loaded in this session, and for anything inside it."""
+    return any(_is_under(canon, s["dir"]) for s in SKILLS.values())
+
+
+def _skills_root_of(canon: str) -> str | None:
+    """The skills folder (~/.eustace/skills and the like) that a path is in, if any."""
+    return next((root for root, _, _ in _skill_roots(os.getcwd()) if _is_under(canon, root)), None)
+
+
+def _skill_read_hint(canon: str) -> str:
+    """What to say in place of a bare refusal when a read tool is pointed into a skills folder it may not
+    read: the skill there is not loaded, and looking for another way in only wastes the user's credits."""
+    root = _skills_root_of(canon)
+    if root is None or _in_loaded_skill(canon):
+        return ""
+    rel = os.path.relpath(canon, root)
+    folder = "" if rel in (".", "") else rel.split(os.sep)[0]
+    if not folder:
+        return (" Skills are not browsed as files: the Skills list in your instructions names the ones loaded, "
+                "and load_skill reads one.")
+    return (f" The skill in '{folder}' is not loaded in this session, so its files are not read. Call "
+            f"load_skill(\"{folder}\"): it looks for the skill again and says why if it cannot be loaded. Do "
+            "not look for another way to read it.")
+
+
+def _is_sensitive_canon(canon: str, reading: bool = False) -> bool:
+    """Lexical guard for an ALREADY canonical path: secrets patterns, deny list, credential dirs, Eustace homes.
+    `reading` is for the tools that only read: the files of a skill loaded in this session are then allowed
+    although they are in Eustace's home, because a skill's scripts, templates and reference files are there to
+    be used. Secrets patterns and the deny list apply to them all the same, and nothing may write there."""
     name = os.path.basename(canon)
     norm_target = os.path.normcase(os.path.normpath(canon))
     all_patterns = SENSITIVE_PATTERNS | _load_custom_deny_patterns()
@@ -3112,6 +3141,8 @@ def _is_sensitive_canon(canon: str) -> bool:
             return True
     if any(_is_under(canon, d) for d in SENSITIVE_DIRS):
         return True
+    if reading and _in_loaded_skill(canon):
+        return False
     return any(_is_under(canon, h) for h in PROTECTED_HOMES)
 
 
@@ -3169,7 +3200,7 @@ def _approve_and_recheck(target: str, title: str, detail: str = "", diff: str = 
 def _confirm_outside_workspace(canon: str, action: str) -> bool:
     """Reads inside the working directory stay approval-free; anything else needs permission like a write."""
     ws = _workspace_root()
-    if _is_under(canon, ws):
+    if _is_under(canon, ws) or _in_loaded_skill(canon):   # a loaded skill's own files are part of its instructions
         return True
     return _permission(
         "read_outside",
@@ -4269,8 +4300,8 @@ def list_directory(path: str = ".") -> str:
             return f"Error: Path does not exist: {path}"
         if not os.path.isdir(target):
             return f"Error: Path is not a directory: {path}"
-        if _is_sensitive_canon(target):
-            return f"Security Error: '{path}' is a protected location and will not be listed."
+        if _is_sensitive_canon(target, reading=True):
+            return f"Security Error: '{path}' is a protected location and will not be listed.{_skill_read_hint(target)}"
         if not _confirm_outside_workspace(target, "List folder"):
             return "Operation aborted: User did NOT approve listing a folder outside the working directory."
 
@@ -4283,7 +4314,7 @@ def list_directory(path: str = ".") -> str:
                 items.append(f"[LINK] {entry} (symlink/junction: not followed)")
                 continue
             kind = "[DIR] " if os.path.isdir(full_path) else "[FILE]"
-            if not os.path.isdir(full_path) and _is_sensitive_canon(full_path):
+            if not os.path.isdir(full_path) and _is_sensitive_canon(full_path, reading=True):
                 items.append(f"{kind} {entry} (protected: contents not readable)")
                 continue
             size = "" if os.path.isdir(full_path) else f" ({os.path.getsize(full_path)} bytes)"
@@ -4517,9 +4548,10 @@ def read_file(path: str, start_line: int = 0, end_line: int = 0, pages: str = ""
         if not os.path.exists(target):
             return f"Error: File not found: {path}"
         if not os.path.isfile(target):
-            return f"Error: Path is not a file: {path}"
-        if _is_sensitive_canon(target):
-            return f"Security Error: '{path}' matches a protected secrets or deny-list pattern and will not be read."
+            return f"Error: Path is not a file: {path}.{_skill_read_hint(target)}"
+        if _is_sensitive_canon(target, reading=True):
+            return (f"Security Error: '{path}' matches a protected secrets or deny-list pattern and will not be read."
+                    f"{_skill_read_hint(target)}")
         phi_err = _check_phi_guardrail(target)
         if phi_err:
             return phi_err
@@ -5207,7 +5239,7 @@ def fill_docx_template(template_path: str, output_path: str, replacements: dict)
             return err
         if not os.path.isfile(src):
             return f"Error: Template file not found: {template_path}"
-        if _is_sensitive_canon(src):
+        if _is_sensitive_canon(src, reading=True):
             return f"Security Error: Template '{template_path}' is a protected file."
 
         summary_lines = [f"Template: {src}", f"Output:   {dst}", "Replacements:"]
@@ -7388,7 +7420,7 @@ def _pptx_readable(raw: str, exts: tuple[str, ...], what: str) -> tuple[str | No
     canon, err = _resolve_model_path(raw)
     if err:
         return None, err
-    if _is_sensitive_canon(canon):  # first, so a protected path gets the same answer whether or not it exists
+    if _is_sensitive_canon(canon, reading=True):  # first, so a protected path gets the same answer whether or not it exists
         return None, f"Security Error: {what} '{raw}' is a protected file."
     if not os.path.isfile(canon):
         return None, f"Error: {what} not found: {raw}"
@@ -7818,8 +7850,8 @@ def search_files(
             return f"Error: Search path does not exist: {path}"
         if not os.path.isdir(root_dir):
             return f"Error: Search path is not a directory: {path}"
-        if _is_sensitive_canon(root_dir):
-            return f"Security Error: '{path}' is a protected location and will not be searched."
+        if _is_sensitive_canon(root_dir, reading=True):
+            return f"Security Error: '{path}' is a protected location and will not be searched.{_skill_read_hint(root_dir)}"
         if not _confirm_outside_workspace(root_dir, "Search files"):
             return "Operation aborted: User did NOT approve searching outside the working directory."
 
@@ -7856,7 +7888,7 @@ def search_files(
                 d for d in sorted(dirnames)
                 if d not in IGNORE_DIRS
                 and not _is_link_or_junction(os.path.join(dirpath, d))
-                and not _is_sensitive_canon(os.path.join(dirpath, d))
+                and not _is_sensitive_canon(os.path.join(dirpath, d), reading=True)
             ]
 
             for fname in sorted(filenames):
@@ -7867,7 +7899,7 @@ def search_files(
                 full_path = os.path.join(dirpath, fname)
                 rel_path = os.path.relpath(full_path, root_dir)
 
-                if _is_link_or_junction(full_path) or _is_sensitive_canon(full_path) or _check_phi_guardrail(full_path):
+                if _is_link_or_junction(full_path) or _is_sensitive_canon(full_path, reading=True) or _check_phi_guardrail(full_path):
                     continue
 
                 # Check filename pattern match (supports both glob like '*.docx' and substring like 'memo')
@@ -9903,47 +9935,75 @@ def _skill_file_blocked(canon: str) -> bool:
                for p in SENSITIVE_PATTERNS | _load_custom_deny_patterns())
 
 
-@tool(
-    "Loading skill",
-    name="The skill's name, from the Skills list in your instructions.",
-    file="Optional: a text file inside the skill's folder to read instead of SKILL.md, as a relative path such as 'references/forms.md'.",
-)
-def load_skill(name: str, file: str = "") -> str:
-    """Load a skill's full instructions (its SKILL.md), or a file the skill points to. Call it when a request
-    matches a skill in the Skills list, before starting the work."""
-    skill = SKILLS.get(str(name).strip().lower())
+def _skill_key(name: str) -> str:
+    """A skill's name as typed or sent, in the form names are kept in: 'Gantt_Chart ' and '/gantt chart' are
+    gantt-chart."""
+    return re.sub(r"[\s_]+", "-", str(name).strip().lstrip("/").strip().lower())
+
+
+def _find_skill(name: str) -> dict | None:
+    """The loaded skill meant by `name`: its name, or the name of its folder where the two differ."""
+    key = _skill_key(name)
+    return SKILLS.get(key) or next((s for s in SKILLS.values() if _skill_key(s["folder"]) == key), None)
+
+
+def _close_skill_names(name: str) -> list[str]:
+    """Loaded skills whose names are near `name`: a slip of the keyboard, or the same words in another order or
+    with one more ("build-gantt-chart" for gantt-chart)."""
+    key = _skill_key(name)
+    words = set(key.split("-"))
+    shared = [n for n in SKILLS if len(words & set(n.split("-"))) * 2 >= min(len(words), len(n.split("-"))) + 1]
+    return list(dict.fromkeys(difflib.get_close_matches(key, list(SKILLS), n=3, cutoff=0.6) + shared))[:3]
+
+
+def _skill_load(name: str, file: str = "") -> tuple[str, bool]:
+    """(the text for load_skill to return, whether the skill itself could not be used). A skill that is not
+    there, or whose files changed, is looked for again first: skills are added and edited while Eustace runs."""
+    skill = _find_skill(name)
+    stale = False
+    if skill:
+        digest, err = _skill_digest(skill["dir"])
+        stale = bool(err) or digest != skill["digest"]
+    if not skill or stale:
+        was = skill["name"] if skill else ""
+        rescan_skills()
+        skill = _find_skill(was or name)
     if not skill:
+        key = _skill_key(name)
+        problem = SKILL_PROBLEMS.get(key)
+        if problem:
+            return (f"Error: the skill '{key}' could not be loaded: its folder {problem['folder']} "
+                    f"{problem['why']}. {problem['fix']}"), True
+        near = _close_skill_names(name)
         available = ", ".join(SKILLS) or "none in this session"
-        return f"Error: no skill named '{name}'. Available skills: {available}."
-    digest, err = _skill_digest(skill["dir"])
-    if err or digest != skill["digest"]:
-        return (f"Error: the files of skill '{skill['name']}' changed after it was loaded at startup"
-                f"{f' ({err})' if err else ''}, so it was not read. Tell the user; it loads again after they run "
-                "/new or restart Eustace and approve the new version.")
+        return (f"Error: no skill named '{name}'." + (f" Did you mean: {', '.join(near)}?" if near else "")
+                + f" Loaded skills: {available}. Skill folders are looked for in {_skill_places()}."), True
     rel = str(file or "SKILL.md").strip().replace("\\", "/")
     target = os.path.realpath(os.path.join(skill["dir"], *[p for p in rel.split("/") if p]))
     inside = os.path.normcase(target).startswith(os.path.normcase(skill["dir"]) + os.sep)
+    main = rel.lower() == "skill.md"
     if not inside or os.path.isabs(rel) or ":" in rel:
-        return f"Error: '{rel}' is not inside the skill's folder."
+        return f"Error: '{rel}' is not inside the skill's folder.", False
     if not os.path.isfile(target):
-        return f"Error: skill '{skill['name']}' has no file '{rel}'."
+        return f"Error: skill '{skill['name']}' has no file '{rel}'. Its files: {_skill_files(skill['dir'])}.", main
     if _skill_file_blocked(target):
-        return f"Security Policy Block: '{rel}' matches a secrets or deny-list pattern."
+        return f"Security Policy Block: '{rel}' matches a secrets or deny-list pattern.", main
     try:
         with open(target, "rb") as f:
             raw = f.read(MAX_SKILL_FILE_CHARS * 4 + 1)
     except OSError as e:
-        return f"Error reading '{rel}': {e.strerror or e}"
+        return f"Error reading '{rel}': {e.strerror or e}", main
     if b"\0" in raw[:8192]:
-        return f"Error: '{rel}' is not a text file. Use read_file with the path {target} for documents."
+        return f"Error: '{rel}' is not a text file. Use read_file with the path {target} for documents.", False
     text = raw.decode("utf-8-sig", errors="replace")
     phi = _check_phi_guardrail(target, text)
     if phi:
-        return phi
-    if rel.lower() == "skill.md":
+        return phi, main
+    if main:
         text = (_parse_frontmatter(text) or ({}, text))[1]
         header = (f"[Skill '{skill['name']}' from {skill['dir']}. Relative paths in it are relative to that folder: "
-                  f"read files with load_skill(name, file=...); run scripts by their full path.]\n\n")
+                  f"read text files with load_skill(name, file=...) and its documents with read_file by their full "
+                  f"path; run scripts by their full path.]\n\n")
         if skill.get("parameters"):
             rows = "\n".join(f"- {p['label']}: {p['ask']}" + (" (needed before starting)" if p["required"] else "")
                              + (f" Usually: {p['default']}." if p["default"] else "") for p in skill["parameters"])
@@ -9953,7 +10013,54 @@ def load_skill(name: str, file: str = "") -> str:
         header = f"[File '{rel}' of skill '{skill['name']}']\n\n"
     if len(text) > MAX_SKILL_FILE_CHARS:
         text = text[:MAX_SKILL_FILE_CHARS] + f"\n\n[Truncated at {MAX_SKILL_FILE_CHARS} characters.]"
-    return header + text
+    return header + text, False
+
+
+def _skill_files(folder: str, limit: int = 30) -> str:
+    """The files of a skill, as the relative paths load_skill takes."""
+    found = []
+    for root, dirs, files in os.walk(folder):
+        dirs.sort()
+        found += [os.path.relpath(os.path.join(root, f), folder).replace(os.sep, "/") for f in sorted(files)]
+    return ", ".join(found[:limit]) + (f" and {len(found) - limit} more" if len(found) > limit else "")
+
+
+# A request that calls for a skill is not carried out without it. A model that cannot load the skill it reached
+# for otherwise improvises: it spends the user's credits on work the skill would have done another way, and
+# hands back something they cannot use. So the turn ends there, and the user is told why and what to do.
+SKILL_STOP_NOTE = "Not run: Eustace ended the turn because a skill this request calls for could not be loaded."
+_SKILL_STOP = {"name": "", "turn": 0}   # the skill that last ended a turn, and which turn
+
+
+def _skill_stop_message(name: str, error: str) -> str:
+    why = error.removeprefix("Error: ").removeprefix("Security Policy Block: ")
+    return (f"I stopped here. This request calls for the skill `{name}`, and I could not load it, so nothing more "
+            f"was done.\n\n{why}\n\nType /skills to see the skills I have and any that did not load. To have me go "
+            "on without the skill, say so.")
+
+
+@tool(
+    "Loading skill",
+    name="The skill's name, from the Skills list in your instructions.",
+    file="Optional: a text file inside the skill's folder to read instead of SKILL.md, as a relative path such as 'references/forms.md'.",
+)
+def load_skill(name: str, file: str = "") -> str:
+    """Load a skill's full instructions (its SKILL.md), or a file the skill points to. Call it when a request
+    matches a skill in the Skills list, or the user names a skill, before starting the work. A skill added or
+    changed since Eustace started is found too. When a skill cannot be loaded, Eustace ends the turn and tells
+    the user why: the work is not done without it unless the user then says to."""
+    text, unusable = _skill_load(name, file)
+    if not unusable:
+        return text
+    key = _skill_key(name)
+    if _SKILL_STOP["name"] == key and _TURN["id"] == _SKILL_STOP["turn"] + 1:
+        # the user was told a moment ago and has answered: whether to go on is in what they wrote
+        return (f"{text}\nThe user was told this at the end of the last turn. Go on without the skill only if "
+                "their message says to; otherwise tell them again that it cannot be loaded, and stop.")
+    _SKILL_STOP.update(name=key, turn=_TURN["id"])
+    _TURN["stop"] = _skill_stop_message(key, text)
+    return (f"{text}\nEustace ended the turn and told the user. Do not do this work another way, and do not look "
+            "for the skill's files with other tools.")
 
 
 # =====================================================================
@@ -11149,8 +11256,7 @@ def build_system_prompt() -> str:
             env_context += f"\n# Office / Project Instructions ({p})\n{text}\n"
             console.print(f"  [dim]Loaded instructions: {escape(p)}[/dim]")
 
-    SKILLS.clear()
-    SKILLS.update(discover_skills(cwd))
+    discover_skills(cwd)
     if SKILLS:
         loaded = f"  [dim]Loaded {len(SKILLS)} skill{'s' if len(SKILLS) != 1 else ''}: {escape(', '.join(SKILLS))}[/dim]"
         _detail(loaded) if SCREEN is not None else console.print(loaded)  # the start screen lists them itself
@@ -11261,7 +11367,12 @@ MAX_SKILL_FOLDER_BYTES = 4 * 1024 * 1024
 MAX_SKILL_FILES = 200
 MAX_SKILLS = 50
 AGENTS_SKILLS_HOME = os.path.join(os.path.expanduser("~"), ".agents", "skills")
-SKILLS: dict[str, dict] = {}  # name -> {name, description, dir, source, digest}; rebuilt with the system prompt
+SKILLS: dict[str, dict] = {}  # name -> {name, description, dir, folder, source, digest}; rebuilt with the system prompt
+# Skill folders that were found and not loaded: the name someone would ask for (the folder's) ->
+# {folder, why (follows "its folder <path> "), fix (a sentence for the user)}. Rebuilt with SKILLS.
+SKILL_PROBLEMS: dict[str, dict] = {}
+FIX_SKILL_FILE = "It loads once its SKILL.md is corrected; no restart is needed."
+FIX_SKILL_TRUST = "It is asked about when Eustace starts and after /new, or when you type /skills."
 _SKILL_SESSION_DENIED: dict[str, str] = {}  # normcased skill folder -> digest declined for this process
 
 
@@ -11389,8 +11500,6 @@ def _read_skill(folder: str, source: str) -> tuple[dict | None, str | None]:
     name, description = meta.get("name", "").strip(), " ".join(meta.get("description", "").split())
     if not (SKILL_NAME_RE.fullmatch(name) and len(name) <= MAX_SKILL_NAME):
         return None, "name must be lowercase letters, digits and single hyphens (at most 64)"
-    if name != dirname:
-        return None, f"name '{name}' doesn't match its folder name '{dirname}'"
     if not description:
         return None, "has no description"
     if not body:
@@ -11399,7 +11508,7 @@ def _read_skill(folder: str, source: str) -> tuple[dict | None, str | None]:
     if err:
         return None, err
     return {"name": name, "description": _visible_controls(description[:MAX_SKILL_DESCRIPTION]),
-            "dir": os.path.realpath(folder), "source": source, "digest": digest,
+            "dir": os.path.realpath(folder), "folder": dirname, "source": source, "digest": digest,
             "parameters": _skill_parameters(meta.get("parameters", ""))}, None
 
 
@@ -11459,10 +11568,19 @@ def _confirm_skills(pending: list[dict]) -> list[dict]:
     return chosen
 
 
-def discover_skills(cwd: str) -> dict[str, dict]:
-    """Finds, validates and (where needed) asks about skills; returns name -> skill for this session."""
+def _skill_places() -> str:
+    return (f"{os.path.join(EUSTACE_HOME, 'skills')}, {AGENTS_SKILLS_HOME} and .agents{os.sep}skills in the "
+            "working folder")
+
+
+def _scan_skills(cwd: str) -> tuple[dict[str, dict], list[dict], dict[str, dict], list[str]]:
+    """Reads every skills folder without asking anything. Returns the skills that may be used as they are, the
+    ones that wait on a trust decision, the folders that could not be loaded (as SKILL_PROBLEMS keeps them),
+    and lines to show the user."""
     found: dict[str, dict] = {}
     pending: list[dict] = []
+    problems: dict[str, dict] = {}
+    notes: list[str] = []
     trusted = _read_config().get("trusted_skills")
     trusted = trusted if isinstance(trusted, dict) else {}
     seen_roots: set[str] = set()
@@ -11484,40 +11602,87 @@ def discover_skills(cwd: str) -> dict[str, dict]:
                 continue
             skill, why = _read_skill(folder, source)
             if why:
-                console.print(f"  [dim yellow]Skipped skill {escape(folder)}: {escape(why)}[/dim yellow]")
+                notes.append(f"Skipped skill {folder}: {why}")
+                problems.setdefault(_skill_key(entry), {"folder": folder, "why": why, "fix": FIX_SKILL_FILE})
             if not skill:
                 continue
             name = skill["name"]
             if f"/{name}" in COMMANDS or f"/{name}" in _COMMAND_ALIASES:
-                console.print(f"  [dim yellow]Skipped skill {escape(name)}: /{escape(name)} is a built-in command.[/dim yellow]")
+                notes.append(f"Skipped skill {name}: /{name} is a built-in command.")
+                problems.setdefault(name, {"folder": folder, "why": f"is named like the built-in command /{name}",
+                                           "fix": "It loads under another name: change the name in its SKILL.md."})
                 continue
             if name in found or any(p["name"] == name for p in pending):
-                console.print(f"  [dim yellow]Skipped skill {escape(folder)}: a skill named {escape(name)} is already loaded.[/dim yellow]")
+                if source != "built-in":   # one of the user's own in place of a starter skill is how that is meant to work
+                    notes.append(f"Skipped skill {folder}: a skill named {name} is already loaded.")
                 continue
             if len(found) + len(pending) >= MAX_SKILLS:
-                console.print(f"  [dim yellow]More than {MAX_SKILLS} skills; the rest were skipped.[/dim yellow]")
+                notes.append(f"More than {MAX_SKILLS} skills; the rest were skipped.")
                 full = True
                 break
+            if skill["folder"] != name:
+                notes.append(f"The skill in {folder} is named {name} in its SKILL.md, and loads under that name.")
             key = os.path.normcase(skill["dir"])
             if not needs_trust or trusted.get(key) == skill["digest"]:
                 found[name] = skill
-            elif _SKILL_SESSION_DENIED.get(key) != skill["digest"]:
+            else:
                 pending.append(skill)
-    if pending:
-        for s in _confirm_skills(pending):
-            found[s["name"]] = s
-    return dict(sorted(found.items()))
+    return found, pending, problems, notes
+
+
+def _untrusted_problem(skill: dict) -> dict:
+    return {"folder": skill["dir"], "why": "has not been trusted, or has changed since it was", "fix": FIX_SKILL_TRUST}
+
+
+def _set_skills(found: dict[str, dict], problems: dict[str, dict]) -> None:
+    SKILLS.clear()
+    SKILLS.update(dict(sorted(found.items())))
+    SKILL_PROBLEMS.clear()
+    # a folder that failed is no problem when a skill of that name loaded from somewhere else
+    SKILL_PROBLEMS.update({k: v for k, v in problems.items() if not _find_skill(k)})
+
+
+def discover_skills(cwd: str) -> dict[str, dict]:
+    """Finds, validates and (where needed) asks about skills; returns name -> skill for this session."""
+    found, pending, problems, notes = _scan_skills(cwd)
+    for note in notes:
+        console.print(f"  [dim yellow]{escape(note)}[/dim yellow]")
+    ask = [s for s in pending if _SKILL_SESSION_DENIED.get(os.path.normcase(s["dir"])) != s["digest"]]
+    chosen = _confirm_skills(ask) if ask else []
+    for s in chosen:
+        found[s["name"]] = s
+    for s in pending:
+        if s not in chosen:
+            problems.setdefault(s["name"], _untrusted_problem(s))
+    _set_skills(found, problems)
+    return dict(SKILLS)
+
+
+def rescan_skills() -> None:
+    """Brings SKILLS up to date with the folders as they are now, asking nothing: a skill added or corrected
+    since the start is there, one of the user's own that was edited is read as it is now, and one that needs a
+    trust decision it does not have is set aside until the user is asked (at a start, /new, or /skills). The
+    Skills list in the instructions is left as it was, so the conversation's opening stays the same."""
+    found, pending, problems, _ = _scan_skills(os.getcwd())
+    for s in pending:
+        problems.setdefault(s["name"], _untrusted_problem(s))
+    _set_skills(found, problems)
 
 
 def _skills_prompt_section(skills: dict[str, dict]) -> str:
-    if not skills:
+    # only names that are plain skill names: a folder can be called anything, and this text is instructions
+    broken = [n for n in SKILL_PROBLEMS if SKILL_NAME_RE.fullmatch(n) and len(n) <= MAX_SKILL_NAME][:10]
+    if not skills and not broken:
         return ""
     rows = "\n".join(f"- `{s['name']}`: {s['description']}" for s in skills.values())
     return (
         "\n# Skills\n"
         "Skills are instructions for particular kinds of work. When a request matches a skill's description, call "
         "`load_skill` with its name before starting.\n"
-        f"{rows}\n"
+        + (f"{rows}\n" if rows else "")
+        + (f"These skills are installed and did not load: {', '.join(f'`{n}`' for n in broken)}. When a request is "
+           "work one of them is for, call `load_skill` with its name all the same: it is looked for again, and if it "
+           "still cannot be loaded the user is told why.\n" if broken else "")
     )
 
 
@@ -12114,6 +12279,7 @@ def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
     _PLAN_GRANT["turn"] = None
     _ACTIVITY.update(using=[], changed=[])
     _TURN["actions"] = 0
+    _TURN.pop("stop", None)
     started = time.monotonic()
 
     empty_replies = 0
@@ -12293,7 +12459,24 @@ def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
                         "tool_call_id": tc["id"],
                         "content": content,
                     })
+                    if _TURN.get("stop"):
+                        break
 
+                if _TURN.get("stop"):
+                    # A tool ended the turn (a skill the request calls for could not be loaded). The calls after
+                    # it are not run, and what the user is told is the turn's answer.
+                    said = _TURN.pop("stop")
+                    for rest in tool_calls_list[tool_calls_list.index(tc) + 1:]:
+                        messages.append({"role": "tool", "tool_call_id": rest["id"], "content": SKILL_STOP_NOTE})
+                    console.print("\n  [bold yellow]■ Stopped: a skill could not be loaded[/bold yellow]")
+                    if not HEADLESS:
+                        console.print(_render_markdown(said))
+                    else:
+                        _PROBLEMS.append(_clean_line(said, 500))
+                        console.print(f"Problem: {_clean_line(said, 500)}", markup=False, highlight=False)
+                    messages.append({"role": "assistant", "content": said})
+                    finished = True
+                    break
                 continue
 
             if SCREEN is None:
@@ -15306,14 +15489,21 @@ def _cmd_tips(state: dict, arg: str) -> None:
 
 
 def _cmd_skills(state: dict, arg: str) -> None:
+    """Lists the skills as the folders hold them now (one added or corrected since the start is picked up, and
+    the model's list with it), then the folders that did not load and why."""
+    _SKILL_SESSION_DENIED.clear()   # typing /skills is asking to look again, at the ones passed over too
+    state["messages"][0]["content"] = build_system_prompt()
     if not SKILLS:
         console.print("[dim]No skills loaded. Put skill folders (each with a SKILL.md) in .agents/skills in your project, "
                       f"~/.agents/skills, or {escape(os.path.join(EUSTACE_HOME, 'skills'))}.[/dim]")
-        return
-    table = Table(box=None, show_header=False, padding=(0, 2, 0, 2))
-    for s in SKILLS.values():
-        table.add_row(f"[cyan]/{escape(s['name'])}[/cyan]", escape(s["description"]), f"[dim]{escape(s['dir'])}[/dim]")
-    console.print(table)
+    else:
+        table = Table(box=None, show_header=False, padding=(0, 2, 0, 2))
+        for s in SKILLS.values():
+            table.add_row(f"[cyan]/{escape(s['name'])}[/cyan]", escape(s["description"]), f"[dim]{escape(s['dir'])}[/dim]")
+        console.print(table)
+    for name, p in SKILL_PROBLEMS.items():
+        console.print(f"  [yellow]Not loaded: {escape(_visible_controls(name))}[/yellow] [dim]{escape(_visible_controls(p['folder']))} "
+                      f"{escape(p['why'])}. {escape(p['fix'])}[/dim]")
 
 
 def _skill_run(name: str, instructions: str, request: str) -> str:
@@ -15353,12 +15543,13 @@ def _skill_invocation(name: str, request: str) -> str | None:
     """The user message for /<skill> [request]: the skill's instructions, then the request. A shortcut typed
     with nothing after it asks for the details the skill declares (its parameters), so the user fills in
     blanks instead of having to know what to write. With -p nobody is there to ask, and defaults stand."""
-    loaded = load_skill(name)
+    loaded, _ = _skill_load(name)
     if not loaded.startswith("[Skill "):
         console.print(f"[bold red]{escape(loaded)}[/bold red]")
         return None
+    skill = _find_skill(name)
+    name = skill["name"]
     console.print(f"  [dim]Loaded skill {escape(name)}[/dim]")
-    skill = SKILLS[name]
     if not request and skill.get("parameters"):
         if HEADLESS:
             request = "\n".join(f"{p['label']}: {p['default']}" for p in skill["parameters"] if p["default"])
