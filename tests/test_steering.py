@@ -5,7 +5,9 @@ import threading
 import time
 import unittest
 
-from _harness import cli, ScriptedClient, RecordingApproval, sandbox, text, call
+from _harness import ScriptedClient, RecordingApproval, sandbox, text, call
+from rich.cells import cell_len
+from eustace import agent, core, program, security, service, toolset, ui
 from test_screen import fullscreen, bare_screen, wait_for, mode, ENTER, ESC, CTRL_D
 
 
@@ -28,12 +30,12 @@ class GatedClient(ScriptedClient):
 
 class Base(unittest.TestCase):
     def setUp(self):
-        saved = (cli._init_client, cli.MODEL, cli.AUTOSAVE_NAME, cli._TURN["id"], cli._TURN.get("request", ""))
-        cli._init_client = lambda: None
+        saved = (service.client._init_client, core.models.MODEL, agent.sessions.AUTOSAVE_NAME, security.checkpoints._TURN["id"], security.checkpoints._TURN.get("request", ""))
+        service.client._init_client = lambda: None
 
         def restore():
-            cli._init_client, cli.MODEL, cli.AUTOSAVE_NAME, cli._TURN["id"], cli._TURN["request"] = saved
-            cli.set_tasks([])
+            service.client._init_client, core.models.MODEL, agent.sessions.AUTOSAVE_NAME, security.checkpoints._TURN["id"], security.checkpoints._TURN["request"] = saved
+            toolset.plan.set_tasks([])
         self.addCleanup(restore)
 
 
@@ -61,11 +63,11 @@ class SteeringTests(Base):
             pipe.send_text(CTRL_D)
 
         with sandbox(client=client, approval=RecordingApproval()):
-            shown, _ = fullscreen(cli._session, script)
+            shown, _ = fullscreen(program.main._session, script)
         sent = client.requests[1]["messages"]
         self.assertEqual([m["role"] for m in sent[1:]], ["user", "assistant", "tool", "user"])
-        self.assertEqual(sent[-1], {"role": "user", "content": cli.STEERING_NOTE + "keep it short"})   # no mark on the wire
-        self.assertEqual(cli._typed_request(sent[-1]), "keep it short")
+        self.assertEqual(sent[-1], {"role": "user", "content": agent.loop.STEERING_NOTE + "keep it short"})   # no mark on the wire
+        self.assertEqual(agent.sessions._typed_request(sent[-1]), "keep it short")
         self.assertIn(" ▌ keep it short", shown)
         self.assertIn("while Eustace worked", shown)
         self.assertEqual(len(client.requests), 2)       # it started no request of its own
@@ -87,7 +89,7 @@ class SteeringTests(Base):
             pipe.send_text(CTRL_D)
 
         with sandbox(client=client, approval=RecordingApproval()):
-            fullscreen(cli._session, script)
+            fullscreen(program.main._session, script)
         self.assertEqual(client.requests[1]["messages"][-1], {"role": "user", "content": "two"})
 
     def test_esc_stops_at_once_and_puts_what_was_sent_back_in_the_box(self):
@@ -113,7 +115,7 @@ class SteeringTests(Base):
             screen.close()
 
         with sandbox(client=client, approval=RecordingApproval()):
-            shown, _ = fullscreen(cli._session, script)
+            shown, _ = fullscreen(program.main._session, script)
         self.assertNotIn("never shown", shown)
 
     def test_a_command_sent_while_working_waits_for_the_request_to_end(self):
@@ -134,7 +136,7 @@ class SteeringTests(Base):
             pipe.send_text(CTRL_D)
 
         with sandbox(client=client, approval=RecordingApproval()):
-            shown, _ = fullscreen(cli._session, script)
+            shown, _ = fullscreen(program.main._session, script)
         self.assertLess(shown.index("Listed."), shown.index("Endpoint:"))
         self.assertNotIn("/status", json.dumps(client.requests[1]["messages"]))
 
@@ -162,7 +164,7 @@ class SteeringTests(Base):
             pipe.send_text("\x03" + CTRL_D)
 
         with sandbox(client=client) as (ws, _):
-            fullscreen(cli._session, script)
+            fullscreen(program.main._session, script)
 
     def test_the_key_row_says_the_box_works_and_arrows_scroll_only_while_it_is_empty(self):
         with sandbox(), bare_screen() as screen:
@@ -176,7 +178,7 @@ class SteeringTests(Base):
             screen.queued.extend(["one", "two " * 200, "three", "four"])
             rows = "".join(t for _, t in screen._queued_text()).split("\n")
             self.assertEqual(len(rows), 3)                          # never more than three rows above the box
-            self.assertTrue(all(cli.cell_len(row) <= screen.body_size()[0] for row in rows))
+            self.assertTrue(all(cell_len(row) <= screen.body_size()[0] for row in rows))
             self.assertEqual(screen.take_steering(), ["one", "two " * 200, "three", "four"])
             # With the box in focus Esc also begins every Alt+key. Stopping must not wait to see whether one
             # follows, so its binding is eager, and no key that begins with Esc is bound while Eustace works.
@@ -211,18 +213,18 @@ class SteeringTests(Base):
             pipe.send_text("\x03" + CTRL_D)
 
         cli_state = {}
-        real = cli._submit
+        real = ui.startscreen._submit
 
         def submit(state, user_input):
             cli_state["messages"] = state["messages"]
             return real(state, user_input)
 
         with sandbox(client=client, approval=RecordingApproval()):
-            saved, cli._submit = cli._submit, submit
+            saved, ui.startscreen._submit = ui.startscreen._submit, submit
             try:
-                fullscreen(cli._session, script)
+                fullscreen(program.main._session, script)
             finally:
-                cli._submit = saved
+                ui.startscreen._submit = saved
         note = self.seen[-1]["content"]
         self.assertIn("Response failed with an error", note)
         self.assertIn("The user added while it ran:\n- and count them", note)
@@ -234,14 +236,14 @@ class SteeringTests(Base):
                 raise KeyboardInterrupt
 
         def session():
-            cli.SCREEN.queued.append("sent during /compact")
+            ui.view.SCREEN.queued.append("sent during /compact")
             state = {"messages": [{"role": "system", "content": "s"}, {"role": "user", "content": "a"},
                                   {"role": "assistant", "content": "b"}]}
             try:
-                cli._submit(state, "/compact")
+                ui.startscreen._submit(state, "/compact")
             except KeyboardInterrupt:
-                cli._unsend()
-            self.text = cli._read_user_input(state["messages"])
+                agent.loop._unsend()
+            self.text = ui.commands._read_user_input(state["messages"])
 
         def script(pipe, screen):
             mode(screen, "input")
@@ -255,7 +257,7 @@ class SteeringTests(Base):
     def test_the_classic_layout_has_no_box_to_take_from(self):
         messages = [{"role": "user", "content": "x"}]
         with sandbox():
-            cli._take_steering(messages)
+            agent.loop._take_steering(messages)
         self.assertEqual(len(messages), 1)
 
 

@@ -12,7 +12,8 @@ import unittest
 from types import SimpleNamespace as NS
 from unittest import mock
 
-from _harness import cli
+import _harness  # noqa: F401  (puts the repository on the module path and loads the program)
+from eustace import install
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -159,10 +160,10 @@ class BlockTextTests(unittest.TestCase):
 class HandoverCommandTests(unittest.TestCase):
     def _run(self, text="& {\n}\n\n", clipboard=True):
         out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(cli, "_install_block_text", lambda: text), \
-                mock.patch.object(cli, "_to_clipboard", lambda t: clipboard) as _, \
+        with mock.patch.object(install.handover, "_install_block_text", lambda: text), \
+                mock.patch.object(install.handover, "_to_clipboard", lambda t: clipboard) as _, \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = cli._handover_command()
+            code = install.handover._handover_command()
         return code, out.getvalue(), err.getvalue()
 
     def test_the_block_alone_goes_to_standard_output(self):
@@ -185,37 +186,37 @@ class HandoverCommandTests(unittest.TestCase):
 
     def test_what_goes_on_the_clipboard_is_the_block_itself(self):
         seen = []
-        with mock.patch.object(cli, "_install_block_text", lambda: "BLOCK"), \
-                mock.patch.object(cli, "_to_clipboard", lambda t: seen.append(t) or True), \
+        with mock.patch.object(install.handover, "_install_block_text", lambda: "BLOCK"), \
+                mock.patch.object(install.handover, "_to_clipboard", lambda t: seen.append(t) or True), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            cli._handover_command()
+            install.handover._handover_command()
         self.assertEqual(seen, ["BLOCK"])
 
     def test_the_clipboard_copy_has_windows_line_ends(self):
         seen = []
-        with mock.patch.object(cli, "_install_block_text", lambda: "& {\n}\n"), \
-                mock.patch.object(cli, "_to_clipboard", lambda t: seen.append(t) or True), \
+        with mock.patch.object(install.handover, "_install_block_text", lambda: "& {\n}\n"), \
+                mock.patch.object(install.handover, "_to_clipboard", lambda t: seen.append(t) or True), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            cli._handover_command()
+            install.handover._handover_command()
         self.assertEqual(seen, ["& {\r\n}\r\n"])
 
 
 class BlockFileTests(unittest.TestCase):
     def test_a_source_folder_reads_the_file_beside_cli(self):
-        with mock.patch.object(cli, "_share_root", lambda: os.path.join(REPO, "no-such-folder")):
-            self.assertEqual(cli._install_block_text(), _block())
+        with mock.patch.object(install.update, "_share_root", lambda: os.path.join(REPO, "no-such-folder")):
+            self.assertEqual(install.handover._install_block_text(), _block())
 
     def test_an_install_reads_the_shipped_file_first(self):
         with tempfile.TemporaryDirectory() as share:
             with open(os.path.join(share, "install-block.ps1"), "w", newline="") as f:
                 f.write("SHIPPED")
-            with mock.patch.object(cli, "_share_root", lambda: share):
-                self.assertEqual(cli._install_block_text(), "SHIPPED")
+            with mock.patch.object(install.update, "_share_root", lambda: share):
+                self.assertEqual(install.handover._install_block_text(), "SHIPPED")
 
     def test_no_file_anywhere_is_none(self):
-        with tempfile.TemporaryDirectory() as empty, mock.patch.object(cli, "_share_root", lambda: empty), \
-                mock.patch.object(cli.os.path, "realpath", lambda p: os.path.join(empty, "cli.py")):
-            self.assertIsNone(cli._install_block_text())
+        with tempfile.TemporaryDirectory() as empty, mock.patch.object(install.update, "_share_root", lambda: empty), \
+                mock.patch.object(os.path, "realpath", lambda p: os.path.join(empty, "cli.py")):
+            self.assertIsNone(install.handover._install_block_text())
 
     def test_the_package_ships_it(self):
         with open(os.path.join(REPO, "pyproject.toml"), encoding="utf-8") as f:
@@ -231,9 +232,9 @@ class ClipboardTests(unittest.TestCase):
         def run(argv, **kwargs):
             seen.update(argv=argv, **kwargs)
             return NS(returncode=0)
-        with mock.patch.object(cli, "_on_windows", lambda: True), mock.patch.object(cli.subprocess, "run", run), \
+        with mock.patch.object(install.startcmd, "_on_windows", lambda: True), mock.patch.object(subprocess, "run", run), \
                 mock.patch.dict(os.environ, {"SystemRoot": os.path.join(os.sep, "Windows")}):
-            self.assertTrue(cli._to_clipboard("& { }"))
+            self.assertTrue(install.handover._to_clipboard("& { }"))
         self.assertEqual(seen["argv"], [os.path.join(os.sep, "Windows", "System32", "clip.exe")])
         self.assertEqual(seen["input"].decode("utf-16"), "& { }")
         self.assertTrue(seen["input"].startswith((b"\xff\xfe", b"\xfe\xff")))
@@ -242,10 +243,10 @@ class ClipboardTests(unittest.TestCase):
         def broken(argv, **kwargs):
             raise OSError("no clip")
         for run in (broken, lambda argv, **k: NS(returncode=1)):
-            with mock.patch.object(cli, "_on_windows", lambda: True), mock.patch.object(cli.subprocess, "run", run):
-                self.assertFalse(cli._to_clipboard("x"))
-        with mock.patch.object(cli, "_on_windows", lambda: False), mock.patch.object(cli.subprocess, "run") as run:
-            self.assertFalse(cli._to_clipboard("x"))
+            with mock.patch.object(install.startcmd, "_on_windows", lambda: True), mock.patch.object(subprocess, "run", run):
+                self.assertFalse(install.handover._to_clipboard("x"))
+        with mock.patch.object(install.startcmd, "_on_windows", lambda: False), mock.patch.object(subprocess, "run") as run:
+            self.assertFalse(install.handover._to_clipboard("x"))
             run.assert_not_called()
 
 

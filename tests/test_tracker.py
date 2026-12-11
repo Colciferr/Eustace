@@ -15,7 +15,8 @@ from openpyxl.workbook.defined_name import DefinedName
 from openpyxl.worksheet.datavalidation import DataValidation
 from openpyxl.worksheet.table import Table
 
-from _harness import cli, RecordingApproval, sandbox
+from _harness import RecordingApproval, sandbox
+from eustace import security, toolset
 from test_office import MACRO_MAIN, make_xlsm
 
 THIN = Side(style="thin", color="999999")
@@ -123,7 +124,7 @@ class TrackerCase(unittest.TestCase):
 class InsertIntoTrackerTests(TrackerCase):
     def test_timeline_rows_go_in_date_order_above_the_spacer_and_the_footer(self):
         make_tracker()
-        result = cli.insert_tracker_row("tracker.xlsx", "Timeline & History", [
+        result = toolset.tracker.insert_tracker_row("tracker.xlsx", "Timeline & History", [
             {"Date": "2026-11-15", "Milestone / Event": "CE meeting", "Details / Impact": "Dig window agreed"},
             {"Date": "2026-12-05", "Milestone / Event": "Award"},
             {"Date": "2026-09-01", "Milestone / Event": "Idea"}])
@@ -151,7 +152,7 @@ class InsertIntoTrackerTests(TrackerCase):
 
     def test_a_new_row_looks_like_its_neighbor(self):
         make_tracker()
-        cli.insert_tracker_row("tracker.xlsx", "Timeline & History", [
+        toolset.tracker.insert_tracker_row("tracker.xlsx", "Timeline & History", [
             {"Date": "2026-12-05", "Milestone / Event": "Award", "Details / Impact": "Contract awarded to the incumbent. " * 12}])
         ws = openpyxl.load_workbook("tracker.xlsx")["Timeline & History"]
         for col in range(1, 6):
@@ -162,12 +163,12 @@ class InsertIntoTrackerTests(TrackerCase):
         self.assertEqual(ws.row_dimensions[6].height, 30)
         self.assertGreater(ws.row_dimensions[7].height, 60)                        # tall enough to show the long entry
         self.assertEqual(ws.cell(9, 1).fill.fgColor.rgb, ws.cell(1, 1).fill.fgColor.rgb)   # the footer moved with its fill
-        cli.insert_tracker_row("tracker.xlsx", "Timeline & History", [{"Date": "2026-12-06", "Milestone / Event": "Short"}])
+        toolset.tracker.insert_tracker_row("tracker.xlsx", "Timeline & History", [{"Date": "2026-12-06", "Milestone / Event": "Short"}])
         self.assertEqual(openpyxl.load_workbook("tracker.xlsx")["Timeline & History"].row_dimensions[8].height, 30)
 
     def test_real_dates_are_kept_as_dates(self):
         make_tracker(real_dates=True)
-        result = cli.insert_tracker_row("tracker.xlsx", "Timeline & History", [{"Date": "15 Nov 2026", "Milestone / Event": "CE meeting"}])
+        result = toolset.tracker.insert_tracker_row("tracker.xlsx", "Timeline & History", [{"Date": "15 Nov 2026", "Milestone / Event": "CE meeting"}])
         self.assertEqual(written_rows(result), [6])
         ws = openpyxl.load_workbook("tracker.xlsx")["Timeline & History"]
         self.assertEqual(ws["A6"].value, datetime(2026, 11, 15))
@@ -179,7 +180,7 @@ class InsertIntoTrackerTests(TrackerCase):
         ws = wb.active
         table(ws, 1, ["Date", "Event"], [["20 Nov 2026", "c"], ["10 Nov 2026", "b"], ["1 Oct 2026", "a"]])
         wb.save("log.xlsx")
-        result = cli.insert_tracker_row("log.xlsx", "", [{"Date": "15 Nov 2026", "Event": "x"}, {"Date": "1 Dec 2026", "Event": "y"},
+        result = toolset.tracker.insert_tracker_row("log.xlsx", "", [{"Date": "15 Nov 2026", "Event": "x"}, {"Date": "1 Dec 2026", "Event": "y"},
                                                          {"Date": "1 Jan 2026", "Event": "z"}])
         self.assertEqual(written_rows(result), [2, 4, 7])
         self.assertEqual([row[1] for row in grid("log.xlsx", "Sheet").values()], ["Event", "y", "c", "x", "b", "a", "z"])
@@ -189,23 +190,23 @@ class InsertIntoTrackerTests(TrackerCase):
         ws = wb.active
         table(ws, 1, ["Date", "Event"], [["2026-11-20", "c"], ["2026-10-01", "a"], ["2026-11-10", "b"]])
         wb.save("log.xlsx")
-        result = cli.insert_tracker_row("log.xlsx", "Sheet", [{"Date": "2026-10-15", "Event": "x"}])
+        result = toolset.tracker.insert_tracker_row("log.xlsx", "Sheet", [{"Date": "2026-10-15", "Event": "x"}])
         self.assertIn("at the end of the table", result)
         self.assertEqual(written_rows(result), [5])
-        result = cli.insert_tracker_row("log.xlsx", "Sheet", [{"Date": "2026-10-16", "Event": "y"}], order_by="Date")
+        result = toolset.tracker.insert_tracker_row("log.xlsx", "Sheet", [{"Date": "2026-10-16", "Event": "y"}], order_by="Date")
         self.assertIn("not in order by 'Date'", result)
         self.assertEqual(written_rows(result), [6])                                # after 2026-10-15, the last earlier date
-        self.assertIn("no date in 'Date'", cli.insert_tracker_row("log.xlsx", "Sheet", [{"Date": "TBD", "Event": "z"}], order_by="date"))
+        self.assertIn("no date in 'Date'", toolset.tracker.insert_tracker_row("log.xlsx", "Sheet", [{"Date": "TBD", "Event": "z"}], order_by="date"))
 
     def test_order_by_none_adds_at_the_end(self):
         make_tracker()
-        result = cli.insert_tracker_row("tracker.xlsx", "Timeline & History", [{"Date": "2026-01-01", "Milestone / Event": "Old"}], order_by="none")
+        result = toolset.tracker.insert_tracker_row("tracker.xlsx", "Timeline & History", [{"Date": "2026-01-01", "Milestone / Event": "Old"}], order_by="none")
         self.assertEqual(written_rows(result), [7])
         self.assertIn("at the end of the table", result)
 
     def test_action_tracker_rows_take_the_dropdown_the_conditional_formats_and_the_print_area(self):
         make_tracker()
-        result = cli.insert_tracker_row("tracker.xlsx", "action tracker", [
+        result = toolset.tracker.insert_tracker_row("tracker.xlsx", "action tracker", [
             {"Action ID": "A-04", "ball in whose  court?": "MY ACTION (TSgt Davis)", "Task": "Call the CO"}])
         self.assertEqual(written_rows(result), [7])
         self.assertIn("at the end of the table", result)
@@ -220,7 +221,7 @@ class InsertIntoTrackerTests(TrackerCase):
     def test_a_row_above_the_first_keeps_formats_whose_formulas_would_point_at_the_wrong_row(self):
         make_tracker()
         ws_name = "Action Tracker"
-        result = cli.insert_tracker_row("tracker.xlsx", ws_name, [{"Action ID": "A-00", "Target/Suspense": "2026-01-01"}], order_by="Target/Suspense")
+        result = toolset.tracker.insert_tracker_row("tracker.xlsx", ws_name, [{"Action ID": "A-00", "Target/Suspense": "2026-01-01"}], order_by="Target/Suspense")
         self.assertIn("not in order", result)
         self.assertEqual(written_rows(result), [4])
         ws = openpyxl.load_workbook("tracker.xlsx")[ws_name]
@@ -231,9 +232,9 @@ class InsertIntoTrackerTests(TrackerCase):
 
     def test_a_row_in_the_upper_table_moves_the_lower_table_and_the_footer_down(self):
         make_tracker()
-        result = cli.insert_tracker_row("tracker.xlsx", "Specs & Contacts", [{"Item": "Vault", "Detail": "MH-12"}])
+        result = toolset.tracker.insert_tracker_row("tracker.xlsx", "Specs & Contacts", [{"Item": "Vault", "Detail": "MH-12"}])
         self.assertEqual(written_rows(result), [7])
-        result = cli.insert_tracker_row("tracker.xlsx", "Specs & Contacts", [{"Name": "SSgt Lee", "Org": "374 CS"}])
+        result = toolset.tracker.insert_tracker_row("tracker.xlsx", "Specs & Contacts", [{"Name": "SSgt Lee", "Org": "374 CS"}])
         self.assertEqual(written_rows(result), [13])
         rows = grid("tracker.xlsx", "Specs & Contacts")
         self.assertEqual(sorted(rows), [1, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 15])
@@ -252,30 +253,30 @@ class InsertIntoTrackerTests(TrackerCase):
         ws["A5"] = "Contract facts"
         table(ws, 6, ["Item", "Detail"], [["Type", "FFP"]])
         wb.save("specs.xlsx")
-        result = cli.insert_tracker_row("specs.xlsx", "Sheet", [{"Item": "Vault", "Detail": "MH-12"}])
+        result = toolset.tracker.insert_tracker_row("specs.xlsx", "Sheet", [{"Item": "Vault", "Detail": "MH-12"}])
         self.assertIn("2 tables on this sheet have these columns (header rows 2, 6)", result)
         self.assertIn("'section'", result)
         self.assertEqual(self.approval.calls, [])
-        self.assertEqual(written_rows(cli.insert_tracker_row("specs.xlsx", "Sheet", [{"Item": "CLIN", "Detail": "0001"}], section="contract facts")), [8])
-        self.assertEqual(written_rows(cli.insert_tracker_row("specs.xlsx", "Sheet", [{"Item": "Vault", "Detail": "MH-12"}], section="Site")), [4])
+        self.assertEqual(written_rows(toolset.tracker.insert_tracker_row("specs.xlsx", "Sheet", [{"Item": "CLIN", "Detail": "0001"}], section="contract facts")), [8])
+        self.assertEqual(written_rows(toolset.tracker.insert_tracker_row("specs.xlsx", "Sheet", [{"Item": "Vault", "Detail": "MH-12"}], section="Site")), [4])
         self.assertEqual([r[0] for r in grid("specs.xlsx", "Sheet").values()],
                          ["Site facts", "Item", "Building", "Vault", "Contract facts", "Item", "Type", "CLIN"])
         self.assertIn("no cell on this sheet contains the section title 'Budget'",
-                      cli.insert_tracker_row("specs.xlsx", "Sheet", [{"Item": "x"}], section="Budget"))
+                      toolset.tracker.insert_tracker_row("specs.xlsx", "Sheet", [{"Item": "x"}], section="Budget"))
 
     def test_mistakes_are_explained_before_the_user_is_asked_anything(self):
         make_tracker()
         with open("tracker.xlsx", "rb") as f:
             before = f.read()
         cases = {
-            "it has no column 'Owner'": lambda: cli.insert_tracker_row("tracker.xlsx", "Timeline & History", [{"Date": "2026-12-01", "Owner": "me"}]),
-            "Row 3 has: Date | Milestone / Event": lambda: cli.insert_tracker_row("tracker.xlsx", "Timeline & History", [{"Date": "2026-12-01", "Owner": "me"}]),
-            "no row of column headers on this sheet has 'Owner'": lambda: cli.insert_tracker_row("tracker.xlsx", "Timeline & History", [{"Owner": "me"}]),
-            "no sheet named 'Timeline'. Sheets: Overview, Action Tracker": lambda: cli.insert_tracker_row("tracker.xlsx", "Timeline", [{"Date": "x"}]),
-            "File not found": lambda: cli.insert_tracker_row("missing.xlsx", "Timeline & History", [{"Date": "x"}]),
-            "'rows' must be a non-empty list": lambda: cli.insert_tracker_row("tracker.xlsx", "Timeline & History", [["2026-12-01", "x"]]),
-            "more than 50 rows": lambda: cli.insert_tracker_row("tracker.xlsx", "Timeline & History", [{"Date": "x"}] * 51),
-            "at most 32767 characters": lambda: cli.insert_tracker_row("tracker.xlsx", "Timeline & History", [{"Date": "x" * 40000}]),
+            "it has no column 'Owner'": lambda: toolset.tracker.insert_tracker_row("tracker.xlsx", "Timeline & History", [{"Date": "2026-12-01", "Owner": "me"}]),
+            "Row 3 has: Date | Milestone / Event": lambda: toolset.tracker.insert_tracker_row("tracker.xlsx", "Timeline & History", [{"Date": "2026-12-01", "Owner": "me"}]),
+            "no row of column headers on this sheet has 'Owner'": lambda: toolset.tracker.insert_tracker_row("tracker.xlsx", "Timeline & History", [{"Owner": "me"}]),
+            "no sheet named 'Timeline'. Sheets: Overview, Action Tracker": lambda: toolset.tracker.insert_tracker_row("tracker.xlsx", "Timeline", [{"Date": "x"}]),
+            "File not found": lambda: toolset.tracker.insert_tracker_row("missing.xlsx", "Timeline & History", [{"Date": "x"}]),
+            "'rows' must be a non-empty list": lambda: toolset.tracker.insert_tracker_row("tracker.xlsx", "Timeline & History", [["2026-12-01", "x"]]),
+            "more than 50 rows": lambda: toolset.tracker.insert_tracker_row("tracker.xlsx", "Timeline & History", [{"Date": "x"}] * 51),
+            "at most 32767 characters": lambda: toolset.tracker.insert_tracker_row("tracker.xlsx", "Timeline & History", [{"Date": "x" * 40000}]),
         }
         for expected, run in cases.items():
             with self.subTest(expected=expected):
@@ -291,7 +292,7 @@ class InsertIntoTrackerTests(TrackerCase):
         with open("tracker.xlsx", "rb") as f:
             before = f.read()
         self.approval.default = False
-        result = cli.insert_tracker_row("tracker.xlsx", "Timeline & History", [{"Date": "2026-11-15", "Milestone / Event": "CE meeting"}])
+        result = toolset.tracker.insert_tracker_row("tracker.xlsx", "Timeline & History", [{"Date": "2026-11-15", "Milestone / Event": "CE meeting"}])
         self.assertIn("Operation aborted", result)
         title, detail, diff = self.approval.calls[0]
         self.assertIn("Add 1 row to sheet 'Timeline & History'", title)
@@ -310,14 +311,14 @@ class InsertIntoTrackerTests(TrackerCase):
                 make_tracker("tracker.xlsx", real_dates=True)
                 return super().request_approval(*args, **kwargs)
 
-        cli.APPROVAL_HANDLER = EditsMeanwhile(default=True)
-        result = cli.insert_tracker_row("tracker.xlsx", "Timeline & History", [{"Date": "2026-11-15", "Milestone / Event": "CE meeting"}])
+        security.paths.APPROVAL_HANDLER = EditsMeanwhile(default=True)
+        result = toolset.tracker.insert_tracker_row("tracker.xlsx", "Timeline & History", [{"Date": "2026-11-15", "Milestone / Event": "CE meeting"}])
         self.assertIn("changed between preview and write", result)
         self.assertEqual(len(grid("tracker.xlsx", "Timeline & History")), 6)
 
     def test_text_that_starts_with_an_equals_sign_stays_text(self):
         make_tracker()
-        cli.insert_tracker_row("tracker.xlsx", "Action Tracker", [{"Action ID": "A-04", "Task": "=HYPERLINK(\"http://x\")"}])
+        toolset.tracker.insert_tracker_row("tracker.xlsx", "Action Tracker", [{"Action ID": "A-04", "Task": "=HYPERLINK(\"http://x\")"}])
         cell = openpyxl.load_workbook("tracker.xlsx")["Action Tracker"]["C7"]
         self.assertEqual((cell.value, cell.data_type), ('=HYPERLINK("http://x")', "s"))
 
@@ -331,11 +332,11 @@ class InsertIntoTrackerTests(TrackerCase):
         plain.append(["Name", "Role"])
         plain.append(["a", "b"])
         wb.save("book.xlsx")
-        result = cli.insert_tracker_row("book.xlsx", "Sheet", [{"Name": "Lee", "Role": "PM"}])
+        result = toolset.tracker.insert_tracker_row("book.xlsx", "Sheet", [{"Name": "Lee", "Role": "PM"}])
         self.assertEqual(written_rows(result), [4])
         self.assertEqual(grid("book.xlsx", "Sheet"), {1: ["CUI", None], 3: ["Name", "Role"], 4: ["Lee", "PM"], 6: ["CUI", None]})
         self.assertEqual(merges("book.xlsx", "Sheet"), ["A1:B1", "A6:B6"])
-        result = cli.insert_tracker_row("book.xlsx", "Plain", [{"Name": "c"}, {"Role": "d"}])
+        result = toolset.tracker.insert_tracker_row("book.xlsx", "Plain", [{"Name": "c"}, {"Role": "d"}])
         self.assertEqual(written_rows(result), [3, 4])
         self.assertNotIn("Footer banner", result)
         self.assertEqual(grid("book.xlsx", "Plain"), {1: ["Name", "Role"], 2: ["a", "b"], 3: ["c", None], 4: [None, "d"]})
@@ -347,7 +348,7 @@ class InsertIntoTrackerTests(TrackerCase):
         ws.append(["2026-11-30", "Appended below the footer by mistake"])           # row 9
         ws["H7"] = "a note beside the spacer row"
         wb.save("tracker.xlsx")
-        result = cli.insert_tracker_row("tracker.xlsx", "Timeline & History", [{"Date": "2026-12-05", "Milestone / Event": "Award"}])
+        result = toolset.tracker.insert_tracker_row("tracker.xlsx", "Timeline & History", [{"Date": "2026-12-05", "Milestone / Event": "Award"}])
         self.assertEqual(written_rows(result), [7])
         self.assertIn("Footer banner: row 9.", result)
         self.assertIn("Check the layout: rows 10 to 10 hold content below the footer banner.", result)
@@ -358,7 +359,7 @@ class InsertIntoTrackerTests(TrackerCase):
         wb = openpyxl.load_workbook("tracker.xlsx")
         wb["Overview"].delete_rows(9)                                               # the spacer is gone: footer right under the table
         wb.save("tracker.xlsx")
-        result = cli.insert_tracker_row("tracker.xlsx", "Overview", [{"Field": "Risk", "Value": "Low"}])
+        result = toolset.tracker.insert_tracker_row("tracker.xlsx", "Overview", [{"Field": "Risk", "Value": "Low"}])
         self.assertEqual(written_rows(result), [9])
         self.assertIn("Check the layout: 0 blank rows between the table and the footer banner", result)
 
@@ -373,7 +374,7 @@ class InsertIntoTrackerTests(TrackerCase):
         tl["C6"].comment = Comment("who is CONS", "me")
         tl["B4"].hyperlink = "https://example.com/kickoff"
         wb.save("tracker.xlsx")
-        result = cli.insert_tracker_row("tracker.xlsx", "Timeline & History", [{"Date": "2026-11-15", "Milestone / Event": "CE meeting"}])
+        result = toolset.tracker.insert_tracker_row("tracker.xlsx", "Timeline & History", [{"Date": "2026-11-15", "Milestone / Event": "CE meeting"}])
         self.assertEqual(written_rows(result), [6])
         wb = openpyxl.load_workbook("tracker.xlsx")
         tl, ov = wb["Timeline & History"], wb["Overview"]
@@ -392,12 +393,12 @@ class InsertIntoTrackerTests(TrackerCase):
         wb = openpyxl.load_workbook("tracker.xlsx")
         wb["Overview"]["D5"] = "=SUM(Overview:'Timeline & History'!A6)"
         wb.save("tracker.xlsx")
-        result = cli.insert_tracker_row("tracker.xlsx", "Timeline & History", [{"Date": "2026-11-15"}])
+        result = toolset.tracker.insert_tracker_row("tracker.xlsx", "Timeline & History", [{"Date": "2026-11-15"}])
         self.assertIn("rows cannot be inserted safely because of the formula in 'Overview'!D5", result)
         self.assertIn("Add the row in Excel instead", result)
         self.assertEqual(self.approval.calls, [])
         # ... and it does not get in the way of a sheet it does not mention
-        self.assertIn("Success", cli.insert_tracker_row("tracker.xlsx", "Action Tracker", [{"Action ID": "A-04"}]))
+        self.assertIn("Success", toolset.tracker.insert_tracker_row("tracker.xlsx", "Action Tracker", [{"Action ID": "A-04"}]))
 
     def test_merged_cells_tables_and_row_heights_move_with_their_rows(self):
         wb = openpyxl.Workbook()
@@ -413,7 +414,7 @@ class InsertIntoTrackerTests(TrackerCase):
         ws.row_dimensions[7].height = 44
         banner(ws, 7, 4)
         wb.save("log.xlsx")
-        result = cli.insert_tracker_row("log.xlsx", "Sheet", [{"Date": "2026-02-15", "Event": "x", "More notes": "lands in the merged pair"},
+        result = toolset.tracker.insert_tracker_row("log.xlsx", "Sheet", [{"Date": "2026-02-15", "Event": "x", "More notes": "lands in the merged pair"},
                                                               {"Date": "2026-04-01", "Event": "y"}])
         self.assertEqual(written_rows(result), [5, 7])
         ws = openpyxl.load_workbook("log.xlsx")["Sheet"]
@@ -432,7 +433,7 @@ class InsertIntoTrackerTests(TrackerCase):
                                                                  ["A-2", datetime(2026, 11, 5), "=TODAY()-B5", 7]])
         banner(ws, last + 2, 4)
         wb.save("log.xlsx")
-        result = cli.insert_tracker_row("log.xlsx", "Sheet", [{"ID": "A-3", "Opened": "7 Dec 2026", "2026": "9"},
+        result = toolset.tracker.insert_tracker_row("log.xlsx", "Sheet", [{"ID": "A-3", "Opened": "7 Dec 2026", "2026": "9"},
                                                               {"ID": "A-4", "Days Open": "n/a"}])
         self.assertIn("R6: A-3 | 2026-12-07 | =TODAY()-B6 | 9", result)
         ws = openpyxl.load_workbook("log.xlsx")["Sheet"]
@@ -441,7 +442,7 @@ class InsertIntoTrackerTests(TrackerCase):
 
     def test_a_macro_workbook_keeps_its_macros(self):
         make_xlsm("tracker.xlsm")
-        result = cli.insert_tracker_row("tracker.xlsm", "", [{"name": "PWS", "status": "open"}])
+        result = toolset.tracker.insert_tracker_row("tracker.xlsm", "", [{"name": "PWS", "status": "open"}])
         self.assertIn("Success", result)
         with zipfile.ZipFile("tracker.xlsm") as z:
             self.assertEqual(z.read("xl/vbaProject.bin"), b"FAKE-VBA-PROJECT")
@@ -452,7 +453,7 @@ class InsertIntoTrackerTests(TrackerCase):
         make_tracker()
         os.chmod("tracker.xlsx", stat.S_IREAD)
         self.addCleanup(os.chmod, "tracker.xlsx", stat.S_IREAD | stat.S_IWRITE)
-        result = cli.insert_tracker_row("tracker.xlsx", "Timeline & History", [{"Date": "2026-12-01"}])
+        result = toolset.tracker.insert_tracker_row("tracker.xlsx", "Timeline & History", [{"Date": "2026-12-01"}])
         self.assertIn("open in Excel or marked read-only", result)
         self.assertEqual(self.approval.calls, [])
 
@@ -461,7 +462,7 @@ class InsertIntoTrackerTests(TrackerCase):
         make_tracker()
         with open("tracker.xlsx", "rb") as f:
             before = f.read()
-        real = cli._xl_insert_rows
+        real = toolset.tracker._xl_insert_rows
 
         def loses_the_footer_merge(wb, ws, idx, n, grow=0):
             for m in [m.coord for m in ws.merged_cells.ranges if m.max_row >= idx]:
@@ -473,9 +474,9 @@ class InsertIntoTrackerTests(TrackerCase):
 
         for broken in (loses_the_footer_merge, moves_one_row_too_few):
             with self.subTest(broken=broken.__name__):
-                cli._xl_insert_rows = broken
-                self.addCleanup(setattr, cli, "_xl_insert_rows", real)
-                result = cli.insert_tracker_row("tracker.xlsx", "Timeline & History", [{"Date": "2026-11-15", "Milestone / Event": "CE meeting"}])
+                toolset.tracker._xl_insert_rows = broken
+                self.addCleanup(setattr, toolset.tracker, "_xl_insert_rows", real)
+                result = toolset.tracker.insert_tracker_row("tracker.xlsx", "Timeline & History", [{"Date": "2026-11-15", "Milestone / Event": "CE meeting"}])
                 self.assertIn("failed its check, so nothing was saved", result)
                 self.assertEqual(self.approval.calls, [])
                 with open("tracker.xlsx", "rb") as f:
@@ -485,11 +486,11 @@ class InsertIntoTrackerTests(TrackerCase):
         make_tracker()
         with open("tracker.xlsx", "rb") as f:
             before = f.read()
-        cli._TURN["id"] += 1
-        cli.insert_tracker_row("tracker.xlsx", "Timeline & History", [{"Date": "2026-12-05", "Milestone / Event": "Award"}])
+        security.checkpoints._TURN["id"] += 1
+        toolset.tracker.insert_tracker_row("tracker.xlsx", "Timeline & History", [{"Date": "2026-12-05", "Milestone / Event": "Award"}])
         with open("tracker.xlsx", "rb") as f:
             self.assertNotEqual(f.read(), before)
-        cli.undo_last_turn()
+        security.checkpoints.undo_last_turn()
         with open("tracker.xlsx", "rb") as f:
             self.assertEqual(f.read(), before)
 
@@ -520,7 +521,7 @@ class InsertIntoTrackerTests(TrackerCase):
             before = grid("f.xlsx", "Sheet")
             new = [{"Date": (datetime(2026, 1, 1) + timedelta(days=rng.randint(-20, 320))).strftime(rng.choice(["%Y-%m-%d", "%d %b %Y"])),
                     "col  2": f"new {trial}.{n}"} for n in range(rng.randint(1, 4))]
-            result = cli.insert_tracker_row("f.xlsx", "Sheet", new, order_by=rng.choice(["", "", "Date", "none"]))
+            result = toolset.tracker.insert_tracker_row("f.xlsx", "Sheet", new, order_by=rng.choice(["", "", "Date", "none"]))
             with self.subTest(trial=trial, order=order):
                 self.assertIn("Success", result)
                 rows = written_rows(result)
@@ -530,14 +531,14 @@ class InsertIntoTrackerTests(TrackerCase):
                 self.assertEqual({r - sum(n < r for n in rows): v for r, v in after.items() if r not in rows}, before)
                 self.assertEqual(sorted(after[r][1] for r in rows), sorted(n["col  2"] for n in new))
                 if "in date order" in result and order != "none":
-                    dates = [cli._xl_date(after[r][0]) for r in range(top + 1, last + len(new) + 1)]
+                    dates = [toolset.tracker._xl_date(after[r][0]) for r in range(top + 1, last + len(new) + 1)]
                     self.assertIn(dates, (sorted(dates), sorted(dates, reverse=True)))
 
 
 class UpdateTrackerRowTests(TrackerCase):
     def test_a_row_is_found_by_its_action_id(self):
         make_tracker()
-        result = cli.update_tracker_row("tracker.xlsx", "Action Tracker", [
+        result = toolset.tracker.update_tracker_row("tracker.xlsx", "Action Tracker", [
             {"find": {"Action ID": "a-02"}, "set": {"Status": "Closed", "Ball In Whose Court?": "CLOSED"}}])
         self.assertIn("Success: updated 1 row (2 cells)", result)
         self.assertIn("R5: A-02 | CLOSED | CE dig permit | Med | 2026-12-01 | Closed", result)
@@ -555,29 +556,29 @@ class UpdateTrackerRowTests(TrackerCase):
 
     def test_overview_fields_pocs_and_several_rows_in_one_call(self):
         make_tracker()
-        result = cli.update_tracker_row("tracker.xlsx", "Overview", [
+        result = toolset.tracker.update_tracker_row("tracker.xlsx", "Overview", [
             {"find": {"Field": "Latest Update (2026-11-20)"}, "set": {"Field": "Latest Update (2026-12-07)", "Value": "Award made"}},
             {"find": {"Field": "blockers"}, "set": {"Value": ""}}])
         self.assertIn("updated 2 rows (3 cells)", result)
         rows = grid("tracker.xlsx", "Overview")
         self.assertEqual((rows[7], rows[8]), (["Latest Update (2026-12-07)", "Award made"], ["Blockers", None]))
-        result = cli.update_tracker_row("tracker.xlsx", "Specs & Contacts", [{"find": {"Name": "Mr. Tanaka"}, "set": {"Email/DSN": "DSN 225-2222"}}])
+        result = toolset.tracker.update_tracker_row("tracker.xlsx", "Specs & Contacts", [{"find": {"Name": "Mr. Tanaka"}, "set": {"Email/DSN": "DSN 225-2222"}}])
         self.assertIn("R11: Mr. Tanaka | 374 CES | DSN 225-2222 | Dig permits", result)
 
     def test_no_row_or_several_rows_is_an_error_that_says_what_is_there(self):
         make_tracker()
-        result = cli.update_tracker_row("tracker.xlsx", "Action Tracker", [{"find": {"Action ID": "A-1"}, "set": {"Status": "Closed"}}])
+        result = toolset.tracker.update_tracker_row("tracker.xlsx", "Action Tracker", [{"find": {"Action ID": "A-1"}, "set": {"Status": "Closed"}}])
         self.assertIn("update 1: no row has 'Action ID' = 'A-1'. 'Action ID' holds: A-01; A-02; A-03", result)
-        result = cli.update_tracker_row("tracker.xlsx", "Action Tracker", [{"find": {"Status": "Open"}, "set": {"Priority": "Low"}}])
+        result = toolset.tracker.update_tracker_row("tracker.xlsx", "Action Tracker", [{"find": {"Status": "Open"}, "set": {"Priority": "Low"}}])
         self.assertIn("rows 4, 5 all have 'Status' = 'Open'. Add another column to 'find'", result)
-        result = cli.update_tracker_row("tracker.xlsx", "Action Tracker", [{"find": {"Status": "Open", "Priority": "med"}, "set": {"Priority": "Low"}}])
+        result = toolset.tracker.update_tracker_row("tracker.xlsx", "Action Tracker", [{"find": {"Status": "Open", "Priority": "med"}, "set": {"Priority": "Low"}}])
         self.assertIn("R5: A-02 | WAITING ON INTERNAL | CE dig permit | Low", result)
-        result = cli.update_tracker_row("tracker.xlsx", "Action Tracker", [{"find": {"Action ID": "A-02"}, "set": {"Priority": "Low"}}])
+        result = toolset.tracker.update_tracker_row("tracker.xlsx", "Action Tracker", [{"find": {"Action ID": "A-02"}, "set": {"Priority": "Low"}}])
         self.assertIn("the sheet already holds these values", result)
-        result = cli.update_tracker_row("tracker.xlsx", "Action Tracker", [{"find": {"Action ID": "A-02"}, "set": {"Owner": "me"}}])
+        result = toolset.tracker.update_tracker_row("tracker.xlsx", "Action Tracker", [{"find": {"Action ID": "A-02"}, "set": {"Owner": "me"}}])
         self.assertIn("it has no column 'Owner'", result)
         self.assertIn("must be a non-empty list of objects with a 'find' object and a 'set' object",
-                      cli.update_tracker_row("tracker.xlsx", "Action Tracker", [{"Action ID": "A-02", "Status": "Closed"}]))
+                      toolset.tracker.update_tracker_row("tracker.xlsx", "Action Tracker", [{"Action ID": "A-02", "Status": "Closed"}]))
         self.assertEqual(len(self.approval.calls), 1)                              # only the one change that could be made
 
     def test_dates_numbers_and_formulas(self):
@@ -586,18 +587,18 @@ class UpdateTrackerRowTests(TrackerCase):
         ws = wb["Timeline & History"]
         ws["F3"], ws["F4"], ws["F5"], ws["G3"], ws["G5"] = "Days", 3, "=F4+1", "Check", "=LEN(B5)"
         wb.save("tracker.xlsx")
-        result = cli.update_tracker_row("tracker.xlsx", "Timeline & History", [
+        result = toolset.tracker.update_tracker_row("tracker.xlsx", "Timeline & History", [
             {"find": {"Date": "10 Nov 2026"}, "set": {"Date": "2026-11-12", "Milestone / Event": "Site survey (slipped)"}},
             {"find": {"Days": "3"}, "set": {"Days": "14"}}])
         self.assertIn("Success", result)
         ws = openpyxl.load_workbook("tracker.xlsx")["Timeline & History"]
         self.assertEqual((ws["A5"].value, ws["B5"].value, ws["F4"].value, ws["F5"].value), (datetime(2026, 11, 12), "Site survey (slipped)", 14, "=F4+1"))
-        result = cli.update_tracker_row("tracker.xlsx", "Timeline & History", [{"find": {"Milestone / Event": "Site survey (slipped)"}, "set": {"Check": "x"}}])
+        result = toolset.tracker.update_tracker_row("tracker.xlsx", "Timeline & History", [{"find": {"Milestone / Event": "Site survey (slipped)"}, "set": {"Check": "x"}}])
         self.assertIn("'Check' in row 5 holds a formula, which this tool does not replace", result)
 
     def test_a_long_entry_makes_its_row_taller_and_never_shorter(self):
         make_tracker()
-        cli.update_tracker_row("tracker.xlsx", "Timeline & History", [{"find": {"Milestone / Event": "Kickoff"}, "set": {"Details / Impact": "Scope agreed with CE. " * 20}},
+        toolset.tracker.update_tracker_row("tracker.xlsx", "Timeline & History", [{"find": {"Milestone / Event": "Kickoff"}, "set": {"Details / Impact": "Scope agreed with CE. " * 20}},
                                                                       {"find": {"Milestone / Event": "PWS draft"}, "set": {"Source": "Call"}}])
         ws = openpyxl.load_workbook("tracker.xlsx")["Timeline & History"]
         self.assertGreater(ws.row_dimensions[4].height, 80)
@@ -609,17 +610,17 @@ class AppendBelowAFooterTests(TrackerCase):
         make_tracker()
         with open("tracker.xlsx", "rb") as f:
             before = f.read()
-        result = cli.update_excel("tracker.xlsx", "Timeline & History", append_rows=[["2026-12-05", "Award"]])
+        result = toolset.office.update_excel("tracker.xlsx", "Timeline & History", append_rows=[["2026-12-05", "Award"]])
         self.assertIn("ends with a banner row (row 8: CUI)", result)
         self.assertIn("insert_tracker_row", result)
         self.assertEqual(self.approval.calls, [])
         with open("tracker.xlsx", "rb") as f:
             self.assertEqual(f.read(), before)
         # setting cells, new sheets and plain sheets are as before
-        self.assertIn("Success", cli.update_excel("tracker.xlsx", "Timeline & History", cell_updates={"H1": "x"}))
-        self.assertIn("Success", cli.update_excel("tracker.xlsx", "Scratch", append_rows=[["a"]]))
-        self.assertIn("Success", cli.update_excel("tracker.xlsx", "Scratch", append_rows=[["CUI training due"]]))
-        self.assertIn("Success", cli.update_excel("tracker.xlsx", "Scratch", append_rows=[["b"]]))
+        self.assertIn("Success", toolset.office.update_excel("tracker.xlsx", "Timeline & History", cell_updates={"H1": "x"}))
+        self.assertIn("Success", toolset.office.update_excel("tracker.xlsx", "Scratch", append_rows=[["a"]]))
+        self.assertIn("Success", toolset.office.update_excel("tracker.xlsx", "Scratch", append_rows=[["CUI training due"]]))
+        self.assertIn("Success", toolset.office.update_excel("tracker.xlsx", "Scratch", append_rows=[["b"]]))
 
 
 class TrackerHelperTests(unittest.TestCase):
@@ -632,14 +633,14 @@ class TrackerHelperTests(unittest.TestCase):
             "2026-11-05T09:05:00": (2026, 11, 5, 9, 5), " 2026-11-05 (est.)": (2026, 11, 5),
         }.items():
             with self.subTest(text=text):
-                self.assertEqual(cli._xl_date(text), datetime(*expected))
+                self.assertEqual(toolset.tracker._xl_date(text), datetime(*expected))
         for text in ("", "TBD", "Week of 5 Nov", "2026-13-45", "31 Feb 2026", "5 Foo 2026", "12345", "Q1 FY27", None, 46000):
             with self.subTest(text=text):
-                self.assertIsNone(cli._xl_date(text))
+                self.assertIsNone(toolset.tracker._xl_date(text))
 
     def test_formulas_follow_inserted_rows_the_way_excel_moves_them(self):
         def shift(formula, home=True, title="Log", idx=5, n=2):
-            return cli._xl_shift_formula(formula, home, title, idx, n)
+            return toolset.tracker._xl_shift_formula(formula, home, title, idx, n)
 
         for formula, expected in {
             "=A4+A5+A6": "=A4+A7+A8", "=SUM(A1:A4)": "=SUM(A1:A4)", "=SUM(A1:A5)": "=SUM(A1:A7)", "=SUM(A5:A9)": "=SUM(A7:A11)",
@@ -667,7 +668,7 @@ class TrackerHelperTests(unittest.TestCase):
             ("A6:B9", 5): "A8:B11", ("A1:A1048576", 0): "A1:A1048576", ("D:D", 4): "D:D",
         }.items():
             with self.subTest(coord=coord, grow=grow):
-                self.assertEqual(cli._xl_shift_coord(coord, 5, 2, grow), expected)
+                self.assertEqual(toolset.tracker._xl_shift_coord(coord, 5, 2, grow), expected)
 
 
 if __name__ == "__main__":

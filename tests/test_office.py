@@ -8,7 +8,8 @@ import zipfile
 
 from openpyxl import Workbook
 
-from _harness import cli, RecordingApproval, sandbox
+from _harness import RecordingApproval, sandbox
+from eustace import core, toolset
 
 MACRO_MAIN = b"application/vnd.ms-excel.sheet.macroEnabled.main+xml"
 PLAIN_MAIN = b"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"
@@ -37,17 +38,17 @@ class ExcelMacroTests(unittest.TestCase):
         with sandbox(approval=RecordingApproval(default=True)) as (ws, _):
             p = os.path.join(ws, "tracker.xlsm")
             make_xlsm(p)
-            result = cli.update_excel("tracker.xlsm", append_rows=[["a", "open"]], cell_updates={"B2": "done"})
+            result = toolset.office.update_excel("tracker.xlsm", append_rows=[["a", "open"]], cell_updates={"B2": "done"})
             self.assertIn("Success", result)
             with zipfile.ZipFile(p) as z:
                 self.assertEqual(z.read("xl/vbaProject.bin"), b"FAKE-VBA-PROJECT")
                 self.assertIn(MACRO_MAIN, z.read("[Content_Types].xml"))
-            self.assertIn("a | done", cli.read_file("tracker.xlsm"))
+            self.assertIn("a | done", toolset.files.read_file("tracker.xlsm"))
 
     def test_new_xlsm_is_refused_before_approval(self):
         approval = RecordingApproval(default=True)
         with sandbox(approval=approval) as (ws, _):
-            result = cli.update_excel("new.xlsm", append_rows=[["a"]])
+            result = toolset.office.update_excel("new.xlsm", append_rows=[["a"]])
             self.assertIn("cannot be created", result)
             self.assertEqual(approval.calls, [])
             self.assertEqual(os.listdir(ws), [])
@@ -55,9 +56,9 @@ class ExcelMacroTests(unittest.TestCase):
     def test_existing_workbook_prompt_warns_about_rewrite(self):
         approval = RecordingApproval(default=True)
         with sandbox(approval=approval):
-            cli.update_excel("book.xlsx", append_rows=[["a"]])
+            toolset.office.update_excel("book.xlsx", append_rows=[["a"]])
             self.assertNotIn("rewritten", approval.calls[0][1])
-            cli.update_excel("book.xlsx", append_rows=[["b"]])
+            toolset.office.update_excel("book.xlsx", append_rows=[["b"]])
             self.assertIn("rewritten", approval.calls[1][1])
 
 
@@ -100,12 +101,12 @@ class CalendarQueryTests(unittest.TestCase):
     def _calendar(self, items):
         folder = type("Folder", (), {"Items": items})()
         ns = type("NS", (), {"GetDefaultFolder": lambda self, n: folder})()
-        saved = cli._get_outlook_ns
-        cli._get_outlook_ns = lambda: (None, ns)
+        saved = toolset.outlook._get_outlook_ns
+        toolset.outlook._get_outlook_ns = lambda: (None, ns)
         try:
-            return cli.get_calendar(days_ahead=7)
+            return toolset.outlook.get_calendar(days_ahead=7)
         finally:
-            cli._get_outlook_ns = saved
+            toolset.outlook._get_outlook_ns = saved
 
     def test_sort_then_recurrences_then_restrict(self):
         items = _FakeItems()
@@ -261,15 +262,15 @@ class SharedCalendarTests(unittest.TestCase):
         self.ns = _NS(self.mine, [mine, plans_store, _Store("Archive"), _Store("Broken", error=OSError("offline"))])
 
     def _run(self, fn, *args, app="default", **kwargs):
-        saved = cli._get_outlook_ns
-        cli._get_outlook_ns = lambda: (self.app if app == "default" else app, self.ns)
+        saved = toolset.outlook._get_outlook_ns
+        toolset.outlook._get_outlook_ns = lambda: (self.app if app == "default" else app, self.ns)
         try:
             return fn(*args, **kwargs)
         finally:
-            cli._get_outlook_ns = saved
+            toolset.outlook._get_outlook_ns = saved
 
     def test_own_calendar_is_still_the_default_and_looks_for_nothing_else(self):
-        out = self._run(cli.get_calendar)
+        out = self._run(toolset.outlook.get_calendar)
         self.assertIn("Staff sync", out)
         self.assertNotIn("Doe leave", out)
         self.assertNotIn("[", out.split("\n", 1)[1])  # no calendar tags
@@ -277,7 +278,7 @@ class SharedCalendarTests(unittest.TestCase):
         self.assertEqual(self.plans.Items.restricted, 0)
 
     def test_list_shows_every_calendar_once(self):
-        out = self._run(cli.list_calendars)
+        out = self._run(toolset.outlook.list_calendars)
         self.assertIn("Outlook calendars (4):", out)
         self.assertRegex(out, r"1\. Calendar \[default\] \[checked in Outlook\]")
         self.assertIn("found via: default, navigation pane, mailbox", out)
@@ -292,14 +293,14 @@ class SharedCalendarTests(unittest.TestCase):
         # its folder is just called "Calendar": only the mailbox carries the name the user knows it by
         for wanted in ("SCXP Plans", "scxp", "374 CS/SCXP Plans / Calendar", "  374 cs/scxp   plans "):
             with self.subTest(wanted=wanted):
-                out = self._run(cli.get_calendar, calendar=wanted)
+                out = self._run(toolset.outlook.get_calendar, calendar=wanted)
                 self.assertIn("Doe leave", out)
                 self.assertIn("Roe TDY** @ Kadena", out)
                 self.assertNotIn("Staff sync", out)
                 self.assertIn("'374 CS/SCXP Plans / Calendar'", out.split("\n")[0])
 
     def test_a_calendar_shared_by_a_person_is_found_by_its_navigation_pane_name(self):
-        out = self._run(cli.get_calendar, calendar="maj boss")
+        out = self._run(toolset.outlook.get_calendar, calendar="maj boss")
         self.assertIn("Commander's call", out)
         self.assertNotIn("Staff sync", out)
 
@@ -308,16 +309,16 @@ class SharedCalendarTests(unittest.TestCase):
         self.app = _App(nav=[_Nav("Leave tracker", self.plans)])
         for wanted in ("scxp plans", "leave tracker"):
             with self.subTest(wanted=wanted):
-                self.assertIn("Doe leave", self._run(cli.get_calendar, calendar=wanted))
+                self.assertIn("Doe leave", self._run(toolset.outlook.get_calendar, calendar=wanted))
 
     def test_an_exact_name_wins_over_a_partial_one(self):
         self.app = _App(nav=[_Nav("Plans", self.boss), _Nav("Plans archive", self.plans)])
-        out = self._run(cli.get_calendar, calendar="plans")
+        out = self._run(toolset.outlook.get_calendar, calendar="plans")
         self.assertIn("Commander's call", out)
         self.assertNotIn("Doe leave", out)
 
     def test_a_name_that_fits_several_calendars_reads_them_all_and_tags_each_event(self):
-        out = self._run(cli.get_calendar, calendar="cole@example.mil")
+        out = self._run(toolset.outlook.get_calendar, calendar="cole@example.mil")
         self.assertIn("from 2 calendars", out)
         self.assertIn("**Staff sync** @ Bldg 1 [Calendar]", out)
         self.assertIn("**Sam's birthday** [Birthdays]", out)
@@ -326,14 +327,14 @@ class SharedCalendarTests(unittest.TestCase):
     def test_all_merges_every_calendar_in_time_order(self):
         for wanted in ("all", "ALL", "*"):
             with self.subTest(wanted=wanted):
-                out = self._run(cli.get_calendar, calendar=wanted)
+                out = self._run(toolset.outlook.get_calendar, calendar=wanted)
                 order = [out.index(s) for s in ("Doe leave", "Staff sync", "Sam's birthday", "Commander's call", "Roe TDY")]
                 self.assertEqual(order, sorted(order), out)
                 self.assertIn("from 4 calendars", out)
                 self.assertIn("5 events", out)
 
     def test_no_match_lists_what_exists_and_reads_nothing(self):
-        out = self._run(cli.get_calendar, calendar="Finance")
+        out = self._run(toolset.outlook.get_calendar, calendar="Finance")
         self.assertTrue(out.startswith("Error reading Outlook Calendar: no calendar matches 'Finance'"), out)
         self.assertIn("Maj Boss", out)
         self.assertEqual(self.mine.Items.restricted + self.plans.Items.restricted, 0)
@@ -344,52 +345,52 @@ class SharedCalendarTests(unittest.TestCase):
         twin.FolderPath = "\\\\Shared\\Somewhere else"
         self.app = _App(nav=[_Nav("SCXP Plans", twin, shown=True)])
         self.ns._same = {("ID-PLANS-LONG-TERM", "ID-PLANS")}
-        listing = self._run(cli.list_calendars)
+        listing = self._run(toolset.outlook.list_calendars)
         self.assertIn("Outlook calendars (3):", listing)
         self.assertIn("SCXP Plans [checked in Outlook]", listing)
-        out = self._run(cli.get_calendar, calendar="all")
+        out = self._run(toolset.outlook.get_calendar, calendar="all")
         self.assertEqual(out.count("Doe leave"), 1, out)
 
     def test_calendars_without_ids_fall_back_to_the_folder_path(self):
         self.plans.EntryID = ""
         twin = _Folder("Calendar", self.plans.Store, "", [_Event("Doe leave", "2026-11-14 00:00")])
         self.app = _App(nav=[_Nav("SCXP Plans", twin)])
-        self.assertEqual(self._run(cli.get_calendar, calendar="all").count("Doe leave"), 1)
+        self.assertEqual(self._run(toolset.outlook.get_calendar, calendar="all").count("Doe leave"), 1)
 
     def test_one_unreadable_calendar_does_not_hide_the_others(self):
         self.plans.Items = _Items(restrict_error=RuntimeError("bad filter"))
         self.app = _App(nav=[_Nav("Capt Gone", error=OSError("mailbox unavailable")), _Nav("Maj Boss", self.boss)])
-        out = self._run(cli.get_calendar, calendar="all")
+        out = self._run(toolset.outlook.get_calendar, calendar="all")
         self.assertIn("Staff sync", out)
         self.assertIn("Commander's call", out)
         self.assertIn("Could not read:", out)
         self.assertIn("374 CS/SCXP Plans / Calendar: the date filter was rejected (bad filter)", out)
         self.assertIn("Capt Gone: unreachable (mailbox unavailable)", out)
-        listing = self._run(cli.list_calendars)
+        listing = self._run(toolset.outlook.list_calendars)
         self.assertIn("Capt Gone [UNREACHABLE: mailbox unavailable]", listing)
 
     def test_the_only_calendar_asked_for_failing_is_an_error(self):
         self.plans.Items = _Items(restrict_error=RuntimeError("bad filter"))
-        out = self._run(cli.get_calendar, calendar="SCXP Plans")
+        out = self._run(toolset.outlook.get_calendar, calendar="SCXP Plans")
         self.assertTrue(out.startswith("Error reading Outlook Calendar:"), out)
         self.assertIn("the date filter was rejected", out)
 
     def test_without_an_outlook_window_the_mailboxes_are_still_searched_and_the_gap_is_reported(self):
         for app in (_App(window=False), None):
             with self.subTest(app=app):
-                listing = self._run(cli.list_calendars, app=app)
+                listing = self._run(toolset.outlook.list_calendars, app=app)
                 self.assertIn("374 CS/SCXP Plans / Calendar", listing)
                 self.assertNotIn("Maj Boss", listing)
                 self.assertIn("No Outlook window is open", listing)
-                self.assertIn("Doe leave", self._run(cli.get_calendar, calendar="scxp", app=app))
+                self.assertIn("Doe leave", self._run(toolset.outlook.get_calendar, calendar="scxp", app=app))
 
     def test_a_second_window_is_used_when_none_is_active(self):
         app = _App(nav=[_Nav("Maj Boss", self.boss)])
         app.Explorers, app._window = _Coll(app._window), None
-        self.assertIn("Maj Boss", self._run(cli.list_calendars, app=app))
+        self.assertIn("Maj Boss", self._run(toolset.outlook.list_calendars, app=app))
 
     def test_a_navigation_pane_that_cannot_be_read_is_reported_not_fatal(self):
-        listing = self._run(cli.list_calendars, app=_App(pane_error=RuntimeError("no calendar module")))
+        listing = self._run(toolset.outlook.list_calendars, app=_App(pane_error=RuntimeError("no calendar module")))
         self.assertIn("374 CS/SCXP Plans / Calendar", listing)
         self.assertIn("navigation pane could not be read (no calendar module)", listing)
 
@@ -401,22 +402,22 @@ class SharedCalendarTests(unittest.TestCase):
         self.boss.__class__ = Strict
         self.plans.__class__ = Strict
         self.mine.__class__ = Strict
-        self._run(cli.list_calendars)
-        self._run(cli.get_calendar, calendar="all")
+        self._run(toolset.outlook.list_calendars)
+        self._run(toolset.outlook.get_calendar, calendar="all")
 
     def test_same_labels_are_made_distinct(self):
         self.app = _App(nav=[_Nav("Team", self.boss), _Nav("Team", self.plans)])
-        listing = self._run(cli.list_calendars)
+        listing = self._run(toolset.outlook.list_calendars)
         self.assertIn("Team\n", listing.replace(" [", "\n["))
         self.assertIn("Team (2)", listing)
-        out = self._run(cli.get_calendar, calendar="team")
+        out = self._run(toolset.outlook.get_calendar, calendar="team")
         self.assertIn("[Team]", out)
         self.assertIn("[Team (2)]", out)
 
     def test_phi_in_a_shared_entry_is_withheld_but_its_time_is_kept(self):
         self.plans.Items = _Items([_Event("Doe AF Form 469 review", "2026-11-14 08:00", "Clinic"),
                                    _Event("Roe leave", "2026-11-15 00:00", "HIPAA room")])
-        out = self._run(cli.get_calendar, calendar="scxp")
+        out = self._run(toolset.outlook.get_calendar, calendar="scxp")
         self.assertNotIn("469", out)
         self.assertNotIn("Clinic", out)
         self.assertNotIn("HIPAA", out)
@@ -426,40 +427,40 @@ class SharedCalendarTests(unittest.TestCase):
 
     def test_phi_is_withheld_on_the_users_own_calendar_too(self):
         self.mine.Items = _Items([_Event("Patient diagnosis follow-up", "2026-11-16 09:00")])
-        out = self._run(cli.get_calendar)
+        out = self._run(toolset.outlook.get_calendar)
         self.assertNotIn("diagnosis", out.lower())
         self.assertIn("1 entry had the subject withheld", out)
 
     def test_a_long_calendar_says_it_was_cut_off(self):
         self.plans.Items = _Items([_Event(f"Event {i:03d}", "2026-11-14 08:00") for i in range(150)])
-        out = self._run(cli.get_calendar, calendar="scxp")
+        out = self._run(toolset.outlook.get_calendar, calendar="scxp")
         self.assertIn("100 events", out)
         self.assertIn("Event 099", out)
         self.assertNotIn("Event 100", out)
         self.assertIn("Showing the first 100 events", out)
-        self.assertNotIn("Showing the first", self._run(cli.get_calendar))
+        self.assertNotIn("Showing the first", self._run(toolset.outlook.get_calendar))
 
     def test_discovery_stops_at_the_calendar_limit(self):
         store = self.plans.Store
         self.plans.Folders = _Coll(*[_Folder(f"Sub {i}", store, f"ID-SUB-{i}") for i in range(80)])
-        listing = self._run(cli.list_calendars)
-        self.assertIn(f"Outlook calendars ({cli._MAX_CALENDARS}):", listing)
+        listing = self._run(toolset.outlook.list_calendars)
+        self.assertIn(f"Outlook calendars ({toolset.outlook._MAX_CALENDARS}):", listing)
         self.assertEqual(listing.count("more were not listed"), 1)
 
     def test_a_collection_member_that_cannot_be_fetched_is_skipped(self):
         self.ns.Stores = _Coll(OSError("store offline"), self.plans.Store)
-        self.assertIn("374 CS/SCXP Plans / Calendar", self._run(cli.list_calendars))
+        self.assertIn("374 CS/SCXP Plans / Calendar", self._run(toolset.outlook.list_calendars))
 
     def test_dev_mode_asks_before_listing_calendars(self):
-        cli.DEV_MODE = True
+        core.env.DEV_MODE = True
         try:
             approval = RecordingApproval(default=False)
             with sandbox(approval=approval):
-                self.assertIn("Operation aborted", self._run(cli.list_calendars))
-                self.assertIn("Operation aborted", self._run(cli.get_calendar, calendar="all"))
+                self.assertIn("Operation aborted", self._run(toolset.outlook.list_calendars))
+                self.assertIn("Operation aborted", self._run(toolset.outlook.get_calendar, calendar="all"))
             self.assertEqual(self.ns.default_lookups, 0)
         finally:
-            cli.DEV_MODE = False
+            core.env.DEV_MODE = False
 
 
 if __name__ == "__main__":

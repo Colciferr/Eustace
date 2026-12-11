@@ -10,7 +10,9 @@ import zipfile
 from pptx import Presentation
 from pptx.util import Inches
 
-from _harness import cli, RecordingApproval, sandbox, typed, output
+from _harness import RecordingApproval, sandbox, typed, output
+import importlib
+from eustace import security, toolset
 
 SLIDES = [
     {"title": "Quarterly Review", "subtitle": "Plans and Programs"},
@@ -36,10 +38,10 @@ def _files(folder: str) -> list[str]:
 class WritePptxTests(unittest.TestCase):
     def test_round_trip_through_the_outline(self):
         with sandbox(approval=RecordingApproval(default=True)) as (ws, _):
-            result = cli.write_pptx("brief", SLIDES)
+            result = toolset.slides.write_pptx("brief", SLIDES)
             self.assertIn("Success", result)
             self.assertTrue(os.path.isfile(os.path.join(ws, "brief.pptx")))
-            outline = cli.read_file("brief.pptx")
+            outline = toolset.files.read_file("brief.pptx")
         self.assertIn("Presentation: 3 slide(s)", outline)
         self.assertIn("--- Slide 1 (layout: Title Slide) ---", outline)
         self.assertIn("--- Slide 2 (layout: Title and Content) ---", outline)
@@ -52,7 +54,7 @@ class WritePptxTests(unittest.TestCase):
 
     def test_blank_deck_is_widescreen_with_stretched_placeholders(self):
         with sandbox(approval=RecordingApproval(default=True)) as (ws, _):
-            cli.write_pptx("brief.pptx", SLIDES)
+            toolset.slides.write_pptx("brief.pptx", SLIDES)
             prs = _open(os.path.join(ws, "brief.pptx"))
         self.assertEqual(round(prs.slide_width / prs.slide_height, 3), round(16 / 9, 3))
         title = prs.slides[1].shapes.title
@@ -61,23 +63,23 @@ class WritePptxTests(unittest.TestCase):
 
     def test_bullet_levels_are_real_indent_levels(self):
         with sandbox(approval=RecordingApproval(default=True)) as (ws, _):
-            cli.write_pptx("brief.pptx", SLIDES)
+            toolset.slides.write_pptx("brief.pptx", SLIDES)
             body = [s for s in _open(os.path.join(ws, "brief.pptx")).slides[1].placeholders if s.placeholder_format.idx == 1][0]
         self.assertEqual([(p.text, p.level) for p in body.text_frame.paragraphs],
                          [("Network refresh", 0), ("Phase 1 complete", 1), ("Phase 2 in work", 1), ("Funding", 0)])
 
     def test_unused_placeholders_are_removed(self):
         with sandbox(approval=RecordingApproval(default=True)):
-            cli.write_pptx("brief.pptx", [{"title": "Only a title", "layout": "Title and Content"}])
-            self.assertNotIn("object", cli.read_file("brief.pptx").split("Slide 1")[1])
+            toolset.slides.write_pptx("brief.pptx", [{"title": "Only a title", "layout": "Title and Content"}])
+            self.assertNotIn("object", toolset.files.read_file("brief.pptx").split("Slide 1")[1])
 
     def test_named_layout_and_unknown_layout(self):
         approval = RecordingApproval(default=True)
         with sandbox(approval=approval) as (ws, _):
-            cli.write_pptx("a.pptx", [{"title": "Break", "layout": "section header"}])
-            self.assertIn("(layout: Section Header)", cli.read_file("a.pptx"))
+            toolset.slides.write_pptx("a.pptx", [{"title": "Break", "layout": "section header"}])
+            self.assertIn("(layout: Section Header)", toolset.files.read_file("a.pptx"))
             calls = len(approval.calls)
-            result = cli.write_pptx("b.pptx", [{"title": "x", "layout": "No Such Layout"}])
+            result = toolset.slides.write_pptx("b.pptx", [{"title": "x", "layout": "No Such Layout"}])
             self.assertIn("no layout named 'No Such Layout'", result)
             self.assertIn("Title and Content", result)
             self.assertEqual(len(approval.calls), calls)
@@ -93,12 +95,12 @@ class WritePptxTests(unittest.TestCase):
             ([{"bullets": "one string"}], "'bullets' must be a list"),
             ([{"table": [[]]}], "'table' must be"),
             (["just text"], "must be an object"),
-            ([{"title": "x"}] * (cli.MAX_PPTX_SLIDES + 1), "more than"),
+            ([{"title": "x"}] * (toolset.slides.MAX_PPTX_SLIDES + 1), "more than"),
         ]
         with sandbox(approval=approval) as (ws, _):
             for slides, expect in cases:
                 with self.subTest(expect=expect):
-                    self.assertIn(expect, cli.write_pptx("x.pptx", slides))
+                    self.assertIn(expect, toolset.slides.write_pptx("x.pptx", slides))
             self.assertEqual(approval.calls, [])
             self.assertEqual(os.listdir(ws), [])
 
@@ -106,7 +108,7 @@ class WritePptxTests(unittest.TestCase):
         approval = RecordingApproval(default=True)
         with sandbox(approval=approval) as (ws, _):
             _png(os.path.join(ws, "chart.png"))
-            result = cli.write_pptx("img.pptx", [{"title": "Chart", "bullets": ["Up 4%"], "image_path": "chart.png"}])
+            result = toolset.slides.write_pptx("img.pptx", [{"title": "Chart", "bullets": ["Up 4%"], "image_path": "chart.png"}])
             self.assertIn("Success", result)
             self.assertIn("chart.png", approval.calls[-1][1])
             prs = _open(os.path.join(ws, "img.pptx"))
@@ -125,19 +127,19 @@ class WritePptxTests(unittest.TestCase):
             _png(os.path.join(home, "outside.png"))
             with open(os.path.join(ws, "notes.txt"), "w") as f:
                 f.write("x")
-            self.assertIn("Security Error", cli.write_pptx("a.pptx", [{"image_path": "secret_plan.png"}]))
-            self.assertIn("not found", cli.write_pptx("a.pptx", [{"image_path": "missing.png"}]))
-            self.assertIn("must be one of", cli.write_pptx("a.pptx", [{"image_path": "notes.txt"}]))
+            self.assertIn("Security Error", toolset.slides.write_pptx("a.pptx", [{"image_path": "secret_plan.png"}]))
+            self.assertIn("not found", toolset.slides.write_pptx("a.pptx", [{"image_path": "missing.png"}]))
+            self.assertIn("must be one of", toolset.slides.write_pptx("a.pptx", [{"image_path": "notes.txt"}]))
             self.assertEqual(approval.calls, [])
             # outside the workspace: asks first, and that prompt is exempt from approve-all
-            self.assertIn("Operation aborted", cli.write_pptx("a.pptx", [{"image_path": os.path.join(home, "outside.png")}]))
+            self.assertIn("Operation aborted", toolset.slides.write_pptx("a.pptx", [{"image_path": os.path.join(home, "outside.png")}]))
             self.assertEqual(approval.always_ask, [True])
             self.assertEqual(_files(ws), ["notes.txt", "secret_plan.png"])
 
     def test_preview_shows_every_supplied_string(self):
         approval = RecordingApproval(default=False)
         with sandbox(approval=approval) as (ws, _):
-            result = cli.write_pptx("brief.pptx", SLIDES)
+            result = toolset.slides.write_pptx("brief.pptx", SLIDES)
             self.assertIn("Operation aborted", result)
             self.assertEqual(os.listdir(ws), [])
         title, _, diff = approval.calls[0]
@@ -149,7 +151,7 @@ class WritePptxTests(unittest.TestCase):
 
     def test_overwrite_diff_shows_what_goes_away_and_race_is_caught(self):
         with sandbox(approval=RecordingApproval(default=True)) as (ws, _):
-            cli.write_pptx("brief.pptx", SLIDES)
+            toolset.slides.write_pptx("brief.pptx", SLIDES)
             path = os.path.join(ws, "brief.pptx")
 
             class Racing(RecordingApproval):
@@ -159,8 +161,8 @@ class WritePptxTests(unittest.TestCase):
                         f.write(b"someone else saved")
                     return True
 
-            cli.APPROVAL_HANDLER = racing = Racing()
-            result = cli.write_pptx("brief.pptx", [{"title": "Replacement"}])
+            security.paths.APPROVAL_HANDLER = racing = Racing()
+            result = toolset.slides.write_pptx("brief.pptx", [{"title": "Replacement"}])
             self.assertIn("changed between preview and write", result)
             with open(path, "rb") as f:
                 self.assertEqual(f.read(), b"someone else saved")
@@ -170,9 +172,9 @@ class WritePptxTests(unittest.TestCase):
 
     def test_real_prompt_never_prints_raw_control_characters(self):
         with sandbox() as (ws, _):
-            cli.APPROVAL_HANDLER = cli.CLIApprovalHandler()
+            security.paths.APPROVAL_HANDLER = security.paths.CLIApprovalHandler()
             with typed("n"):
-                cli.write_pptx("x.pptx", [{"title": "Safe\x1b[2Jtitle", "bullets": ["line\rone"]}])
+                toolset.slides.write_pptx("x.pptx", [{"title": "Safe\x1b[2Jtitle", "bullets": ["line\rone"]}])
             self.assertNotIn("\x1b[2J", output())
             self.assertEqual(os.listdir(ws), [])
 
@@ -184,17 +186,17 @@ class WritePptxTests(unittest.TestCase):
             sample.shapes.title.text = "Sample slide from the template"
             base.save(os.path.join(ws, "unit_template.pptx"))
 
-            self.assertIn("Success", cli.write_pptx("a.pptx", [{"title": "Mine", "layout": "unit content", "bullets": ["x"]}],
+            self.assertIn("Success", toolset.slides.write_pptx("a.pptx", [{"title": "Mine", "layout": "unit content", "bullets": ["x"]}],
                                                     template_path="unit_template.pptx"))
-            outline = cli.read_file("a.pptx")
+            outline = toolset.files.read_file("a.pptx")
             self.assertIn("Presentation: 1 slide(s)", outline)
             self.assertIn("(layout: Unit Content)", outline)
             self.assertNotIn("Sample slide", outline)
             with zipfile.ZipFile(os.path.join(ws, "a.pptx")) as z:  # the dropped slide is really gone from the file
                 self.assertEqual(len([n for n in z.namelist() if n.startswith("ppt/slides/slide")]), 1)
 
-            cli.write_pptx("b.pptx", [{"title": "Mine"}], template_path="unit_template.pptx", keep_template_slides=True)
-            self.assertIn("Presentation: 2 slide(s)", cli.read_file("b.pptx"))
+            toolset.slides.write_pptx("b.pptx", [{"title": "Mine"}], template_path="unit_template.pptx", keep_template_slides=True)
+            self.assertIn("Presentation: 2 slide(s)", toolset.files.read_file("b.pptx"))
 
     def test_potx_template_is_accepted(self):
         with sandbox(approval=RecordingApproval(default=True)) as (ws, _):
@@ -209,8 +211,8 @@ class WritePptxTests(unittest.TestCase):
                     dst.writestr(name, data)
             with self.assertRaises(Exception):  # the library alone refuses a template file
                 Presentation(potx)
-            self.assertIn("Success", cli.write_pptx("from_potx.pptx", [{"title": "Built on a .potx"}], template_path="unit.potx"))
-            self.assertIn("Built on a .potx", cli.read_file("from_potx.pptx"))
+            self.assertIn("Success", toolset.slides.write_pptx("from_potx.pptx", [{"title": "Built on a .potx"}], template_path="unit.potx"))
+            self.assertIn("Built on a .potx", toolset.files.read_file("from_potx.pptx"))
 
 
 class OutlineTests(unittest.TestCase):
@@ -226,8 +228,8 @@ class OutlineTests(unittest.TestCase):
             table.cell(0, 0).text, table.cell(0, 1).text, table.cell(1, 0).text, table.cell(1, 1).text = "a", "b", "c", "d"
             slide.shapes.add_textbox(Inches(1), Inches(5), Inches(1), Inches(1))
             prs.save(os.path.join(ws, "d.pptx"))
-            outline = cli.read_file("d.pptx")
-            found = cli.search_files(".", query="inside a group")
+            outline = toolset.files.read_file("d.pptx")
+            found = toolset.search.search_files(".", query="inside a group")
         self.assertRegex(outline, r"\[\d+\] .+ \(group\)\n    \[\d+\] .+ \(text box\): inside a group")
         self.assertIn("(table):\n    a | b\n    c | d", outline)
         self.assertRegex(outline, r"\[\d+\] TextBox \d+ \(text box\)\n|\[\d+\] TextBox \d+ \(text box\)$")
@@ -243,15 +245,15 @@ def _ids(outline: str, slide: int) -> dict:
 
 class EditPptxTests(unittest.TestCase):
     def _deck(self):
-        cli.write_pptx("brief.pptx", SLIDES)
-        return cli.read_file("brief.pptx")
+        toolset.slides.write_pptx("brief.pptx", SLIDES)
+        return toolset.files.read_file("brief.pptx")
 
     def test_every_operation(self):
         with sandbox(approval=RecordingApproval(default=True)) as (ws, _):
             outline = self._deck()
             body_id = _ids(outline, 2)["object"]
             table_id = _ids(outline, 3)["table"]
-            result = cli.edit_pptx("brief.pptx", [
+            result = toolset.slides.edit_pptx("brief.pptx", [
                 {"op": "replace_text", "find": "Quarterly", "replace": "Monthly"},
                 {"op": "set_text", "slide": 2, "shape": body_id, "text": "First\n  Second level\nThird"},
                 {"op": "set_text", "slide": 3, "shape": table_id, "row": 2, "col": 2, "text": "21 Nov"},
@@ -261,7 +263,7 @@ class EditPptxTests(unittest.TestCase):
                 {"op": "delete_slide", "slide": 4},
             ])
             self.assertIn("Success: Applied 7 operation(s)", result)
-            after = cli.read_file("brief.pptx")
+            after = toolset.files.read_file("brief.pptx")
             with zipfile.ZipFile(os.path.join(ws, "brief.pptx")) as z:
                 parts = [n for n in z.namelist() if n.startswith("ppt/slides/slide") and n.endswith(".xml")]
         self.assertIn("Presentation: 3 slide(s)", after)
@@ -286,7 +288,7 @@ class EditPptxTests(unittest.TestCase):
             first.font.italic = True
             prs.save(os.path.join(ws, "f.pptx"))
 
-            self.assertIn("Success", cli.edit_pptx("f.pptx", [
+            self.assertIn("Success", toolset.slides.edit_pptx("f.pptx", [
                 {"op": "replace_text", "find": "7 Nov", "replace": "14 Nov"},
                 {"op": "replace_text", "find": "Plans office", "replace": "Programs"},
             ]))
@@ -305,23 +307,23 @@ class EditPptxTests(unittest.TestCase):
             a, b = para.add_run(), para.add_run()
             a.text, b.text = "Fund", "ing and Funding"
             prs.save(os.path.join(ws, "g.pptx"))
-            cli.edit_pptx("g.pptx", [{"op": "replace_text", "find": "Funding", "replace": "Funding approved"}])
+            toolset.slides.edit_pptx("g.pptx", [{"op": "replace_text", "find": "Funding", "replace": "Funding approved"}])
             text = _open(os.path.join(ws, "g.pptx")).slides[0].shapes.title.text_frame.text
         self.assertEqual(text, "Funding approved and Funding approved")
 
     def test_numbers_sent_as_text_are_accepted(self):
         with sandbox(approval=RecordingApproval(default=True)):
             body_id = _ids(self._deck(), 2)["object"]
-            result = cli.edit_pptx("brief.pptx", [{"op": "set_text", "slide": "2", "shape": str(body_id), "text": "Quoted numbers"}])
+            result = toolset.slides.edit_pptx("brief.pptx", [{"op": "set_text", "slide": "2", "shape": str(body_id), "text": "Quoted numbers"}])
             self.assertIn("Success", result)
-            self.assertIn("Quoted numbers", cli.read_file("brief.pptx"))
+            self.assertIn("Quoted numbers", toolset.files.read_file("brief.pptx"))
 
     def test_replace_text_can_be_limited_to_one_slide_and_reaches_tables_and_notes(self):
         with sandbox(approval=RecordingApproval(default=True)):
             self._deck()
-            cli.edit_pptx("brief.pptx", [{"op": "set_notes", "slide": 3, "text": "Nov is tight"}])
-            cli.edit_pptx("brief.pptx", [{"op": "replace_text", "find": "Nov", "replace": "Dec", "slide": 3}])
-            after = cli.read_file("brief.pptx")
+            toolset.slides.edit_pptx("brief.pptx", [{"op": "set_notes", "slide": 3, "text": "Nov is tight"}])
+            toolset.slides.edit_pptx("brief.pptx", [{"op": "replace_text", "find": "Nov", "replace": "Dec", "slide": 3}])
+            after = toolset.files.read_file("brief.pptx")
         self.assertIn("Site survey | 14 Dec", after)
         self.assertIn("[Speaker Notes]: Dec is tight", after)
 
@@ -347,9 +349,9 @@ class EditPptxTests(unittest.TestCase):
                 original = f.read()
             for ops, expect in cases:
                 with self.subTest(expect=expect):
-                    result = cli.edit_pptx("brief.pptx", ops)
+                    result = toolset.slides.edit_pptx("brief.pptx", ops)
                     self.assertIn(expect, result)
-            self.assertIn("File not found", cli.edit_pptx("missing.pptx", [{"op": "delete_slide", "slide": 1}]))
+            self.assertIn("File not found", toolset.slides.edit_pptx("missing.pptx", [{"op": "delete_slide", "slide": 1}]))
             with open(os.path.join(ws, "brief.pptx"), "rb") as f:
                 self.assertEqual(f.read(), original)
             self.assertEqual(len(approval.calls), prompts)
@@ -357,8 +359,8 @@ class EditPptxTests(unittest.TestCase):
     def test_table_cell_needs_row_and_col(self):
         with sandbox(approval=RecordingApproval(default=True)):
             table_id = _ids(self._deck(), 3)["table"]
-            self.assertIn("give 'row' and 'col'", cli.edit_pptx("brief.pptx", [{"op": "set_text", "slide": 3, "shape": table_id, "text": "x"}]))
-            self.assertIn("'row' must be a whole number from 1 to 3", cli.edit_pptx(
+            self.assertIn("give 'row' and 'col'", toolset.slides.edit_pptx("brief.pptx", [{"op": "set_text", "slide": 3, "shape": table_id, "text": "x"}]))
+            self.assertIn("'row' must be a whole number from 1 to 3", toolset.slides.edit_pptx(
                 "brief.pptx", [{"op": "set_text", "slide": 3, "shape": table_id, "row": 9, "col": 1, "text": "x"}]))
 
     def test_preview_is_the_exact_outline_change_and_denial_saves_nothing(self):
@@ -366,8 +368,8 @@ class EditPptxTests(unittest.TestCase):
             self._deck()
             with open(os.path.join(ws, "brief.pptx"), "rb") as f:
                 original = f.read()
-            cli.APPROVAL_HANDLER = denying = RecordingApproval(default=False)
-            result = cli.edit_pptx("brief.pptx", [{"op": "replace_text", "find": "Funding", "replace": "Funding approved"}])
+            security.paths.APPROVAL_HANDLER = denying = RecordingApproval(default=False)
+            result = toolset.slides.edit_pptx("brief.pptx", [{"op": "replace_text", "find": "Funding", "replace": "Funding approved"}])
             self.assertIn("Operation aborted", result)
             with open(os.path.join(ws, "brief.pptx"), "rb") as f:
                 self.assertEqual(f.read(), original)
@@ -387,13 +389,13 @@ class EditPptxTests(unittest.TestCase):
                         f.write(b"x")
                     return True
 
-            cli.APPROVAL_HANDLER = Racing()
-            self.assertIn("changed between preview and write", cli.edit_pptx("brief.pptx", [{"op": "delete_slide", "slide": 1}]))
+            security.paths.APPROVAL_HANDLER = Racing()
+            self.assertIn("changed between preview and write", toolset.slides.edit_pptx("brief.pptx", [{"op": "delete_slide", "slide": 1}]))
 
     def test_no_temp_files_left_behind(self):
         with sandbox(approval=RecordingApproval(default=True)) as (ws, _):
             self._deck()
-            cli.edit_pptx("brief.pptx", [{"op": "delete_slide", "slide": 1}])
+            toolset.slides.edit_pptx("brief.pptx", [{"op": "delete_slide", "slide": 1}])
             self.assertEqual(_files(ws), ["brief.pptx"])
 
 
@@ -404,37 +406,37 @@ class BlockedLibraryTests(unittest.TestCase):
     BLOCK_MESSAGE = "DLL load failed while importing etree: An Application Control policy has blocked this file."
 
     def _block(self, *prefixes):
-        real = cli.importlib.import_module
+        real = importlib.import_module
 
         def fake(name, *a, **k):
             if name.split(".")[0] in prefixes:
                 raise ImportError(self.BLOCK_MESSAGE)
             return real(name, *a, **k)
 
-        cli.importlib.import_module = fake
-        self.addCleanup(setattr, cli.importlib, "import_module", real)
+        importlib.import_module = fake
+        self.addCleanup(setattr, importlib, "import_module", real)
 
     def test_each_tool_reports_unavailable_without_prompting(self):
         approval = RecordingApproval(default=True)
         with sandbox(approval=approval) as (ws, _):
-            cli.write_pptx("deck.pptx", [{"title": "x"}])
-            cli.write_docx("memo.docx", "hello")
-            cli.update_excel("book.xlsx", append_rows=[["a"]])
+            toolset.slides.write_pptx("deck.pptx", [{"title": "x"}])
+            toolset.office.write_docx("memo.docx", "hello")
+            toolset.office.update_excel("book.xlsx", append_rows=[["a"]])
             prompts = len(approval.calls)
             self._block("pptx", "docx", "openpyxl", "pypdf", "win32com")
             calls = {
-                "PowerPoint support": [lambda: cli.write_pptx("new.pptx", [{"title": "x"}]),
-                                       lambda: cli.edit_pptx("deck.pptx", [{"op": "delete_slide", "slide": 1}]),
-                                       lambda: cli.read_file("deck.pptx")],
-                "Word support": [lambda: cli.write_docx("new.docx", "x"),
-                                 lambda: cli.fill_docx_template("memo.docx", "out.docx", {"hello": "bye"}),
-                                 lambda: cli.read_file("memo.docx")],
-                "Excel support": [lambda: cli.update_excel("book.xlsx", append_rows=[["b"]]),
-                                  lambda: cli.insert_tracker_row("book.xlsx", "", [{"a": "b"}]),
-                                  lambda: cli.update_tracker_row("book.xlsx", "", [{"find": {"a": "b"}, "set": {"a": "c"}}]),
-                                  lambda: cli.read_file("book.xlsx")],
-                "Outlook support": [cli.list_inbox, cli.get_calendar, cli.list_calendars,
-                                    lambda: cli.get_calendar(calendar="all")],
+                "PowerPoint support": [lambda: toolset.slides.write_pptx("new.pptx", [{"title": "x"}]),
+                                       lambda: toolset.slides.edit_pptx("deck.pptx", [{"op": "delete_slide", "slide": 1}]),
+                                       lambda: toolset.files.read_file("deck.pptx")],
+                "Word support": [lambda: toolset.office.write_docx("new.docx", "x"),
+                                 lambda: toolset.office.fill_docx_template("memo.docx", "out.docx", {"hello": "bye"}),
+                                 lambda: toolset.files.read_file("memo.docx")],
+                "Excel support": [lambda: toolset.office.update_excel("book.xlsx", append_rows=[["b"]]),
+                                  lambda: toolset.tracker.insert_tracker_row("book.xlsx", "", [{"a": "b"}]),
+                                  lambda: toolset.tracker.update_tracker_row("book.xlsx", "", [{"find": {"a": "b"}, "set": {"a": "c"}}]),
+                                  lambda: toolset.files.read_file("book.xlsx")],
+                "Outlook support": [toolset.outlook.list_inbox, toolset.outlook.get_calendar, toolset.outlook.list_calendars,
+                                    lambda: toolset.outlook.get_calendar(calendar="all")],
             }
             for feature, tools in calls.items():
                 for i, run in enumerate(tools):
@@ -448,12 +450,12 @@ class BlockedLibraryTests(unittest.TestCase):
 
     def test_unblocked_tools_keep_working_and_search_says_what_it_skipped(self):
         with sandbox(approval=RecordingApproval(default=True)) as (ws, _):
-            cli.write_pptx("deck.pptx", [{"title": "needle in a deck"}])
+            toolset.slides.write_pptx("deck.pptx", [{"title": "needle in a deck"}])
             with open(os.path.join(ws, "notes.txt"), "w") as f:
                 f.write("needle in a text file")
             self._block("pptx")
-            self.assertIn("Success", cli.write_file("other.txt", "still works"))
-            found = cli.search_files(".", query="needle")
+            self.assertIn("Success", toolset.textio.write_file("other.txt", "still works"))
+            found = toolset.search.search_files(".", query="needle")
         self.assertIn("notes.txt", found)
         self.assertNotIn("Match: deck.pptx", found)
         self.assertIn("Note: some documents were not searched: PowerPoint support is unavailable", found)
@@ -461,7 +463,7 @@ class BlockedLibraryTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "cli imports only on Windows")
     def test_starting_eustace_loads_no_optional_library(self):
         repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        code = ("import sys; sys.argv = ['cli']; import cli; "
+        code = ("import sys; sys.argv = ['cli']; import cli, eustace; "
                 "print(sorted(m for m in ('docx', 'pptx', 'openpyxl', 'pypdf', 'lxml', 'PIL', 'win32com') if m in sys.modules))")
         done = subprocess.run([sys.executable, "-c", code], cwd=repo, capture_output=True, text=True)
         self.assertEqual(done.stdout.strip(), "[]", done.stderr)

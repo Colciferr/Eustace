@@ -6,7 +6,9 @@ import unittest
 
 from rich.console import Console
 
-from _harness import cli, ScriptedClient, sandbox, text, call, typed, keys, output
+from _harness import ScriptedClient, sandbox, text, call, typed, keys, output
+import importlib
+from eustace import agent, security, ui
 
 DOWN, UP, ENTER, CTRL_C, CTRL_D, ALT_ENTER = "\x1b[B", "\x1b[A", "\r", "\x03", "\x04", "\x1b\r"
 
@@ -23,18 +25,18 @@ NEW = "# Weekly status\n## Open items\nSuspense: 14 Nov 2026\nStatus: in coordin
 
 class DiffTextTests(unittest.TestCase):
     def test_text_without_a_final_newline_keeps_one_entry_per_line(self):
-        diff = cli.build_unified_diff("a", "b", "f.txt")
+        diff = security.paths.build_unified_diff("a", "b", "f.txt")
         self.assertEqual(diff.splitlines()[-2:], ["-a", "+b"])
 
     def test_final_newline_only_change_is_stated(self):
-        self.assertIn("\\ Final newline added", cli.build_unified_diff("a", "a\n", "f.txt"))
-        self.assertIn("\\ Final newline removed", cli.build_unified_diff("a\nb\n", "a\nc", "f.txt"))
-        self.assertEqual(cli.build_unified_diff("a\n", "a\n", "f.txt"), "")
+        self.assertIn("\\ Final newline added", security.paths.build_unified_diff("a", "a\n", "f.txt"))
+        self.assertIn("\\ Final newline removed", security.paths.build_unified_diff("a\nb\n", "a\nc", "f.txt"))
+        self.assertEqual(security.paths.build_unified_diff("a\n", "a\n", "f.txt"), "")
 
 
 class DiffRenderTests(unittest.TestCase):
     def rows(self, old=OLD, new=NEW):
-        return cli._diff_rows(cli.build_unified_diff(old, new, "status.md"))
+        return ui.widgets._diff_rows(security.paths.build_unified_diff(old, new, "status.md"))
 
     def test_rows_pair_removed_with_added_and_number_both_sides(self):
         rows = self.rows()
@@ -45,7 +47,7 @@ class DiffRenderTests(unittest.TestCase):
     def test_line_numbers_across_hunks_and_uneven_changes(self):
         old = "".join(f"line {i}\n" for i in range(1, 41))
         new = old.replace("line 5\n", "line 5\ninserted\n").replace("line 30\n", "")
-        rows = cli._diff_rows(cli.build_unified_diff(old, new, "f.txt"))
+        rows = ui.widgets._diff_rows(security.paths.build_unified_diff(old, new, "f.txt"))
         self.assertIn(("chg", None, None, 6, "inserted"), rows)
         self.assertIn(("chg", 30, "line 30", None, None), rows)
         self.assertIn(("sep", None, None, None, None), rows)
@@ -53,14 +55,14 @@ class DiffRenderTests(unittest.TestCase):
         self.assertIn(("ctx", 29, "line 29", 30, "line 29"), rows)
 
     def test_wide_window_draws_before_and_after_side_by_side(self):
-        out = drawn(cli._render_diff(self.rows(), 116), 120)
+        out = drawn(ui.widgets._render_diff(self.rows(), 116), 120)
         self.assertRegex(out, r"before +│ +after")
         self.assertRegex(out, r" 3 Suspense: 7 Nov 2026 +│ +3 Suspense: 14 Nov 2026")
         self.assertRegex(out, r" 5 Owner: Plans & Programs +│ +5 Owner: Plans & Programs")
         self.assertNotIn("- Suspense", out)
 
     def test_narrow_window_stacks_with_line_numbers(self):
-        out = drawn(cli._render_diff(self.rows(), 76), 80)
+        out = drawn(ui.widgets._render_diff(self.rows(), 76), 80)
         self.assertNotIn("│", out)
         self.assertIn(" 3 - Suspense: 7 Nov 2026", out)
         self.assertIn(" 3 + Suspense: 14 Nov 2026", out)
@@ -68,18 +70,18 @@ class DiffRenderTests(unittest.TestCase):
 
     def test_line_too_long_for_half_the_window_stacks(self):
         long_new = NEW.replace("in coordination", "in coordination with " + "many offices " * 8)
-        out = drawn(cli._render_diff(self.rows(new=long_new), 116), 120)
+        out = drawn(ui.widgets._render_diff(self.rows(new=long_new), 116), 120)
         self.assertNotIn("│", out)
         self.assertIn("+ Status: in coordination with many offices", out)
 
     def test_new_file_stacks_because_there_is_no_before(self):
-        out = drawn(cli._render_diff(self.rows(old=""), 116), 120)
+        out = drawn(ui.widgets._render_diff(self.rows(old=""), 116), 120)
         self.assertNotIn("before", out)
         self.assertIn(" 1 + # Weekly status", out)
 
     def test_wide_characters_do_not_break_the_columns(self):
         rows = self.rows(old="項目: 未完了\nend\n", new="項目: 完了\nend\n")
-        lines = drawn(cli._render_diff(rows, 116), 120).splitlines()
+        lines = drawn(ui.widgets._render_diff(rows, 116), 120).splitlines()
         self.assertEqual(len({line.index("│") + sum(1 for c in line[:line.index("│")] if ord(c) > 0x2E80) for line in lines if "│" in line}), 1)
 
 
@@ -88,7 +90,7 @@ class MenuTests(unittest.TestCase):
 
     def ask(self, *chunks, allow_view=False):
         with sandbox(), keys(*chunks):
-            return cli._ask_menu("Proceed?", self.OPTIONS, allow_view=allow_view)
+            return ui.widgets._ask_menu("Proceed?", self.OPTIONS, allow_view=allow_view)
 
     def test_arrows_and_numbers_choose_and_enter_confirms(self):
         self.assertEqual(self.ask(DOWN, ENTER), "yes")
@@ -112,7 +114,7 @@ class MenuTests(unittest.TestCase):
 
 class ApprovalMenuTests(unittest.TestCase):
     def handler(self, tool="write_file"):
-        h = cli.CLIApprovalHandler()
+        h = security.paths.CLIApprovalHandler()
         h.current_tool = tool
         return h
 
@@ -157,10 +159,10 @@ class ApprovalMenuTests(unittest.TestCase):
     def test_denial_reason_reaches_the_model_and_nothing_is_written(self):
         client = ScriptedClient([call("write_file", '{"path": "a.txt", "content": "x"}', id="c1")], [text("ok")])
         with sandbox(client=client) as (ws, _):
-            cli.APPROVAL_HANDLER = cli.CLIApprovalHandler()
+            security.paths.APPROVAL_HANDLER = security.paths.CLIApprovalHandler()
             messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "go"}]
             with keys("3", ENTER, "put it in notes.txt instead", ENTER):
-                cli.run_agent_turn(messages)
+                agent.loop.run_agent_turn(messages)
             self.assertEqual(os.listdir(ws), [])
         result = messages[3]["content"]
         self.assertIn("Operation aborted", result)
@@ -171,10 +173,10 @@ class ApprovalMenuTests(unittest.TestCase):
         client = ScriptedClient([call("write_file", '{"path": "a.txt", "content": "x"}', id="c1"),
                                  call("list_directory", "{}", id="c2", index=1)], [text("ok")])
         with sandbox(client=client):
-            cli.APPROVAL_HANDLER = cli.CLIApprovalHandler()
+            security.paths.APPROVAL_HANDLER = security.paths.CLIApprovalHandler()
             messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "go"}]
             with keys("3", ENTER, "no thanks", ENTER):
-                cli.run_agent_turn(messages)
+                agent.loop.run_agent_turn(messages)
         self.assertIn("The user said: no thanks", messages[3]["content"])
         self.assertNotIn("The user said", messages[4]["content"])
 
@@ -182,7 +184,7 @@ class ApprovalMenuTests(unittest.TestCase):
 class InputBoxTests(unittest.TestCase):
     def box(self, *chunks):
         with sandbox(), keys(*chunks):
-            return cli._read_user_input([])
+            return ui.commands._read_user_input([])
 
     def test_enter_sends(self):
         self.assertEqual(self.box("hello there", ENTER), "hello there")
@@ -209,29 +211,29 @@ class InputBoxTests(unittest.TestCase):
     def test_history_is_saved_inside_the_eustace_home(self):
         from prompt_toolkit.history import FileHistory
         with sandbox() as (_, home), keys("remember me", ENTER):
-            cli._read_user_input([])
+            ui.commands._read_user_input([])
             path = os.path.join(home, "history")
             self.assertTrue(os.path.isfile(path))
             self.assertEqual(list(FileHistory(path).load_history_strings()), ["remember me"])
 
     def test_read_user_input_leaves_the_message_in_the_transcript(self):
         with sandbox(), keys("what changed?", ENTER):
-            got = cli._read_user_input([{"role": "system", "content": "s"}])
+            got = ui.commands._read_user_input([{"role": "system", "content": "s"}])
             self.assertEqual(got, "what changed?")
             self.assertIn(" ▌ what changed?", output())   # marked as the user's, in the conversation
 
 
 class CompletionTests(unittest.TestCase):
     def names(self, typed_text):
-        return [c[0] for c in cli._completions_for(typed_text)]
+        return [c[0] for c in ui.widgets._completions_for(typed_text)]
 
     def test_slash_commands_filter_as_you_type(self):
-        self.assertEqual(self.names("/"), list(cli.COMMANDS))
+        self.assertEqual(self.names("/"), list(ui.tips.COMMANDS))
         self.assertEqual(self.names("/s"), ["/status", "/save", "/sessions", "/scratchpad", "/show", "/skills"])
         self.assertEqual(self.names("/SA"), ["/save"])
         self.assertEqual(self.names("/save notes"), [])     # past the first word: no menu
         self.assertEqual(self.names("see /s"), [])          # only at the start of the message
-        self.assertEqual(cli._completions_for("/s")[0], ("/status", -2, cli.COMMANDS["/status"][0]))
+        self.assertEqual(ui.widgets._completions_for("/s")[0], ("/status", -2, ui.tips.COMMANDS["/status"][0]))
 
     def test_at_completes_paths_and_hides_protected_and_ignored(self):
         with sandbox() as (ws, _):
@@ -245,7 +247,7 @@ class CompletionTests(unittest.TestCase):
             self.assertEqual(self.names("summarize @"), [f"reports{sep}", "reply_template.docx"])
             self.assertEqual(self.names("summarize @rep"), [f"reports{sep}", "reply_template.docx"])
             self.assertEqual(self.names("@reports/"), [f"reports{sep}q3_report.docx"])
-            self.assertEqual(cli._completions_for("see @reports/q3")[0], (f"reports{sep}q3_report.docx", -len("reports/q3"), ""))
+            self.assertEqual(ui.widgets._completions_for("see @reports/q3")[0], (f"reports{sep}q3_report.docx", -len("reports/q3"), ""))
             for outside in ("@../", "@..", f"@{ws}", "@C:"):
                 self.assertEqual(self.names(outside), [], outside)
             self.assertEqual(self.names("mail me at a@rep"), [])  # an @ inside a word is not a file reference
@@ -268,39 +270,39 @@ class FallbackTests(unittest.TestCase):
             os.environ["EUSTACE_PLAIN"] = self.saved[2]
 
     def test_enabled_on_a_real_console(self):
-        self.assertTrue(cli._ui_enabled())
+        self.assertTrue(ui.widgets._ui_enabled())
 
     def test_switch_and_piped_input_turn_it_off(self):
         os.environ["EUSTACE_PLAIN"] = "1"
-        self.assertFalse(cli._ui_enabled())
+        self.assertFalse(ui.widgets._ui_enabled())
         os.environ["EUSTACE_PLAIN"] = "0"
-        self.assertTrue(cli._ui_enabled())
+        self.assertTrue(ui.widgets._ui_enabled())
         sys.stdin = io.StringIO()
-        self.assertFalse(cli._ui_enabled())
+        self.assertFalse(ui.widgets._ui_enabled())
 
     def test_blocked_prompt_toolkit_falls_back_to_plain_prompts(self):
-        real = cli.importlib.import_module
+        real = importlib.import_module
 
         def blocked(name, *a, **k):
             if name.startswith("prompt_toolkit"):
                 raise ImportError("An Application Control policy has blocked this file.")
             return real(name, *a, **k)
 
-        cli.importlib.import_module = blocked
+        importlib.import_module = blocked
         try:
-            self.assertFalse(cli._ui_enabled())
+            self.assertFalse(ui.widgets._ui_enabled())
         finally:
-            cli.importlib.import_module = real
+            importlib.import_module = real
 
     def test_plain_prompts_still_work(self):
         sys.stdin, sys.stdout = self.saved[:2]  # not a console: the plain path
-        h = cli.CLIApprovalHandler()
+        h = security.paths.CLIApprovalHandler()
         h.current_tool = "write_file"
         with sandbox(), typed("a"):
             self.assertTrue(h.request_approval("Create new file: a.txt", diff_text="+x"))
             self.assertIn("[A]", output())
         with sandbox(), typed("typed message"):
-            self.assertEqual(cli._read_user_input([]), "typed message")
+            self.assertEqual(ui.commands._read_user_input([]), "typed message")
 
 
 class DependencyTests(unittest.TestCase):

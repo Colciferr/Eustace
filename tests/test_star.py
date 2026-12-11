@@ -15,13 +15,16 @@ from unittest import mock
 
 from rich.cells import cell_len
 
-from _harness import cli, ScriptedClient, RecordingApproval, sandbox, text, typed, output, program_source
+from _harness import cli, ScriptedClient, RecordingApproval, sandbox, text, typed, output, program_source, everywhere, owner
+import ctypes
+import shutil
+from eustace import agent, core, install, security, service, toolset, ui
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-FONT = os.path.join(ROOT, "fonts", cli.STAR_FONT_FILE)
+FONT = os.path.join(ROOT, "fonts", install.font.STAR_FONT_FILE)
 ENTER = "\r"
-REAL_ENSURE = cli._ensure_star_font   # the harness replaces it while a sandbox is open
-GLYPHS = [chr(cli.STAR_BASE + i) for i in range(len(cli.STAR_WIDTHS) * len(cli.STAR_HEIGHTS))]
+REAL_ENSURE = install.font._ensure_star_font   # the harness replaces it while a sandbox is open
+GLYPHS = [chr(ui.star.STAR_BASE + i) for i in range(len(ui.star.STAR_WIDTHS) * len(ui.star.STAR_HEIGHTS))]
 
 
 def builder():
@@ -90,10 +93,10 @@ class Ttf:
 @contextlib.contextmanager
 def star_font(mode=None):
     """A sandbox whose console reports the Eustace Mono font and can show the full-screen view."""
-    with sandbox() as (ws, home), mock.patch.object(cli, "_ui_enabled", lambda: True):
-        cli._console_font_face = lambda: cli.STAR_FONT_FAMILY
+    with sandbox() as (ws, home), mock.patch.object(ui.widgets, "_ui_enabled", lambda: True):
+        ui.star._console_font_face = lambda: install.font.STAR_FONT_FAMILY
         if mode is not None:
-            with open(cli.CONFIG_PATH, "w", encoding="utf-8") as f:
+            with open(core.env.CONFIG_PATH, "w", encoding="utf-8") as f:
                 json.dump({"star": mode}, f)
         yield
 
@@ -104,7 +107,7 @@ LIVE = [False, True]  # Rich hides and restores the cursor itself while a reply 
 def cursor_log():
     """Replaces console.show_cursor with a recorder; returns the list it appends to."""
     calls = []
-    cli.console.show_cursor = lambda show=True: calls.append(show)
+    core.term.console.show_cursor = lambda show=True: calls.append(show)
     return calls
 
 
@@ -114,7 +117,7 @@ class FontFileTests(unittest.TestCase):
     def test_cli_and_the_build_script_agree(self):
         b = builder()
         for name in ("STAR_BASE", "STAR_WIDTHS", "STAR_HEIGHTS", "STAR_FONT_FAMILY", "STAR_FONT_FILE"):
-            self.assertEqual(getattr(cli, name), getattr(b, name), name)
+            self.assertEqual(getattr(owner(name), name), getattr(b, name), name)
 
     def test_every_glyph_is_in_the_font_one_cell_wide_and_inside_the_line(self):
         font, b = Ttf(FONT), builder()
@@ -128,7 +131,7 @@ class FontFileTests(unittest.TestCase):
             seen.add(glyph)
             self.assertEqual(font.advance(glyph), cell, "a different advance would make the console treat it as wide")
             x0, y0, x1, y1 = font.box(glyph)
-            width, height = cli.STAR_WIDTHS[i // len(cli.STAR_HEIGHTS)], cli.STAR_HEIGHTS[i % len(cli.STAR_HEIGHTS)]
+            width, height = ui.star.STAR_WIDTHS[i // len(ui.star.STAR_HEIGHTS)], ui.star.STAR_HEIGHTS[i % len(ui.star.STAR_HEIGHTS)]
             self.assertEqual((x1 - x0, y0), (width * px, height * px), hex(ord(ch)))
             self.assertEqual(y1 - y0, len(b.STAR) * px)
             self.assertEqual(x0 + x1, cell, "centred in the cell")
@@ -137,8 +140,8 @@ class FontFileTests(unittest.TestCase):
 
     def test_the_font_is_renamed_as_its_license_requires(self):
         names = Ttf(FONT).names()
-        self.assertEqual(names[1], cli.STAR_FONT_FAMILY)
-        self.assertEqual(names[4], cli.STAR_FONT_FAMILY)
+        self.assertEqual(names[1], install.font.STAR_FONT_FAMILY)
+        self.assertEqual(names[4], install.font.STAR_FONT_FAMILY)
         for name_id in (1, 2, 4, 6, 16, 17):
             self.assertNotIn("cascadia", names.get(name_id, "").lower(), name_id)
         self.assertIn("Open Font License", names[13])
@@ -195,9 +198,9 @@ class FontFileTests(unittest.TestCase):
     def test_the_font_and_license_are_installed_with_the_package(self):
         with open(os.path.join(ROOT, "pyproject.toml"), encoding="utf-8") as f:
             project = f.read()
-        self.assertIn(f'"fonts/{cli.STAR_FONT_FILE}"', project)
+        self.assertIn(f'"fonts/{install.font.STAR_FONT_FILE}"', project)
         self.assertIn('"fonts/OFL.txt"', project)
-        self.assertEqual(os.path.basename(cli.SHIPPED_FONT_PATH), cli.STAR_FONT_FILE)
+        self.assertEqual(os.path.basename(install.font.SHIPPED_FONT_PATH), install.font.STAR_FONT_FILE)
 
     def test_squeezed_frames_stay_symmetric_and_keep_their_height(self):
         b = builder()
@@ -227,20 +230,20 @@ class FontFileTests(unittest.TestCase):
 
 class FrameTests(unittest.TestCase):
     def test_frames_stay_inside_the_sixteen_glyphs_and_start_from_the_idle_star(self):
-        self.assertEqual(cli.star_frame(0), cli.STAR_IDLE)
-        self.assertEqual(cli.STAR_IDLE, GLYPHS[0])
+        self.assertEqual(ui.star.star_frame(0), ui.star.STAR_IDLE)
+        self.assertEqual(ui.star.STAR_IDLE, GLYPHS[0])
         for n in range(200):
-            self.assertIn(cli.star_frame(n), GLYPHS)
+            self.assertIn(ui.star.star_frame(n), GLYPHS)
 
     def test_the_loop_closes_and_every_frame_moves(self):
-        loop = len(cli._STAR_SPIN) * len(cli._STAR_BOUNCE) // 2  # lcm(6, 8)
-        frames = [cli.star_frame(n) for n in range(loop)]
-        self.assertEqual([cli.star_frame(n) for n in range(loop, 2 * loop)], frames)
+        loop = len(ui.star._STAR_SPIN) * len(ui.star._STAR_BOUNCE) // 2  # lcm(6, 8)
+        frames = [ui.star.star_frame(n) for n in range(loop)]
+        self.assertEqual([ui.star.star_frame(n) for n in range(loop, 2 * loop)], frames)
         for a, b in zip(frames, frames[1:] + frames[:1]):
             self.assertNotEqual(a, b)
-        self.assertEqual(max(cli._STAR_SPIN), len(cli.STAR_WIDTHS) - 1)
-        self.assertEqual(max(cli._STAR_BOUNCE), len(cli.STAR_HEIGHTS) - 1)
-        for steps in (cli._STAR_SPIN, cli._STAR_BOUNCE):  # no jumps: each step is one size or one height
+        self.assertEqual(max(ui.star._STAR_SPIN), len(ui.star.STAR_WIDTHS) - 1)
+        self.assertEqual(max(ui.star._STAR_BOUNCE), len(ui.star.STAR_HEIGHTS) - 1)
+        for steps in (ui.star._STAR_SPIN, ui.star._STAR_BOUNCE):  # no jumps: each step is one size or one height
             self.assertTrue(all(abs(a - b) <= 1 for a, b in zip(steps, steps[1:] + steps[:1])))
 
     def test_every_glyph_takes_one_cell_in_both_width_tables(self):
@@ -253,77 +256,77 @@ class FrameTests(unittest.TestCase):
 class WhenTheStarShowsTests(unittest.TestCase):
     def test_default_is_auto_and_bad_values_fall_back_to_it(self):
         with sandbox():
-            self.assertEqual(cli.get_star_mode(), "auto")
+            self.assertEqual(ui.star.get_star_mode(), "auto")
             for raw, want in ((" ON ", "on"), ("Off", "off"), ("auto", "auto"), ("yes", "auto"), (True, "auto"),
                               (1, "auto"), (None, "auto"), (["on"], "auto")):
-                with open(cli.CONFIG_PATH, "w", encoding="utf-8") as f:
+                with open(core.env.CONFIG_PATH, "w", encoding="utf-8") as f:
                     json.dump({"star": raw}, f)
-                self.assertEqual(cli.get_star_mode(), want, raw)
+                self.assertEqual(ui.star.get_star_mode(), want, raw)
 
     def test_auto_needs_the_font_in_a_console_whose_font_can_be_read(self):
         with star_font():
-            self.assertTrue(cli._refresh_star())
-            cli._console_font_face = lambda: "Consolas"
-            self.assertFalse(cli._refresh_star())
-            self.assertIn("Consolas", cli._star_reason()[1])
-            self.assertIn("--install-font", cli._star_reason()[1])
-            cli._console_font_face = lambda: ""
-            self.assertFalse(cli._refresh_star())
-            cli._console_font_face = lambda: cli.STAR_FONT_FAMILY
-            cli._console_is_hosted = lambda: True
-            self.assertFalse(cli._refresh_star(), "a hosted terminal's reported font is not the one on screen")
-            self.assertIn('"star": "on"', cli._star_reason()[1])
+            self.assertTrue(ui.status._refresh_star())
+            ui.star._console_font_face = lambda: "Consolas"
+            self.assertFalse(ui.status._refresh_star())
+            self.assertIn("Consolas", ui.status._star_reason()[1])
+            self.assertIn("--install-font", ui.status._star_reason()[1])
+            ui.star._console_font_face = lambda: ""
+            self.assertFalse(ui.status._refresh_star())
+            ui.star._console_font_face = lambda: install.font.STAR_FONT_FAMILY
+            ui.star._console_is_hosted = lambda: True
+            self.assertFalse(ui.status._refresh_star(), "a hosted terminal's reported font is not the one on screen")
+            self.assertIn('"star": "on"', ui.status._star_reason()[1])
 
     def test_on_and_off_override_the_font_check(self):
         with star_font("on"):
-            cli._console_font_face = lambda: "Consolas"
-            cli._console_is_hosted = lambda: True
-            self.assertTrue(cli._refresh_star())
+            ui.star._console_font_face = lambda: "Consolas"
+            ui.star._console_is_hosted = lambda: True
+            self.assertTrue(ui.status._refresh_star())
         with star_font("off"):
-            self.assertFalse(cli._refresh_star())
+            self.assertFalse(ui.status._refresh_star())
 
     def test_never_with_the_plain_prompt(self):
         with star_font("on"):
-            cli._ui_enabled = lambda: False
-            self.assertFalse(cli._refresh_star())
+            ui.widgets._ui_enabled = lambda: False
+            self.assertFalse(ui.status._refresh_star())
 
     def test_hosted_terminals_are_recognized_by_their_environment(self):
-        real = cli._console_is_hosted
+        real = ui.star._console_is_hosted
         with sandbox():
             for var in ("WT_SESSION", "TERM_PROGRAM", "ConEmuPID"):
                 with mock.patch.dict(os.environ, {var: "x"}):
                     self.assertTrue(real(), var)
 
     def test_only_the_classic_console_window_counts_as_not_hosted(self):
-        real = cli._console_is_hosted
+        real = ui.star._console_is_hosted
         clean = {k: v for k, v in os.environ.items() if k not in ("WT_SESSION", "TERM_PROGRAM", "ConEmuPID")}
         with sandbox(), mock.patch.dict(os.environ, clean, clear=True):
             # "PseudoConsoleWindow" is what a GitHub runner's console reported, with IsWindowVisible true
             for window_class, hosted in (("ConsoleWindowClass", False), ("PseudoConsoleWindow", True), ("", True),
                                          ("CASCADIA_HOSTING_WINDOW_CLASS", True), ("consolewindowclass", True)):
-                with mock.patch.object(cli, "_console_window_class", lambda: window_class):
+                with mock.patch.object(ui.star, "_console_window_class", lambda: window_class):
                     self.assertEqual(real(), hosted, window_class)
 
     def test_the_window_class_is_empty_when_it_cannot_be_read(self):
-        with mock.patch.object(cli, "_kernel32") as k32, mock.patch.object(cli, "_user32") as u32:
+        with mock.patch.object(toolset.desktop, "_kernel32") as k32, mock.patch.object(toolset.desktop, "_user32") as u32:
             k32.GetConsoleWindow.return_value = None
-            self.assertEqual(cli._console_window_class(), "")
+            self.assertEqual(ui.star._console_window_class(), "")
             k32.GetConsoleWindow.return_value = 1234
             u32.GetClassNameW.return_value = 0
-            self.assertEqual(cli._console_window_class(), "")
+            self.assertEqual(ui.star._console_window_class(), "")
             k32.GetConsoleWindow.side_effect = OSError("no console")
-            self.assertEqual(cli._console_window_class(), "")
+            self.assertEqual(ui.star._console_window_class(), "")
 
     def test_the_accent_is_the_banner_border_color(self):
-        saved = cli.DEV_MODE
+        saved = core.env.DEV_MODE
         try:
             with sandbox():
                 for elevated, dev, color in ((False, False, "cyan"), (False, True, "yellow"), (True, False, "red"),
                                              (True, True, "red")):
-                    cli.ELEVATED, cli.DEV_MODE = elevated, dev
-                    self.assertEqual(cli._accent(), color)
+                    security.permissions.ELEVATED, core.env.DEV_MODE = elevated, dev
+                    self.assertEqual(ui.star._accent(), color)
         finally:
-            cli.DEV_MODE = saved
+            core.env.DEV_MODE = saved
 
 
 class FakeConsole:
@@ -335,8 +338,8 @@ class FakeConsole:
         self.accepts, self.fallback, self.requests = accepts, fallback, []
 
     def read(self):
-        info = cli._ConsoleFontInfoEx()
-        info.cbSize = cli.ctypes.sizeof(info)
+        info = ui.star._ConsoleFontInfoEx()
+        info.cbSize = ctypes.sizeof(info)
         info.FaceName, info.FontWeight, info.FontFamily = self.face, self.weight, self.family
         info.dwFontSize.X, info.dwFontSize.Y = self.height // 2, self.height
         return info
@@ -356,34 +359,34 @@ class AdoptFontTests(unittest.TestCase):
         console = console or FakeConsole()
         with star_font(mode), tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"LOCALAPPDATA": tmp}):
             if installed:
-                os.makedirs(os.path.dirname(cli._user_font_path()))
-                open(cli._user_font_path(), "wb").close()
-            cli._read_console_font, cli._set_console_font = console.read, console.set
-            cli._CONSOLE_FONT_BEFORE.clear()
-            cli._FONT_FRESH["loaded"] = False
+                os.makedirs(os.path.dirname(install.font._user_font_path()))
+                open(install.font._user_font_path(), "wb").close()
+            ui.star._read_console_font, ui.star._set_console_font = console.read, console.set
+            ui.star._CONSOLE_FONT_BEFORE.clear()
+            install.font._FONT_FRESH["loaded"] = False
             try:
                 yield console
             finally:
-                cli._CONSOLE_FONT_BEFORE.clear()
-                cli._FONT_FRESH["loaded"] = False
+                ui.star._CONSOLE_FONT_BEFORE.clear()
+                install.font._FONT_FRESH["loaded"] = False
 
     def test_it_switches_at_the_same_height_and_restores_exactly(self):
         with self.window(FakeConsole(height=20, weight=700)) as console:
-            self.assertTrue(cli._adopt_star_font())
+            self.assertTrue(ui.star._adopt_star_font())
             self.assertEqual(console.face, "Eustace Mono")
             self.assertEqual(console.requests, [("Eustace Mono", 0, 20, 700)])
-            cli._restore_console_font()
+            ui.star._restore_console_font()
             self.assertEqual((console.face, console.height, console.weight), ("Consolas", 20, 700))
             self.assertEqual(console.requests[-1], ("Consolas", 10, 20, 700))
-            cli._restore_console_font()  # registered with atexit; a second call changes nothing
+            ui.star._restore_console_font()  # registered with atexit; a second call changes nothing
             self.assertEqual(len(console.requests), 2)
 
     def test_the_star_is_on_once_the_window_has_switched(self):
         with self.window() as console:
-            cli._console_font_face = lambda: console.face
-            self.assertFalse(cli._refresh_star())
-            cli._adopt_star_font()
-            self.assertTrue(cli._refresh_star())
+            ui.star._console_font_face = lambda: console.face
+            self.assertFalse(ui.status._refresh_star())
+            ui.star._adopt_star_font()
+            self.assertTrue(ui.status._refresh_star())
 
     def test_nothing_is_touched_when_it_should_not_switch(self):
         cases = {
@@ -393,33 +396,33 @@ class AdoptFontTests(unittest.TestCase):
         }
         for name, kwargs in cases.items():
             with self.window(**kwargs) as console:
-                self.assertFalse(cli._adopt_star_font(), name)
+                self.assertFalse(ui.star._adopt_star_font(), name)
                 self.assertEqual(console.requests, [], name)
-                cli._restore_console_font()
+                ui.star._restore_console_font()
                 self.assertEqual(console.requests, [], name)
         with self.window() as console:
-            cli._console_is_hosted = lambda: True
-            self.assertFalse(cli._adopt_star_font(), "hosted terminal")
+            ui.star._console_is_hosted = lambda: True
+            self.assertFalse(ui.star._adopt_star_font(), "hosted terminal")
             self.assertEqual(console.requests, [])
         with self.window() as console:
-            cli._ui_enabled = lambda: False
-            self.assertFalse(cli._adopt_star_font(), "plain prompt")
+            ui.widgets._ui_enabled = lambda: False
+            self.assertFalse(ui.star._adopt_star_font(), "plain prompt")
             self.assertEqual(console.requests, [])
         with self.window() as console:
-            cli._read_console_font = lambda: None
-            self.assertFalse(cli._adopt_star_font(), "font cannot be read")
+            ui.star._read_console_font = lambda: None
+            self.assertFalse(ui.star._adopt_star_font(), "font cannot be read")
             self.assertEqual(console.requests, [])
 
     def test_a_console_that_picks_some_other_font_gets_its_old_one_back(self):
         with self.window(FakeConsole(accepts=("Consolas",))) as console:
-            self.assertFalse(cli._adopt_star_font())
+            self.assertFalse(ui.star._adopt_star_font())
             self.assertEqual(console.face, "Consolas")
             self.assertEqual([r[0] for r in console.requests], ["Eustace Mono", "Consolas"])
-            self.assertEqual(cli._CONSOLE_FONT_BEFORE, [])
+            self.assertEqual(ui.star._CONSOLE_FONT_BEFORE, [])
 
     def test_a_window_that_refuses_the_font_is_noted_in_the_log(self):
         with self.window(FakeConsole(accepts=("Consolas",))) as console, self.assertLogs("eustace", level="WARNING") as logged:
-            cli._adopt_star_font()
+            ui.star._adopt_star_font()
         self.assertIn("did not take the font Eustace Mono", logged.output[0])
         self.assertIn("Courier New", logged.output[0])
 
@@ -427,28 +430,28 @@ class AdoptFontTests(unittest.TestCase):
         # A shortcut with Eustace Mono saved, started in a logon where the font was not loaded, shows Windows'
         # substitute. Once this start has loaded the font, the window is asked for it again; nothing to restore.
         with self.window(FakeConsole(face="Eustace Mono", height=18)) as console:
-            cli._FONT_FRESH["loaded"] = True
-            self.assertFalse(cli._adopt_star_font())
+            install.font._FONT_FRESH["loaded"] = True
+            self.assertFalse(ui.star._adopt_star_font())
             self.assertEqual(console.requests, [("Eustace Mono", 9, 18, 400)])
-            cli._restore_console_font()
+            ui.star._restore_console_font()
             self.assertEqual(len(console.requests), 1)
 
     def test_a_refused_call_changes_nothing(self):
         with self.window() as console:
-            cli._set_console_font = lambda info: False
-            self.assertFalse(cli._adopt_star_font())
-            self.assertEqual((console.face, cli._CONSOLE_FONT_BEFORE), ("Consolas", []))
+            ui.star._set_console_font = lambda info: False
+            self.assertFalse(ui.star._adopt_star_font())
+            self.assertEqual((console.face, ui.star._CONSOLE_FONT_BEFORE), ("Consolas", []))
 
     def test_on_also_switches_a_classic_window(self):
         with self.window(mode="on") as console:
-            self.assertTrue(cli._adopt_star_font())
+            self.assertTrue(ui.star._adopt_star_font())
 
     def test_startup_switches_before_anything_is_printed(self):
         seen = []
-        with star_font(), mock.patch.object(cli, "_init_client", lambda: None), \
-                mock.patch.object(cli, "start_api_key_check", lambda: None), \
-                mock.patch.object(cli, "_run_fullscreen", lambda session: None), \
-                mock.patch.object(cli, "_adopt_star_font", lambda: seen.append(output())):
+        with star_font(), mock.patch.object(service.client, "_init_client", lambda: None), \
+                mock.patch.object(service.keystatus, "start_api_key_check", lambda: None), \
+                mock.patch.object(ui.view, "_run_fullscreen", lambda session: None), \
+                mock.patch.object(ui.star, "_adopt_star_font", lambda: seen.append(output())):
             cli.main()
         self.assertEqual(seen, [""])
 
@@ -456,17 +459,17 @@ class AdoptFontTests(unittest.TestCase):
 class PromptTests(unittest.TestCase):
     def test_a_font_change_is_noticed_at_the_next_message(self):
         with star_font(), typed("one", "two"):
-            cli._read_user_input([])
-            self.assertTrue(cli._STAR["on"])
-            cli._console_font_face = lambda: "Consolas"
-            cli._read_user_input([])
-            self.assertFalse(cli._STAR["on"])
+            ui.commands._read_user_input([])
+            self.assertTrue(ui.star._STAR["on"])
+            ui.star._console_font_face = lambda: "Consolas"
+            ui.commands._read_user_input([])
+            self.assertFalse(ui.star._STAR["on"])
 
     def test_status_says_whether_the_star_is_on_and_why(self):
         with star_font():
-            cli._cmd_status({"messages": []}, "")
+            ui.commands._cmd_status({"messages": []}, "")
             self.assertIn("Star:", output())
-            self.assertIn(f"font is {cli.STAR_FONT_FAMILY}", " ".join(output().split()))
+            self.assertIn(f"font is {install.font.STAR_FONT_FAMILY}", " ".join(output().split()))
 
 
 class ThinkingLineTests(unittest.TestCase):
@@ -476,22 +479,22 @@ class ThinkingLineTests(unittest.TestCase):
     def test_the_plain_prompt_shows_one_dim_line_and_no_star(self):
         with sandbox(client=ScriptedClient([text("ok")]), approval=RecordingApproval()):
             cursor = cursor_log()
-            cli.run_agent_turn([dict(m) for m in self.MESSAGES])
+            agent.loop.run_agent_turn([dict(m) for m in self.MESSAGES])
             out = output()
         self.assertIn("  Thinking... (press ESC or Ctrl+C to stop)\r", out)
         self.assertFalse(any(g in out for g in GLYPHS))
         self.assertEqual(cursor, LIVE)
         with sandbox(client=ScriptedClient(RuntimeError("boom")), approval=RecordingApproval()):
             cursor = cursor_log()
-            cli.run_agent_turn([dict(m) for m in self.MESSAGES])
+            agent.loop.run_agent_turn([dict(m) for m in self.MESSAGES])
             self.assertEqual(cursor, [], "the plain line never touches the cursor")
 
     def test_ticks_do_nothing_when_no_status_line_is_showing(self):
         with star_font():
-            cli._refresh_star()
-            cli._star_tick()
-            cli._clear_status_line()
-            cli._abandon_status_line()
+            ui.status._refresh_star()
+            ui.status._star_tick()
+            ui.status._clear_status_line()
+            ui.status._abandon_status_line()
             self.assertFalse(any(g in output() for g in GLYPHS))
 
 
@@ -545,17 +548,17 @@ class InstallTests(unittest.TestCase):
             return loaded
 
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"LOCALAPPDATA": tmp}), \
-                mock.patch.object(cli, "winreg", registry), \
-                mock.patch.object(cli, "_announce_font", announce), \
-                mock.patch.object(cli, "_font_family_loaded", lambda: bool(in_session)), \
-                mock.patch.object(cli, "_UPDATE_HOME", os.path.join(tmp, ".eustace")), \
-                mock.patch.object(cli, "SHIPPED_FONT_PATH", FONT), \
+                everywhere("winreg", registry), \
+                mock.patch.object(install.font, "_announce_font", announce), \
+                mock.patch.object(install.font, "_font_family_loaded", lambda: bool(in_session)), \
+                mock.patch.object(install.update, "_UPDATE_HOME", os.path.join(tmp, ".eustace")), \
+                mock.patch.object(install.font, "SHIPPED_FONT_PATH", FONT), \
                 contextlib.redirect_stdout(io.StringIO()) as printed:
-            self.legacy = os.path.join(tmp, "Microsoft", "Windows", "Fonts", cli.STAR_FONT_FILE)
-            self.mark = os.path.join(tmp, ".eustace", cli._FONT_REMOVED_MARK)
-            self.assertNotEqual(cli._user_font_path(), self.legacy)
-            self.assertEqual(os.path.dirname(cli._user_font_path()), os.path.dirname(self.legacy))
-            yield cli._user_font_path(), registry, announced, printed
+            self.legacy = os.path.join(tmp, "Microsoft", "Windows", "Fonts", install.font.STAR_FONT_FILE)
+            self.mark = os.path.join(tmp, ".eustace", install.font._FONT_REMOVED_MARK)
+            self.assertNotEqual(install.font._user_font_path(), self.legacy)
+            self.assertEqual(os.path.dirname(install.font._user_font_path()), os.path.dirname(self.legacy))
+            yield install.font._user_font_path(), registry, announced, printed
 
     def old_install(self, registry, registered=True, loaded=True):
         """What 2.4.0 and earlier left behind: an earlier build of the font under the plain file name."""
@@ -569,7 +572,7 @@ class InstallTests(unittest.TestCase):
 
     def test_install_copies_registers_for_the_user_only_and_loads(self):
         with self.machine() as (dest, registry, announced, printed):
-            self.assertEqual(cli._install_star_font(), 0)
+            self.assertEqual(install.font._install_star_font(), 0)
             with open(dest, "rb") as a, open(FONT, "rb") as b:
                 self.assertEqual(a.read(), b.read())
             self.assertEqual(registry.values, {"Eustace Mono (TrueType)": (registry.REG_SZ, dest)})
@@ -581,34 +584,34 @@ class InstallTests(unittest.TestCase):
 
     def test_installing_again_does_not_rewrite_a_font_that_is_in_use(self):
         with self.machine() as (dest, registry, announced, printed):
-            cli._install_star_font()
-            with mock.patch.object(cli.shutil, "copyfile", side_effect=PermissionError("in use")):
-                self.assertEqual(cli._install_star_font(), 0)
+            install.font._install_star_font()
+            with mock.patch.object(shutil, "copyfile", side_effect=PermissionError("in use")):
+                self.assertEqual(install.font._install_star_font(), 0)
 
     def test_a_damaged_copy_is_replaced(self):
         with self.machine() as (dest, registry, announced, printed):
             os.makedirs(os.path.dirname(dest))
             with open(dest, "wb") as f:
                 f.write(b"half a font")
-            self.assertEqual(cli._install_star_font(), 0)
+            self.assertEqual(install.font._install_star_font(), 0)
             self.assertEqual(os.path.getsize(dest), os.path.getsize(FONT))
-            self.assertEqual(cli._installed_font_files(), [dest])   # no ".part" file left behind
+            self.assertEqual(install.font._installed_font_files(), [dest])   # no ".part" file left behind
 
     def test_the_installed_file_is_named_for_the_font_it_holds(self):
         with self.machine() as (dest, registry, announced, printed), tempfile.TemporaryDirectory() as other:
             self.assertRegex(os.path.basename(dest), r"^EustaceMono-Regular-[0-9a-f]{8}\.ttf$")
-            changed = os.path.join(other, cli.STAR_FONT_FILE)
+            changed = os.path.join(other, install.font.STAR_FONT_FILE)
             with open(FONT, "rb") as f, open(changed, "wb") as g:
                 g.write(f.read() + b"\0")
-            with mock.patch.object(cli, "SHIPPED_FONT_PATH", changed):
-                self.assertNotEqual(cli._user_font_path(), dest)   # another build of the font is another file
+            with mock.patch.object(install.font, "SHIPPED_FONT_PATH", changed):
+                self.assertNotEqual(install.font._user_font_path(), dest)   # another build of the font is another file
 
     def test_a_new_build_never_writes_over_the_old_file_which_windows_keeps_locked(self):
         # The bug in 2.4.0: the font changed on 30 Nov, every install then copied it over the loaded file,
         # Windows refused, and the install stopped before registering or loading anything.
         with self.machine() as (dest, registry, announced, printed):
             self.old_install(registry)
-            real_copy, real_remove, legacy = cli.shutil.copyfile, os.remove, self.legacy
+            real_copy, real_remove, legacy = shutil.copyfile, os.remove, self.legacy
 
             def copy(src, dst):
                 if os.path.normcase(dst) == os.path.normcase(legacy):
@@ -620,9 +623,9 @@ class InstallTests(unittest.TestCase):
                     raise PermissionError(13, "Permission denied")   # a window still draws with it
                 return real_remove(path)
 
-            with mock.patch.object(cli.shutil, "copyfile", copy), mock.patch.object(cli.os, "remove", remove):
-                self.assertEqual(cli._install_star_font(brief=True), 0)
-                self.assertTrue(cli._same_file_bytes(FONT, dest))
+            with mock.patch.object(shutil, "copyfile", copy), mock.patch.object(os, "remove", remove):
+                self.assertEqual(install.font._install_star_font(brief=True), 0)
+                self.assertTrue(install.font._same_file_bytes(FONT, dest))
                 self.assertEqual(registry.values, {"Eustace Mono (TrueType)": (registry.REG_SZ, dest)})
                 self.assertEqual(announced, [(legacy, False), (dest, True)])
                 self.assertTrue(os.path.exists(legacy), "still locked: left for a later start")
@@ -631,89 +634,89 @@ class InstallTests(unittest.TestCase):
             # Windows has let go of the old file (the window was closed): the next start deletes it, silently
             said = printed.getvalue()
             REAL_ENSURE()
-            self.assertEqual(cli._installed_font_files(), [dest])
+            self.assertEqual(install.font._installed_font_files(), [dest])
             self.assertEqual(printed.getvalue(), said)
             self.assertEqual(announced[-1], (legacy, False))
             self.assertEqual(announced.count((dest, True)), 1, "the font is loaded once, not at every start")
 
     def test_a_copy_that_fails_stops_before_the_registry(self):
         with self.machine() as (dest, registry, announced, printed):
-            with mock.patch.object(cli.shutil, "copyfile", side_effect=PermissionError("in use")):
-                self.assertEqual(cli._install_star_font(), 1)
+            with mock.patch.object(shutil, "copyfile", side_effect=PermissionError("in use")):
+                self.assertEqual(install.font._install_star_font(), 1)
             self.assertEqual((registry.values, announced), ({}, []))
             self.assertIn("close it", printed.getvalue())
 
     def test_a_registry_refusal_is_reported(self):
         with self.machine(FakeRegistry(fail=PermissionError("denied by policy"))) as (dest, registry, announced, printed):
-            self.assertEqual(cli._install_star_font(), 1)
+            self.assertEqual(install.font._install_star_font(), 1)
             self.assertEqual(announced, [])
             self.assertIn("denied by policy", printed.getvalue())
 
     def test_windows_refusing_to_load_the_font_is_said_plainly(self):
         with self.machine(loaded=0) as (dest, registry, announced, printed):
-            self.assertEqual(cli._install_star_font(), 0)
+            self.assertEqual(install.font._install_star_font(), 0)
             self.assertIn("did not load it", printed.getvalue())
 
     def test_a_missing_font_file_is_an_error(self):
         with self.machine() as (dest, registry, announced, printed):
-            with mock.patch.object(cli, "_star_font_source", lambda: None):
-                self.assertEqual(cli._install_star_font(), 1)
+            with mock.patch.object(install.font, "_star_font_source", lambda: None):
+                self.assertEqual(install.font._install_star_font(), 1)
             self.assertFalse(os.path.exists(dest))
 
     def test_the_source_checkout_copy_is_found_when_nothing_is_installed(self):
-        with mock.patch.object(cli, "SHIPPED_FONT_PATH", os.path.join(ROOT, "nowhere", "x.ttf")):
-            self.assertEqual(os.path.normcase(cli._star_font_source()), os.path.normcase(FONT))
+        with mock.patch.object(install.font, "SHIPPED_FONT_PATH", os.path.join(ROOT, "nowhere", "x.ttf")):
+            self.assertEqual(os.path.normcase(install.font._star_font_source()), os.path.normcase(FONT))
 
     def test_setup_and_updates_install_once_and_then_stay_silent(self):
         with self.machine() as (dest, registry, announced, printed):
-            self.assertEqual(cli._install_star_font(brief=True), 0)
+            self.assertEqual(install.font._install_star_font(brief=True), 0)
             self.assertTrue(os.path.isfile(dest))
             self.assertEqual(registry.values, {"Eustace Mono (TrueType)": (registry.REG_SZ, dest)})
             first = printed.getvalue()
             self.assertIn("puts your font back when it exits", first)
             self.assertLessEqual(first.count("\n"), 2)
-            self.assertEqual(cli._install_star_font(brief=True), 0)
+            self.assertEqual(install.font._install_star_font(brief=True), 0)
             self.assertEqual(printed.getvalue(), first, "nothing more is printed once the font is in place")
 
     def test_star_off_keeps_setup_and_updates_from_installing_but_not_the_explicit_flag(self):
         with self.machine() as (dest, registry, announced, printed), tempfile.TemporaryDirectory() as home, \
-                mock.patch.object(cli, "_UPDATE_HOME", home):
+                mock.patch.object(install.update, "_UPDATE_HOME", home):
             for off in ("off", " OFF "):
                 with open(os.path.join(home, "config.json"), "w", encoding="utf-8") as f:
                     json.dump({"star": off}, f)
-                self.assertEqual(cli._install_star_font(brief=True), 0)
+                self.assertEqual(install.font._install_star_font(brief=True), 0)
                 self.assertFalse(os.path.exists(dest))
                 self.assertEqual((registry.values, announced, printed.getvalue()), ({}, [], ""))
-            self.assertEqual(cli._install_star_font(), 0)
+            self.assertEqual(install.font._install_star_font(), 0)
             self.assertTrue(os.path.isfile(dest))
 
     def test_anything_but_off_does_not_opt_out(self):
-        with tempfile.TemporaryDirectory() as home, mock.patch.object(cli, "_UPDATE_HOME", home):
-            self.assertFalse(cli._star_opted_out())  # no config at all
+        with tempfile.TemporaryDirectory() as home, mock.patch.object(install.update, "_UPDATE_HOME", home):
+            self.assertFalse(install.font._star_opted_out())  # no config at all
             for content in ('{"star": "auto"}', '{"star": "on"}', '{"star": false}', '{}', '[]', 'not json'):
                 with open(os.path.join(home, "config.json"), "w", encoding="utf-8") as f:
                     f.write(content)
-                self.assertFalse(cli._star_opted_out(), content)
+                self.assertFalse(install.font._star_opted_out(), content)
 
     def test_an_update_installs_the_font_and_survives_its_failure(self):
         from _harness import sandbox as box
         with box(), contextlib.redirect_stdout(io.StringIO()) as printed:
             calls = []
-            cli._install_star_font = lambda brief=False: calls.append(brief) or 0
-            self.assertEqual(cli._post_update(["1.7.0", "-"]), 0)
+            install.font._install_star_font = lambda brief=False: calls.append(brief) or 0
+            self.assertEqual(install.update._post_update(["1.7.0", "-"]), 0)
             self.assertEqual(calls, [True])
 
             def broken(brief=False):
                 raise OSError("font folder is read-only")
-            cli._install_star_font = broken
-            self.assertEqual(cli._post_update(["1.7.0", "-"]), 0)
+            install.font._install_star_font = broken
+            self.assertEqual(install.update._post_update(["1.7.0", "-"]), 0)
             self.assertIn("font folder is read-only", printed.getvalue())
 
     def test_a_start_installs_the_font_when_it_is_missing_and_says_nothing(self):
         # an install from the package index never runs setup.ps1, which is where the font used to come from
         with self.machine() as (dest, registry, announced, printed):
             REAL_ENSURE()
-            self.assertTrue(cli._same_file_bytes(FONT, dest))
+            self.assertTrue(install.font._same_file_bytes(FONT, dest))
             self.assertEqual(registry.values, {"Eustace Mono (TrueType)": (registry.REG_SZ, dest)})
             self.assertEqual(announced, [(dest, True)])
             REAL_ENSURE()
@@ -743,38 +746,38 @@ class InstallTests(unittest.TestCase):
             with self.subTest(name), self.machine() as (dest, registry, announced, printed):
                 self.old_install(registry, **kwargs)
                 REAL_ENSURE()
-                self.assertEqual(cli._installed_font_files(), [dest])
+                self.assertEqual(install.font._installed_font_files(), [dest])
                 self.assertEqual(registry.values, {"Eustace Mono (TrueType)": (registry.REG_SZ, dest)})
                 self.assertEqual(self.in_session, {dest})
                 self.assertEqual(printed.getvalue(), "")
 
     def test_a_start_leaves_the_font_alone_when_it_is_switched_off_or_was_removed(self):
         with self.machine() as (dest, registry, announced, printed):
-            os.makedirs(cli._UPDATE_HOME)
-            with open(os.path.join(cli._UPDATE_HOME, "config.json"), "w", encoding="utf-8") as f:
+            os.makedirs(install.update._UPDATE_HOME)
+            with open(os.path.join(install.update._UPDATE_HOME, "config.json"), "w", encoding="utf-8") as f:
                 json.dump({"star": "off"}, f)
             REAL_ENSURE()
-            self.assertEqual((cli._installed_font_files(), registry.values, announced), ([], {}, []))
+            self.assertEqual((install.font._installed_font_files(), registry.values, announced), ([], {}, []))
         with self.machine() as (dest, registry, announced, printed):
-            cli._install_star_font()
-            cli._remove_star_font()
+            install.font._install_star_font()
+            install.font._remove_star_font()
             self.assertTrue(os.path.exists(self.mark))
             del announced[:]
             REAL_ENSURE()
-            self.assertEqual((cli._installed_font_files(), registry.values, announced), ([], {}, []))
+            self.assertEqual((install.font._installed_font_files(), registry.values, announced), ([], {}, []))
             # setup, an update or --install-font brings it back, and starts look after it again
-            self.assertEqual(cli._install_star_font(brief=True), 0)
+            self.assertEqual(install.font._install_star_font(brief=True), 0)
             self.assertFalse(os.path.exists(self.mark))
-            self.assertEqual(cli._installed_font_files(), [dest])
+            self.assertEqual(install.font._installed_font_files(), [dest])
 
     def test_a_removed_font_whose_file_windows_still_holds_does_not_come_back(self):
         # --remove-font in a window that uses the font: the registration goes and the file stays. 2.4.0 then
         # saw the file, took the font for installed, and left it unregistered for good.
         with self.machine() as (dest, registry, announced, printed):
-            cli._install_star_font()
-            with mock.patch.object(cli.os, "remove", side_effect=PermissionError("in use")):
-                cli._remove_star_font()
-            self.assertEqual(cli._installed_font_files(), [dest])
+            install.font._install_star_font()
+            with mock.patch.object(os, "remove", side_effect=PermissionError("in use")):
+                install.font._remove_star_font()
+            self.assertEqual(install.font._installed_font_files(), [dest])
             del announced[:]
             REAL_ENSURE()
             self.assertEqual((registry.values, announced), ({}, []))
@@ -783,7 +786,7 @@ class InstallTests(unittest.TestCase):
         for failure in (PermissionError("blocked by policy"), RuntimeError("something else")):
             with self.subTest(failure=failure), self.machine() as (dest, registry, announced, printed), \
                     self.assertLogs("eustace", level="WARNING") as logged:
-                with mock.patch.object(cli.shutil, "copyfile", side_effect=failure):
+                with mock.patch.object(shutil, "copyfile", side_effect=failure):
                     REAL_ENSURE()
                     REAL_ENSURE()   # and it is tried again at the next start
                 self.assertEqual(len(logged.records), 2)
@@ -803,14 +806,14 @@ class InstallTests(unittest.TestCase):
         self.assertLess(setup.index("pipx install"), setup.index("--install-font auto"))
 
     def test_the_badges_use_only_plain_characters(self):
-        for badge, word in ((cli.AUTO_BADGE, "AUTO"), (cli.ADMIN_BADGE, "ADMIN")):
+        for badge, word in ((ui.widgets.AUTO_BADGE, "AUTO"), (ui.widgets.ADMIN_BADGE, "ADMIN")):
             self.assertTrue(badge.isascii(), "the symbols used before showed as boxes in the console")
             self.assertIn(word, badge)
 
     def test_remove_undoes_install(self):
         with self.machine() as (dest, registry, announced, printed):
-            cli._install_star_font()
-            self.assertEqual(cli._remove_star_font(), 0)
+            install.font._install_star_font()
+            self.assertEqual(install.font._remove_star_font(), 0)
             self.assertFalse(os.path.exists(dest))
             self.assertEqual(registry.values, {})
             self.assertEqual(announced[-1], (dest, False))
@@ -818,24 +821,24 @@ class InstallTests(unittest.TestCase):
     def test_remove_takes_every_build_of_the_font(self):
         with self.machine() as (dest, registry, announced, printed):
             self.old_install(registry)
-            cli._install_star_font()
+            install.font._install_star_font()
             with open(self.legacy, "wb") as f:   # an old build that could not be deleted at the time
                 f.write(b"old")
-            self.assertEqual(cli._remove_star_font(), 0)
-            self.assertEqual(cli._installed_font_files(), [])
+            self.assertEqual(install.font._remove_star_font(), 0)
+            self.assertEqual(install.font._installed_font_files(), [])
             self.assertEqual({path for path, add in announced if not add}, {dest, self.legacy})
 
     def test_remove_when_nothing_is_installed(self):
         with self.machine() as (dest, registry, announced, printed):
-            self.assertEqual(cli._remove_star_font(), 0)
+            self.assertEqual(install.font._remove_star_font(), 0)
             self.assertEqual(announced, [])
             self.assertIn("not installed", printed.getvalue())
 
     def test_remove_with_the_file_still_in_use_says_what_is_left(self):
         with self.machine() as (dest, registry, announced, printed):
-            cli._install_star_font()
-            with mock.patch.object(cli.os, "remove", side_effect=PermissionError("in use")):
-                self.assertEqual(cli._remove_star_font(), 0)
+            install.font._install_star_font()
+            with mock.patch.object(os, "remove", side_effect=PermissionError("in use")):
+                self.assertEqual(install.font._remove_star_font(), 0)
             self.assertEqual(registry.values, {})
             self.assertIn(dest, printed.getvalue())
 
@@ -860,13 +863,14 @@ sys.argv = ["cli"]
 out = {}
 try:
     sys.path.insert(0, ROOT)
-    import cli
-    cli._UPDATE_HOME = os.path.dirname(RESULT)   # the "removed" mark goes here, not into the runner's own folder
-    names = lambda: sorted(os.path.basename(p) for p in cli._installed_font_files())
-    out["family_at_first"] = cli._font_family_loaded()
-    out["install"] = cli._install_star_font()
+    import cli  # noqa: F401  (loads the program)
+    import eustace
+    eustace.install.update._UPDATE_HOME = os.path.dirname(RESULT)   # the "removed" mark goes here, not into the runner's own folder
+    names = lambda: sorted(os.path.basename(p) for p in eustace.install.font._installed_font_files())
+    out["family_at_first"] = eustace.install.font._font_family_loaded()
+    out["install"] = eustace.install.font._install_star_font()
     out["install_files"] = names()
-    out["install_family"] = cli._font_family_loaded()
+    out["install_family"] = eustace.install.font._font_family_loaded()
     gdi32, user32, k32 = ctypes.WinDLL("gdi32"), ctypes.WinDLL("user32"), ctypes.WinDLL("kernel32", use_last_error=True)
     user32.GetDC.restype = wintypes.HDC
     gdi32.CreateFontW.restype = wintypes.HFONT
@@ -876,18 +880,18 @@ try:
     gdi32.GetTextFaceW.argtypes = [wintypes.HDC, ctypes.c_int, wintypes.LPWSTR]
     gdi32.GetGlyphIndicesW.argtypes = [wintypes.HDC, wintypes.LPCWSTR, ctypes.c_int, ctypes.POINTER(wintypes.WORD), wintypes.DWORD]
     dc = user32.GetDC(None)
-    font = gdi32.CreateFontW(16, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, cli.STAR_FONT_FAMILY)
+    font = gdi32.CreateFontW(16, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, eustace.install.font.STAR_FONT_FAMILY)
     gdi32.SelectObject(dc, font)
     face = ctypes.create_unicode_buffer(64)
     gdi32.GetTextFaceW(dc, 64, face)
     out["gdi_face"] = face.value
-    stars = "".join(chr(cli.STAR_BASE + i) for i in range(16))
+    stars = "".join(chr(eustace.ui.star.STAR_BASE + i) for i in range(16))
     indices = (wintypes.WORD * 16)()
     gdi32.GetGlyphIndicesW(dc, stars, 16, indices, 1)  # GGI_MARK_NONEXISTING_GLYPHS: missing ones come back 0xFFFF
     out["gdi_glyphs"] = list(indices)
     sizes = (ctypes.c_int * 16)()
     gdi32.GetCharWidth32W.argtypes = [wintypes.HDC, wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_int)]
-    gdi32.GetCharWidth32W(dc, cli.STAR_BASE, cli.STAR_BASE + 15, sizes)
+    gdi32.GetCharWidth32W(dc, eustace.ui.star.STAR_BASE, eustace.ui.star.STAR_BASE + 15, sizes)
     letter = (ctypes.c_int * 1)()
     gdi32.GetCharWidth32W(dc, ord("M"), ord("M"), letter)
     out["gdi_widths"] = [list(sizes), letter[0]]
@@ -903,34 +907,34 @@ try:
     gdi32.GetTextMetricsW(dc, ctypes.byref(tm))
     out["gdi_pitch_and_family"] = tm.tmPitchAndFamily & 0xFF
 
-    out["face_before"] = cli._console_font_face()
-    out["hosted"] = cli._console_is_hosted()
-    info = cli._ConsoleFontInfoEx()
+    out["face_before"] = eustace.ui.star._console_font_face()
+    out["hosted"] = eustace.ui.star._console_is_hosted()
+    info = eustace.ui.star._ConsoleFontInfoEx()
     info.cbSize = ctypes.sizeof(info)
-    handle = cli._kernel32.GetStdHandle(cli._STD_OUTPUT_HANDLE)
-    cli._kernel32.GetCurrentConsoleFontEx(handle, False, ctypes.byref(info))
-    k32.SetCurrentConsoleFontEx.argtypes = [wintypes.HANDLE, wintypes.BOOL, ctypes.POINTER(cli._ConsoleFontInfoEx)]
+    handle = eustace.toolset.desktop._kernel32.GetStdHandle(eustace.ui.star._STD_OUTPUT_HANDLE)
+    eustace.toolset.desktop._kernel32.GetCurrentConsoleFontEx(handle, False, ctypes.byref(info))
+    k32.SetCurrentConsoleFontEx.argtypes = [wintypes.HANDLE, wintypes.BOOL, ctypes.POINTER(eustace.ui.star._ConsoleFontInfoEx)]
     out["code_page"] = k32.GetConsoleOutputCP()
-    out["window"] = cli._console_window_class()
+    out["window"] = eustace.ui.star._console_window_class()
 
     def switch_to(face):
         info.FaceName, info.FontFamily, info.FontWeight, info.nFont = face, 0x36, 400, 0
         info.dwFontSize.X, info.dwFontSize.Y = 0, 16
         ok = bool(k32.SetCurrentConsoleFontEx(handle, False, ctypes.byref(info)))
-        return [ok, cli._console_font_face()]
+        return [ok, eustace.ui.star._console_font_face()]
     out["control"] = switch_to("Courier New")   # a stock font: shows this console can change fonts at all
     out["missing"] = switch_to("No Such Font")  # what the console does with a name it cannot use
-    out["before_adopt"] = [cli._console_font_face(), cli._read_console_font().dwFontSize.Y]
-    out["adopted"] = cli._adopt_star_font()   # what Eustace does at startup
-    out["face_after"] = cli._console_font_face()
-    out["height_after"] = cli._read_console_font().dwFontSize.Y
-    out["star_on"] = cli._star_reason()
-    cli._restore_console_font()               # and at exit
-    out["restored"] = [cli._console_font_face(), cli._read_console_font().dwFontSize.Y]
-    out["remove"] = cli._remove_star_font()
+    out["before_adopt"] = [eustace.ui.star._console_font_face(), eustace.ui.star._read_console_font().dwFontSize.Y]
+    out["adopted"] = eustace.ui.star._adopt_star_font()   # what Eustace does at startup
+    out["face_after"] = eustace.ui.star._console_font_face()
+    out["height_after"] = eustace.ui.star._read_console_font().dwFontSize.Y
+    out["star_on"] = eustace.ui.status._star_reason()
+    eustace.ui.star._restore_console_font()               # and at exit
+    out["restored"] = [eustace.ui.star._console_font_face(), eustace.ui.star._read_console_font().dwFontSize.Y]
+    out["remove"] = eustace.install.font._remove_star_font()
     out["remove_files"] = names()
-    out["remove_registered"] = cli._registered_font_path()
-    out["remove_family"] = cli._font_family_loaded()
+    out["remove_registered"] = eustace.install.font._registered_font_path()
+    out["remove_family"] = eustace.install.font._font_family_loaded()
 except BaseException:
     import traceback
     out["error"] = traceback.format_exc()
@@ -949,72 +953,72 @@ class WindowsTerminalTests(unittest.TestCase):
         """A user's AppData with Windows Terminal's settings in it, and this process as a tab of it."""
         env = {"WT_SESSION": "1", "WT_PROFILE_ID": "{" + profile.upper() + "}"} if terminal else {}
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"LOCALAPPDATA": tmp, **env}), \
-                mock.patch.object(cli, "_UPDATE_HOME", os.path.join(tmp, ".eustace")), \
-                mock.patch.object(cli, "SHIPPED_FONT_PATH", FONT), \
-                mock.patch.object(cli, "_registered_font_path", lambda: cli._user_font_path() if installed else None), \
-                mock.patch.object(cli, "_process_starts", lambda exe: None if starts is None else list(starts)):
+                mock.patch.object(install.update, "_UPDATE_HOME", os.path.join(tmp, ".eustace")), \
+                mock.patch.object(install.font, "SHIPPED_FONT_PATH", FONT), \
+                mock.patch.object(install.font, "_registered_font_path", lambda: install.font._user_font_path() if installed else None), \
+                mock.patch.object(install.wtfont, "_process_starts", lambda exe: None if starts is None else list(starts)):
             if not terminal:
                 os.environ.pop("WT_SESSION", None)
                 os.environ.pop("WT_PROFILE_ID", None)
-            os.makedirs(cli._UPDATE_HOME)
+            os.makedirs(install.update._UPDATE_HOME)
             if config is not None:
-                with open(os.path.join(cli._UPDATE_HOME, "config.json"), "w", encoding="utf-8") as f:
+                with open(os.path.join(install.update._UPDATE_HOME, "config.json"), "w", encoding="utf-8") as f:
                     json.dump(config, f)
             if installed:
-                os.makedirs(os.path.dirname(cli._user_font_path()))
-                open(cli._user_font_path(), "wb").close()
+                os.makedirs(os.path.dirname(install.font._user_font_path()))
+                open(install.font._user_font_path(), "wb").close()
             if settings is not None:
-                path = os.path.join(tmp, "Packages", cli._WT_PACKAGES[0], "LocalState", "settings.json")
+                path = os.path.join(tmp, "Packages", install.wtfont._WT_PACKAGES[0], "LocalState", "settings.json")
                 os.makedirs(os.path.dirname(path))
                 with open(path, "w", encoding="utf-8") as f:
                     f.write(settings)
-            cli._WT_STAR.clear()
+            install.wtfont._WT_STAR.clear()
             try:
                 yield tmp
             finally:
-                cli._WT_STAR.clear()
+                install.wtfont._WT_STAR.clear()
 
     def written(self, age=0.0):
         """Eustace's file, in place since `age` seconds ago."""
-        self.assertTrue(cli._sync_wt_fragment())
+        self.assertTrue(install.wtfont._sync_wt_fragment())
         when = time.time() - age
-        os.utime(cli._wt_fragment_path(), (when, when))
+        os.utime(install.wtfont._wt_fragment_path(), (when, when))
         return when
 
     def test_the_file_names_the_two_powershell_profiles_and_only_the_font(self):
         with self.pc() as tmp:
-            self.assertTrue(cli._sync_wt_fragment())
+            self.assertTrue(install.wtfont._sync_wt_fragment())
             path = os.path.join(tmp, "Microsoft", "Windows Terminal", "Fragments", "Eustace", "eustace.json")
             with open(path, encoding="utf-8") as f:
                 data = json.load(f)
             self.assertEqual(data, {"profiles": [{"updates": "{" + guid + "}", "font": {"face": "Eustace Mono"}}
                                                  for guid in (self.PS, self.PS7)]})
             self.assertEqual(os.listdir(os.path.dirname(path)), ["eustace.json"])
-            self.assertTrue(cli._WT_STAR.pop("wrote"))       # the user is told once, when the window opens
-            self.assertTrue(cli._sync_wt_fragment())
-            self.assertNotIn("wrote", cli._WT_STAR)
-            self.assertIn("eustace --remove-font", cli.WT_FONT_NOTE)
+            self.assertTrue(install.wtfont._WT_STAR.pop("wrote"))       # the user is told once, when the window opens
+            self.assertTrue(install.wtfont._sync_wt_fragment())
+            self.assertNotIn("wrote", install.wtfont._WT_STAR)
+            self.assertIn("eustace --remove-font", install.wtfont.WT_FONT_NOTE)
 
     def test_a_file_that_is_right_keeps_its_date_and_a_wrong_one_is_replaced(self):
         with self.pc():
             when = self.written(age=3600)
-            self.assertTrue(cli._sync_wt_fragment())
-            self.assertAlmostEqual(os.stat(cli._wt_fragment_path()).st_mtime, when, delta=1)
-            with open(cli._wt_fragment_path(), "w", encoding="utf-8") as f:
+            self.assertTrue(install.wtfont._sync_wt_fragment())
+            self.assertAlmostEqual(os.stat(install.wtfont._wt_fragment_path()).st_mtime, when, delta=1)
+            with open(install.wtfont._wt_fragment_path(), "w", encoding="utf-8") as f:
                 f.write("{}")
-            os.utime(cli._wt_fragment_path(), (when, when))
-            self.assertTrue(cli._sync_wt_fragment())
-            self.assertTrue(cli._wt_fragment_in_place())
-            self.assertGreater(os.stat(cli._wt_fragment_path()).st_mtime, when + 60)
+            os.utime(install.wtfont._wt_fragment_path(), (when, when))
+            self.assertTrue(install.wtfont._sync_wt_fragment())
+            self.assertTrue(install.wtfont._wt_fragment_in_place())
+            self.assertGreater(os.stat(install.wtfont._wt_fragment_path()).st_mtime, when + 60)
 
     def test_nothing_is_written_outside_windows_terminal_without_the_font_or_when_the_star_is_off(self):
         for kwargs in ({"terminal": False}, {"installed": False}, {"config": {"star": "off"}}):
             with self.pc(**kwargs) as tmp:
-                self.assertFalse(cli._sync_wt_fragment(), kwargs)
+                self.assertFalse(install.wtfont._sync_wt_fragment(), kwargs)
                 self.assertFalse(os.path.exists(os.path.join(tmp, "Microsoft", "Windows Terminal")), kwargs)
         with self.pc() as tmp:
-            cli._font_removed_mark(write=True)     # the user ran --remove-font
-            self.assertFalse(cli._sync_wt_fragment())
+            install.font._font_removed_mark(write=True)     # the user ran --remove-font
+            self.assertFalse(install.wtfont._sync_wt_fragment())
             self.assertFalse(os.path.exists(os.path.join(tmp, "Microsoft", "Windows Terminal")))
 
     def test_a_failure_to_write_is_not_an_error(self):
@@ -1022,29 +1026,29 @@ class WindowsTerminalTests(unittest.TestCase):
             with open(os.path.join(tmp, "Microsoft", "Windows Terminal"), "w") as f:   # a file where the folder would go
                 f.write("x")
             with self.assertLogs("eustace", level="WARNING"):
-                self.assertFalse(cli._sync_wt_fragment())
+                self.assertFalse(install.wtfont._sync_wt_fragment())
 
     def test_removing_takes_the_file_and_its_folder_and_leaves_other_apps_alone(self):
         with self.pc() as tmp:
             self.written()
             fragments = os.path.join(tmp, "Microsoft", "Windows Terminal", "Fragments")
             os.makedirs(os.path.join(fragments, "Git"))
-            self.assertTrue(cli._remove_wt_fragment())
+            self.assertTrue(install.wtfont._remove_wt_fragment())
             self.assertEqual(os.listdir(fragments), ["Git"])
-            self.assertFalse(cli._remove_wt_fragment())   # nothing there: nothing to say
+            self.assertFalse(install.wtfont._remove_wt_fragment())   # nothing there: nothing to say
 
     def test_remove_font_takes_the_file_with_it(self):
-        with self.pc(), mock.patch.object(cli, "winreg", FakeRegistry()), \
-                mock.patch.object(cli, "_announce_font", lambda path, add: 1), \
+        with self.pc(), everywhere("winreg", FakeRegistry()), \
+                mock.patch.object(install.font, "_announce_font", lambda path, add: 1), \
                 contextlib.redirect_stdout(io.StringIO()) as printed:
             self.written()
-            self.assertEqual(cli._remove_star_font(), 0)
-            self.assertFalse(os.path.exists(cli._wt_fragment_path()))
+            self.assertEqual(install.font._remove_star_font(), 0)
+            self.assertFalse(os.path.exists(install.wtfont._wt_fragment_path()))
             self.assertIn("Windows Terminal goes back to its own font", printed.getvalue())
-            self.assertFalse(cli._sync_wt_fragment())   # and a start does not bring it back
+            self.assertFalse(install.wtfont._sync_wt_fragment())   # and a start does not bring it back
 
     def test_settings_with_comments_and_trailing_commas_are_read(self):
-        read = cli._json_with_comments
+        read = install.wtfont._json_with_comments
         self.assertEqual(read('// top\n{\n  "a": "x // not a comment, /* nor this */", /* c */\n  "b": [1, 2,],\n}\n'),
                          {"a": "x // not a comment, /* nor this */", "b": [1, 2]})
         self.assertEqual(read(r'{"path": "C:\\Users\\me\\", "q": "say \"hi\", ]"}'), {"path": "C:\\Users\\me\\", "q": 'say "hi", ]'})
@@ -1052,7 +1056,7 @@ class WindowsTerminalTests(unittest.TestCase):
             self.assertIsNone(read(broken), broken)
 
     def test_what_the_users_settings_say_about_the_profiles_font(self):
-        font = lambda settings, guid=self.PS: cli._wt_user_font(settings, guid)
+        font = lambda settings, guid=self.PS: install.wtfont._wt_user_font(settings, guid)
         entry = {"guid": "{" + self.PS.upper() + "}", "name": "Windows PowerShell"}
         self.assertEqual(font({}), ("", False))
         self.assertEqual(font({"profiles": {"defaults": {}, "list": [entry]}}), ("", False))
@@ -1072,10 +1076,10 @@ class WindowsTerminalTests(unittest.TestCase):
         now = time.time()
         with self.pc(starts=(now - 60, now - 30)):
             self.written(age=3600)
-            self.assertEqual(cli._wt_font_applies(), (True, "Windows Terminal draws Windows PowerShell tabs with Eustace Mono"))
+            self.assertEqual(install.wtfont._wt_font_applies(), (True, "Windows Terminal draws Windows PowerShell tabs with Eustace Mono"))
         with self.pc(profile=self.PS7, starts=(now - 60,)):
             self.written(age=3600)
-            self.assertEqual(cli._wt_font_applies(), (True, "Windows Terminal draws PowerShell tabs with Eustace Mono"))
+            self.assertEqual(install.wtfont._wt_font_applies(), (True, "Windows Terminal draws PowerShell tabs with Eustace Mono"))
 
     def test_the_star_stays_off_whenever_the_font_is_not_certain(self):
         now = time.time()
@@ -1095,63 +1099,63 @@ class WindowsTerminalTests(unittest.TestCase):
         for kwargs, why in cases:
             with self.pc(**kwargs):
                 self.written(age=3600)
-                on, said = cli._wt_font_applies()
+                on, said = install.wtfont._wt_font_applies()
                 self.assertFalse(on, kwargs)
                 self.assertIn(why, said)
         with self.pc(starts=(now - 30,)):                 # the file is not there yet
-            self.assertIn("not set for Windows Terminal yet", cli._wt_font_applies()[1])
-            self.assertFalse(cli._wt_font_applies()[0])
+            self.assertIn("not set for Windows Terminal yet", install.wtfont._wt_font_applies()[1])
+            self.assertFalse(install.wtfont._wt_font_applies()[0])
         with self.pc(starts=(now - 30,)):                 # the file was written a moment ago, in this very tab
             self.written(age=0)
-            self.assertFalse(cli._wt_font_applies()[0])
+            self.assertFalse(install.wtfont._wt_font_applies()[0])
         with self.pc(starts=(now - 30,)):                 # the font went missing
             self.written(age=3600)
-            os.remove(cli._user_font_path())
-            self.assertIn("is not installed", cli._wt_font_applies()[1])
+            os.remove(install.font._user_font_path())
+            self.assertIn("is not installed", install.wtfont._wt_font_applies()[1])
         with self.pc(starts=(now - 30,), terminal=False):  # some other hosted terminal
-            self.assertEqual(cli._wt_font_applies()[0], False)
-            self.assertIn("this terminal's font cannot be checked", cli._wt_font_applies()[1])
+            self.assertEqual(install.wtfont._wt_font_applies()[0], False)
+            self.assertIn("this terminal's font cannot be checked", install.wtfont._wt_font_applies()[1])
 
     def test_a_font_the_user_set_in_terminal_themselves_needs_no_file_and_any_profile_will_do(self):
         mine = '{"profiles": {"defaults": {"font": {"face": "eustace mono"}}}} // set by hand'
         with self.pc(profile=self.CMD, settings=mine, starts=None):
-            self.assertEqual(cli._wt_font_applies()[0], True)
+            self.assertEqual(install.wtfont._wt_font_applies()[0], True)
 
     def test_a_second_terminal_whose_settings_differ_keeps_the_star_off(self):
         now = time.time()
         with self.pc(starts=(now - 30,)) as tmp:
             self.written(age=3600)
-            preview = os.path.join(tmp, "Packages", cli._WT_PACKAGES[1], "LocalState", "settings.json")
+            preview = os.path.join(tmp, "Packages", install.wtfont._WT_PACKAGES[1], "LocalState", "settings.json")
             os.makedirs(os.path.dirname(preview))
             with open(preview, "w", encoding="utf-8") as f:
                 f.write('{"profiles": {"defaults": {"fontFace": "Consolas"}}}')
-            self.assertFalse(cli._wt_font_applies()[0])
+            self.assertFalse(install.wtfont._wt_font_applies()[0])
 
     def test_status_and_the_thinking_line_follow_it_and_it_is_worked_out_once(self):
         now = time.time()
         asked = []
         with sandbox(), self.pc(starts=(now - 30,)), star_font():
             self.written(age=3600)
-            cli._console_is_hosted = lambda: True
-            real = cli._wt_font_applies
-            with mock.patch.object(cli, "_wt_font_applies", lambda: asked.append(1) or real()):
-                self.assertEqual(cli._star_reason(), (True, "Windows Terminal draws Windows PowerShell tabs with Eustace Mono"))
-                self.assertTrue(cli._refresh_star())
+            ui.star._console_is_hosted = lambda: True
+            real = install.wtfont._wt_font_applies
+            with mock.patch.object(install.wtfont, "_wt_font_applies", lambda: asked.append(1) or real()):
+                self.assertEqual(ui.status._star_reason(), (True, "Windows Terminal draws Windows PowerShell tabs with Eustace Mono"))
+                self.assertTrue(ui.status._refresh_star())
                 self.assertEqual(len(asked), 1)
-            with mock.patch.object(cli, "_wt_font_applies", mock.Mock(side_effect=OSError("x"))):
-                cli._WT_STAR.clear()
-                self.assertEqual(cli._star_reason()[0], False)     # a check that fails is a no
-            cli._update_config(star="off")
-            cli._WT_STAR.clear()
-            self.assertEqual(cli._star_reason()[0], False)
+            with mock.patch.object(install.wtfont, "_wt_font_applies", mock.Mock(side_effect=OSError("x"))):
+                install.wtfont._WT_STAR.clear()
+                self.assertEqual(ui.status._star_reason()[0], False)     # a check that fails is a no
+            core.config._update_config(star="off")
+            install.wtfont._WT_STAR.clear()
+            self.assertEqual(ui.status._star_reason()[0], False)
 
     @unittest.skipUnless(os.name == "nt", "asks Windows about running processes")
     def test_windows_says_when_a_running_program_was_started(self):
-        starts = cli._process_starts(os.path.basename(sys.executable))
+        starts = install.wtfont._process_starts(os.path.basename(sys.executable))
         self.assertTrue(starts)
         now = time.time()
         self.assertTrue(any(now - 3600 < s <= now + 1 for s in starts), (starts, now))
-        self.assertEqual(cli._process_starts("no-such-program-eustace.exe"), [])
+        self.assertEqual(install.wtfont._process_starts("no-such-program-eustace.exe"), [])
 
 
 @unittest.skipUnless(os.environ.get("GITHUB_ACTIONS"), "installs a font for the current user; only on a CI runner")
@@ -1187,11 +1191,11 @@ class RealConsoleTests(unittest.TestCase):
     def test_eustace_can_tell_whether_windows_has_the_font_loaded(self):
         self.assertFalse(self.result["family_at_first"], "the runner already had the font; the checks below prove less")
         self.assertTrue(self.result["install_family"])
-        self.assertIn(os.path.basename(cli._user_font_path()), self.result["install_files"])
+        self.assertIn(os.path.basename(install.font._user_font_path()), self.result["install_files"])
         self.assertIsNone(self.result["remove_registered"])
 
     def test_windows_resolves_the_font_by_name_and_finds_all_sixteen_stars(self):
-        self.assertEqual(self.result["gdi_face"], cli.STAR_FONT_FAMILY)
+        self.assertEqual(self.result["gdi_face"], install.font.STAR_FONT_FAMILY)
         self.assertNotIn(0xFFFF, self.result["gdi_glyphs"])
         self.assertEqual(len(set(self.result["gdi_glyphs"])), 16)
 
@@ -1200,15 +1204,15 @@ class RealConsoleTests(unittest.TestCase):
         self.assertEqual(set(stars), {letter})
 
     def test_the_console_takes_the_font_and_eustace_reads_its_name(self):
-        if self.result["window"] != cli._CLASSIC_CONSOLE_WINDOW:
+        if self.result["window"] != ui.star._CLASSIC_CONSOLE_WINDOW:
             self.skipTest(f"no classic console on this runner (window class {self.result['window']!r})")
         self.assertFalse(self.result["hosted"])
         self.assertEqual(self.result["control"], [True, "Courier New"], "this console cannot change fonts at all")
         self.assertNotEqual(self.result["missing"][1], "No Such Font")
-        self.assertNotEqual(self.result["face_before"], cli.STAR_FONT_FAMILY)
+        self.assertNotEqual(self.result["face_before"], install.font.STAR_FONT_FAMILY)
         # Eustace's own startup switch and exit restore, on this real window
         self.assertTrue(self.result["adopted"])
-        self.assertEqual(self.result["face_after"], cli.STAR_FONT_FAMILY)
+        self.assertEqual(self.result["face_after"], install.font.STAR_FONT_FAMILY)
         self.assertEqual(self.result["height_after"], self.result["before_adopt"][1])
         self.assertTrue(self.result["star_on"][0], self.result["star_on"][1])
         self.assertEqual(self.result["restored"], self.result["before_adopt"])

@@ -69,6 +69,14 @@ class LayoutTests(unittest.TestCase):
                     self.assertIsNone(uses)
 
 
+class FrontDoorTests(unittest.TestCase):
+    def test_cli_only_starts_the_program(self):
+        # Everything else is reached in the module that owns it; cli is the name the start command and older
+        # installs ("python -m cli --post-update") import.
+        import cli
+        self.assertEqual([name for name in vars(cli) if not name.startswith("_")], ["main"])
+
+
 class ViewInterfaceTests(unittest.TestCase):
     """eustace/ui/view.py says what the rest of the program may ask of the view. A second view (another library)
     has to offer exactly this, so nothing may lean on more."""

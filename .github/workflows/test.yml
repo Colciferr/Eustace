@@ -404,7 +404,7 @@ jobs:
         run: |
           $says = (python -P -m eustace --version) -join ""
           if ($says -ne $env:EUSTACE_WANT) { Write-Host $says; exit 1 }
-          python -P -c "import sys; sys.argv = ['x']; import cli, os; print(cli.__file__); print(cli.SHIPPED_PROMPT_PATH); assert cli._in_user_site() and cli._is_installed(); assert os.path.isfile(cli.SHIPPED_PROMPT_PATH); assert os.path.isfile(cli.SHIPPED_FONT_PATH); assert os.path.isfile(os.path.join(cli.BUILTIN_SKILLS_DIRS[0], 'memo', 'SKILL.md'))"
+          python -P -c "import sys; sys.argv = ['x']; import cli, eustace, os; print(cli.__file__); print(eustace.install.update.SHIPPED_PROMPT_PATH); assert eustace.install.update._in_user_site() and eustace.install.startcmd._is_installed(); assert os.path.isfile(eustace.install.update.SHIPPED_PROMPT_PATH); assert os.path.isfile(eustace.install.font.SHIPPED_FONT_PATH); assert os.path.isfile(os.path.join(eustace.agent.skills.BUILTIN_SKILLS_DIRS[0], 'memo', 'SKILL.md'))"
           if ($LASTEXITCODE -ne 0) { exit 1 }
           python -P -m eustace --install-font
           if ($LASTEXITCODE -ne 0) { exit 1 }
@@ -437,7 +437,7 @@ jobs:
           Get-Content $log
           if (-not (Select-String -Path $log -Pattern "exit=0" -Quiet)) { exit 1 }
           Start-Sleep -Seconds 10
-          & $python -P -c "import sys, sysconfig, os; sys.argv = ['x']; import cli; print(cli.__file__); assert cli._in_user_site(); assert not os.path.exists(os.path.join(sysconfig.get_path('purelib'), 'cli.py')), 'a second copy is in the main site-packages'"
+          & $python -P -c "import sys, sysconfig, os; sys.argv = ['x']; import cli, eustace; print(cli.__file__); assert eustace.install.update._in_user_site(); assert not os.path.exists(os.path.join(sysconfig.get_path('purelib'), 'cli.py')), 'a second copy is in the main site-packages'"
           if ($LASTEXITCODE -ne 0) { exit 1 }
           $again = (eustace --update $env:GITHUB_SHA) -join "`n"
           $again

@@ -5,7 +5,8 @@ import asyncio
 import unittest
 from unittest import mock
 
-from _harness import cli, sandbox, output
+from _harness import sandbox, output, owner
+from eustace import core, security, ui
 from test_screen import bare_screen
 
 GENAI = "https://api.genai.mil/v1"
@@ -14,14 +15,14 @@ LINE = "IL5 - CUI AND PII ONLY - NO PHI"
 
 class Base(unittest.TestCase):
     def setUp(self):
-        saved = (cli.BACKEND_BASE_URL, cli.BACKEND_NAME, cli.DEV_MODE)
-        self.addCleanup(lambda: [setattr(cli, n, v) for n, v in zip(("BACKEND_BASE_URL", "BACKEND_NAME", "DEV_MODE"), saved)])
+        saved = (core.backend.BACKEND_BASE_URL, core.backend.BACKEND_NAME, core.env.DEV_MODE)
+        self.addCleanup(lambda: [setattr(owner(n), n, v) for n, v in zip(("BACKEND_BASE_URL", "BACKEND_NAME", "DEV_MODE"), saved)])
         self.endpoint(GENAI)
-        cli.DEV_MODE = False
+        core.env.DEV_MODE = False
 
     @staticmethod
     def endpoint(url):
-        cli.BACKEND_BASE_URL, cli.BACKEND_NAME = url, cli._backend_name(url)
+        core.backend.BACKEND_BASE_URL, core.backend.BACKEND_NAME = url, core.backend._backend_name(url)
 
 
 def painted(screen, columns, rows=30):
@@ -46,23 +47,23 @@ def painted(screen, columns, rows=30):
 
 class WordingTests(Base):
     def test_the_line_is_word_for_word_in_plain_ascii(self):
-        self.assertEqual(cli.IL5_BANNER, LINE)
-        for wording in (cli.IL5_BANNER, *cli.IL5_BANNER_SHORTER):
+        self.assertEqual(core.backend.IL5_BANNER, LINE)
+        for wording in (core.backend.IL5_BANNER, *core.backend.IL5_BANNER_SHORTER):
             self.assertTrue(wording.isascii() and wording == wording.upper() and wording.isprintable(), wording)
 
     def test_it_fills_the_row_with_the_line_in_the_middle(self):
         for columns in (31, 32, 80, 123, 240):
-            row = cli.il5_banner(columns)
+            row = core.backend.il5_banner(columns)
             self.assertEqual(len(row), columns)
             self.assertEqual(row.strip(), LINE)
             left, right = len(row) - len(row.lstrip()), len(row) - len(row.rstrip())
             self.assertLessEqual(abs(left - right), 1, columns)
 
     def test_a_narrow_window_gets_the_longest_wording_that_fits_and_never_a_cut_one(self):
-        wordings = (cli.IL5_BANNER, *cli.IL5_BANNER_SHORTER)
+        wordings = (core.backend.IL5_BANNER, *core.backend.IL5_BANNER_SHORTER)
         self.assertEqual(sorted(wordings, key=len, reverse=True), list(wordings))
         for columns in range(0, 60):
-            row = cli.il5_banner(columns)
+            row = core.backend.il5_banner(columns)
             fits = [w for w in wordings if len(w) <= columns]
             self.assertEqual(row.strip(), fits[0] if fits else "", columns)
             self.assertEqual(len(row), columns if fits else 0, columns)
@@ -76,7 +77,7 @@ class WordingTests(Base):
                     "https://API.GenAI.mil/v1", "HTTPS://API.GENAI.MIL/V1/", "https://api.genai.mil:443/v1",
                     "api.genai.mil/v1", "API.GenAI.mil/v1/", "  https://api.genai.mil/v1  "):
             self.endpoint(url)
-            self.assertEqual(cli.il5_banner(80).strip(), LINE, url)
+            self.assertEqual(core.backend.il5_banner(80).strip(), LINE, url)
         for url in ("", "https://generativelanguage.googleapis.com/v1beta/openai/", "http://localhost:11434/v1",
                     "https://genai.mil/stark/api/v1", "https://genai.mil/v1", "https://www.genai.mil/v1",
                     "https://a.api.genai.mil/v1", "https://api.genai.mil.example.com/v1", "https://notapi.genai.mil/v1",
@@ -92,18 +93,18 @@ class WordingTests(Base):
                     "https://api.genai.mil:notaport/v1", "not an address", "https://[::1", "//api.genai.mil/v1",
                     "https:///api.genai.mil/v1", "https://api.genai.mil /v1", "https://api.gen\tai.mil/v1",
                     "https://api.genai.mil/v\n1", "https://api.genai.mil/v1\x7f", None):
-            cli.BACKEND_BASE_URL = url
-            self.assertEqual(cli.il5_banner(80), "", url)
+            core.backend.BACKEND_BASE_URL = url
+            self.assertEqual(core.backend.il5_banner(80), "", url)
 
     def test_the_rest_of_genai_mil_is_still_genai_mil_without_the_bar(self):
         self.endpoint("https://genai.mil/stark/api/v1")
-        self.assertTrue(cli._on_genai_mil())             # its model list is still read as GenAI.mil's
-        self.assertEqual(cli.BACKEND_NAME, "GenAI.mil")
-        self.assertEqual(cli.il5_banner(80), "")
+        self.assertTrue(core.backend._on_genai_mil())             # its model list is still read as GenAI.mil's
+        self.assertEqual(core.backend.BACKEND_NAME, "GenAI.mil")
+        self.assertEqual(core.backend.il5_banner(80), "")
 
     def test_devmode_never_shows_it_whatever_the_address_says(self):
-        cli.DEV_MODE = True
-        self.assertEqual(cli.il5_banner(80), "")
+        core.env.DEV_MODE = True
+        self.assertEqual(core.backend.il5_banner(80), "")
 
 
 class ScreenTests(Base):
@@ -116,7 +117,7 @@ class ScreenTests(Base):
                 self.assertTrue(all("class:il5" in style for style in styles[0]), columns)   # the bar has no gaps
                 self.assertTrue(rows[1].startswith(" Eustace"), columns)                     # the old top row is under it
                 self.assertFalse(any("class:il5" in style for row in styles[1:] for style in row))
-            self.assertEqual(cli._FS_STYLE["il5"], "bg:#007a33 #ffffff bold")
+            self.assertEqual(ui.screen._FS_STYLE["il5"], "bg:#007a33 #ffffff bold")
 
     def test_a_narrow_window_shortens_it_and_a_tiny_one_goes_without(self):
         with sandbox(), bare_screen() as screen:
@@ -141,7 +142,7 @@ class ScreenTests(Base):
             rows, _ = painted(screen, 120)
             self.assertEqual(rows[0].strip(), LINE)
             self.assertEqual(screen.body_size(), (without[0][0], without[0][1] - 1))   # the bar's row comes off the conversation
-            cli.DEV_MODE = True
+            core.env.DEV_MODE = True
             rows, _ = painted(screen, 120)
             self.assertNotIn("IL5", "\n".join(rows))
 
@@ -151,22 +152,22 @@ class ScreenTests(Base):
                 self.endpoint(url)
                 for columns, height in ((140, 40), (124, 36), (80, 24), (40, 12), (20, 8)):
                     rows, _ = painted(screen, columns, height)
-                    self.assertIn(f"v{cli.VERSION}", rows[-1], (url, columns, height))    # the key row is still the last
+                    self.assertIn(f"v{core.base.VERSION}", rows[-1], (url, columns, height))    # the key row is still the last
                     self.assertEqual(sum(row.startswith(" Eustace") for row in rows[:2]), 1)
 
     def test_the_side_panel_starts_under_the_bar_and_fits_what_is_left(self):
         with sandbox(), bare_screen() as screen:
             self.endpoint(GENAI)
             screen.started = True
-            cli._ACTIVITY["using"][:] = [f"file{n}.docx" for n in range(30)]
+            security.checkpoints._ACTIVITY["using"][:] = [f"file{n}.docx" for n in range(30)]
             rows, styles = painted(screen, 140, 20)
             self.assertEqual(rows[0].strip(), LINE)
-            self.assertIn(f"v{cli.VERSION}", rows[-1])
+            self.assertIn(f"v{core.base.VERSION}", rows[-1])
             lines = lambda parts: sum(t.count("\n") for _, t in parts)
             self.assertLessEqual(lines(screen._side_text()), 20 - 4)   # the bar, the top row, its rule and the key row
 
     def test_white_on_the_bars_green_is_readable(self):
-        text, bar = cli.IL5_BANNER_COLORS
+        text, bar = core.backend.IL5_BANNER_COLORS
 
         def luminance(color):
             channels = [int(color[i:i + 2], 16) / 255 for i in (1, 3, 5)]
@@ -181,19 +182,19 @@ class ScreenTests(Base):
 class ClassicTests(Base):
     def test_the_classic_layout_prints_it_above_its_panel_only_on_genai_mil(self):
         with sandbox():
-            cli._print_banner()
+            ui.startscreen._print_banner()
             shown = output()
             self.assertIn(LINE, shown)
             self.assertLess(shown.index(LINE), shown.index("Eustace v"))
         for url in ("https://llm.example.org/v1", "https://genai.mil/stark/api/v1"):
             with sandbox():
                 self.endpoint(url)
-                cli._print_banner()
+                ui.startscreen._print_banner()
                 self.assertNotIn("IL5", output(), url)
         with sandbox():
             self.endpoint(GENAI)
-            with mock.patch.object(cli, "DEV_MODE", True):
-                cli._print_banner()
+            with mock.patch.object(core.env, "DEV_MODE", True):
+                ui.startscreen._print_banner()
             self.assertNotIn("IL5", output())
 
 

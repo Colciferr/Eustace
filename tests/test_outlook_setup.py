@@ -2,7 +2,8 @@
 import types
 import unittest
 
-from _harness import cli, RecordingApproval, sandbox, output
+from _harness import RecordingApproval, sandbox, output
+from eustace import core, security, toolset
 
 
 class Coll:
@@ -156,11 +157,11 @@ class NS:
 class OutlookCase(unittest.TestCase):
     def setUp(self):
         self.ns = NS()
-        self.saved = cli._get_outlook_ns, cli.DEV_MODE
-        cli._get_outlook_ns = lambda: (None, self.ns)
+        self.saved = toolset.outlook._get_outlook_ns, core.env.DEV_MODE
+        toolset.outlook._get_outlook_ns = lambda: (None, self.ns)
 
     def tearDown(self):
-        cli._get_outlook_ns, cli.DEV_MODE = self.saved
+        toolset.outlook._get_outlook_ns, core.env.DEV_MODE = self.saved
 
     def rule(self, name):
         return next((r for r in self.ns.DefaultStore.saved if r.Name == name), None)
@@ -169,29 +170,29 @@ class OutlookCase(unittest.TestCase):
 class MailFolderTests(OutlookCase):
     def test_no_folder_is_still_the_inbox(self):
         with sandbox():
-            out = cli.list_inbox()
+            out = toolset.outlook.list_inbox()
         self.assertIn("Outlook Inbox (1 shown", out)
         self.assertIn("Staff meeting", out)
 
     def test_a_well_known_name_a_path_and_a_bare_folder_name(self):
         with sandbox():
-            self.assertIn("RE: Staff meeting", cli.list_inbox(folder="sent items"))
+            self.assertIn("RE: Staff meeting", toolset.outlook.list_inbox(folder="sent items"))
             for wanted in ("Inbox/Projects/ACAS", "inbox\\projects\\acas", "Projects/ACAS", "ACAS",
                            "cole@example.mil/Inbox/Projects/ACAS"):
                 with self.subTest(wanted=wanted):
-                    out = cli.list_inbox(folder=wanted)
+                    out = toolset.outlook.list_inbox(folder=wanted)
                     self.assertIn("Outlook Inbox/Projects/ACAS (2 shown", out)
                     self.assertIn("ACAS scan results", out)
-            self.assertIn("ACAS plugin update", cli.list_inbox(folder="ACAS", unread_only=True))
-            self.assertNotIn("scan results", cli.list_inbox(folder="ACAS", unread_only=True))
+            self.assertIn("ACAS plugin update", toolset.outlook.list_inbox(folder="ACAS", unread_only=True))
+            self.assertNotIn("scan results", toolset.outlook.list_inbox(folder="ACAS", unread_only=True))
 
     def test_a_name_that_fits_two_folders_or_none_says_what_exists(self):
         with sandbox():
-            none = cli.list_inbox(folder="Finance")
-            missing_part = cli.list_inbox(folder="Inbox/Projects/Tanium")
+            none = toolset.outlook.list_inbox(folder="Finance")
+            missing_part = toolset.outlook.list_inbox(folder="Inbox/Projects/Tanium")
             self.ns.archive.Folders.members.append(Folder("ACAS"))
             self.ns.archive.Folders.members[-1].Parent = self.ns.archive
-            two = cli.list_inbox(folder="ACAS")
+            two = toolset.outlook.list_inbox(folder="ACAS")
         self.assertIn("no mail folder is named 'Finance'", none)
         self.assertIn("Inbox, Sent Items, Deleted Items, Archive", none)
         self.assertIn("Inbox/Projects", none)
@@ -200,24 +201,24 @@ class MailFolderTests(OutlookCase):
         self.assertIn("Archive/ACAS", two)
 
     def test_dev_mode_asks_before_any_folder(self):
-        cli.DEV_MODE = True
-        cli._get_outlook_ns = lambda: self.fail("Outlook was contacted without approval")
+        core.env.DEV_MODE = True
+        toolset.outlook._get_outlook_ns = lambda: self.fail("Outlook was contacted without approval")
         with sandbox(approval=RecordingApproval(default=False)):
-            for call in (lambda: cli.list_inbox(folder="Sent Items"), cli.manage_outlook_categories, cli.manage_outlook_rules):
+            for call in (lambda: toolset.outlook.list_inbox(folder="Sent Items"), toolset.mailsetup.manage_outlook_categories, toolset.mailsetup.manage_outlook_rules):
                 self.assertIn("Operation aborted", call())
 
 
 class CategoryTests(OutlookCase):
     def test_list_names_each_with_its_color(self):
         with sandbox():
-            out = cli.manage_outlook_categories()
+            out = toolset.mailsetup.manage_outlook_categories()
         self.assertIn("- PM-Montiel (blue)", out)
         self.assertIn("- Old (no color)", out)
 
     def test_add_asks_once_skips_what_exists_and_reads_colors_in_words(self):
         approval = RecordingApproval(default=True)
         with sandbox(approval=approval):
-            out = cli.manage_outlook_categories("add", [
+            out = toolset.mailsetup.manage_outlook_categories("add", [
                 {"name": "Auto-Alert", "color": "Dark Grey"}, {"name": "pm-montiel", "color": "red"},
                 {"name": "Tasker", "color": "darkblue"}, {"name": "FYI"}, "Suspense"])
         added = {c.Name: c.Color for c in self.ns.Categories.members[2:]}
@@ -232,8 +233,8 @@ class CategoryTests(OutlookCase):
     def test_nothing_is_added_without_a_yes_or_in_auto_mode_without_asking(self):
         approval = RecordingApproval(default=False)
         with sandbox(approval=approval):
-            cli.PERMISSION_MODE = "auto"
-            out = cli.manage_outlook_categories("add", [{"name": "Tasker"}])
+            security.permissions.PERMISSION_MODE = "auto"
+            out = toolset.mailsetup.manage_outlook_categories("add", [{"name": "Tasker"}])
         self.assertIn("Operation aborted", out)
         self.assertEqual(len(approval.calls), 1)
         self.assertEqual(len(self.ns.Categories.members), 2)
@@ -245,8 +246,8 @@ class CategoryTests(OutlookCase):
                               ([{"name": "a, b"}], "cannot be a category name"), ([{"color": "red"}], "needs a name"),
                               ([], "needs categories"), ([{"name": "PM-Montiel"}], "Nothing to add")):
                 with self.subTest(bad=bad):
-                    self.assertIn(said, cli.manage_outlook_categories("add", bad))
-            self.assertIn("action must be", cli.manage_outlook_categories("delete"))
+                    self.assertIn(said, toolset.mailsetup.manage_outlook_categories("add", bad))
+            self.assertIn("action must be", toolset.mailsetup.manage_outlook_categories("delete"))
         self.assertEqual(approval.calls, [])
         self.assertEqual(len(self.ns.Categories.members), 2)
 
@@ -254,7 +255,7 @@ class CategoryTests(OutlookCase):
 class RuleListTests(OutlookCase):
     def test_rules_are_described_in_words_and_people_are_never_opened(self):
         with sandbox():
-            out = cli.manage_outlook_rules()
+            out = toolset.mailsetup.manage_outlook_rules()
         self.assertIn("1. Leave requests\n", out)
         self.assertIn("the subject contains 'leave' or 'pass'", out)
         self.assertIn("it is from set people (Outlook does not let Eustace read who)", out)
@@ -265,9 +266,9 @@ class RuleListTests(OutlookCase):
     def test_no_rules_and_a_mailbox_that_is_offline(self):
         with sandbox():
             self.ns.DefaultStore.saved = []
-            self.assertIn("no Outlook rules", cli.manage_outlook_rules())
+            self.assertIn("no Outlook rules", toolset.mailsetup.manage_outlook_rules())
             self.ns.DefaultStore.rules_error = OSError("the server is unavailable")
-            out = cli.manage_outlook_rules()
+            out = toolset.mailsetup.manage_outlook_rules()
         self.assertIn("could not open the rules", out)
         self.assertIn("the server is unavailable", out)
 
@@ -276,7 +277,7 @@ class RuleCreateTests(OutlookCase):
     def test_a_rule_that_tags_and_moves(self):
         approval = RecordingApproval(default=True)
         with sandbox(approval=approval):
-            out = cli.manage_outlook_rules("create", "Auto alerts", subject_contains=["ALERT", "alert", " Outage "],
+            out = toolset.mailsetup.manage_outlook_rules("create", "Auto alerts", subject_contains=["ALERT", "alert", " Outage "],
                                            sender_address_contains="noreply@", to_me=True,
                                            assign_categories=["pm-montiel"], move_to_folder="Inbox/Alerts",
                                            stop_processing=True)
@@ -305,10 +306,10 @@ class RuleCreateTests(OutlookCase):
     def test_a_folder_that_does_not_exist_yet_is_named_in_the_question_and_made_only_after_a_yes(self):
         approval = RecordingApproval(False, True)
         with sandbox(approval=approval):
-            no = cli.manage_outlook_rules("create", "Taskers", cc_me=True, move_to_folder="Inbox/Projects/Taskers")
+            no = toolset.mailsetup.manage_outlook_rules("create", "Taskers", cc_me=True, move_to_folder="Inbox/Projects/Taskers")
             self.assertEqual([f.Name for f in self.ns.inbox.Folders.members[0].Folders.members], ["ACAS"])
             self.assertIsNone(self.rule("Taskers"))
-            yes = cli.manage_outlook_rules("create", "Taskers", cc_me=True, move_to_folder="Inbox/Projects/Taskers")
+            yes = toolset.mailsetup.manage_outlook_rules("create", "Taskers", cc_me=True, move_to_folder="Inbox/Projects/Taskers")
         self.assertIn("Operation aborted", no)
         self.assertIn("The folder 'Taskers' does not exist yet. It will be made inside Inbox/Projects", approval.calls[0][1])
         made = self.ns.inbox.Folders.members[0].Folders.members[1]
@@ -319,8 +320,8 @@ class RuleCreateTests(OutlookCase):
     def test_a_new_folder_given_by_name_alone_goes_in_the_inbox_and_a_missing_parent_is_an_error(self):
         approval = RecordingApproval(default=True)
         with sandbox(approval=approval):
-            cli.manage_outlook_rules("create", "Suspenses", to_me=True, move_to_folder="Suspenses")
-            bad = cli.manage_outlook_rules("create", "Other", to_me=True, move_to_folder="Nowhere/Deep/Leaf")
+            toolset.mailsetup.manage_outlook_rules("create", "Suspenses", to_me=True, move_to_folder="Suspenses")
+            bad = toolset.mailsetup.manage_outlook_rules("create", "Other", to_me=True, move_to_folder="Nowhere/Deep/Leaf")
         self.assertEqual(self.ns.inbox.Folders.members[-1].Name, "Suspenses")
         self.assertIn("no mail folder is named 'Nowhere'", bad)
         self.assertIsNone(self.rule("Other"))
@@ -341,18 +342,18 @@ class RuleCreateTests(OutlookCase):
             )
             for kwargs, said in cases:
                 with self.subTest(said=said):
-                    self.assertIn(said, cli.manage_outlook_rules("create", **kwargs))
-            self.assertIn("action must be", cli.manage_outlook_rules("forward", "x"))
+                    self.assertIn(said, toolset.mailsetup.manage_outlook_rules("create", **kwargs))
+            self.assertIn("action must be", toolset.mailsetup.manage_outlook_rules("forward", "x"))
         self.assertEqual(approval.calls, [])
         self.assertEqual(self.ns.DefaultStore.saves, 0)
 
     def test_the_tool_cannot_make_a_rule_that_sends_or_deletes_mail(self):
         import inspect
-        params = set(inspect.signature(cli.manage_outlook_rules).parameters)
+        params = set(inspect.signature(toolset.mailsetup.manage_outlook_rules).parameters)
         self.assertEqual(params, {"action", "name", "to_me", "cc_me", "subject_contains", "body_or_subject_contains",
                                   "sender_address_contains", "assign_categories", "move_to_folder", "stop_processing"})
         with sandbox(approval=RecordingApproval(default=True)):
-            cli.manage_outlook_rules("create", "Alerts", body_or_subject_contains=["alert"], move_to_folder="Inbox/Alerts")
+            toolset.mailsetup.manage_outlook_rules("create", "Alerts", body_or_subject_contains=["alert"], move_to_folder="Inbox/Alerts")
         rule = self.rule("Alerts")
         on = {name for name, part in rule.Actions._parts.items() if part.Enabled}
         self.assertEqual(on, {"MoveToFolder"})
@@ -361,7 +362,7 @@ class RuleCreateTests(OutlookCase):
     def test_a_refused_save_leaves_no_rule_and_says_how_to_make_it_by_hand(self):
         with sandbox(approval=RecordingApproval(default=True)):
             self.ns.DefaultStore.save_error = OSError("The operation failed")
-            out = cli.manage_outlook_rules("create", "Alerts", subject_contains=["alert"], move_to_folder="Inbox/Alerts")
+            out = toolset.mailsetup.manage_outlook_rules("create", "Alerts", subject_contains=["alert"], move_to_folder="Inbox/Alerts")
         self.assertIn("did not accept the rule 'Alerts' (The operation failed). No rule was saved.", out)
         self.assertIn("Manage Rules & Alerts", out)
         self.assertIn("the subject contains 'alert'", out)
@@ -372,7 +373,7 @@ class RuleCreateTests(OutlookCase):
             real = Rules.Save
             Rules.Save = lambda self, show_progress=False: None
             try:
-                out = cli.manage_outlook_rules("create", "Alerts", subject_contains=["alert"], move_to_folder="Inbox/Alerts")
+                out = toolset.mailsetup.manage_outlook_rules("create", "Alerts", subject_contains=["alert"], move_to_folder="Inbox/Alerts")
             finally:
                 Rules.Save = real
         self.assertTrue(out.startswith("Error"), out)
@@ -381,8 +382,8 @@ class RuleCreateTests(OutlookCase):
     def test_auto_mode_and_a_no_never_create_a_rule(self):
         approval = RecordingApproval(default=False)
         with sandbox(approval=approval):
-            cli.PERMISSION_MODE = "auto"
-            out = cli.manage_outlook_rules("create", "Alerts", subject_contains=["alert"], move_to_folder="Inbox/Alerts")
+            security.permissions.PERMISSION_MODE = "auto"
+            out = toolset.mailsetup.manage_outlook_rules("create", "Alerts", subject_contains=["alert"], move_to_folder="Inbox/Alerts")
         self.assertIn("Operation aborted", out)
         self.assertEqual(len(approval.calls), 1)
         self.assertEqual(self.ns.DefaultStore.saves, 0)
@@ -390,9 +391,9 @@ class RuleCreateTests(OutlookCase):
     def test_phi_words_are_refused(self):
         approval = RecordingApproval(default=True)
         with sandbox(approval=approval):
-            out = cli.manage_outlook_rules("create", "Medical", subject_contains=["patient diagnosis MRN 12345"],
+            out = toolset.mailsetup.manage_outlook_rules("create", "Medical", subject_contains=["patient diagnosis MRN 12345"],
                                            move_to_folder="Inbox/Alerts")
-        if cli.PHI_CONTENT_REGEX.search("patient diagnosis MRN 12345"):
+        if security.guard.PHI_CONTENT_REGEX.search("patient diagnosis MRN 12345"):
             self.assertIn("Security Policy Block", out)
             self.assertEqual(approval.calls, [])
 
@@ -401,12 +402,12 @@ class RuleSwitchTests(OutlookCase):
     def test_switching_off_on_and_removing_each_ask_and_save(self):
         approval = RecordingApproval(default=True)
         with sandbox(approval=approval):
-            off = cli.manage_outlook_rules("disable", "leave requests")
+            off = toolset.mailsetup.manage_outlook_rules("disable", "leave requests")
             self.assertFalse(self.rule("Leave requests").Enabled)
-            again = cli.manage_outlook_rules("disable", "Leave requests")
-            on = cli.manage_outlook_rules("enable", "Leave requests")
+            again = toolset.mailsetup.manage_outlook_rules("disable", "Leave requests")
+            on = toolset.mailsetup.manage_outlook_rules("enable", "Leave requests")
             self.assertTrue(self.rule("Leave requests").Enabled)
-            gone = cli.manage_outlook_rules("remove", "Old newsletter")
+            gone = toolset.mailsetup.manage_outlook_rules("remove", "Old newsletter")
         self.assertIn("switched off", off)
         self.assertIn("already off", again)
         self.assertIn("switched on", on)
@@ -420,8 +421,8 @@ class RuleSwitchTests(OutlookCase):
     def test_a_no_changes_nothing_and_an_unknown_name_lists_the_rules(self):
         approval = RecordingApproval(default=False)
         with sandbox(approval=approval):
-            no = cli.manage_outlook_rules("remove", "Leave requests")
-            unknown = cli.manage_outlook_rules("remove", "Leave")
+            no = toolset.mailsetup.manage_outlook_rules("remove", "Leave requests")
+            unknown = toolset.mailsetup.manage_outlook_rules("remove", "Leave")
         self.assertIn("Operation aborted", no)
         self.assertIn("no Outlook rule is named 'Leave'. Rules: 'Leave requests', 'Old newsletter'", unknown)
         self.assertEqual(len(self.ns.DefaultStore.saved), 2)
@@ -430,7 +431,7 @@ class RuleSwitchTests(OutlookCase):
 
 class ToolListTests(unittest.TestCase):
     def test_the_new_tools_are_offered_to_the_model_with_their_parameters(self):
-        by_name = {t["function"]["name"]: t["function"] for t in cli.TOOLS}
+        by_name = {t["function"]["name"]: t["function"] for t in toolset.registry.TOOLS}
         self.assertIn("folder", by_name["list_inbox"]["parameters"]["properties"])
         self.assertEqual(by_name["manage_outlook_rules"]["parameters"]["properties"]["subject_contains"]["type"], "array")
         self.assertEqual(by_name["manage_outlook_categories"]["parameters"]["properties"]["categories"]["items"]["required"], ["name"])
@@ -441,22 +442,22 @@ class AskingTests(unittest.TestCase):
     """A question asked without any other words used to appear with no name over it."""
 
     def test_a_bare_question_is_named_and_one_after_a_reply_is_not_named_twice(self):
-        saved = cli._ROUND["named"]
+        saved = toolset.web._ROUND["named"]
         try:
             with sandbox():
-                cli._ROUND["named"] = False
+                toolset.web._ROUND["named"] = False
                 from _harness import typed
                 with typed("1", "1"):
-                    cli.ask_user("Use the list as it is?", ["Yes", "No"])
+                    toolset.web.ask_user("Use the list as it is?", ["Yes", "No"])
                     first = output()
-                    cli.ask_user("And the colors?", ["Yes", "No"])       # same reply: the name is already there
+                    toolset.web.ask_user("And the colors?", ["Yes", "No"])       # same reply: the name is already there
                     both = output()
                 self.assertEqual(first.count("Eustace"), 1)
                 self.assertLess(first.index("Eustace"), first.index("Use the list as it is?"))
                 self.assertEqual(both.count("Eustace"), 1)
-                cli._ROUND["named"] = True                                # the model said something first
+                toolset.web._ROUND["named"] = True                                # the model said something first
                 with typed("1"):
-                    cli.ask_user("One more?", ["Yes", "No"])
+                    toolset.web.ask_user("One more?", ["Yes", "No"])
                 self.assertEqual(output().count("Eustace"), 1)
         finally:
-            cli._ROUND["named"] = saved
+            toolset.web._ROUND["named"] = saved
