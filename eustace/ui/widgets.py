@@ -35,7 +35,7 @@ def _ui_enabled() -> bool:
     try:
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
             return False
-        return ui.screen._Screen.available()
+        return ui.view._view_class().available()
     except Exception:
         return False
 

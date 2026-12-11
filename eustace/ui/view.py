@@ -1,15 +1,18 @@
 """What the rest of Eustace may ask of the full-screen view.
 
-View is the whole interface: a view is one class that offers these methods, and nothing outside eustace/ui/screen.py
-may use anything else of the running view. The view Eustace ships is _Screen in eustace/ui/screen.py, built with
-prompt_toolkit. Another view (one built with a different library) is a second class that fills in the same methods,
-chosen in _new_view below.
+View is the whole interface: a view is one class that offers these methods, and nothing outside the module a view
+is written in may use anything else of the running view. Eustace has two: _TextualView in eustace/ui/textual_view.py,
+built with Textual, which is the one it shows, and _Screen in eustace/ui/screen.py, built with prompt_toolkit, which
+it shows when config.json says "view": "classic" or Textual cannot be loaded on this PC. _view_class below is the
+one place that picks.
 
 The view runs on the main thread. The session (the loop, the tools, the model's stream) runs on one worker thread
 and reaches the view through SCREEN, which is None at the plain prompt."""
 
 import ctypes
 from ctypes import wintypes
+import importlib
+import os
 import sys
 from rich.markup import escape
 
@@ -24,6 +27,7 @@ class View:
     console = None                        # a rich Console that prints into the conversation, as wide as it is shown
     error: BaseException | None = None    # what ended the session, once run() has returned
     mouse = False                         # whether the view takes the mouse (the wheel scrolls, a click picks)
+    help_keys: tuple = ()                 # (key, what it does) rows for /help that only this view has
 
     @classmethod
     def available(cls) -> bool:
@@ -125,9 +129,33 @@ class View:
 SCREEN: View | None = None   # the running view, or None at the plain prompt
 
 
+VIEWS = ("textual", "classic")
+_TEXTUAL: dict = {"failed": None}   # why Textual could not be loaded, once that has been tried and has failed
+
+
+def view_wanted() -> str:
+    """Which view to show: "textual" (the default) or "classic", the prompt_toolkit one. config.json "view" says
+    which; EUSTACE_VIEW in the environment overrides it for one run."""
+    value = os.environ.get("EUSTACE_VIEW", "").strip().lower() or str(core.config._read_config().get("view", "")).strip().lower()
+    return value if value in VIEWS else VIEWS[0]
+
+
+def _view_class() -> type[View]:
+    """The class of the view Eustace shows. The one place that picks which. The Textual view's module is loaded
+    here, the first time a view is wanted: a run with -p, a piped run and the plain prompt never load it. A PC
+    where it does not load gets the classic view, and the log says why."""
+    if view_wanted() == "textual" and _TEXTUAL["failed"] is None:
+        try:
+            return importlib.import_module("eustace.ui.textual_view")._TextualView
+        except Exception as e:
+            _TEXTUAL["failed"] = f"{type(e).__name__}: {e}"[:300]
+            security.paths.log_event("view_fallback", error=_TEXTUAL["failed"])
+    return ui.screen._Screen
+
+
 def _new_view() -> View:
-    """The view Eustace shows. The one place that picks which."""
-    return ui.screen._Screen()
+    """The view Eustace shows."""
+    return _view_class()()
 
 
 def _typed() -> str:

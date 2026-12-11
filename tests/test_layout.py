@@ -5,7 +5,7 @@ import os
 import re
 import unittest
 
-from _harness import REPO, program_files
+from _harness import REPO, program_files, lazy_files
 import eustace
 import eustace.program.main  # noqa: F401  (loads every module)
 
@@ -29,7 +29,8 @@ class LayoutTests(unittest.TestCase):
             for name in files:
                 if name.endswith(".py") and name not in ("__init__.py", "__main__.py"):
                     on_disk.add(os.path.relpath(os.path.join(folder, name), PACKAGE)[:-3].replace(os.sep, "."))
-        self.assertEqual(on_disk, set(eustace.MODULES))
+        self.assertEqual(on_disk, set(eustace.MODULES) | set(eustace.LAZY_MODULES))
+        self.assertFalse(set(eustace.MODULES) & set(eustace.LAZY_MODULES))
         self.assertEqual(len(eustace.MODULES), len(set(eustace.MODULES)))
 
     def test_each_module_first_loads_the_one_before_it(self):
@@ -43,7 +44,7 @@ class LayoutTests(unittest.TestCase):
 
     def test_modules_reach_each_other_through_their_group_and_copy_no_names(self):
         # "from eustace.ui.screen import SCREEN" would keep the old value after a test or the program replaces it.
-        for name, path in zip(eustace.MODULES, program_files()):
+        for name, path in list(zip(eustace.MODULES, program_files())) + list(zip(eustace.LAZY_MODULES, lazy_files())):
             for node in ast.walk(_tree(path)):
                 if isinstance(node, ast.ImportFrom) and (node.level or (node.module or "").split(".")[0] in ("eustace", "cli")):
                     with self.subTest(module=name, line=node.lineno):
@@ -61,12 +62,24 @@ class LayoutTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertFalse([node for node in ast.walk(_tree(path)) if isinstance(node, (ast.Import, ast.ImportFrom))])
 
-    def test_only_the_screen_module_uses_the_view_library(self):
-        for name, path in zip(eustace.MODULES, program_files()):
-            uses = re.search(r"""_need\(["']prompt_toolkit|^\s*(import|from) prompt_toolkit""", _text(path), re.M)
-            if name != "ui.screen":
-                with self.subTest(module=name):
-                    self.assertIsNone(uses)
+    def test_each_view_library_is_used_by_one_module(self):
+        homes = {"prompt_toolkit": "ui.screen", "textual": "ui.textual_view"}
+        for name, path in list(zip(eustace.MODULES, program_files())) + list(zip(eustace.LAZY_MODULES, lazy_files())):
+            for library, home in homes.items():
+                uses = re.search(rf"""_need\(["']{library}|import_module\(["']{library}|^\s*(import|from) {library}\b""", _text(path), re.M)
+                if name != home:
+                    with self.subTest(module=name, library=library):
+                        self.assertIsNone(uses)
+
+    def test_a_module_loaded_on_demand_is_not_loaded_by_starting_eustace(self):
+        # A run with -p, a piped run and the plain prompt must never pay for (or fail on) the view's library.
+        import subprocess
+        import sys
+        code = ("import sys, eustace.program.main; "
+                "print(sorted(m for m in sys.modules if m == 'textual' or m.startswith(('textual.', 'eustace.ui.textual'))))")
+        env = {**os.environ, "PYTHONPATH": os.pathsep.join([REPO] + [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p])}
+        done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=REPO, env=env, timeout=120)
+        self.assertEqual(done.stdout.strip(), "[]", done.stderr[-2000:])
 
 
 class FrontDoorTests(unittest.TestCase):
@@ -83,17 +96,18 @@ class ViewInterfaceTests(unittest.TestCase):
 
     OFFERED = {name for name in vars(eustace.ui.view.View) if not name.startswith("__")}
 
-    def test_the_shipped_view_fills_in_every_method_of_the_interface(self):
-        screen = eustace.ui.screen._Screen
-        self.assertTrue(issubclass(screen, eustace.ui.view.View))
-        for name in sorted(self.OFFERED - {"console", "error", "mouse"}):
-            with self.subTest(method=name):
-                self.assertIn(name, vars(screen))
-                self.assertEqual(inspect.signature(getattr(screen, name)), inspect.signature(getattr(eustace.ui.view.View, name)))
+    def test_both_views_fill_in_every_method_of_the_interface(self):
+        import importlib
+        for screen in (eustace.ui.screen._Screen, importlib.import_module("eustace.ui.textual_view")._TextualView):
+            self.assertTrue(issubclass(screen, eustace.ui.view.View))
+            for name in sorted(self.OFFERED - {"console", "error", "mouse", "help_keys"}):
+                with self.subTest(view=screen.__name__, method=name):
+                    self.assertIn(name, vars(screen))
+                    self.assertEqual(inspect.signature(getattr(screen, name)), inspect.signature(getattr(eustace.ui.view.View, name)))
 
     def test_every_method_of_the_interface_refuses_until_a_view_fills_it_in(self):
         bare = eustace.ui.view.View()
-        for name in sorted(self.OFFERED - {"console", "error", "mouse", "available"}):
+        for name in sorted(self.OFFERED - {"console", "error", "mouse", "help_keys", "available"}):
             params = inspect.signature(getattr(bare, name)).parameters.values()
             with self.subTest(method=name), self.assertRaises(NotImplementedError):
                 getattr(bare, name)(*[None for p in params if p.default is p.empty])
@@ -113,9 +127,11 @@ class ViewInterfaceTests(unittest.TestCase):
                         self.assertIn(node.attr, self.OFFERED)
 
     def test_the_running_view_is_made_in_one_place(self):
-        makers = [name for name, path in zip(eustace.MODULES, program_files()) if name != "ui.screen"
-                  and re.search(r"_Screen\(", _text(path))]
+        every = list(zip(eustace.MODULES, program_files())) + list(zip(eustace.LAZY_MODULES, lazy_files()))
+        makers = [name for name, path in every if re.search(r"(?<!class )(_Screen|_TextualView|_view_class\(\))\(", _text(path))]
         self.assertEqual(makers, ["ui.view"])
+        pickers = [name for name, path in every if re.search(r"textual_view\b", _text(path)) and name != "ui.textual_view"]
+        self.assertEqual(pickers, ["ui.view"])
 
 
 if __name__ == "__main__":

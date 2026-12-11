@@ -115,7 +115,6 @@ class _Quit(Exception):
 
 HELP_KEYS = (
     ("Enter", "Send"),
-    ("Alt+Enter, or \\ at the end", "Add a line"),
     ("Up, Down", "Earlier requests"),
     ("@", "Complete a file path"),
     ("ESC or Ctrl+C", "Stop a reply"),
@@ -124,8 +123,7 @@ HELP_KEYS = (
     ("Ctrl+O", "Show or hide details"),
     ("Ctrl+B", "Show or hide the side panel"),
     ("Mouse wheel, PgUp, PgDn", "Scroll (also Ctrl+Up, Ctrl+Down)"),
-    ("Shift while dragging", "Select text in Windows Terminal; /copy is easier"),
-)
+)   # the running view adds its own (View.help_keys)
 
 
 def _skill_help(name: str) -> str:
@@ -143,7 +141,7 @@ def _cmd_help(state: dict, arg: str) -> None:
         table.add_row(f"[cyan]/{escape(name)}[/cyan]", escape(_skill_help(name)))
     table.add_row("", "")
     table.add_row("[dim]KEYS[/dim]", "")
-    for key, does in HELP_KEYS:
+    for key, does in HELP_KEYS + tuple(ui.view.SCREEN.help_keys if ui.view.SCREEN is not None else ()):
         table.add_row(escape(key), escape(does))
     core.term.console.print(table)
     core.term.console.print()
@@ -152,7 +150,8 @@ def _cmd_help(state: dict, arg: str) -> None:
         "It also lists files changed in other conversations in the last 7 days; changes made by shell commands are not covered.\n"
         "A skill's shortcut typed by itself asks for what it needs. eustace -p \"request\" answers one request without the window.\n"
         "EUSTACE_PLAIN=1 starts the plain typed prompt instead of this view.\n"
-        "\"mouse\": false in .eustace\\config.json gives drag-selecting back to the classic console and turns off the wheel.\n"
+        "\"mouse\": false in .eustace\\config.json gives the console's own drag-selecting back and turns off the wheel and clicks.\n"
+        "\"view\": \"classic\" there brings back the window Eustace had before 2.24.\n"
         f"{ui.tips.AI_NOTICE}[/dim]", (0, 2)))
 
 
