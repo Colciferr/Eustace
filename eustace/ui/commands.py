@@ -292,6 +292,85 @@ def _can_pick() -> bool:
     return ui.view.SCREEN is not None
 
 
+def _typed_folder(typed: str, before: str = "") -> str:
+    """The folder /cd was given, as a full path: ~ is the user's own folder, - the folder Eustace was in before,
+    %NAME% a Windows variable, and anything else starts from the working folder. Quotes around it are dropped.
+    "" when - was typed and there is no folder before."""
+    typed = typed.strip()
+    if len(typed) >= 2 and typed[0] == typed[-1] and typed[0] in "\"'":
+        typed = typed[1:-1].strip()
+    if typed == "-":
+        return before
+    as_typed = os.path.abspath(os.path.expanduser(typed))
+    if os.path.isdir(as_typed) or "%" not in typed:   # a folder really named %like this% is taken as typed
+        return as_typed
+    return os.path.abspath(os.path.expanduser(os.path.expandvars(typed)))
+
+
+def _cmd_cd(state: dict, arg: str) -> None:
+    """/cd: shows the working folder, or moves Eustace to another one. It is a command, so only the user can do
+    it. The new folder's instruction files and skills replace the old folder's (asking first, as at a start),
+    and the model is told of the move with the next request."""
+    try:
+        here = os.getcwd()
+    except OSError:
+        here = ""   # deleted or disconnected while Eustace was running: /cd is the way out of it
+    if not arg.strip():
+        core.term.console.print(f"  [dim]Folder:[/dim] {escape(here or 'a folder that is gone')}\n"
+                      "  [dim]/cd <folder> works somewhere else: a path from here or a full one, ~ for your own folder, "
+                      ".. for the one above, - for the one before.[/dim]")
+        return
+    target = _typed_folder(arg, state.get("folder_before", ""))
+    if not target:
+        core.term.console.print("  [dim yellow]There is no folder before this one yet.[/dim yellow]")
+        return
+    shown = escape(security.paths._visible_controls(target))
+    why = security.paths.folder_refusal(target)
+    if why:
+        core.term.console.print(f"  [yellow]Still in {escape(here)}.[/yellow] [dim]{shown} {why}.[/dim]")
+        return
+    if here and os.path.normcase(os.path.realpath(target)) == os.path.normcase(os.path.realpath(here)):
+        core.term.console.print(f"  [dim]Already in {shown}.[/dim]")
+        return
+    try:
+        security.paths.set_working_folder(target)
+    except OSError as e:
+        core.term.console.print(f"  [yellow]Still in {escape(here)}.[/yellow] [dim]Windows would not open {shown}: {escape(e.strerror or str(e))}.[/dim]")
+        return
+    try:
+        prompt = agent.trim.build_system_prompt()   # this folder's instruction files and skills; new ones are asked about
+    except BaseException:
+        if here:
+            security.paths.set_working_folder(here)   # backed out of a question: nothing has changed
+            agent.skills.discover_skills(here)
+        raise
+    state["messages"][0]["content"] = prompt
+    state["folder_before"] = here
+    if any(m.get("role") != "system" for m in state["messages"]):
+        note = (f"the user moved the working folder with /cd, from {here} to {os.getcwd()}. Relative paths start in "
+                "the new folder from here on; files from earlier are where they were, so name them by full path")
+        state["pending_note"] = (state.get("pending_note", "") + "\n" + note).strip()
+    else:
+        _clear_view(started=False)
+        ui.tips._print_opening()   # the start screen names the folder and its skills
+    if ui.view.SCREEN is not None:
+        ui.view.SCREEN.invalidate()   # the top row names the folder
+    core.term.console.print(f"  [dim cyan]✓ Now working in {escape(os.getcwd())}.[/dim cyan] [dim]/cd - goes back.[/dim]")
+
+
+def _elsewhere_note(item: dict) -> str:
+    """For a conversation picked up in another folder than the one it was held in: where that was, and how to
+    go there. Eustace stays where it is until the user says otherwise."""
+    was = item.get("cwd") or ""
+    try:
+        same = not was or os.path.normcase(os.path.realpath(was)) == os.path.normcase(os.path.realpath(os.getcwd()))
+    except OSError:
+        same = True
+    if same or not os.path.isdir(was):
+        return ""
+    return f"It was held in {security.paths._visible_controls(was)}; Eustace is still in {os.getcwd()}. /cd {was} goes there."
+
+
 def _session_line(item: dict) -> str:
     """A saved conversation in one line: what was first asked, how much was asked, and when it was last used."""
     title = ui.startscreen._session_title(item)
@@ -412,6 +491,8 @@ def _cmd_resume(state: dict, arg: str) -> None:
     core.term.console.print(Rule(Text(" resumed ", style="dim"), align="right", style="dim"))
     core.term.console.print(f"  [dim cyan]✓ Picked up \"{escape(ui.startscreen._session_title(item))}\" (last used {escape(ui.startscreen._session_when(item))}). "
                   "Everything above is from before.[/dim cyan]")
+    if _elsewhere_note(item):
+        core.term.console.print(f"  [dim]{escape(_elsewhere_note(item))}[/dim]")
 
 
 def _cmd_sessions(state: dict, arg: str) -> None:

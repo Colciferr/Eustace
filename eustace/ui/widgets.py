@@ -210,6 +210,32 @@ def _complete_paths(fragment: str, limit: int = 50) -> list[str]:
     return found
 
 
+def _complete_folders(fragment: str, limit: int = 50) -> list[str]:
+    """Folders matching a partly typed path for /cd: from the working folder, a full path, or one that starts
+    with ~. Each keeps the spelling it was typed in. Protected and ignored folders are left out."""
+    fragment = fragment.lstrip().lstrip("\"'").replace("/", os.sep)
+    folder, _, prefix = fragment.rpartition(os.sep)
+    if fragment.startswith(os.sep * 2):
+        return []   # a network path by server name: /cd does not go there
+    lead = folder + os.sep if os.sep in fragment else ""
+    found = []
+    try:
+        entries = sorted(os.scandir(os.path.abspath(os.path.expanduser(lead or "."))), key=lambda e: e.name.lower())
+    except OSError:
+        return []
+    for entry in entries:
+        try:
+            if (not entry.name.lower().startswith(prefix.lower()) or entry.name in security.guard.IGNORE_DIRS
+                    or not entry.is_dir() or security.paths._is_sensitive_canon(security.paths._canonical_path(entry.path))):
+                continue
+        except (OSError, ValueError):
+            continue
+        found.append(lead + entry.name + os.sep)
+        if len(found) >= limit:
+            break
+    return found
+
+
 def _completions_for(text: str) -> list[tuple[str, int, str]]:
     """Completions for the text before the cursor as (replacement, start offset, description): slash commands
     while typing the first word, file paths after an @."""
@@ -219,6 +245,9 @@ def _completions_for(text: str) -> list[tuple[str, int, str]]:
         rows += [(f"/{n}", -len(text), f"Skill: {s['description'][:70]}") for n, s in agent.skills.SKILLS.items()
                  if f"/{n}".startswith(typed_text)]
         return rows
+    cd = re.fullmatch(r"/cd[ \t]+(.*)", text, re.IGNORECASE)
+    if cd:   # the whole rest of the line is the folder, spaces and all
+        return [(path, -len(cd.group(1)), "") for path in _complete_folders(cd.group(1))]
     at = re.search(r"(?:^|\s)@([^\s@]*)$", text)
     if at:
         return [(path, -len(at.group(1)), "") for path in _complete_paths(at.group(1))]

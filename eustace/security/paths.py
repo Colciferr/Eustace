@@ -127,6 +127,32 @@ def _workspace_root() -> str:
     return os.path.realpath(os.getcwd())
 
 
+def folder_refusal(folder: str) -> str:
+    """Why Eustace cannot work in this folder (an absolute path); "" when it can."""
+    if folder.replace("/", "\\").startswith("\\\\"):
+        return ("is a network path written with the server's name, which Eustace's file tools do not open. "
+                "Use the drive letter it is mapped to")
+    if os.path.isfile(folder):
+        return "is a file, not a folder"
+    if not os.path.isdir(folder):
+        return "is not a folder on this PC"
+    if _is_sensitive_canon(os.path.realpath(folder)):
+        return "is one of the folders Eustace is kept out of"
+    return ""
+
+
+def set_working_folder(folder: str) -> None:
+    """Moves Eustace to another working folder. Only /cd calls this, and only the user can type /cd: no tool
+    reaches it, and a cd inside run_powershell changes that command's own process, never Eustace's. Everything
+    that asks where Eustace is (reads without asking, allow rules that start with ./, what counts as a file from
+    outside) asks the process, so it follows; the list of Python folders that are protected because the working
+    folder is not inside them is worked out again here. Raises OSError when Windows will not go there."""
+    before = os.getcwd()
+    os.chdir(folder)
+    security.guard.CODE_ROOTS = security.guard._code_roots()
+    log_event("folder_changed", before=before, after=os.getcwd())
+
+
 def _visible_controls(text: str) -> str:
     """Makes every control character except newline and tab visible (\\xNN) so what is shown is what runs."""
     out = []
