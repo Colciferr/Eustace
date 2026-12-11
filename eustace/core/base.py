@@ -10,7 +10,7 @@ CLI_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.
 
 truststore.inject_into_ssl()
 
-VERSION = "2.23.1"
+VERSION = "2.23.2"
 
 # When output is redirected to a file or pipe, Windows uses the ANSI code page, which cannot encode the symbols
 # printed here; degrade to "?" instead of crashing mid-turn.

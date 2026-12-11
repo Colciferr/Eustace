@@ -150,7 +150,8 @@ def build_system_prompt() -> str:
         heading = "Runtime Environment & Security Boundary (IL5 / DoW)"
     env_context = (
         f"\n\n# {heading}\n"
-        f"- Current Working Directory: `{cwd}`\n"
+        f"- Current Working Directory: `{cwd}`. Only the user changes it, by typing /cd <folder>; a cd or "
+        "Set-Location in a command lasts for that command only.\n"
         f"{data_policy}"
         f"{toolset.plan.TOOL_USE_GUIDANCE}"
         f"{toolset.plan.PLAN_GUIDANCE}"
