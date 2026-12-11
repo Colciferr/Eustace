@@ -130,8 +130,8 @@ _PAD_LEAD = re.compile(r" *(?:(?:[-*•·]|\d{1,2}[.)]) +)?")   # a row's indent
 
 
 def _pad_rows(text: str, width: int) -> list[str]:
-    """A section's text in rows no wider than width cells. A row that fits is left as it was written, so a small
-    table or chart keeps its columns; a longer one wraps at its spaces, the rows after the first under its own
+    """A section's text in rows no wider than width cells. A row that fits is left as it was written, so what was
+    written in columns keeps them; a longer one wraps at its spaces, the rows after the first under its own
     indent (and past its bullet or number), and a word longer than a row is cut across rows."""
     out: list[str] = []
     for row in text.split("\n"):
@@ -176,26 +176,47 @@ def _pad_panel(pad: dict[str, str], title: str) -> Panel:
                  box=ui.status._panel_box(), padding=(0, 1))
 
 
+_PAD_DRAWN = re.compile(r"[\u2500-\u259f\u25a0-\u25af]|#{3,}|={3,}|\*{3,}|[-_~]{4,}")   # lines, blocks and squares, and what stands in for them
+PAD_DRAWN = ("Error: nothing was written. Notes are short lines of words, and this one is drawn: a table, or bars made of "
+             "characters. The panel is 30 characters wide, so columns come out crooked and names get cut to codes nobody can "
+             "read. For amounts, call chart with the numbers: Eustace draws it, in the side panel when it fits there. For "
+             "anything else write one fact to a line, such as 'Quote: $48,750, expires 14 Dec'.")
+
+
+def _pad_drawn(content: str) -> bool:
+    """Whether a note's text is laid out in characters instead of written: bars or boxes, or the columns of a table
+    (the same divider in two rows, or wide spaces inside three)."""
+    rows = [row.strip() for row in str(content).splitlines() if row.strip()]
+    return (any(_PAD_DRAWN.search(row) for row in rows) or sum("|" in row for row in rows) >= 2
+            or sum(bool(re.search(r"\S {2,}\S", row)) for row in rows) >= 3)
+
+
 @toolset.registry.tool(
     "Writing notes",
     section="The section's name, a word or two: Assumptions, Findings, Open questions, Key facts.",
-    content="The section's whole text: short lines, or a small table or text chart. Empty removes the section.",
+    content="The section's whole text: short lines of plain words, one fact to a line. Empty removes the section.",
 )
 def scratchpad(section: str, content: str = "") -> str:
     """Write a section of your notes in the side panel, where the user reads along while you work: what you are
     assuming, what you have found so far, questions to ask at the end, the numbers, dates and names you are relying
-    on. A wrong assumption gets caught there before you build on it. Writing a section again replaces it. The notes
-    stay when the conversation is summarized, so put there what you would otherwise have to read again. Update them
-    at a milestone (a document read, a decision made), in the same reply as your other tool calls: not after every
-    step, and not as a step of its own. At most 6 sections of 10 lines; the panel is 30 characters wide, so keep
-    the rows of a table or chart within that. Needs no approval."""
+    on. A wrong assumption gets caught there before you build on it. Writing a section again replaces it. The notes stay when the conversation is summarized, so put there what you would
+    otherwise have to read again. Update them at a milestone (a document read, a decision made), in the same reply
+    as your other tool calls: not after every step, and not as a step of its own. At most 6 sections of 10 lines;
+    the panel is 30 characters wide. Words only: a drawn table or bar is refused; for amounts call chart. Needs
+    no approval."""
+    if _pad_drawn(content if isinstance(content, str) else ""):
+        return PAD_DRAWN
+    before = dict(_PAD)
     said, name = _pad_apply(_PAD, section, content)
     if not said.startswith(PAD_UPDATED):
         return said
+    if name in _PAD and name in before and str(_PAD[name]) == str(before[name]) and not isinstance(before[name], toolset.charts.ChartNote):
+        return f"Nothing was changed: {name} already says exactly this. Write a section again only when its text changes."
     if name not in _PAD:
         core.term.console.print(f"  [dim green]✓ Notes: {escape(name)} removed[/dim green]")
     elif pad_hidden() or (ui.view.SCREEN is not None and ui.view.SCREEN.side_shown()):
-        core.term.console.print(f"  [dim green]✓ Noted: {escape(name)}[/dim green]")   # the side panel has the text, or the user folded it away
+        # the side panel has the text, or the user folded it away
+        core.term.console.print(f"  [dim green]✓ {'Notes changed' if name in before else 'Noted'}: {escape(name)}[/dim green]")
     else:
         core.term.console.print(_pad_panel({name: _PAD[name]}, "Eustace's notes"))
     return said

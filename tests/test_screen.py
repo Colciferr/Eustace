@@ -103,6 +103,20 @@ class FullScreenSessionTests(unittest.TestCase):
         service.client._init_client, core.models.MODEL, agent.sessions.AUTOSAVE_NAME, security.checkpoints._TURN["id"], security.checkpoints._TURN["request"] = self.saved
         toolset.plan.set_tasks([])
 
+    def test_a_view_shown_only_because_textual_did_not_load_says_so_on_its_first_lines(self):
+        def script(pipe, screen):
+            mode(screen, "input")
+            said = screen.transcript.plain_text()
+            self.assertIn("This is Eustace's older screen: the current one could not start on this PC.", said)
+            self.assertIn("Why: ImportError: No module named 'textual'", said)
+            self.assertIn("What do you need done?", said)            # with the start screen, not in its place
+            pipe.send_text("/exit" + ENTER)
+
+        with sandbox(client=ScriptedClient([]), approval=RecordingApproval()), \
+                mock.patch.dict(ui.view._TEXTUAL, {"failed": "ImportError: No module named 'textual'", "told": False}):
+            fullscreen(program.main._session, script)
+            self.assertTrue(ui.view._TEXTUAL["told"])
+
     def test_a_whole_sitting_start_screen_request_reply_and_exit(self):
         def script(pipe, screen):
             mode(screen, "input")

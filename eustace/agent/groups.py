@@ -51,13 +51,14 @@ TOOL_GROUPS: dict[str, dict] = {
         "after": ("propose_plan", "update_tasks"),
     },
     # A chart is for numbers, so the tool comes when the user's words are about amounts or a picture of them, and
-    # when the model has opened a file that is mostly numbers.
+    # when the model has opened a file that is mostly numbers. It also comes with the first note: the notes
+    # refuse bars drawn in characters and send the model here, so the tool has to be there to call.
     "charts": {
         "tools": ("chart",),
         "words": (r"charts?|graphs?|plots?|pie|visuali[sz]\w+|trends?|break ?downs?|compar(e|es|ed|ing|isons?)|versus|vs|"
                   r"costs?|spend(ing)?|totals?|percent(ages?)?|how (many|much)|stat(s|istics)|metrics|over time|"
                   r"per (day|week|month|quarter|year)",),
-        "after": ("project_status",),
+        "after": ("project_status", "scratchpad"),
         "after_reading": (".xlsx", ".xlsm", ".xls", ".csv", ".tsv"),
     },
 }

@@ -1070,7 +1070,7 @@
     "type": "function",
     "function": {
       "name": "scratchpad",
-      "description": "Write a section of your notes in the side panel, where the user reads along while you work: what you are assuming, what you have found so far, questions to ask at the end, the numbers, dates and names you are relying on. A wrong assumption gets caught there before you build on it. Writing a section again replaces it. The notes stay when the conversation is summarized, so put there what you would otherwise have to read again. Update them at a milestone (a document read, a decision made), in the same reply as your other tool calls: not after every step, and not as a step of its own. At most 6 sections of 10 lines; the panel is 30 characters wide, so keep the rows of a table or chart within that. Needs no approval.",
+      "description": "Write a section of your notes in the side panel, where the user reads along while you work: what you are assuming, what you have found so far, questions to ask at the end, the numbers, dates and names you are relying on. A wrong assumption gets caught there before you build on it. Writing a section again replaces it. The notes stay when the conversation is summarized, so put there what you would otherwise have to read again. Update them at a milestone (a document read, a decision made), in the same reply as your other tool calls: not after every step, and not as a step of its own. At most 6 sections of 10 lines; the panel is 30 characters wide. Words only: a drawn table or bar is refused; for amounts call chart. Needs no approval.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1080,7 +1080,7 @@
           },
           "content": {
             "type": "string",
-            "description": "The section's whole text: short lines, or a small table or text chart. Empty removes the section."
+            "description": "The section's whole text: short lines of plain words, one fact to a line. Empty removes the section."
           }
         },
         "required": [

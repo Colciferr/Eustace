@@ -191,20 +191,34 @@ class DrawingTests(unittest.TestCase):
             for tall in (True, False):
                 used = set(drawn(fields, 60, False, tall)) - {"\n"}
                 self.assertFalse(used - CLASSIC, (fields["title"], sorted(used - CLASSIC)))
-        self.assertTrue(set(drawn(QUOTE, 60, True)) & set("▏▎▍▋▊▉"))        # and the star font gets the finer bar ends
+        self.assertIn("▇", drawn(QUOTE, 60, True))                          # and the star font gets the taller bar
 
     def test_bars_are_as_long_as_their_numbers_and_each_carries_its_number(self):
         lines = drawn(QUOTE, 72).split("\n")
         self.assertEqual(len(lines), 4)
-        solid = [line.count("█") + (0.5 if set(line) & set("▌▍▋▊▉▎▏") else 0) for line in lines]
+        solid = [line.count("▇") for line in lines]
         self.assertEqual(solid[0], toolset.charts.MAX_CHART_BAR)                       # the largest fills the room, and no bar is longer than that
         for cells, value in zip(solid, QUOTE["values"]):
             self.assertAlmostEqual(cells / toolset.charts.MAX_CHART_BAR, value / 21400, delta=0.02)
         for line, label, value in zip(lines, QUOTE["labels"], ("$21,400", "$17,250", "$4,600", "$2,300")):
             self.assertTrue(line.startswith(label) and line.endswith(value), line)
         tiny = drawn(dict(type="bar", title="t", labels=["big", "tiny", "none"], values=[100000, 1, 0]), 40).split("\n")
-        self.assertRegex(tiny[1], r"tiny ▏ +1$")                            # more than nothing always shows
+        self.assertRegex(tiny[1], r"tiny ▇ +1$")                            # more than nothing always shows
         self.assertRegex(tiny[2], r"none +0$")
+
+    def test_the_bars_of_two_rows_never_join_into_one_shape(self):
+        # A full block fills its cell, and the Textual view paints it as background, so solid bars in rows one
+        # under another drew as a single staircase. A bar's own character stops short of the top of its cell.
+        for fine, block in ((True, "▇"), (False, "▄")):
+            for tall in (True, False):
+                lines = drawn(QUOTE, 60, fine, tall).split("\n")
+                self.assertTrue(all(block in line and "█" not in line for line in lines), lines)
+        stacked = dict(type="stacked", title="t", labels=["Q1", "Q2", "Q3"], series=[{"name": "a", "values": [1, 2, 3]}, {"name": "b", "values": [3, 2, 1]}])
+        rows = drawn(stacked, 60).split("\n")
+        self.assertEqual([bool(r) for r in rows[:5]], [True, False, True, False, True])     # layers fill their cells: an empty row parts them
+        self.assertTrue(all(drawn(stacked, 30, True, False).split("\n")[:3]))                # the side panel has no rows to spare
+        many = dict(stacked, labels=[str(n) for n in range(20)], series=[{"name": "a", "values": [1] * 20}, {"name": "b", "values": [2] * 20}])
+        self.assertTrue(all(drawn(many, 60).split("\n")))
 
     def test_bars_below_zero_grow_left_from_a_shared_zero(self):
         lines = drawn(dict(type="bar", title="t", labels=["down", "up"], values=[-10, 10]), 40).split("\n")
@@ -214,8 +228,8 @@ class DrawingTests(unittest.TestCase):
 
     def test_series_differ_by_pattern_as_well_as_by_color(self):
         grouped = drawn(EVERY[2], 60)
-        self.assertIn("██ Q3  ▓▓ Q4", grouped)
-        self.assertRegex(grouped, r"Network +█+▌ +42\n +▓+ 55")
+        self.assertIn("▇▇ Q3  ▓▓ Q4", grouped)
+        self.assertRegex(grouped, r"Network +▇+ +42\n +▓+ 55")
         lines = drawn(ORDERS, 60)
         self.assertIn("── 2025  ══ 2026", lines)
         self.assertTrue(set("─╭╯") & set(lines) and set("═╚╗") & set(lines))
@@ -317,12 +331,12 @@ class ToolTests(Base):
             self.assertIn("✓ Chart in the side panel: Quote by line item", screen.transcript.plain_text())
             self.assertNotIn("$21,400", screen.transcript.plain_text())    # drawn once
             side = "".join(t for _, t in screen._side_text())
-            self.assertIn(" EUSTACE'S NOTES\n Quote by line item\n Cable   ██████████████ $21,400\n Labor   ███████████▎   $17,250\n", side)
+            self.assertIn(" EUSTACE'S NOTES\n Quote by line item\n Cable   ▇▇▇▇▇▇▇▇▇▇▇▇▇▇ $21,400\n Labor   ▇▇▇▇▇▇▇▇▇▇▇    $17,250\n", side)
             self.assertTrue(all(cell_len(row) <= ui.screen.SIDE_PANEL_WIDTH for row in side.split("\n")))
-            colors = {s for s, t in screen._side_text() if "█" in t}
+            colors = {s for s, t in screen._side_text() if "▇" in t}
             self.assertEqual(colors, {f"fg:{toolset.charts.CHART_COLORS[0]}"})
             big = dict(type="bar", title="Spend by office", labels=[f"Office number {n}" for n in range(14)], values=list(range(14)))
-            self.assertEqual(toolset.charts.chart(**big), toolset.charts.CHART_SHOWN + ".")
+            self.assertEqual(toolset.charts.chart(**big), toolset.charts.CHART_SHOWN + ". It is the user's to read there: do not draw it again in a note.")
             self.assertIn("  Spend by office\n  Office number 0 ", screen.transcript.plain_text())
             self.assertEqual(list(toolset.notes._PAD), ["Quote by line item"])
 
@@ -355,7 +369,7 @@ class ToolTests(Base):
             self.assertNotIn("21,400", "".join(t for _, t in screen._side_text()))
             ui.commands._cmd_scratchpad({"messages": [dict(SYSTEM)]}, "")           # /scratchpad shows the chart as the panel does
             self.assertIn("QUOTE BY LINE ITEM\n", screen.transcript.plain_text())
-            self.assertRegex(screen.transcript.plain_text(), r"Travel +█+ +\$4 ")
+            self.assertRegex(screen.transcript.plain_text(), r"Travel +▇+ +\$4 ")
             toolset.notes.scratchpad("quote by line item", "now a note")              # and a note of that name takes the chart's
             self.assertNotIsInstance(toolset.notes._PAD["quote by line item"], toolset.charts.ChartNote)
             toolset.charts.chart(**QUOTE)
@@ -364,7 +378,7 @@ class ToolTests(Base):
     def test_the_classic_layout_prints_the_chart_with_its_title_and_no_markup(self):
         with sandbox():
             said = toolset.charts.chart("bar", "Costs [bold]plain[/bold]", ["a[red]", "b"], [1, 2], note="Source: the [i]quote[/i]")
-            self.assertEqual(said, toolset.charts.CHART_SHOWN + ".")
+            self.assertEqual(said, toolset.charts.CHART_SHOWN + ". It is the user's to read there: do not draw it again in a note.")
             self.assertIn("  Costs [bold]plain[/bold]\n  a[red] ", output())
             self.assertIn("Source: the [i]quote[/i]", output())
             self.assertEqual(toolset.charts.chart("bar", "", ["a"], [1]), "Error: the chart needs a title that says what it shows.")
@@ -408,20 +422,20 @@ class ToolTests(Base):
             sent = [[t["function"]["name"] for t in r["tools"]] for r in client.requests]
             self.assertNotIn("chart", sent[0])                              # not for a question about a file
             self.assertIn("chart", sent[1])                                 # there once a file of numbers has been read
-            self.assertEqual(messages[-2]["content"], toolset.charts.CHART_SHOWN + ".")
-            self.assertIn("Cable   ██", output())
+            self.assertEqual(messages[-2]["content"], toolset.charts.CHART_SHOWN + ". It is the user's to read there: do not draw it again in a note.")
+            self.assertIn("Cable   ▇▇", output())
 
 
 class FromMessagesTests(Base):
     def test_charts_put_in_the_panel_are_notes_and_ones_shown_in_the_conversation_are_not(self):
         messages = [dict(SYSTEM), {"role": "user", "content": "chart it"}] + charted(QUOTE, "1") + \
-            charted(dict(ORDERS, title="Elsewhere"), "2", toolset.charts.CHART_SHOWN + ".") + charted(dict(QUOTE, type="nope"), "3") + \
+            charted(dict(ORDERS, title="Elsewhere"), "2", toolset.charts.CHART_SHOWN + ". It is the user's to read there: do not draw it again in a note.") + charted(dict(QUOTE, type="nope"), "3") + \
             charted({"type": "bar", "bogus": 1}, "4") + charted([1], "5")
         pad = toolset.notes.pad_from_messages(messages)
         self.assertEqual(list(pad), ["Quote by line item"])
         self.assertIsInstance(pad["Quote by line item"], toolset.charts.ChartNote)
         self.assertEqual(pad["Quote by line item"].spec, spec(**QUOTE))
-        self.assertIn("Cable   ██████████████ $21,400", pad["Quote by line item"])   # its text, for a summary and for /scratchpad
+        self.assertIn("Cable   ▇▇▇▇▇▇▇▇▇▇▇▇▇▇ $21,400", pad["Quote by line item"])   # its text, for a summary and for /scratchpad
 
     def test_a_summary_and_a_saved_file_keep_the_chart_a_chart(self):
         client = ScriptedClient([text("Summary: charted the quote.")])
@@ -433,7 +447,7 @@ class FromMessagesTests(Base):
                 [{"role": "assistant", "content": "Done."}]
             toolset.notes.set_pad(toolset.notes.pad_from_messages(messages))
             whole = agent.compact.compact_messages(messages, keep_tokens=0)
-            self.assertIn("[Quote by line item]\nCable   ██████████████ $21,400", whole[1]["content"])   # the model still has it, as text
+            self.assertIn("[Quote by line item]\nCable   ▇▇▇▇▇▇▇▇▇▇▇▇▇▇ $21,400", whole[1]["content"])   # the model still has it, as text
             saved = json.loads(json.dumps(whole))                           # as a conversation file holds it
             again = toolset.notes.pad_from_messages(saved)
             self.assertEqual(again, toolset.notes._PAD)

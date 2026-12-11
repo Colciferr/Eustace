@@ -109,6 +109,37 @@ class ToolTests(Base):
         self.assertIn("in the same reply as your other tool calls", described)
         self.assertLess(agent.cost._tools_tokens([t for t in toolset.registry.TOOLS if t["function"]["name"] == "scratchpad"]), 300)
 
+    def test_a_table_or_bars_drawn_in_characters_are_refused_and_the_model_is_sent_to_the_chart_tool(self):
+        drawn = ["Project    |Progress |Done\nB714 DRSN  |▓▓▓□□    | 56%",          # what a work PC's panel was filled with
+                 "B714 DRSN ■■■□□ 56%", "T1 ███░░\nT2 ░░███", "Vultron [####    ] 40%", "| a | b |\n|---|---|\n| 1 | 2 |",
+                 "Name      State    Open\nB714      HOLD     4\nNIPR      ACTIVE   3", "Cable ======== 21k", "┌────┐\n│ hi │\n└────┘"]
+        written = ["Quote: $48,750, expires 14 Dec", "- Funding approved 28 Oct\n- Award by 15 Dec (Greer)", "1. Ask who signs\n2. Outage window?",
+                   "B714 DRSN: 56% (5 of 9)\nNIPR ISN TR: 40% (2 of 5)", "Either/or | one divider is prose", "A  B", "ext. 225-6253 -- DSN",
+                   "Bldg 1220, Closet 2B\n\n  indented line\n  another"]
+        with sandbox():
+            for text in drawn:
+                self.assertEqual(toolset.notes.scratchpad("Progress", text), toolset.notes.PAD_DRAWN, text)
+            self.assertEqual(toolset.notes._PAD, {})
+            self.assertEqual(output(), "")
+            self.assertIn("call chart", toolset.notes.PAD_DRAWN)
+            for text in written:
+                self.assertTrue(toolset.notes.scratchpad("Facts", text).startswith(toolset.notes.PAD_UPDATED), text)
+            # the refused call is one the model made, so the chart tool it is sent to is in its next request
+            asked = [dict(SYSTEM), {"role": "user", "content": "hello"}, *wrote("Progress", drawn[0], result=toolset.notes.PAD_DRAWN)]
+            self.assertIn("charts", agent.groups.tool_groups_for(asked))
+            self.assertEqual(toolset.notes.pad_from_messages(asked), {})
+
+    def test_writing_a_section_again_with_the_same_text_changes_and_prints_nothing(self):
+        with sandbox(), unittest.mock.patch.object(toolset.notes, "pad_hidden", lambda: True):   # one line a note, as when the panel has the text
+            said = toolset.notes.scratchpad("Findings", "3 of 9 emails read")
+            self.assertEqual(toolset.notes.scratchpad("Findings", "3 of 9 emails read\n\n"), "Nothing was changed: Findings already says exactly this. "
+                             "Write a section again only when its text changes.")
+            self.assertEqual(output().count("Findings"), 1)     # one "Noted" line, not two
+            self.assertEqual(list(toolset.notes._PAD), ["Findings"])
+            self.assertTrue(toolset.notes.scratchpad("Findings", "4 of 9 emails read").startswith(said))
+            self.assertIn("✓ Notes changed: Findings", output())
+            self.assertEqual(output().count("Noted"), 1)
+
     def test_in_a_turn_it_runs_beside_other_calls_and_asks_nothing(self):
         client = ScriptedClient([call("propose_plan", json.dumps({"summary": "s", "steps": ["a", "b"]}), id="p")],
                                 [call("read_file", json.dumps({"path": "notes.txt"}), id="r"),
@@ -291,10 +322,10 @@ class CommandTests(Base):
             state = self.state()
             ui.commands._cmd_scratchpad(state, "")
             self.assertIn("No notes yet", output())
-            toolset.notes.scratchpad("Gantt", "T1 ███░░\nT2 ░░███")
+            toolset.notes.scratchpad("Dates", "Kickoff: 14 Sep\nAward: by 15 Dec")
             ui.commands._cmd_scratchpad(state, "")
             self.assertIn("Eustace's notes", output())
-            self.assertIn("T2 ░░███", output())
+            self.assertIn("Award: by 15 Dec", output())
             ui.commands._cmd_scratchpad(state, "bogus")
             self.assertIn("Usage: /scratchpad [hide|show|clear]", output())
             self.assertIn("/scratchpad", ui.tips.COMMANDS)
@@ -314,7 +345,7 @@ class CommandTests(Base):
             toolset.notes._PAD_VIEW.update(hidden=False, config=None)              # another start reads the setting
             self.assertTrue(toolset.notes.pad_hidden())
             toolset.notes.scratchpad("Findings", "4 of 9 emails read")             # it still keeps them while they are out of sight
-            self.assertIn("✓ Noted: Findings", output())
+            self.assertIn("✓ Notes changed: Findings", output())
             self.assertNotIn("4 of 9", output())
             ui.commands._cmd_scratchpad(state, "show")
             self.assertIn("4 of 9 emails read", side())
@@ -366,7 +397,7 @@ class PanelTests(Base):
         with sandbox(), bare_screen() as screen:
             class Wide: rows, columns = 60, 124
             screen._size = lambda: Wide
-            toolset.notes.scratchpad("A heading 日本語日本語日本語", table)
+            toolset.notes._pad_apply(toolset.notes._PAD, "A heading 日本語日本語日本語", table)   # as a conversation saved before 2.24.2 may hold
             shown = self.side(screen)
             self.assertIn(" Task   Start  End\n T1     12/01  12/15\n", shown)
             self.assertIn(" A│███░░░░░░░│\n", shown)

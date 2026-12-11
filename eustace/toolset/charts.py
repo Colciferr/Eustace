@@ -14,7 +14,7 @@ from eustace import core, toolset, ui
 # the model never lays out characters itself, which costs tokens and comes out crooked. The drawing is plain
 # text cells, so the same chart goes in the conversation, in the side panel and in a summary. Every series has
 # its own fill or line pattern or marker as well as its own color, and every bar its number, so nothing is told
-# by color alone. Two sets of characters: the fine one (eighths of a cell) for the star font and hosted
+# by color alone. Two sets of characters: the fine one (eighths of a cell's height) for the star font and hosted
 # terminals, and one that keeps to what every classic console font has (full, half and shaded blocks, single
 # and double lines).
 # A chart that fits comfortably in the side panel goes into Eustace's notes; any other is printed in the
@@ -37,7 +37,6 @@ CHART_COLORS = ("#338ced", "#e76624", "#00a888", "#d28e05", "#e24d8b", "#0aac23"
 _CHART_FILLS = "█▓▒░"                # a series' fill; with the color, never instead of it
 _CHART_MARKS = "•■▲○"                # a series' marker in a scatter chart, and the third and fourth line
 _CHART_LINES = ("─│╭╮╰╯", "═║╔╗╚╝")  # level, upright, and the four corners: first and second line
-_EIGHTHS = " ▏▎▍▌▋▊▉"
 _LEVELS = " ▁▂▃▄▅▆▇█"
 MAX_CHART_SERIES = 4                 # series told apart by pattern: bar groups, lines, scatter
 MAX_CHART_PARTS = 8                  # parts of a whole, and the layers of a stacked bar
@@ -131,18 +130,17 @@ def _chart_split(sizes: list[float], cells: int, least: bool = True) -> list[int
     return out
 
 
-def _chart_bar(cells: float, series: int, fine: bool, negative: bool = False) -> str:
-    """A bar of that many cells. The first series is solid and ends on a part of a cell; the others are shaded,
-    which only whole cells can be. A value that is more than nothing always shows."""
-    if cells <= 0:
-        return ""
-    if series % len(_CHART_FILLS):
-        return _CHART_FILLS[series % len(_CHART_FILLS)] * max(round(cells), 1)
-    if negative or not fine:
-        full, half = divmod(max(round(cells * 2), 1), 2)
-        return ("▐" if half else "") + "█" * full if negative else "█" * full + ("▌" if half else "")
-    full, part = divmod(max(round(cells * 8), 1), 8)
-    return "█" * full + (_EIGHTHS[part] if part else "")
+def _chart_fill(series: int, fine: bool) -> str:
+    """The character a bar of that series is made of. The first series is solid, in a block that stops short of
+    the top of its cell (the star font has one an eighth short; every console font has the half block), so the
+    bars of two rows never join into one shape. The others are shaded, which tells them apart by itself."""
+    return _CHART_FILLS[series % len(_CHART_FILLS)] if series % len(_CHART_FILLS) else "▇" if fine else "▄"
+
+
+def _chart_bar(cells: float, series: int, fine: bool) -> str:
+    """A bar of that many cells, in whole cells: its number stands beside it. A value that is more than nothing
+    always shows."""
+    return _chart_fill(series, fine) * max(round(cells), 1) if cells > 0 else ""
 
 
 def _chart_legend(names: list[str], marks: list[str], width: int) -> list[Row]:
@@ -163,7 +161,7 @@ def _chart_legend(names: list[str], marks: list[str], width: int) -> list[Row]:
     return rows
 
 
-def _chart_bars(spec: dict, width: int, fine: bool, _tall: bool) -> tuple[list[Row], bool, list[str]]:
+def _chart_bars(spec: dict, width: int, fine: bool, tall: bool) -> tuple[list[Row], bool, list[str]]:
     labels, series, unit = spec["labels"], spec["series"], spec["unit"]
     notes = []
     stacked = spec["type"] == "stacked"
@@ -192,16 +190,18 @@ def _chart_bars(spec: dict, width: int, fine: bool, _tall: bool) -> tuple[list[R
             cells = _chart_split(sizes, round(sum(sizes) / span * room))
             bar = [(n, _CHART_FILLS[n % len(_CHART_FILLS)] * c) for n, c in enumerate(cells) if c]
             drawn = sum(cells)
+            if i and tall and len(labels) <= MAX_CHART_ROWS // 2:   # layers fill their cells, so only an empty row parts two bars
+                rows.append([])
             rows.append([(None, _chart_fit(label, label_w) + " "), *bar, (None, " " * (room - drawn + 1) + shown[i][0].rjust(value_w))])
             continue
         for n, v in enumerate(values[i]):
-            bar = _chart_bar(abs(v or 0) / span * room, n, fine, (v or 0) < 0)
+            bar = _chart_bar(abs(v or 0) / span * room, n, fine)
             bar = bar[-zero:] if (v or 0) < 0 and zero else bar[:room - zero]
             before = zero - len(bar) if (v or 0) < 0 else zero
             rows.append([(None, _chart_fit(label if n == 0 else "", label_w) + " " + " " * before), (n, bar),
                          (None, " " * (room - before - len(bar) + 1) + shown[i][n].rjust(value_w))])
     if len(series) > 1:
-        rows += _chart_legend([s["name"] for s in series], [_CHART_FILLS[n % len(_CHART_FILLS)] * 2 for n in range(len(series))], width)
+        rows += _chart_legend([s["name"] for s in series], [_chart_fill(n, fine) * 2 for n in range(len(series))], width)
     return rows, tight, notes
 
 
@@ -608,7 +608,7 @@ CHART_PANEL_WIDTH = 30               # the side panel's text width (SIDE_PANEL_W
 
 
 def _chart_fine() -> bool:
-    """Whether this window's font has the eighths of a cell (see _refresh_star)."""
+    """Whether this window's font has the eighths of a cell's height (see _refresh_star)."""
     return not ui.star._STAR["plain"]
 
 
@@ -691,4 +691,4 @@ def chart(type: str, title: str, labels: list[str] | None = None, values: list[f
     core.term.console.print(Text("  " + spec["title"], style="bold"))
     core.term.console.print(_chart_styled(rows, "  "), no_wrap=True, overflow="crop", highlight=False)
     core.term.console.print()
-    return CHART_SHOWN + "." + (f" Not all of it fits: {'; '.join(left_out)}." if left_out else "")
+    return CHART_SHOWN + ". It is the user's to read there: do not draw it again in a note." + (f" Not all of it fits: {'; '.join(left_out)}." if left_out else "")
