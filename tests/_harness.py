@@ -18,8 +18,31 @@ from types import SimpleNamespace as NS
 sys.argv = ["cli"]  # never let unittest flags reach cli's flag parser
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
-import cli  # noqa: E402
+import cli  # noqa: E402, F401  (loads the whole program)
+from rich.console import Console  # noqa: E402
+from eustace import agent, core, install, security, service, toolset, ui  # noqa: E402
 import eustace  # noqa: E402
+from unittest import mock  # noqa: E402
+
+MODULES = [sys.modules["eustace." + name] for name in eustace.MODULES]   # importing cli loaded them all
+
+
+def owner(name: str):
+    """The module of the program that holds this name, for a test that goes through a list of names."""
+    for module in MODULES:
+        if name in vars(module):
+            return module
+    raise AttributeError(f"no module of Eustace has {name}")
+
+
+@contextlib.contextmanager
+def everywhere(name: str, value):
+    """Replaces a library that several modules import (winreg) in every one of them."""
+    with contextlib.ExitStack() as stack:
+        for module in MODULES:
+            if name in vars(module):
+                stack.enter_context(mock.patch.object(module, name, value))
+        yield value
 
 
 def program_files() -> list[str]:
@@ -109,77 +132,77 @@ def sandbox(client=None, approval=None):
              "_install_star_font", "_read_console_font", "_set_console_font", "BUILTIN_SKILLS_DIRS",
              "_ensure_star_font", "_console_lacks_star_font", "_check_start_command", "_read_console_title",
              "_set_console_title", "_event_log_wanted", "POLICY", "_on_network_drive")
-    saved = {n: getattr(cli, n) for n in names if hasattr(cli, n)}
+    saved = {n: getattr(owner(n), n) for n in names}
     cwd = os.getcwd()
-    cli.console = cli.Console(file=io.StringIO(), width=120)  # keep test logs readable; inspect via cli.console.file
-    cli.EUSTACE_HOME = home
-    cli.CONFIG_PATH = os.path.join(home, "config.json")
-    cli.AUDIT_LOG_PATH = os.path.join(home, "audit.jsonl")
-    cli.DENY_LIST_PATH = os.path.join(home, "deny_paths.txt")
-    cli.SESSIONS_DIR = os.path.join(home, "sessions")
-    cli.GLOBAL_PROMPT_PATH = os.path.join(home, "system_prompt.md")
+    core.term.console = Console(file=io.StringIO(), width=120)  # keep test logs readable; inspect via core.term.console.file
+    core.env.EUSTACE_HOME = home
+    core.env.CONFIG_PATH = os.path.join(home, "config.json")
+    security.guard.AUDIT_LOG_PATH = os.path.join(home, "audit.jsonl")
+    security.guard.DENY_LIST_PATH = os.path.join(home, "deny_paths.txt")
+    agent.sessions.SESSIONS_DIR = os.path.join(home, "sessions")
+    agent.prompt.GLOBAL_PROMPT_PATH = os.path.join(home, "system_prompt.md")
     # an installed Eustace ships a persona under sys.prefix; tests must not see the machine's own copy or home
-    cli.SHIPPED_PROMPT_PATH = os.path.join(home, "shipped", "system_prompt.md")
-    cli._UPDATE_HOME = home
-    cli._event_log_wanted = lambda: False  # the PC's own Application log is not the tests' to write to
-    cli.POLICY = {"hosts": [], **{field: False for field in cli._POLICY_SWITCHES.values()}}  # no policy, whatever this PC has
-    cli._on_network_drive = lambda path: False  # temp folders on a CI runner can sit on a mapped drive
-    cli._UNTRUSTED["sources"] = []
-    cli._AUDIT_STATE.update(warned=False, event_log=None)
-    cli.ELEVATED = False  # CI runners are often elevated; tests opt in to the elevated behavior explicitly
-    cli.PERMISSION_MODE = "default"
+    install.update.SHIPPED_PROMPT_PATH = os.path.join(home, "shipped", "system_prompt.md")
+    install.update._UPDATE_HOME = home
+    security.paths._event_log_wanted = lambda: False  # the PC's own Application log is not the tests' to write to
+    core.policy.POLICY = {"hosts": [], **{field: False for field in core.policy._POLICY_SWITCHES.values()}}  # no policy, whatever this PC has
+    security.paths._on_network_drive = lambda path: False  # temp folders on a CI runner can sit on a mapped drive
+    security.permissions._UNTRUSTED["sources"] = []
+    security.paths._AUDIT_STATE.update(warned=False, event_log=None)
+    security.permissions.ELEVATED = False  # CI runners are often elevated; tests opt in to the elevated behavior explicitly
+    security.permissions.PERMISSION_MODE = "default"
     # the star depends on the font of the window the tests happen to run in; tests that want it say so (star_font)
-    cli._console_font_face = lambda: "Consolas"
-    cli._console_is_hosted = lambda: False
+    ui.star._console_font_face = lambda: "Consolas"
+    ui.star._console_is_hosted = lambda: False
     # Eustace switches its window's font at startup; tests must never do that to the window they run in
-    cli._read_console_font = lambda: None
-    cli._set_console_font = lambda info: False
+    ui.star._read_console_font = lambda: None
+    ui.star._set_console_font = lambda info: False
     # ... and it titles its window; the same goes for the title of the window the tests run in
-    cli._read_console_title = lambda: None
-    cli._set_console_title = lambda title: False
-    cli._install_star_font = lambda brief=False: 0  # an update installs the font; never on the machine running tests
-    cli._ensure_star_font = lambda: None            # every start checks the font; the same goes for that
-    cli._check_start_command = lambda: None         # a start may set up the typed command; never on this machine
+    ui.title._read_console_title = lambda: None
+    ui.title._set_console_title = lambda title: False
+    install.font._install_star_font = lambda brief=False: 0  # an update installs the font; never on the machine running tests
+    install.font._ensure_star_font = lambda: None            # every start checks the font; the same goes for that
+    install.startcmd._check_start_command = lambda: None         # a start may set up the typed command; never on this machine
     # the stand-in symbols depend on the window's font too; tests that want them say so (test_screen)
-    cli._console_lacks_star_font = lambda: False
-    cli._STAR.update(on=False, plain=False)
-    cli.AGENTS_SKILLS_HOME = os.path.join(home, ".agents", "skills")
-    cli.API_STATUS.update(state="unknown", detail="")
-    cli.SERVICE.clear()      # what a service said about credits and the key in an earlier test
-    cli.MODEL_INFO.clear()
-    cli.BUILTIN_SKILLS_DIRS = []  # the starter skills beside cli.py would otherwise load in every test
-    cli.SKILLS.clear()
-    cli._SKILL_SESSION_DENIED.clear()
-    cli.SKILL_PROBLEMS.clear()
-    cli._SKILL_STOP.update(name="", turn=0)
-    cli._TURN.pop("stop", None)
-    cli._TODO.update(items=[], before=None, stamp=None, seen=None)   # the user's list is read from this test's home
-    cli._PAD.clear()         # notes an earlier test left on the scratchpad
+    ui.status._console_lacks_star_font = lambda: False
+    ui.star._STAR.update(on=False, plain=False)
+    agent.skills.AGENTS_SKILLS_HOME = os.path.join(home, ".agents", "skills")
+    service.keystatus.API_STATUS.update(state="unknown", detail="")
+    service.limits.SERVICE.clear()      # what a service said about credits and the key in an earlier test
+    core.models.MODEL_INFO.clear()
+    agent.skills.BUILTIN_SKILLS_DIRS = []  # the starter skills beside cli.py would otherwise load in every test
+    agent.skills.SKILLS.clear()
+    agent.skills._SKILL_SESSION_DENIED.clear()
+    agent.skills.SKILL_PROBLEMS.clear()
+    toolset.skilltool._SKILL_STOP.update(name="", turn=0)
+    security.checkpoints._TURN.pop("stop", None)
+    toolset.todo._TODO.update(items=[], before=None, stamp=None, seen=None)   # the user's list is read from this test's home
+    toolset.notes._PAD.clear()         # notes an earlier test left on the scratchpad
     # ... and the conversation file it was writing: its title would otherwise name this test's conversations
-    cli._CARRIED.update(name=cli.AUTOSAVE_NAME, title="", continues="", written=None)
-    cli._TIPS.update(used=None, told=None, given=False)               # ... and so is what the user has been told
+    agent.sessions._CARRIED.update(name=agent.sessions.AUTOSAVE_NAME, title="", continues="", written=None)
+    ui.tips._TIPS.update(used=None, told=None, given=False)               # ... and so is what the user has been told
     if client is not None:
-        cli.client = client
+        core.key.client = client
     if approval is not None:
-        cli.APPROVAL_HANDLER = approval
+        security.paths.APPROVAL_HANDLER = approval
     os.chdir(ws)
     try:
         yield ws, home
     finally:
         os.chdir(cwd)
         for n, v in saved.items():
-            setattr(cli, n, v)
-        cli.SKILLS.clear()
-        cli.SKILL_PROBLEMS.clear()
-        cli._TURN.pop("stop", None)
-        cli._TODO.update(items=[], before=None, stamp=None, seen=None)
-        cli._TIPS.update(used=None, told=None, given=False)
-        cli._TITLE_BEFORE.clear()
-        cli._CARRIED.update(name=cli.AUTOSAVE_NAME, title="", continues="", written=None)
-        cli._STAR.update(on=False, plain=False)
+            setattr(owner(n), n, v)
+        agent.skills.SKILLS.clear()
+        agent.skills.SKILL_PROBLEMS.clear()
+        security.checkpoints._TURN.pop("stop", None)
+        toolset.todo._TODO.update(items=[], before=None, stamp=None, seen=None)
+        ui.tips._TIPS.update(used=None, told=None, given=False)
+        ui.title._TITLE_BEFORE.clear()
+        agent.sessions._CARRIED.update(name=agent.sessions.AUTOSAVE_NAME, title="", continues="", written=None)
+        ui.star._STAR.update(on=False, plain=False)
         # a test that ran main() switched Eustace's log on; it must not outlive the test's home folder
-        if cli._LOG_STATE["handler"] is not None:
-            logging.getLogger().removeHandler(cli._LOG_STATE["handler"])
+        if core.log._LOG_STATE["handler"] is not None:
+            logging.getLogger().removeHandler(core.log._LOG_STATE["handler"])
         logging.captureWarnings(False)
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -205,9 +228,9 @@ def typed(*lines):
 def output() -> str:
     """Everything printed so far: to the sandboxed console and, while keys() has the full-screen view up, to the
     conversation it shows."""
-    said = cli.console.file.getvalue() if hasattr(cli.console.file, "getvalue") else ""
-    if cli.SCREEN is not None:
-        said = _KEYS.get("before", "") + cli.SCREEN.transcript.plain_text()
+    said = core.term.console.file.getvalue() if hasattr(core.term.console.file, "getvalue") else ""
+    if ui.view.SCREEN is not None:
+        said = _KEYS.get("before", "") + ui.view.SCREEN.transcript.plain_text()
     return said
 
 
@@ -248,15 +271,15 @@ def keys(*chunks):
     from prompt_toolkit.input import create_pipe_input
     from prompt_toolkit.output import DummyOutput
 
-    saved_io, saved_enabled, plain = dict(cli._UI_IO), cli._ui_enabled, cli.console
+    saved_io, saved_enabled, plain = dict(ui.widgets._UI_IO), ui.widgets._ui_enabled, core.term.console
     over = threading.Event()
     with create_pipe_input() as pipe:
-        cli._UI_IO.update(input=pipe, output=DummyOutput())
-        cli._ui_enabled = lambda: True
+        ui.widgets._UI_IO.update(input=pipe, output=DummyOutput())
+        ui.widgets._ui_enabled = lambda: True
         _KEYS["before"] = plain.file.getvalue()
         # what _run_fullscreen does, without taking stderr away from the test runner
-        screen = cli._Screen()
-        cli.SCREEN, cli.console = screen, screen.console
+        screen = ui.screen._Screen()
+        ui.view.SCREEN, core.term.console = screen, screen.console
         view = threading.Thread(target=lambda: screen.run(over.wait), daemon=True)
         view.start()
         end = time.monotonic() + 10
@@ -295,9 +318,9 @@ def keys(*chunks):
             typing.join(5)
             screen.close()
             view.join(5)
-            cli.SCREEN, cli.console = None, plain
+            ui.view.SCREEN, core.term.console = None, plain
             plain.file.write(screen.transcript.plain_text())
             _KEYS.clear()
-            cli._UI_IO.clear()
-            cli._UI_IO.update(saved_io)
-            cli._ui_enabled = saved_enabled
+            ui.widgets._UI_IO.clear()
+            ui.widgets._UI_IO.update(saved_io)
+            ui.widgets._ui_enabled = saved_enabled

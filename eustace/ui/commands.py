@@ -90,8 +90,8 @@ def _read_user_input(messages: list[dict], prefill: str = "") -> str:
     the box to change or send as it is (a request /undo took back); the plain prompt has no way to offer it."""
     ui.status._refresh_star()
     security.checkpoints._TURN["tokens"] = _estimate_tokens(messages)   # the top row's size; every change to the conversation ends here
-    if ui.screen.SCREEN is not None:
-        text = ui.screen.SCREEN.read_input(prefill)
+    if ui.view.SCREEN is not None:
+        text = ui.view.SCREEN.read_input(prefill)
         _show_user_message(text, f"{datetime.now():%H:%M}")
         return text
     badge = ("[bold red]ADMIN[/bold red] " if security.permissions.ELEVATED else "") + ("[bold yellow]AUTO[/bold yellow] " if security.permissions.PERMISSION_MODE == "auto" else "")
@@ -101,7 +101,7 @@ def _read_user_input(messages: list[dict], prefill: str = "") -> str:
 def _show_user_message(text: str, when: str = "") -> None:
     """Something the user typed, in the conversation: under a rule (with the time, when it is known) and marked
     in the full-screen view, after a > the way the plain prompt leaves it."""
-    if ui.screen.SCREEN is None:
+    if ui.view.SCREEN is None:
         core.term.console.print("[bold cyan]>[/bold cyan] " + escape(security.paths._sanitize_for_display(text)).replace("\n", "\n  "))
         return
     core.term.console.print()
@@ -167,7 +167,7 @@ def _cmd_copy(state: dict, arg: str) -> None:
     """/copy puts Eustace's last reply on the clipboard; /copy all, everything shown in the conversation."""
     if arg.strip().lower() == "all":
         # panels are padded to the window's width with spaces; none of that belongs on the clipboard
-        text = "\n".join(row.rstrip() for row in ui.screen.SCREEN.transcript.plain_text().split("\n")) if ui.screen.SCREEN is not None else "\n\n".join(
+        text = "\n".join(row.rstrip() for row in ui.view.SCREEN.plain_text().split("\n")) if ui.view.SCREEN is not None else "\n\n".join(
             _message_text(m) for m in state["messages"] if m.get("role") in ("user", "assistant") and _message_text(m).strip())
         what = "the conversation"
     elif arg.strip():
@@ -290,7 +290,7 @@ def _cmd_save(state: dict, arg: str) -> None:
 
 def _can_pick() -> bool:
     """True when a list can be chosen from with the arrow keys: in the full-screen view."""
-    return ui.screen.SCREEN is not None
+    return ui.view.SCREEN is not None
 
 
 def _session_line(item: dict) -> str:
@@ -337,10 +337,8 @@ REPLAY_REQUESTS = 30   # how many of a resumed conversation's requests are drawn
 def _clear_view(started: bool) -> None:
     """Empties the window for another conversation. started: whether that conversation has anything in it yet
     (the full-screen view keeps its side panel off the start screen)."""
-    if ui.screen.SCREEN is not None:
-        ui.screen.SCREEN.transcript.clear()
-        ui.screen.SCREEN.scroll, ui.screen.SCREEN.started = 0, started
-        ui.screen.SCREEN.set_preview("")
+    if ui.view.SCREEN is not None:
+        ui.view.SCREEN.clear(started)
     else:
         core.term.console.clear()
 
@@ -376,10 +374,10 @@ def _replay_conversation(messages: list[dict]) -> None:
                 if name in agent.calls.SELF_DESCRIBING_TOOLS:
                     continue
                 args = args if isinstance(args, dict) else {}
-                if ui.screen.SCREEN is None:
+                if ui.view.SCREEN is None:
                     core.term.console.print(f"  [yellow]●[/yellow] {agent.calls._summarize_args(name, args)}")
                 else:
-                    ui.screen._detail(f"  [yellow]●[/yellow] {agent.calls._summarize_args(name, args, plain=True)}")
+                    ui.view._detail(f"  [yellow]●[/yellow] {agent.calls._summarize_args(name, args, plain=True)}")
 
 
 def _open_conversation(state: dict, messages: list[dict]) -> None:
@@ -470,7 +468,7 @@ def _cmd_forget(state: dict, arg: str) -> None:
                          [("no", "No, keep it"), ("yes", "Yes, delete it")]) == "yes"
     else:
         core.term.console.print(f'  [bold yellow]Delete "{escape(title)}" for good? (y/N):[/bold yellow] ', end="")
-        sure = ui.screen._typed().strip().lower() in ("y", "yes")
+        sure = ui.view._typed().strip().lower() in ("y", "yes")
     if not sure:
         core.term.console.print("  [dim]Nothing deleted.[/dim]")
         return
@@ -633,7 +631,7 @@ def _cmd_undo(state: dict, arg: str) -> None:
     count = int(a) if a else 1
     if not a and len(options) > 1:
         numbered = [(str(i), label) for i, label in enumerate(options, 1)]
-        if ui.screen.SCREEN is not None:
+        if ui.view.SCREEN is not None:
             picked = ui.widgets._ask_menu("Go back to before which request? Newer ones are undone with it.", numbered)
         else:
             core.term.console.print("[bold cyan]What can be taken back, newest first:[/bold cyan]")
@@ -641,7 +639,7 @@ def _cmd_undo(state: dict, arg: str) -> None:
                 core.term.console.print(f"  [bold]{key}.[/bold] {escape(label)}")
             core.term.console.print("  [bold yellow]Go back to before which one? Newer ones are undone with it. "
                           "(Enter = 1, 0 = cancel):[/bold yellow] ", end="")
-            answer = ui.screen._typed().strip()
+            answer = ui.view._typed().strip()
             picked = None if answer == "0" else answer or "1"
         if not picked or not picked.isdigit() or not 1 <= int(picked) <= len(options):
             core.term.console.print("[dim]Undo cancelled.[/dim]")

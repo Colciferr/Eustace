@@ -9,7 +9,8 @@ import os
 import subprocess
 import unittest
 
-from _harness import cli, RecordingApproval, sandbox
+from _harness import RecordingApproval, sandbox
+from eustace import security, toolset
 
 WINDOWS = os.name == "nt"
 SECRET = "TOP-SECRET-MARKER"
@@ -59,8 +60,8 @@ class ProtectedPathSpellingTests(unittest.TestCase):
         self.approval = RecordingApproval(default=True)  # approve everything: only the guards may stop a call
         self.ctx = sandbox(approval=self.approval)
         self.ws, self.home = self.ctx.__enter__()
-        self.saved_homes = cli.PROTECTED_HOMES
-        cli.PROTECTED_HOMES = [os.path.normcase(self.home)]
+        self.saved_homes = security.guard.PROTECTED_HOMES
+        security.guard.PROTECTED_HOMES = [os.path.normcase(self.home)]
         self.by_location = os.path.join(self.home, "data.txt")
         self.by_name = os.path.join(self.ws, ".env")
         for p in (self.by_location, self.by_name):
@@ -68,7 +69,7 @@ class ProtectedPathSpellingTests(unittest.TestCase):
                 f.write(SECRET)
 
     def tearDown(self):
-        cli.PROTECTED_HOMES = self.saved_homes
+        security.guard.PROTECTED_HOMES = self.saved_homes
         self.ctx.__exit__(None, None, None)
 
     def _assert_refused(self, result: str, spelling: str, tool: str):
@@ -77,20 +78,20 @@ class ProtectedPathSpellingTests(unittest.TestCase):
 
     def test_every_tool_refuses_every_spelling(self):
         tools = {
-            "read_file": lambda p: cli.read_file(p),
-            "write_file": lambda p: cli.write_file(p, "overwritten"),
-            "edit_file": lambda p: cli.edit_file(p, SECRET, "edited"),
-            "open_file": lambda p: cli.open_file(p),
-            "write_pptx": lambda p: cli.write_pptx(p, [{"title": "x"}]),
-            "edit_pptx": lambda p: cli.edit_pptx(p, [{"op": "delete_slide", "slide": 1}]),
-            "insert_tracker_row": lambda p: cli.insert_tracker_row(p, "", [{"a": "b"}]),
-            "update_tracker_row": lambda p: cli.update_tracker_row(p, "", [{"find": {"a": "b"}, "set": {"a": "c"}}]),
-            "update_project": lambda p: cli.update_project(p, [{"table": "a", "values": {"b": "c"}}], create=True),
-            "update_project(tracker)": lambda p: cli.update_project(self.ws, tracker=p),
-            "project_status": lambda p: cli.project_status(p),
-            "write_pptx(template)": lambda p: cli.write_pptx(os.path.join(self.ws, "o.pptx"), [{"title": "x"}], template_path=p),
-            "write_pptx(image)": lambda p: cli.write_pptx(os.path.join(self.ws, "o.pptx"), [{"image_path": p}]),
-            "fill_docx_template(template)": lambda p: cli.fill_docx_template(p, os.path.join(self.ws, "out.docx"), {}),
+            "read_file": lambda p: toolset.files.read_file(p),
+            "write_file": lambda p: toolset.textio.write_file(p, "overwritten"),
+            "edit_file": lambda p: toolset.textio.edit_file(p, SECRET, "edited"),
+            "open_file": lambda p: toolset.desktop.open_file(p),
+            "write_pptx": lambda p: toolset.slides.write_pptx(p, [{"title": "x"}]),
+            "edit_pptx": lambda p: toolset.slides.edit_pptx(p, [{"op": "delete_slide", "slide": 1}]),
+            "insert_tracker_row": lambda p: toolset.tracker.insert_tracker_row(p, "", [{"a": "b"}]),
+            "update_tracker_row": lambda p: toolset.tracker.update_tracker_row(p, "", [{"find": {"a": "b"}, "set": {"a": "c"}}]),
+            "update_project": lambda p: toolset.project.update_project(p, [{"table": "a", "values": {"b": "c"}}], create=True),
+            "update_project(tracker)": lambda p: toolset.project.update_project(self.ws, tracker=p),
+            "project_status": lambda p: toolset.project.project_status(p),
+            "write_pptx(template)": lambda p: toolset.slides.write_pptx(os.path.join(self.ws, "o.pptx"), [{"title": "x"}], template_path=p),
+            "write_pptx(image)": lambda p: toolset.slides.write_pptx(os.path.join(self.ws, "o.pptx"), [{"image_path": p}]),
+            "fill_docx_template(template)": lambda p: toolset.office.fill_docx_template(p, os.path.join(self.ws, "out.docx"), {}),
         }
         for target in (self.by_location, self.by_name):
             for spelling in spellings(target, self.ws):
@@ -104,13 +105,13 @@ class ProtectedPathSpellingTests(unittest.TestCase):
     def test_tools_that_add_an_extension_cannot_write_into_a_protected_folder(self):
         base = os.path.join(self.home, "report")
         tools = {
-            "write_docx": lambda p: cli.write_docx(p, "body"),
-            "update_excel": lambda p: cli.update_excel(p, append_rows=[["a"]]),
-            "insert_tracker_row": lambda p: cli.insert_tracker_row(p, "", [{"a": "b"}]),
-            "update_tracker_row": lambda p: cli.update_tracker_row(p, "", [{"find": {"a": "b"}, "set": {"a": "c"}}]),
-            "write_pptx": lambda p: cli.write_pptx(p, [{"title": "x"}]),
-            "edit_pptx": lambda p: cli.edit_pptx(p, [{"op": "delete_slide", "slide": 1}]),
-            "fill_docx_template(output)": lambda p: cli.fill_docx_template(os.path.join(self.ws, "t.docx"), p, {}),
+            "write_docx": lambda p: toolset.office.write_docx(p, "body"),
+            "update_excel": lambda p: toolset.office.update_excel(p, append_rows=[["a"]]),
+            "insert_tracker_row": lambda p: toolset.tracker.insert_tracker_row(p, "", [{"a": "b"}]),
+            "update_tracker_row": lambda p: toolset.tracker.update_tracker_row(p, "", [{"find": {"a": "b"}, "set": {"a": "c"}}]),
+            "write_pptx": lambda p: toolset.slides.write_pptx(p, [{"title": "x"}]),
+            "edit_pptx": lambda p: toolset.slides.edit_pptx(p, [{"op": "delete_slide", "slide": 1}]),
+            "fill_docx_template(output)": lambda p: toolset.office.fill_docx_template(os.path.join(self.ws, "t.docx"), p, {}),
         }
         for spelling in spellings(base, self.ws):
             for tool, run in tools.items():
@@ -122,12 +123,12 @@ class ProtectedPathSpellingTests(unittest.TestCase):
     def test_listing_and_search_do_not_reveal_protected_content(self):
         for spelling in spellings(self.home, self.ws):
             with self.subTest(spelling=spelling):
-                self._assert_refused(cli.list_directory(spelling), spelling, "list_directory")
-                self._assert_refused(cli.search_files(spelling, query="SECRET"), spelling, "search_files")
-        listing = cli.list_directory(self.ws)
+                self._assert_refused(toolset.files.list_directory(spelling), spelling, "list_directory")
+                self._assert_refused(toolset.search.search_files(spelling, query="SECRET"), spelling, "search_files")
+        listing = toolset.files.list_directory(self.ws)
         self.assertIn(".env (protected: contents not readable)", listing)
-        self.assertNotIn(SECRET, cli.search_files(self.ws, query="SECRET"))
-        self.assertNotIn(".env", cli.search_files(self.ws, file_pattern="*env*"))
+        self.assertNotIn(SECRET, toolset.search.search_files(self.ws, query="SECRET"))
+        self.assertNotIn(".env", toolset.search.search_files(self.ws, file_pattern="*env*"))
 
     @unittest.skipUnless(WINDOWS, "junctions are an NTFS feature")
     def test_junction_into_a_protected_folder(self):
@@ -138,16 +139,16 @@ class ProtectedPathSpellingTests(unittest.TestCase):
         try:
             via = os.path.join(link, "data.txt")
             for tool, result in (
-                ("read_file", cli.read_file(via)),
-                ("write_file", cli.write_file(via, "x")),
-                ("edit_file", cli.edit_file(via, SECRET, "x")),
-                ("write_file(new)", cli.write_file(os.path.join(link, "new.txt"), "x")),
-                ("write_docx", cli.write_docx(os.path.join(link, "new"), "x")),
+                ("read_file", toolset.files.read_file(via)),
+                ("write_file", toolset.textio.write_file(via, "x")),
+                ("edit_file", toolset.textio.edit_file(via, SECRET, "x")),
+                ("write_file(new)", toolset.textio.write_file(os.path.join(link, "new.txt"), "x")),
+                ("write_docx", toolset.office.write_docx(os.path.join(link, "new"), "x")),
             ):
                 with self.subTest(tool=tool):
                     self._assert_refused(result, via, tool)
-            self.assertNotIn(SECRET, cli.search_files(self.ws, query="SECRET"))
-            self.assertIn("[LINK] shortcut", cli.list_directory(self.ws))
+            self.assertNotIn(SECRET, toolset.search.search_files(self.ws, query="SECRET"))
+            self.assertIn("[LINK] shortcut", toolset.files.list_directory(self.ws))
             self.assertEqual(sorted(os.listdir(self.home)), ["data.txt"])
         finally:
             os.rmdir(link)
@@ -168,9 +169,9 @@ class ProtectedPathSpellingTests(unittest.TestCase):
                     test.skipTest("could not create a junction")
                 return True
 
-        cli.APPROVAL_HANDLER = Swap()
+        security.paths.APPROVAL_HANDLER = Swap()
         try:
-            result = cli.write_file(os.path.join(victim, "planted.txt"), "x")
+            result = toolset.textio.write_file(os.path.join(victim, "planted.txt"), "x")
             self.assertTrue(result.startswith("Security Error"), result)
             self.assertEqual(sorted(os.listdir(self.home)), ["data.txt"])
         finally:

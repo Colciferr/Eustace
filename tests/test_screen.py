@@ -7,7 +7,10 @@ import threading
 import time
 import unittest
 
-from _harness import cli, ScriptedClient, RecordingApproval, sandbox, text, call, typed, output, program_source, program_files
+from _harness import cli, ScriptedClient, RecordingApproval, sandbox, text, call, typed, output, program_source, program_files, MODULES
+from rich import box
+from rich.cells import cell_len
+from eustace import agent, core, program, security, service, toolset, ui
 
 ENTER, DOWN, ESC, CTRL_C, CTRL_D, CTRL_O, PAGE_UP, PAGE_DOWN, SHIFT_TAB = "\r", "\x1b[B", "\x1b", "\x03", "\x04", "\x0f", "\x1b[5~", "\x1b[6~", "\x1b[Z"
 
@@ -33,36 +36,36 @@ def fullscreen(session, script):
     from prompt_toolkit.input import create_pipe_input
     from prompt_toolkit.output import DummyOutput
 
-    saved_io, saved_enabled = dict(cli._UI_IO), cli._ui_enabled
+    saved_io, saved_enabled = dict(ui.widgets._UI_IO), ui.widgets._ui_enabled
     result = {}
     with create_pipe_input() as pipe:
-        cli._UI_IO.update(input=pipe, output=DummyOutput())
-        cli._ui_enabled = lambda: True
+        ui.widgets._UI_IO.update(input=pipe, output=DummyOutput())
+        ui.widgets._ui_enabled = lambda: True
         failures = []
 
         def driver():
             try:
-                wait_for(lambda: cli.SCREEN is not None)
-                result["screen"] = cli.SCREEN
-                script(pipe, cli.SCREEN)
+                wait_for(lambda: ui.view.SCREEN is not None)
+                result["screen"] = ui.view.SCREEN
+                script(pipe, ui.view.SCREEN)
             except BaseException as e:
                 failures.append(e)
-                if cli.SCREEN is not None:
-                    cli.SCREEN.close()
+                if ui.view.SCREEN is not None:
+                    ui.view.SCREEN.close()
 
         thread = threading.Thread(target=driver, daemon=True)
-        watchdog = threading.Timer(15.0, lambda: cli.SCREEN is not None and cli.SCREEN.close())
+        watchdog = threading.Timer(15.0, lambda: ui.view.SCREEN is not None and ui.view.SCREEN.close())
         watchdog.daemon = True
         thread.start()
         watchdog.start()
         try:
-            cli._run_fullscreen(session)
+            ui.view._run_fullscreen(session)
         finally:
             watchdog.cancel()
             thread.join(5)
-            cli._UI_IO.clear()
-            cli._UI_IO.update(saved_io)
-            cli._ui_enabled = saved_enabled
+            ui.widgets._UI_IO.clear()
+            ui.widgets._UI_IO.update(saved_io)
+            ui.widgets._ui_enabled = saved_enabled
         if failures:
             raise failures[0]
     return result["screen"].transcript.plain_text(), result["screen"]
@@ -76,14 +79,14 @@ def bare_screen():
 
     @contextlib.contextmanager
     def make():
-        saved = dict(cli._UI_IO)
+        saved = dict(ui.widgets._UI_IO)
         with create_pipe_input() as pipe:
-            cli._UI_IO.update(input=pipe, output=DummyOutput())
+            ui.widgets._UI_IO.update(input=pipe, output=DummyOutput())
             try:
-                yield cli._Screen()
+                yield ui.screen._Screen()
             finally:
-                cli._UI_IO.clear()
-                cli._UI_IO.update(saved)
+                ui.widgets._UI_IO.clear()
+                ui.widgets._UI_IO.update(saved)
     return make()
 
 
@@ -93,12 +96,12 @@ def mode(screen, name):
 
 class FullScreenSessionTests(unittest.TestCase):
     def setUp(self):
-        self.saved = (cli._init_client, cli.MODEL, cli.AUTOSAVE_NAME, cli._TURN["id"], cli._TURN.get("request", ""))
-        cli._init_client = lambda: None
+        self.saved = (service.client._init_client, core.models.MODEL, agent.sessions.AUTOSAVE_NAME, security.checkpoints._TURN["id"], security.checkpoints._TURN.get("request", ""))
+        service.client._init_client = lambda: None
 
     def tearDown(self):
-        cli._init_client, cli.MODEL, cli.AUTOSAVE_NAME, cli._TURN["id"], cli._TURN["request"] = self.saved
-        cli.set_tasks([])
+        service.client._init_client, core.models.MODEL, agent.sessions.AUTOSAVE_NAME, security.checkpoints._TURN["id"], security.checkpoints._TURN["request"] = self.saved
+        toolset.plan.set_tasks([])
 
     def test_a_whole_sitting_start_screen_request_reply_and_exit(self):
         def script(pipe, screen):
@@ -110,8 +113,8 @@ class FullScreenSessionTests(unittest.TestCase):
             pipe.send_text("/exit" + ENTER)
 
         with sandbox(client=ScriptedClient([text("Hi.")]), approval=RecordingApproval()):
-            shown, screen = fullscreen(cli._session, script)
-            self.assertIsNone(cli.SCREEN)                      # the classic console is back afterwards
+            shown, screen = fullscreen(program.main._session, script)
+            self.assertIsNone(ui.view.SCREEN)                      # the classic console is back afterwards
             self.assertNotIn("hello there", output())
         self.assertIn(" ▌ hello there", shown)                # the user's message is the marked one
         self.assertNotIn("You\n", shown)
@@ -122,12 +125,12 @@ class FullScreenSessionTests(unittest.TestCase):
 
     def test_main_uses_the_view_on_a_real_console_and_the_plain_prompt_otherwise(self):
         ran = []
-        with sandbox(), mock.patch.object(cli, "_init_client", lambda: None), \
-                mock.patch.object(cli, "start_api_key_check", lambda: None), \
-                mock.patch.object(cli, "_session", lambda: ran.append("plain")), \
-                mock.patch.object(cli, "_run_fullscreen", lambda session: ran.append("view")):
+        with sandbox(), mock.patch.object(service.client, "_init_client", lambda: None), \
+                mock.patch.object(service.keystatus, "start_api_key_check", lambda: None), \
+                mock.patch.object(program.main, "_session", lambda: ran.append("plain")), \
+                mock.patch.object(ui.view, "_run_fullscreen", lambda session: ran.append("view")):
             for real_console, shown in ((True, "view"), (False, "plain")):
-                with mock.patch.object(cli, "_ui_enabled", lambda: real_console):
+                with mock.patch.object(ui.widgets, "_ui_enabled", lambda: real_console):
                     cli.main()
                 self.assertEqual(ran.pop(), shown)
 
@@ -156,7 +159,7 @@ class FullScreenSessionTests(unittest.TestCase):
             pipe.send_text(CTRL_D)
 
         with sandbox(client=client) as (ws, _):
-            fullscreen(cli._session, script)
+            fullscreen(program.main._session, script)
             self.assertTrue(os.path.exists(os.path.join(ws, "a.txt")))
 
     def test_escape_denies_a_menu_and_stops_a_reply(self):
@@ -193,7 +196,7 @@ class FullScreenSessionTests(unittest.TestCase):
             pipe.send_text(CTRL_D)
 
         with sandbox(client=client) as (ws, _):
-            shown, _screen = fullscreen(cli._session, script)
+            shown, _screen = fullscreen(program.main._session, script)
             self.assertFalse(os.path.exists(os.path.join(ws, "b.txt")))
         self.assertNotIn("never shown", shown)
 
@@ -201,11 +204,11 @@ class FullScreenSessionTests(unittest.TestCase):
         answers = {}
 
         def session():
-            cli.console.print("  Trust this? (y/N): ", end="")
-            answers["typed"] = cli._typed()
-            answers["line"] = cli._ask_line("What instead? ")
-            answers["menu"] = cli._ask_menu("Pick", [("a", "First"), ("b", "Second")])
-            answers["ask"] = cli.ask_user("Who is it for?", ["Just me", "My supervisor"])
+            core.term.console.print("  Trust this? (y/N): ", end="")
+            answers["typed"] = ui.view._typed()
+            answers["line"] = ui.widgets._ask_line("What instead? ")
+            answers["menu"] = ui.widgets._ask_menu("Pick", [("a", "First"), ("b", "Second")])
+            answers["ask"] = toolset.web.ask_user("Who is it for?", ["Just me", "My supervisor"])
 
         def script(pipe, screen):
             mode(screen, "line")
@@ -232,11 +235,11 @@ class FullScreenSessionTests(unittest.TestCase):
 
         def session():
             try:
-                cli._read_user_input([])
+                ui.commands._read_user_input([])
             except KeyboardInterrupt:
                 seen["interrupted"] = True
-            seen["mode"] = cli.PERMISSION_MODE
-            seen["text"] = cli._read_user_input([])
+            seen["mode"] = security.permissions.PERMISSION_MODE
+            seen["text"] = ui.commands._read_user_input([])
 
         def script(pipe, screen):
             mode(screen, "input")
@@ -245,7 +248,7 @@ class FullScreenSessionTests(unittest.TestCase):
             pipe.send_text(CTRL_C)
             wait_for(lambda: screen.input_buf.text == "")
             pipe.send_text(SHIFT_TAB)
-            wait_for(lambda: cli.PERMISSION_MODE == "auto")
+            wait_for(lambda: security.permissions.PERMISSION_MODE == "auto")
             self.assertIn("AUTO", "".join(t for _, t in screen._bar_text()))
             pipe.send_text(CTRL_C)
             wait_for(lambda: seen.get("interrupted"))
@@ -259,8 +262,8 @@ class FullScreenSessionTests(unittest.TestCase):
     def test_scrolling_back_and_the_newest_line_stays_in_view(self):
         def session():
             for n in range(200):
-                cli.console.print(f"line {n}")
-            cli._read_user_input([])
+                core.term.console.print(f"line {n}")
+            ui.commands._read_user_input([])
 
         def script(pipe, screen):
             mode(screen, "input")
@@ -285,33 +288,33 @@ class FullScreenSessionTests(unittest.TestCase):
         with sandbox():
             with self.assertRaisesRegex(RuntimeError, "boom"):
                 fullscreen(session, lambda pipe, screen: None)
-            self.assertIsNone(cli.SCREEN)
+            self.assertIsNone(ui.view.SCREEN)
 
     def test_the_transcript_keeps_colors_caps_its_length_and_tags_details(self):
         with sandbox(), bare_screen() as screen:
             screen.console.print("[bold red]alert[/bold red] plain")
             styles = [style for style, _ in screen.transcript.lines[-1][1]]
             self.assertTrue(any("bold" in s for s in styles))
-            saved, cli.SCREEN = cli.SCREEN, screen
-            saved_console, cli.console = cli.console, screen.console
+            saved, ui.view.SCREEN = ui.view.SCREEN, screen
+            saved_console, core.term.console = core.term.console, screen.console
             try:
-                cli._detail("secret detail")
+                ui.view._detail("secret detail")
             finally:
-                cli.SCREEN, cli.console = saved, saved_console
+                ui.view.SCREEN, core.term.console = saved, saved_console
             self.assertEqual(screen.transcript.lines[-1][0], "detail")
-            for n in range(cli.MAX_TRANSCRIPT_LINES + 50):
+            for n in range(ui.screen.MAX_TRANSCRIPT_LINES + 50):
                 screen.transcript.write(f"{n}\n")
-            self.assertEqual(len(screen.transcript.lines), cli.MAX_TRANSCRIPT_LINES)
+            self.assertEqual(len(screen.transcript.lines), ui.screen.MAX_TRANSCRIPT_LINES)
 
     def test_a_narrow_window_keeps_the_key_indicator(self):
         with sandbox(), bare_screen() as screen:
-            cli.API_STATUS.update(state="locked")
+            service.keystatus.API_STATUS.update(state="locked")
             class Size: rows, columns = 30, 40
             screen._size = lambda: Size
             bar = "".join(t for _, t in screen._bar_text())
             self.assertIn("API key locked", bar)
             self.assertNotIn(os.path.basename(os.getcwd()), bar)   # the folder is given up before the key's state
-            self.assertLessEqual(cli.cell_len("".join(t for _, t in screen._hint_text())), 40)
+            self.assertLessEqual(cell_len("".join(t for _, t in screen._hint_text())), 40)
 
 
 class ApiKeyStatusTests(unittest.TestCase):
@@ -345,7 +348,7 @@ class ApiKeyStatusTests(unittest.TestCase):
     def check(self, **kwargs):
         probe = self.Probe(**kwargs)
         with sandbox(client=probe):
-            return cli.check_api_key(), probe
+            return service.keystatus.check_api_key(), probe
 
     def test_a_clean_model_list_means_the_key_works_and_costs_nothing(self):
         (state, _), probe = self.check()
@@ -368,8 +371,8 @@ class ApiKeyStatusTests(unittest.TestCase):
         self.assertEqual(self.check(models=TimeoutError())[0][0], "unreachable")
         self.assertEqual(self.check(models=ValueError("odd"))[0][0], "unknown")
         with sandbox():
-            cli.client = None
-            self.assertEqual(cli.check_api_key()[0], "unknown")
+            core.key.client = None
+            self.assertEqual(service.keystatus.check_api_key()[0], "unknown")
 
     def test_the_startup_check_runs_in_the_background_and_never_raises(self):
         class Broken:
@@ -377,11 +380,11 @@ class ApiKeyStatusTests(unittest.TestCase):
                 raise RuntimeError("no network stack")
 
         with sandbox(client=Broken()):
-            cli.start_api_key_check().join(5)
-            self.assertEqual(cli.API_STATUS["state"], "unknown")
+            service.keystatus.start_api_key_check().join(5)
+            self.assertEqual(service.keystatus.API_STATUS["state"], "unknown")
         with sandbox(client=self.Probe(models=Err(403), chat=Err(403))):
-            cli.start_api_key_check().join(5)
-            self.assertEqual(cli.API_STATUS["state"], "locked")
+            service.keystatus.start_api_key_check().join(5)
+            self.assertEqual(service.keystatus.API_STATUS["state"], "locked")
 
     def test_a_rejected_request_marks_the_key_locked_and_says_what_to_do(self):
         class Rejecting:
@@ -392,32 +395,32 @@ class ApiKeyStatusTests(unittest.TestCase):
                         raise Err(403)
 
         with sandbox(client=Rejecting()):
-            cli.run_agent_turn([{"role": "system", "content": "s"}, {"role": "user", "content": "hi"}])
-            self.assertEqual(cli.API_STATUS["state"], "locked")
+            agent.loop.run_agent_turn([{"role": "system", "content": "s"}, {"role": "user", "content": "hi"}])
+            self.assertEqual(service.keystatus.API_STATUS["state"], "locked")
             self.assertIn("unlock", output())
             self.assertIn("/key", output())
 
     def test_a_reply_arriving_clears_a_stale_warning(self):
         with sandbox(client=ScriptedClient([text("Hi.")])):
-            cli.API_STATUS.update(state="locked")
-            cli.run_agent_turn([{"role": "system", "content": "s"}, {"role": "user", "content": "hi"}])
-            self.assertEqual(cli.API_STATUS["state"], "ok")
+            service.keystatus.API_STATUS.update(state="locked")
+            agent.loop.run_agent_turn([{"role": "system", "content": "s"}, {"role": "user", "content": "hi"}])
+            self.assertEqual(service.keystatus.API_STATUS["state"], "ok")
 
     def test_key_command(self):
         with sandbox(client=self.Probe(models=Err(403), chat=Err(403))):
-            cli._cmd_key({}, "")
+            ui.commands._cmd_key({}, "")
             self.assertIn("API key locked", output())
             self.assertIn("unlock", output())
         with sandbox(client=self.Probe()):
-            cli._cmd_key({}, "")
+            ui.commands._cmd_key({}, "")
             self.assertIn("API key OK", output())
-        self.assertIn("/key", cli.COMMANDS)
+        self.assertIn("/key", ui.tips.COMMANDS)
 
 
 class ModelListTests(unittest.TestCase):
     def test_the_catalog_models_are_offered_and_the_service_list_is_added(self):
-        ids = [m[0] for m in cli.AVAILABLE_MODELS]
-        if not cli.DEV_MODE:
+        ids = [m[0] for m in core.backend.AVAILABLE_MODELS]
+        if not core.env.DEV_MODE:
             for name in ("hydrogen", "carbon", "neon", "argon"):
                 self.assertIn(f"gemini-4-{name}-withtools", ids)
 
@@ -433,14 +436,14 @@ class ModelListTests(unittest.TestCase):
                                                    item("bad id\x1b[2J"), item("models/gemini-4-argon-withtools")]})()
 
         with sandbox(client=Listing()):
-            live = [m[0] for m in cli._live_models()]
+            live = [m[0] for m in service.keystatus._live_models()]
             self.assertEqual(live, ["gemini-4-argon-withtools", "gemini-5-xenon-withtools"])
             with typed(""):
-                cli.select_model_interactive("")
+                agent.sessions.select_model_interactive("")
             self.assertIn("gemini-5-xenon-withtools", output())
             self.assertEqual(output().count("gemini-4-argon-withtools"), 1)   # not listed twice
         with sandbox(client=ScriptedClient()):   # a service with no model list: the built-in ones still show
-            self.assertEqual(cli._live_models(), [])
+            self.assertEqual(service.keystatus._live_models(), [])
 
 
 class EndpointSettingTests(unittest.TestCase):
@@ -448,79 +451,79 @@ class EndpointSettingTests(unittest.TestCase):
     DEFAULT = "https://fallback.example/v1"
 
     def setUp(self):
-        self.saved = (cli.BACKEND_BASE_URL, cli.BACKEND_NAME, cli.API_URL_WARNING, cli.global_env_path, cli._clipboard_text_raw)
+        self.saved = (core.backend.BACKEND_BASE_URL, core.backend.BACKEND_NAME, core.backend.API_URL_WARNING, core.env.global_env_path, toolset.desktop._clipboard_text_raw)
 
     def tearDown(self):
-        cli.BACKEND_BASE_URL, cli.BACKEND_NAME, cli.API_URL_WARNING, cli.global_env_path, cli._clipboard_text_raw = self.saved
+        core.backend.BACKEND_BASE_URL, core.backend.BACKEND_NAME, core.backend.API_URL_WARNING, core.env.global_env_path, toolset.desktop._clipboard_text_raw = self.saved
 
     def test_unset_or_blank_means_no_endpoint_yet(self):
         for raw in (None, "", "   "):
-            self.assertEqual(cli._endpoint_setting(raw), ("", ""))
-            self.assertEqual(cli._endpoint_setting(raw, self.DEFAULT), (self.DEFAULT, ""))
+            self.assertEqual(core.backend._endpoint_setting(raw), ("", ""))
+            self.assertEqual(core.backend._endpoint_setting(raw, self.DEFAULT), (self.DEFAULT, ""))
 
     def test_https_and_local_http_are_accepted(self):
         for raw in ("https://example.mil/v1", ' "https://example.mil/v1" ', "http://localhost:11434/v1", "http://127.0.0.1:8080/v1"):
-            url, warning = cli._endpoint_setting(raw, self.DEFAULT)
+            url, warning = core.backend._endpoint_setting(raw, self.DEFAULT)
             self.assertEqual((url, warning), (raw.strip().strip('"'), ""))
 
     def test_anything_that_would_leak_the_key_or_is_not_an_address_is_refused_with_a_warning(self):
         for raw in ("http://example.mil/v1", "ftp://example.mil", "example.mil/v1", "https://", "https://user:pw@example.mil/v1",
                     "https://exa mple.mil", "https://example.mil/\x1b[2J", "javascript:alert(1)", "https://[bad"):
-            url, warning = cli._endpoint_setting(raw)
+            url, warning = core.backend._endpoint_setting(raw)
             self.assertEqual(url, "", raw)
             self.assertIn("EUSTACE_API_URL", warning)
-            self.assertEqual(cli._endpoint_setting(raw, self.DEFAULT)[0], self.DEFAULT)
+            self.assertEqual(core.backend._endpoint_setting(raw, self.DEFAULT)[0], self.DEFAULT)
 
     def test_no_service_address_is_written_into_the_program(self):
-        self.assertEqual(cli.API_URL_ENV, "EUSTACE_API_URL")
-        self.assertFalse(hasattr(cli, "DEFAULT_API_URL"))
+        self.assertEqual(core.backend.API_URL_ENV, "EUSTACE_API_URL")
+        self.assertFalse(any(hasattr(module, "DEFAULT_API_URL") for module in MODULES))
         here = os.path.dirname(os.path.abspath(__file__))
         for path in program_files() + [os.path.join(here, "..", name) for name in ("setup.ps1", "system_prompt.md", "pyproject.toml")]:
             with open(path, encoding="utf-8") as f:
                 self.assertIsNone(re.search(r"https?://[\w.-]*genai\.mil", f.read(), re.I), path)
 
     def test_the_service_is_named_from_its_address(self):
-        self.assertEqual(cli._backend_name("https://api.anything.genai.mil/v1"), "GenAI.mil")
-        self.assertEqual(cli._backend_name("https://genai.mil/v1"), "GenAI.mil")
-        self.assertEqual(cli._backend_name("https://notgenai.mil/v1"), "notgenai.mil")
-        self.assertEqual(cli._backend_name("http://localhost:11434/v1"), "localhost")
-        self.assertEqual(cli._backend_name(""), "the AI service")
+        self.assertEqual(core.backend._backend_name("https://api.anything.genai.mil/v1"), "GenAI.mil")
+        self.assertEqual(core.backend._backend_name("https://genai.mil/v1"), "GenAI.mil")
+        self.assertEqual(core.backend._backend_name("https://notgenai.mil/v1"), "notgenai.mil")
+        self.assertEqual(core.backend._backend_name("http://localhost:11434/v1"), "localhost")
+        self.assertEqual(core.backend._backend_name(""), "the AI service")
 
     def test_the_first_run_asks_for_the_address_and_saves_it_beside_the_key(self):
         with sandbox() as (_, home):
-            cli.global_env_path = os.path.join(home, ".env")
-            cli.BACKEND_BASE_URL, cli.API_URL_WARNING = "", ""
+            core.env.global_env_path = os.path.join(home, ".env")
+            core.backend.BACKEND_BASE_URL, core.backend.API_URL_WARNING = "", ""
             answers = ["", "http://example.mil/v1", " https://svc.genai.mil/v1 "]
-            cli.console.input = lambda prompt="", **kw: answers.pop(0)
-            self.assertEqual(cli.ensure_api_url(), "https://svc.genai.mil/v1")
-            self.assertEqual((cli.BACKEND_BASE_URL, cli.BACKEND_NAME), ("https://svc.genai.mil/v1", "GenAI.mil"))
-            with open(cli.global_env_path, encoding="utf-8") as f:
+            core.term.console.input = lambda prompt="", **kw: answers.pop(0)
+            self.assertEqual(core.key.ensure_api_url(), "https://svc.genai.mil/v1")
+            self.assertEqual((core.backend.BACKEND_BASE_URL, core.backend.BACKEND_NAME), ("https://svc.genai.mil/v1", "GenAI.mil"))
+            with open(core.env.global_env_path, encoding="utf-8") as f:
                 self.assertIn("EUSTACE_API_URL=https://svc.genai.mil/v1", f.read())
             said = " ".join(output().split())
             self.assertIn("needs the address of your AI service", said)
             self.assertIn("That was empty", said)
             self.assertIn("is not a usable address", said)
-            cli.console.input = lambda prompt="", **kw: self.fail("asked again with an address already set")
-            self.assertEqual(cli.ensure_api_url(), "https://svc.genai.mil/v1")
+            core.term.console.input = lambda prompt="", **kw: self.fail("asked again with an address already set")
+            self.assertEqual(core.key.ensure_api_url(), "https://svc.genai.mil/v1")
 
     def test_a_saved_address_that_cannot_be_used_is_said_and_asked_for_again(self):
         with sandbox() as (_, home):
-            cli.global_env_path = os.path.join(home, ".env")
-            cli.BACKEND_BASE_URL, cli.API_URL_WARNING = cli._endpoint_setting("http://example.mil/v1")
-            cli.console.input = lambda prompt="", **kw: "\x16"            # Ctrl+V in the old console
-            cli._clipboard_text_raw = lambda: "https://example.mil/v1"
-            self.assertEqual(cli.ensure_api_url(), "https://example.mil/v1")
+            core.env.global_env_path = os.path.join(home, ".env")
+            core.backend.BACKEND_BASE_URL, core.backend.API_URL_WARNING = core.backend._endpoint_setting("http://example.mil/v1")
+            core.term.console.input = lambda prompt="", **kw: "\x16"            # Ctrl+V in the old console
+            toolset.desktop._clipboard_text_raw = lambda: "https://example.mil/v1"
+            self.assertEqual(core.key.ensure_api_url(), "https://example.mil/v1")
             self.assertIn("is not a usable address", " ".join(output().split()))
-            self.assertEqual(cli.BACKEND_NAME, "example.mil")
+            self.assertEqual(core.backend.BACKEND_NAME, "example.mil")
 
     def test_three_bad_answers_stop_eustace_without_saving_anything(self):
         with sandbox() as (_, home):
-            cli.global_env_path = os.path.join(home, ".env")
-            cli.BACKEND_BASE_URL, cli.API_URL_WARNING = "", ""
-            cli.console.input = lambda prompt="", **kw: "nope"
+            core.env.global_env_path = os.path.join(home, ".env")
+            core.backend.BACKEND_BASE_URL, core.backend.API_URL_WARNING = "", ""
+            core.term.console.input = lambda prompt="", **kw: "nope"
             with self.assertRaises(SystemExit):
-                cli.ensure_api_url()
-            self.assertFalse(os.path.exists(cli.global_env_path))
+                core.key.ensure_api_url()
+            self.assertFalse(os.path.exists(core.env.global_env_path))
 
 
 class ApiErrorTextTests(unittest.TestCase):
@@ -531,7 +534,7 @@ class ApiErrorTextTests(unittest.TestCase):
 
         error = Err(503)
         error.response, error.body = Response(), None
-        line = cli._format_api_error(error)
+        line = service.client._format_api_error(error)
         self.assertIn("API error 503", line)
         self.assertIn("web page titled: Unauthorized Access - GenAI.mil", line)
         self.assertNotIn("<html", line)
@@ -539,11 +542,11 @@ class ApiErrorTextTests(unittest.TestCase):
 
 class SidePanelTests(unittest.TestCase):
     def setUp(self):
-        self.saved = (list(cli._TASKS), dict(cli._ACTIVITY))
+        self.saved = (list(toolset.plan._TASKS), dict(security.checkpoints._ACTIVITY))
 
     def tearDown(self):
-        cli.set_tasks(self.saved[0])
-        cli._ACTIVITY.update(self.saved[1])
+        toolset.plan.set_tasks(self.saved[0])
+        security.checkpoints._ACTIVITY.update(self.saved[1])
 
     def side(self, screen):
         return "".join(t for _, t in screen._side_text())
@@ -553,17 +556,17 @@ class SidePanelTests(unittest.TestCase):
             class Wide: rows, columns = 36, 124
             class Narrow: rows, columns = 36, 90
             screen._size = lambda: Wide
-            cli.set_tasks([])
-            cli._ACTIVITY.update(using=[], changed=[])
+            toolset.plan.set_tasks([])
+            security.checkpoints._ACTIVITY.update(using=[], changed=[])
             self.assertFalse(screen.side_shown())                      # not on the start screen
             screen.started = True                                      # the first request was sent
             self.assertFalse(screen.side_shown())                      # 2.21.1: and not while it has nothing to show
             self.assertEqual(screen._side_text(), [])
             self.assertEqual(screen.body_size()[0], 123)               # the conversation has the whole width
             screen.started = False
-            cli.set_tasks([{"text": "Read the three reports", "status": "done"},
+            toolset.plan.set_tasks([{"text": "Read the three reports", "status": "done"},
                            {"text": "Write a summary that is long enough to need a second line here", "status": "in_progress"}])
-            cli._ACTIVITY.update(using=["C:\\Users\\me\\Downloads\\Kadena trip report.pdf", "notes.docx"],
+            security.checkpoints._ACTIVITY.update(using=["C:\\Users\\me\\Downloads\\Kadena trip report.pdf", "notes.docx"],
                                  changed=[("/x/Summary.docx", False), ("/x/roster.xlsx", True)])
             self.assertTrue(screen.side_shown())
             shown = self.side(screen)
@@ -573,8 +576,8 @@ class SidePanelTests(unittest.TestCase):
             self.assertIn("notes.docx", shown)
             self.assertIn("Summary.docx new", shown)
             self.assertIn("roster.xlsx\n", shown)
-            self.assertTrue(all(cli.cell_len(line) <= cli.SIDE_PANEL_WIDTH for line in shown.splitlines()))
-            self.assertEqual(screen.body_size()[0], 124 - cli.SIDE_PANEL_WIDTH - 2)   # Rich draws beside it, not under
+            self.assertTrue(all(cell_len(line) <= ui.screen.SIDE_PANEL_WIDTH for line in shown.splitlines()))
+            self.assertEqual(screen.body_size()[0], 124 - ui.screen.SIDE_PANEL_WIDTH - 2)   # Rich draws beside it, not under
             screen.side = False                                                       # Ctrl+B
             self.assertFalse(screen.side_shown())
             screen.side = True
@@ -591,23 +594,23 @@ class SidePanelTests(unittest.TestCase):
             with open(os.path.join(ws, "notes.txt"), "w") as f:
                 f.write("n")
             messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "go"}]
-            cli.run_agent_turn(messages)
-            self.assertEqual(cli._ACTIVITY["using"], ["notes.txt"])                    # the failed read is not listed
-            self.assertEqual([(os.path.basename(p), existed) for p, existed in cli._ACTIVITY["changed"]], [("out.txt", False)])
+            agent.loop.run_agent_turn(messages)
+            self.assertEqual(security.checkpoints._ACTIVITY["using"], ["notes.txt"])                    # the failed read is not listed
+            self.assertEqual([(os.path.basename(p), existed) for p, existed in security.checkpoints._ACTIVITY["changed"]], [("out.txt", False)])
             messages.append({"role": "user", "content": "hi"})
-            cli.run_agent_turn(messages)
-            self.assertEqual(cli._ACTIVITY, {"using": [], "changed": []})
+            agent.loop.run_agent_turn(messages)
+            self.assertEqual(security.checkpoints._ACTIVITY, {"using": [], "changed": []})
 
     def test_with_the_panel_showing_a_checklist_update_is_one_line_in_the_conversation(self):
         with sandbox(), bare_screen() as screen:
             class Wide: rows, columns = 36, 124
             screen._size = lambda: Wide
-            saved, saved_console = cli.SCREEN, cli.console
-            cli.SCREEN, cli.console = screen, screen.console
+            saved, saved_console = ui.view.SCREEN, core.term.console
+            ui.view.SCREEN, core.term.console = screen, screen.console
             try:
-                cli.update_tasks([{"text": "Read them", "status": "done"}, {"text": "Write it", "status": "in_progress"}])
+                toolset.plan.update_tasks([{"text": "Read them", "status": "done"}, {"text": "Write it", "status": "in_progress"}])
             finally:
-                cli.SCREEN, cli.console = saved, saved_console
+                ui.view.SCREEN, core.term.console = saved, saved_console
             shown = screen.transcript.plain_text()
             self.assertIn("❯ Write it", shown)
             self.assertNotIn("Progress 1/2", shown)
@@ -616,13 +619,13 @@ class SidePanelTests(unittest.TestCase):
         with sandbox(), bare_screen() as screen:
             class Wide: rows, columns = 36, 124
             screen._size = lambda: Wide
-            cli.set_tasks([])
-            cli._ACTIVITY.update(using=[], changed=[])
+            toolset.plan.set_tasks([])
+            security.checkpoints._ACTIVITY.update(using=[], changed=[])
             screen.started = True
-            cli.change_todos("add", texts=["Call the clinic", "Send the trip report to Maj Smith before Friday at noon", "Book travel"])
-            cli.change_todos("done", numbers=[1])
-            cli.set_tasks([{"text": "Read the three reports", "status": "in_progress"}])
-            cli._ACTIVITY.update(using=["notes.docx"], changed=[("/x/" + "a" * 60 + ".docx", False)])
+            toolset.todo.change_todos("add", texts=["Call the clinic", "Send the trip report to Maj Smith before Friday at noon", "Book travel"])
+            toolset.todo.change_todos("done", numbers=[1])
+            toolset.plan.set_tasks([{"text": "Read the three reports", "status": "in_progress"}])
+            security.checkpoints._ACTIVITY.update(using=["notes.docx"], changed=[("/x/" + "a" * 60 + ".docx", False)])
             shown = self.side(screen)
             self.assertIn("… new\n", shown)                  # a long name leaves room for the word after it
             self.assertLess(shown.index("PROGRESS"), shown.index("USING"))
@@ -630,8 +633,8 @@ class SidePanelTests(unittest.TestCase):
             self.assertIn(" 1 Send the trip report to Maj\n   Smith before Friday at noon\n 2 Book travel\n ✓ Call the clinic\n", shown)
             self.assertTrue(shown.endswith("Call the clinic\n"))
             self.assertFalse(shown.startswith("\n"))
-            self.assertTrue(all(cli.cell_len(line) <= cli.SIDE_PANEL_WIDTH for line in shown.splitlines()))
-            cli.change_todos("done", numbers=[1, 2])
+            self.assertTrue(all(cell_len(line) <= ui.screen.SIDE_PANEL_WIDTH for line in shown.splitlines()))
+            toolset.todo.change_todos("done", numbers=[1, 2])
             self.assertIn("YOUR LIST · ALL DONE", self.side(screen))
 
     def test_a_part_with_nothing_in_it_takes_no_room(self):
@@ -641,23 +644,23 @@ class SidePanelTests(unittest.TestCase):
             class Wide: rows, columns = 36, 124
             screen._size = lambda: Wide
             screen.started = True
-            cli.set_tasks([])
-            cli._ACTIVITY.update(using=[], changed=[])
-            cli._ACTIVITY.update(using=["notes.docx"])
+            toolset.plan.set_tasks([])
+            security.checkpoints._ACTIVITY.update(using=[], changed=[])
+            security.checkpoints._ACTIVITY.update(using=["notes.docx"])
             self.assertEqual(self.side(screen), " USING\n notes.docx\n")
-            cli._ACTIVITY.update(using=[])
-            cli.change_todos("add", texts=["Call the clinic"])
+            security.checkpoints._ACTIVITY.update(using=[])
+            toolset.todo.change_todos("add", texts=["Call the clinic"])
             self.assertEqual(self.side(screen), " YOUR LIST · 1 TO DO\n 1 Call the clinic\n")
-            cli.set_tasks([{"text": "Read the reports", "status": "pending"}])
+            toolset.plan.set_tasks([{"text": "Read the reports", "status": "pending"}])
             shown = self.side(screen)
             self.assertTrue(shown.startswith(" PROGRESS · 0 OF 1\n"))
             for gone in ("FILES", "USING", "CHANGED", "NOTES", "once you", "Documents Eustace reads", "Ask Eustace to add"):
                 self.assertNotIn(gone, shown)
-            cli.scratchpad("Findings", "Quote is $48,750")
+            toolset.notes.scratchpad("Findings", "Quote is $48,750")
             self.assertLess(self.side(screen).index("PROGRESS"), self.side(screen).index("EUSTACE'S NOTES"))
-            cli.set_tasks([])
-            cli._PAD.clear()
-            cli.change_todos("remove", numbers=[1])
+            toolset.plan.set_tasks([])
+            toolset.notes._PAD.clear()
+            toolset.todo.change_todos("remove", numbers=[1])
             self.assertFalse(screen.side_shown())
 
     def test_a_list_with_something_to_do_shows_the_panel_from_the_start_screen(self):
@@ -665,25 +668,25 @@ class SidePanelTests(unittest.TestCase):
             class Wide: rows, columns = 36, 124
             class Narrow: rows, columns = 36, 90
             screen._size = lambda: Wide
-            cli.set_tasks([])
-            cli._ACTIVITY.update(using=[], changed=[])
+            toolset.plan.set_tasks([])
+            security.checkpoints._ACTIVITY.update(using=[], changed=[])
             self.assertFalse(screen.side_shown())
-            cli.change_todos("add", texts=["Call the clinic"])
+            toolset.todo.change_todos("add", texts=["Call the clinic"])
             self.assertTrue(screen.side_shown())
             self.assertNotIn("to do", "".join(t for _, t in screen._bar_text()))
             screen._size = lambda: Narrow                     # too narrow for the panel: the top row keeps the count
             self.assertFalse(screen.side_shown())
             self.assertIn("1 to do", "".join(t for _, t in screen._bar_text()))
             screen._size = lambda: Wide
-            cli.change_todos("done", numbers=[1])             # nothing left to do: nothing to show before a request
+            toolset.todo.change_todos("done", numbers=[1])             # nothing left to do: nothing to show before a request
             self.assertFalse(screen.side_shown())
 
     def test_a_long_list_or_a_short_window_never_pushes_the_list_off_the_panel(self):
         with sandbox(), bare_screen() as screen:
-            cli.set_tasks([])
-            cli._ACTIVITY.update(using=[], changed=[])
+            toolset.plan.set_tasks([])
+            security.checkpoints._ACTIVITY.update(using=[], changed=[])
             screen.started = True
-            cli.change_todos("add", texts=[f"A thing to do that takes more than one row to say, number {n}" for n in range(1, 41)])
+            toolset.todo.change_todos("add", texts=[f"A thing to do that takes more than one row to say, number {n}" for n in range(1, 41)])
             class Tall: rows, columns = 60, 124
             screen._size = lambda: Tall                       # room for every item on a row of its own, not on two
             shown = self.side(screen)
@@ -700,29 +703,29 @@ class SidePanelTests(unittest.TestCase):
                 self.assertRegex(last, r"^ and \d+ more · /todo$")
                 listed = shown.split("YOUR LIST")[1].count("A thing")
                 self.assertEqual(int(last.split()[1]), 40 - listed)
-                self.assertTrue(all(cli.cell_len(line) <= cli.SIDE_PANEL_WIDTH for line in shown.splitlines()))
+                self.assertTrue(all(cell_len(line) <= ui.screen.SIDE_PANEL_WIDTH for line in shown.splitlines()))
             # a plan and a request's files above it: the files give room before the list goes under its few rows
             class Short: rows, columns = 24, 124
             screen._size = lambda: Short
-            cli.set_tasks([{"text": f"Step {n}", "status": "pending"} for n in range(1, 7)])
-            cli._ACTIVITY.update(using=[f"file{n}.docx" for n in range(8)], changed=[(f"/x/out{n}.docx", False) for n in range(8)])
+            toolset.plan.set_tasks([{"text": f"Step {n}", "status": "pending"} for n in range(1, 7)])
+            security.checkpoints._ACTIVITY.update(using=[f"file{n}.docx" for n in range(8)], changed=[(f"/x/out{n}.docx", False) for n in range(8)])
             shown = self.side(screen)
             self.assertIn("Step 6", shown)
             self.assertIn("and 7 earlier", shown)
             self.assertNotIn("out6.docx", shown)
             self.assertIn("out7.docx", shown)
-            self.assertGreaterEqual(shown.split("YOUR LIST")[1].count("\n"), cli.SIDE_TODO_MIN_ROWS - 1)
+            self.assertGreaterEqual(shown.split("YOUR LIST")[1].count("\n"), ui.screen.SIDE_TODO_MIN_ROWS - 1)
             self.assertTrue(shown.endswith(" 3 A thing to do that takes mo…\n and 37 more · /todo\n"))
             self.assertEqual(shown.count("\n"), Short.rows - 3)
-            cli.set_tasks([{"text": f"Step {n}", "status": "pending"} for n in range(1, 13)])   # a plan that leaves no room for both
+            toolset.plan.set_tasks([{"text": f"Step {n}", "status": "pending"} for n in range(1, 13)])   # a plan that leaves no room for both
             shown = self.side(screen)
             self.assertNotIn("USING", shown)
             self.assertIn("Step 12", shown)
             self.assertTrue(shown.endswith(" 4 A thing to do that takes mo…\n and 36 more · /todo\n"))
             self.assertEqual(shown.count("\n"), Short.rows - 3)
-            cli.set_tasks([{"text": f"Step {n}", "status": "pending"} for n in range(1, 7)])
+            toolset.plan.set_tasks([{"text": f"Step {n}", "status": "pending"} for n in range(1, 7)])
             # a list short enough for the room is shown whole, two rows an item, and the files keep theirs
-            cli.change_todos("remove", numbers=list(range(3, 41)))
+            toolset.todo.change_todos("remove", numbers=list(range(3, 41)))
             screen._size = lambda: Tall
             shown = self.side(screen)
             self.assertIn("out0.docx", shown)
@@ -736,12 +739,12 @@ class SidePanelTests(unittest.TestCase):
                 Size.columns = columns
                 screen._size = lambda: Size
                 screen.started = True
-                saved, saved_console = cli.SCREEN, cli.console
-                cli.SCREEN, cli.console = screen, screen.console
+                saved, saved_console = ui.view.SCREEN, core.term.console
+                ui.view.SCREEN, core.term.console = screen, screen.console
                 try:
-                    cli.update_todo_list("add", items=["Call the clinic", "Book travel"])
+                    toolset.todo.update_todo_list("add", items=["Call the clinic", "Book travel"])
                 finally:
-                    cli.SCREEN, cli.console = saved, saved_console
+                    ui.view.SCREEN, core.term.console = saved, saved_console
                 shown = screen.transcript.plain_text()
                 self.assertIn("✓ Your list · Added: 2 items", shown)
                 self.assertEqual("2 Book travel" in shown, not panel)
@@ -754,14 +757,14 @@ class PlainCardTests(unittest.TestCase):
     def card(self, ws, context, title, detail="", diff=""):
         from prompt_toolkit.input import create_pipe_input
         with bare_screen() as screen:
-            saved, saved_console = cli.SCREEN, cli.console
-            cli.SCREEN, cli.console = screen, screen.console
-            handler = cli.CLIApprovalHandler()
+            saved, saved_console = ui.view.SCREEN, core.term.console
+            ui.view.SCREEN, core.term.console = screen, screen.console
+            handler = security.paths.CLIApprovalHandler()
             handler.context = context
             try:
                 cut = handler._plain_card(title, detail, diff)
             finally:
-                cli.SCREEN, cli.console = saved, saved_console
+                ui.view.SCREEN, core.term.console = saved, saved_console
             return screen.transcript.plain_text(), cut, "\n".join("".join(t for _, t in row) for row in screen.transcript.visible(False))
 
     def test_a_new_file_says_so_names_its_folder_and_previews_the_start(self):
@@ -801,7 +804,7 @@ class PlainCardTests(unittest.TestCase):
             _, _, plain = self.card(ws, {"kind": "shell", "target": None, "command": command}, "Run PowerShell command")
         self.assertIn("Run this command?", plain)
         flat = plain.replace("\n", "").replace("│", "").replace(" ", "")
-        self.assertIn(cli._visible_controls(command).replace(" ", ""), flat)
+        self.assertIn(security.paths._visible_controls(command).replace(" ", ""), flat)
         self.assertNotIn("\x1b[2J", plain)
         self.assertIn("can't be put back with /undo", plain)
 
@@ -826,7 +829,7 @@ class PlainCardTests(unittest.TestCase):
 
     def test_the_classic_layout_keeps_its_panel(self):
         with sandbox() as (ws, _), typed("y"):
-            cli.write_file("a.txt", "x")
+            toolset.textio.write_file("a.txt", "x")
             self.assertIn("Approval Required", output())
             self.assertNotIn("Save this file?", output())
 
@@ -836,32 +839,32 @@ class PlainCardTests(unittest.TestCase):
         os.startfile = opened.append
         try:
             with sandbox(approval=RecordingApproval(default=True)) as (ws, _), bare_screen() as screen:
-                saved, saved_console = cli.SCREEN, cli.console
-                cli.SCREEN, cli.console = screen, screen.console
+                saved, saved_console = ui.view.SCREEN, core.term.console
+                ui.view.SCREEN, core.term.console = screen, screen.console
                 try:
-                    cli._TURN["id"] += 1
-                    cli.write_file("Summary.txt", "x")
-                    cli.write_file("tool.ps1", "x")
-                    cli._finalize_checkpoints(cli._TURN["id"])
-                    cli._print_result_card(cli._TURN["id"])
+                    security.checkpoints._TURN["id"] += 1
+                    toolset.textio.write_file("Summary.txt", "x")
+                    toolset.textio.write_file("tool.ps1", "x")
+                    security.checkpoints._finalize_checkpoints(security.checkpoints._TURN["id"])
+                    security.checkpoints._print_result_card(security.checkpoints._TURN["id"])
                     shown = screen.transcript.plain_text()
                     self.assertIn("Saved", shown)
                     self.assertIn("Summary.txt", shown)
                     self.assertIn("New · in", shown)
-                    cli._cmd_open({}, "")                      # two files: asks which
+                    security.checkpoints._cmd_open({}, "")                      # two files: asks which
                     self.assertEqual(opened, [])
-                    cli._cmd_open({}, "1")
+                    security.checkpoints._cmd_open({}, "1")
                     self.assertEqual(opened, [os.path.join(ws, "Summary.txt")])
-                    cli._cmd_open({}, "tool")                  # a script is never launched
+                    security.checkpoints._cmd_open({}, "tool")                  # a script is never launched
                     self.assertEqual(len(opened), 1)
                     self.assertIn("only opens documents", screen.transcript.plain_text())
-                    cli._cmd_show({}, "2")
+                    security.checkpoints._cmd_show({}, "2")
                     self.assertEqual(opened[-1], ws)
                 finally:
-                    cli.SCREEN, cli.console = saved, saved_console
-                    cli._LAST_RESULT.clear()
+                    ui.view.SCREEN, core.term.console = saved, saved_console
+                    security.checkpoints._LAST_RESULT.clear()
             with sandbox():
-                cli._cmd_open({}, "")
+                security.checkpoints._cmd_open({}, "")
                 self.assertIn("hasn't saved a file", output())
         finally:
             if saved_startfile is None:
@@ -873,9 +876,9 @@ class PlainCardTests(unittest.TestCase):
 class StartScreenTests(unittest.TestCase):
     def test_recent_work_is_named_by_what_was_asked(self):
         with sandbox():
-            cli.save_session([{"role": "user", "content": "[Note from Eustace: x]\n\nLeave schedule for December\nmore"},
+            agent.sessions.save_session([{"role": "user", "content": "[Note from Eustace: x]\n\nLeave schedule for December\nmore"},
                               {"role": "assistant", "content": "ok"}], name="auto_1", quiet=True)
-            cli._print_start_screen()
+            ui.startscreen._print_start_screen()
             shown = output()
         self.assertIn("/resume goes back to", shown)
         self.assertNotIn("/resume 1", shown)   # a number says nothing about the conversation; /resume shows the list
@@ -886,11 +889,11 @@ class StartScreenTests(unittest.TestCase):
 
     def test_friendly_folder(self):
         home = os.path.expanduser("~")
-        self.assertEqual(cli._friendly_folder(os.path.join(home, "Downloads")), "Downloads")
-        self.assertEqual(cli._friendly_folder(os.path.join(home, "Projects", "Q3")), "~" + os.sep + os.path.join("Projects", "Q3"))
-        self.assertEqual(cli._friendly_folder(home), "your home folder")
+        self.assertEqual(security.checkpoints._friendly_folder(os.path.join(home, "Downloads")), "Downloads")
+        self.assertEqual(security.checkpoints._friendly_folder(os.path.join(home, "Projects", "Q3")), "~" + os.sep + os.path.join("Projects", "Q3"))
+        self.assertEqual(security.checkpoints._friendly_folder(home), "your home folder")
         outside = os.path.join(os.path.dirname(home) or os.sep, "shared-drive-x")
-        self.assertEqual(cli._friendly_folder(outside), outside)
+        self.assertEqual(security.checkpoints._friendly_folder(outside), outside)
 
 
 
@@ -899,35 +902,35 @@ class RegressionsFromTheFirstRealRunTests(unittest.TestCase):
         client = ScriptedClient([], [], [text("Hi.")], [text("   ")], [])
         with sandbox(client=client):
             messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "hello"}]
-            cli.run_agent_turn(messages)                       # two empty replies in a row
+            agent.loop.run_agent_turn(messages)                       # two empty replies in a row
             shown = output()
             self.assertIn("got no reply from the AI service. Try again.", shown)
             self.assertEqual(len(client.requests), 2)          # asked again once, not forever
             self.assertEqual(messages[-1]["role"], "assistant")
             self.assertIn("No reply came back", messages[-1]["content"])
             messages.append({"role": "user", "content": "hello"})
-            cli.run_agent_turn(messages)                       # a normal reply
+            agent.loop.run_agent_turn(messages)                       # a normal reply
             self.assertIn("Hi.", output())
             messages.append({"role": "user", "content": "hello"})
             before = len(output())
-            cli.run_agent_turn(messages)                       # one empty reply, and the script then runs out
+            agent.loop.run_agent_turn(messages)                       # one empty reply, and the script then runs out
             self.assertIn("Try again", output()[before:])
 
     def test_one_empty_reply_followed_by_an_answer_is_invisible(self):
         client = ScriptedClient([], [text("Hello!")])
         with sandbox(client=client):
-            cli.run_agent_turn([{"role": "system", "content": "s"}, {"role": "user", "content": "hello"}])
+            agent.loop.run_agent_turn([{"role": "system", "content": "s"}, {"role": "user", "content": "hello"}])
             self.assertIn("Hello!", output())
             self.assertNotIn("Try again", output())
 
     def test_the_slash_list_descriptions_have_no_background_of_their_own(self):
         from prompt_toolkit.styles import Style, merge_styles, default_ui_style
-        style = merge_styles([default_ui_style(), Style.from_dict(cli._FS_STYLE)])
+        style = merge_styles([default_ui_style(), Style.from_dict(ui.screen._FS_STYLE)])
         meta = style.get_attrs_for_style_str("class:pick.meta")
         self.assertFalse(meta.bgcolor)                          # "menu.meta" inherited gray from prompt_toolkit's own menus
         self.assertTrue(meta.color)
         self.assertTrue(style.get_attrs_for_style_str("class:pick.current").bgcolor)
-        self.assertFalse(any(key.startswith("menu") for key in cli._UI_STYLE))
+        self.assertFalse(any(key.startswith("menu") for key in ui.widgets._UI_STYLE))
 
     def test_the_top_bar_shows_auto_only_in_auto_mode(self):
         with sandbox(), bare_screen() as screen:
@@ -936,7 +939,7 @@ class RegressionsFromTheFirstRealRunTests(unittest.TestCase):
             bar = "".join(t for _, t in screen._bar_text())
             self.assertNotIn("AUTO", bar)
             self.assertNotIn("before changes", bar)
-            cli.PERMISSION_MODE = "auto"
+            security.permissions.PERMISSION_MODE = "auto"
             self.assertIn(">> AUTO", "".join(t for _, t in screen._bar_text()))
             screen.mode = "input"   # the badge says it; the key row has room for the other keys instead
             self.assertNotIn("auto mode", "".join(t for _, t in screen._hint_text()))
@@ -955,32 +958,32 @@ class ThemeTests(unittest.TestCase):
         return (hi + 0.05) / (lo + 0.05)
 
     def test_every_text_color_is_readable_on_both_grounds_and_none_is_harsh(self):
-        grounds = (cli.THEME["ground"], cli.THEME["panel"])
-        for name, color in cli.THEME.items():
+        grounds = (ui.screen.THEME["ground"], ui.screen.THEME["panel"])
+        for name, color in ui.screen.THEME.items():
             if name in ("ground", "panel", "line"):
                 continue
             for ground in grounds:
                 ratio = self.contrast(color, ground)
                 self.assertGreaterEqual(ratio, 4.5, f"{name} on {ground}: {ratio:.1f}")   # WCAG AA for body text
                 self.assertLessEqual(ratio, 15.5, f"{name} on {ground} is harsher than the theme means to be")
-        self.assertGreaterEqual(self.contrast(cli.THEME["text"], cli.THEME["ground"]), 10)
-        self.assertLess(self.contrast(cli.THEME["ground"], "#000000"), 1.3)           # off-black, not gray
-        self.assertGreater(self.contrast(cli.THEME["panel"], cli.THEME["ground"]), 1.05)
+        self.assertGreaterEqual(self.contrast(ui.screen.THEME["text"], ui.screen.THEME["ground"]), 10)
+        self.assertLess(self.contrast(ui.screen.THEME["ground"], "#000000"), 1.3)           # off-black, not gray
+        self.assertGreater(self.contrast(ui.screen.THEME["panel"], ui.screen.THEME["ground"]), 1.05)
 
     def test_no_style_depends_on_the_consoles_own_sixteen_colors(self):
-        for key, value in cli._FS_STYLE.items():
-            if key in cli._UI_STYLE and key not in ("frame.border", "prompt", "status", "question", "pick.current", "pick.meta",
+        for key, value in ui.screen._FS_STYLE.items():
+            if key in ui.widgets._UI_STYLE and key not in ("frame.border", "prompt", "status", "question", "pick.current", "pick.meta",
                                                     "current", "auto", "admin", "flash"):
                 continue
             self.assertNotIn("ansi", value, key)
 
     def test_rich_colors_and_dim_become_exact_theme_colors(self):
-        soft = cli._soften_style
-        self.assertEqual(soft("ansiyellow bold"), f"{cli.THEME['yellow']} bold")       # PowerShell's "dark yellow" is nearly white
-        self.assertEqual(soft("dim"), cli.THEME["dim"])                               # the console ignores "dim"
-        self.assertEqual(soft("ansigreen dim"), cli.THEME["dim_green"])
-        self.assertEqual(soft("bold"), f"bold {cli.THEME['strong']}")
-        self.assertEqual(soft("ansicyan bg:ansiblack bold"), f"{cli.THEME['cyan']} bg:{cli.THEME['panel']} bold")
+        soft = ui.screen._soften_style
+        self.assertEqual(soft("ansiyellow bold"), f"{ui.screen.THEME['yellow']} bold")       # PowerShell's "dark yellow" is nearly white
+        self.assertEqual(soft("dim"), ui.screen.THEME["dim"])                               # the console ignores "dim"
+        self.assertEqual(soft("ansigreen dim"), ui.screen.THEME["dim_green"])
+        self.assertEqual(soft("bold"), f"bold {ui.screen.THEME['strong']}")
+        self.assertEqual(soft("ansicyan bg:ansiblack bold"), f"{ui.screen.THEME['cyan']} bg:{ui.screen.THEME['panel']} bold")
         self.assertEqual(soft("#ffc1c5 bg:#4a1519"), "#ffc1c5 bg:#4a1519")           # exact colors pass through
         self.assertEqual(soft(""), "")
         self.assertEqual(soft("italic underline"), "italic underline")
@@ -998,25 +1001,25 @@ class ThemeTests(unittest.TestCase):
             for mode, request in (("input", {}), ("busy", {}), ("line", {}), ("menu", {"options": [], "allow_view": True})):
                 screen.mode, screen._request = mode, request
                 row = "".join(t for _, t in screen._hint_text())
-                self.assertTrue(row.endswith(f"v{cli.VERSION} "), mode)
-                self.assertEqual(cli.cell_len(row), 124, mode)        # flush with the right edge, never wrapping
+                self.assertTrue(row.endswith(f"v{core.base.VERSION} "), mode)
+                self.assertEqual(cell_len(row), 124, mode)        # flush with the right edge, never wrapping
             screen.mode, screen.scroll = "input", 5
-            self.assertTrue("".join(t for _, t in screen._hint_text()).endswith(f"v{cli.VERSION} "))
+            self.assertTrue("".join(t for _, t in screen._hint_text()).endswith(f"v{core.base.VERSION} "))
             screen.scroll, screen._flash = 0, "Auto mode is off while running as Administrator"
-            self.assertTrue("".join(t for _, t in screen._hint_text()).endswith(f"v{cli.VERSION} "))
+            self.assertTrue("".join(t for _, t in screen._hint_text()).endswith(f"v{core.base.VERSION} "))
             screen._flash = ""
             screen._size = lambda: Tiny
-            self.assertLessEqual(cli.cell_len("".join(t for _, t in screen._hint_text())), 14)
+            self.assertLessEqual(cell_len("".join(t for _, t in screen._hint_text())), 14)
 
     def test_the_theme_setting(self):
         with sandbox():
-            self.assertEqual(cli.get_theme(), "soft")
-            cli._update_config(theme="Console")
-            self.assertEqual(cli.get_theme(), "console")
+            self.assertEqual(ui.screen.get_theme(), "soft")
+            core.config._update_config(theme="Console")
+            self.assertEqual(ui.screen.get_theme(), "console")
             with bare_screen() as screen:                      # builds without painting its own ground
                 self.assertTrue(screen.app is not None)
-            cli._update_config(theme=7)
-            self.assertEqual(cli.get_theme(), "soft")
+            core.config._update_config(theme=7)
+            self.assertEqual(ui.screen.get_theme(), "soft")
 
 
 
@@ -1024,25 +1027,25 @@ class SecondLookTests(unittest.TestCase):
     """Defects found by going over 2.0 again after its first real run."""
 
     def test_wide_characters_never_push_the_bar_or_side_panel_past_their_width(self):
-        saved = (list(cli._TASKS), dict(cli._ACTIVITY), cli._TURN.get("request", ""))
+        saved = (list(toolset.plan._TASKS), dict(security.checkpoints._ACTIVITY), security.checkpoints._TURN.get("request", ""))
         try:
             with sandbox(), bare_screen() as screen:
                 class Wide: rows, columns = 30, 110
                 screen._size = lambda: Wide
-                cli._TURN["request"] = "横田基地の休暇スケジュールをまとめてください。" * 4
+                security.checkpoints._TURN["request"] = "横田基地の休暇スケジュールをまとめてください。" * 4
                 os.makedirs("横田基地の休暇スケジュール" * 3)
                 os.chdir("横田基地の休暇スケジュール" * 3)
-                cli.set_tasks([{"text": "休暇スケジュールを読み込んで要約を作成する" * 2, "status": "in_progress"},
+                toolset.plan.set_tasks([{"text": "休暇スケジュールを読み込んで要約を作成する" * 2, "status": "in_progress"},
                                {"text": "one two three four five six seven eight nine ten eleven twelve", "status": "pending"}])
-                cli._ACTIVITY.update(using=["日本語のとても長いファイル名のレポート最終版.docx"], changed=[("/x/" + "長" * 40 + ".docx", False)])
-                self.assertLessEqual(cli.cell_len("".join(t for _, t in screen._bar_text())), 110)
+                security.checkpoints._ACTIVITY.update(using=["日本語のとても長いファイル名のレポート最終版.docx"], changed=[("/x/" + "長" * 40 + ".docx", False)])
+                self.assertLessEqual(cell_len("".join(t for _, t in screen._bar_text())), 110)
                 side = "".join(t for _, t in screen._side_text())
-                self.assertLessEqual(max(cli.cell_len(line) for line in side.splitlines()), cli.SIDE_PANEL_WIDTH)
+                self.assertLessEqual(max(cell_len(line) for line in side.splitlines()), ui.screen.SIDE_PANEL_WIDTH)
                 self.assertIn("…", side)
         finally:
-            cli.set_tasks(saved[0])
-            cli._ACTIVITY.update(saved[1])
-            cli._TURN["request"] = saved[2]
+            toolset.plan.set_tasks(saved[0])
+            security.checkpoints._ACTIVITY.update(saved[1])
+            security.checkpoints._TURN["request"] = saved[2]
 
     def test_a_part_that_fails_to_draw_does_not_take_the_view_down(self):
         with sandbox(), bare_screen() as screen:
@@ -1076,10 +1079,10 @@ class SecondLookTests(unittest.TestCase):
         try:
             client = ScriptedClient([call("write_file", json.dumps({"path": "a.txt", "content": "x"}), id="w")], [text("done")])
             with sandbox(client=client, approval=RecordingApproval(default=True)) as (ws, _):
-                cli.run_agent_turn([{"role": "system", "content": "s"}, {"role": "user", "content": "go"}])
-                cli._cmd_open({}, "")
+                agent.loop.run_agent_turn([{"role": "system", "content": "s"}, {"role": "user", "content": "go"}])
+                security.checkpoints._cmd_open({}, "")
                 self.assertEqual(opened, [os.path.join(ws, "a.txt")])
-                cli._LAST_RESULT.clear()
+                security.checkpoints._LAST_RESULT.clear()
         finally:
             if saved is None:
                 del os.startfile
@@ -1087,20 +1090,20 @@ class SecondLookTests(unittest.TestCase):
                 os.startfile = saved
 
     def test_clear_starts_the_screen_over(self):
-        saved = (dict(cli._ACTIVITY), cli._TURN.get("request", ""))
+        saved = (dict(security.checkpoints._ACTIVITY), security.checkpoints._TURN.get("request", ""))
         try:
             with sandbox():
-                cli._TURN["request"] = "old task"
-                cli._ACTIVITY.update(using=["a.pdf"], changed=[("/x/b.docx", False)])
-                cli._cmd_new({"messages": []}, "")
-                self.assertEqual((cli._TURN["request"], cli._ACTIVITY), ("", {"using": [], "changed": []}))
+                security.checkpoints._TURN["request"] = "old task"
+                security.checkpoints._ACTIVITY.update(using=["a.pdf"], changed=[("/x/b.docx", False)])
+                ui.commands._cmd_new({"messages": []}, "")
+                self.assertEqual((security.checkpoints._TURN["request"], security.checkpoints._ACTIVITY), ("", {"using": [], "changed": []}))
         finally:
-            cli._ACTIVITY.update(saved[0])
-            cli._TURN["request"] = saved[1]
+            security.checkpoints._ACTIVITY.update(saved[0])
+            security.checkpoints._TURN["request"] = saved[1]
 
     def test_only_slash_commands_are_commands(self):
-        saved_init, saved_model, saved_name = cli._init_client, cli.MODEL, cli.AUTOSAVE_NAME
-        cli._init_client = lambda: None
+        saved_init, saved_model, saved_name = service.client._init_client, core.models.MODEL, agent.sessions.AUTOSAVE_NAME
+        service.client._init_client = lambda: None
         try:
             client = ScriptedClient(*[[text(f"reply {n}")] for n in range(6)])
             with sandbox(client=client, approval=RecordingApproval()):
@@ -1112,8 +1115,8 @@ class SecondLookTests(unittest.TestCase):
             self.assertIn("New conversation", shown)                 # /cls
             self.assertEqual(shown.count("Goodbye"), 1)              # only /quit left
         finally:
-            cli._init_client, cli.MODEL, cli.AUTOSAVE_NAME = saved_init, saved_model, saved_name
-        self.assertTrue(all(key.startswith("/") for key in list(cli.COMMANDS) + list(cli._COMMAND_ALIASES)))
+            service.client._init_client, core.models.MODEL, agent.sessions.AUTOSAVE_NAME = saved_init, saved_model, saved_name
+        self.assertTrue(all(key.startswith("/") for key in list(ui.tips.COMMANDS) + list(ui.tips._COMMAND_ALIASES)))
 
 
 if __name__ == "__main__":
@@ -1127,10 +1130,10 @@ class PolishTests(unittest.TestCase):
     """From the first afternoon on a real desk: a long question ran under the side panel, and Ctrl+V did nothing."""
 
     def setUp(self):
-        self.saved = cli._clipboard_text_raw, cli.list_saved_sessions
+        self.saved = toolset.desktop._clipboard_text_raw, agent.sessions.list_saved_sessions
 
     def tearDown(self):
-        cli._clipboard_text_raw, cli.list_saved_sessions = self.saved
+        toolset.desktop._clipboard_text_raw, agent.sessions.list_saved_sessions = self.saved
 
     def rows(self, parts):
         return "".join(t for _, t, *_ in parts).split("\n")   # a choice also carries its click handler
@@ -1145,9 +1148,9 @@ class PolishTests(unittest.TestCase):
                 screen._size = lambda c=columns: Size(rows=40, columns=c)
                 screen._request = {"question": question, "options": options, "index": 1}
                 self.assertEqual(screen.side_shown(), panel)
-                room = columns - (cli.SIDE_PANEL_WIDTH + 1 if panel else 0)
+                room = columns - (ui.screen.SIDE_PANEL_WIDTH + 1 if panel else 0)
                 rows = self.rows(screen._menu_text())
-                self.assertTrue(all(cli.cell_len(r) <= room for r in rows), (columns, rows))
+                self.assertTrue(all(cell_len(r) <= room for r in rows), (columns, rows))
                 said = " ".join(" ".join(rows).split())
                 self.assertIn(" ".join(question.split()), said)
                 self.assertIn("use the standard Tongue and Quill layout " * 3, said)
@@ -1184,8 +1187,8 @@ class PolishTests(unittest.TestCase):
             pipe.send_text("/exit" + ENTER)
 
         with sandbox(client=client):
-            cli._clipboard_text_raw = lambda: "line one\r\nline two\x1b[31m\x00\ttabbed"
-            fullscreen(cli._session, script)
+            toolset.desktop._clipboard_text_raw = lambda: "line one\r\nline two\x1b[31m\x00\ttabbed"
+            fullscreen(program.main._session, script)
         self.assertEqual(sent, ["Summarize: line one\nline two[31m\ttabbed"])
         self.assertIn("line two[31m", json.dumps(client.requests[0]["messages"]))
 
@@ -1194,26 +1197,26 @@ class PolishTests(unittest.TestCase):
         with sandbox():
             buf = Buffer(multiline=True)
             for clip, word in ((None, "Could not read"), ("", "no text"), (" \r\n ", "no text")):
-                cli._clipboard_text_raw = lambda c=clip: c
-                self.assertIn(word, cli._paste_clipboard(buf))
+                toolset.desktop._clipboard_text_raw = lambda c=clip: c
+                self.assertIn(word, ui.screen._paste_clipboard(buf))
                 self.assertEqual(buf.text, "")
             def broken():
                 raise OSError("clipboard busy")
-            cli._clipboard_text_raw = broken
-            self.assertIn("Could not read", cli._paste_clipboard(buf))
-            cli._clipboard_text_raw = lambda: "x" * (cli.MAX_PASTE_CHARS + 5)
-            self.assertIn("first 100,000", cli._paste_clipboard(buf))
-            self.assertEqual(len(buf.text), cli.MAX_PASTE_CHARS)
+            toolset.desktop._clipboard_text_raw = broken
+            self.assertIn("Could not read", ui.screen._paste_clipboard(buf))
+            toolset.desktop._clipboard_text_raw = lambda: "x" * (ui.screen.MAX_PASTE_CHARS + 5)
+            self.assertIn("first 100,000", ui.screen._paste_clipboard(buf))
+            self.assertEqual(len(buf.text), ui.screen.MAX_PASTE_CHARS)
             line = Buffer(multiline=False)
-            cli._clipboard_text_raw = lambda: "C:\\Users\\cole\\a file.docx\r\n"
-            self.assertEqual(cli._paste_clipboard(line, one_line=True), "")
+            toolset.desktop._clipboard_text_raw = lambda: "C:\\Users\\cole\\a file.docx\r\n"
+            self.assertEqual(ui.screen._paste_clipboard(line, one_line=True), "")
             self.assertEqual(line.text, "C:\\Users\\cole\\a file.docx")
 
     def test_ctrl_v_in_a_typed_answer_stays_on_one_line(self):
         answers = []
 
         def session():
-            answers.append(cli._ask_line("Folder: "))
+            answers.append(ui.widgets._ask_line("Folder: "))
 
         def script(pipe, screen):
             mode(screen, "line")
@@ -1222,21 +1225,21 @@ class PolishTests(unittest.TestCase):
             pipe.send_text(ENTER)
 
         with sandbox():
-            cli._clipboard_text_raw = lambda: "C:\\Reports\r\nQ4"
+            toolset.desktop._clipboard_text_raw = lambda: "C:\\Reports\r\nQ4"
             fullscreen(session, script)
         self.assertEqual(answers, ["C:\\Reports Q4"])
 
     def test_recent_work_never_wraps_under_its_own_row(self):
         with sandbox():
-            cli.list_saved_sessions = lambda: [{"name": "auto_1", "updated_at": "2026-11-30 12:58:00",
+            agent.sessions.list_saved_sessions = lambda: [{"name": "auto_1", "updated_at": "2026-11-30 12:58:00",
                                                 "title": "Please view the filepath on my clipboard. " * 5}]
             for width in (60, 96, 140):
-                cli.console.width = width
+                core.term.console.width = width
                 before = len(output())
-                cli._print_start_screen()
+                ui.startscreen._print_start_screen()
                 rows = [r for r in output()[before:].splitlines() if "filepath" in r or "clipboard" in r]
                 self.assertEqual(len(rows), 1, rows)
-                self.assertLessEqual(cli.cell_len(rows[0]), width)
+                self.assertLessEqual(cell_len(rows[0]), width)
                 self.assertIn("/resume goes back to", rows[0])   # a narrow window cuts the end, never the command
                 self.assertTrue(rows[0].rstrip().endswith("…" if width < 140 else ")"))
 
@@ -1294,7 +1297,7 @@ class ReflowTests(unittest.TestCase):
                 self.assertFalse(resized.transcript.stale(resized.body_size()[0]))
                 self.assertEqual(resized.transcript._count, len(resized.transcript.lines))
                 for _, row in resized.transcript.lines:
-                    self.assertLessEqual(cli.cell_len("".join(t for _, t in row)), then - 1)
+                    self.assertLessEqual(cell_len("".join(t for _, t in row)), then - 1)
 
     def test_the_side_panel_arriving_rewraps_what_was_already_there(self):
         with sandbox(), bare_screen() as screen:
@@ -1302,14 +1305,14 @@ class ReflowTests(unittest.TestCase):
             self.assertFalse(screen.side_shown())
             screen.console.print("    " + self.LONG)
             before = screen.transcript.plain_text()
-            cli._ACTIVITY.update(using=["notes.docx"], changed=[])   # the panel has something to show
+            security.checkpoints._ACTIVITY.update(using=["notes.docx"], changed=[])   # the panel has something to show
             self.assertTrue(screen.side_shown())
             self.settle(screen)
             after = screen.transcript.plain_text()
             self.assertNotEqual(before, after)
             self.assertEqual(" ".join(after.split()), " ".join(before.split()))   # every word is still there
-            room = 140 - cli.SIDE_PANEL_WIDTH - 1
-            self.assertTrue(all(cli.cell_len(r) < room for r in after.splitlines()))
+            room = 140 - ui.screen.SIDE_PANEL_WIDTH - 1
+            self.assertTrue(all(cell_len(r) < room for r in after.splitlines()))
 
     def test_a_drag_is_redrawn_once_it_stops(self):
         with sandbox(), bare_screen() as screen:
@@ -1318,18 +1321,18 @@ class ReflowTests(unittest.TestCase):
             screen.console.print(self.LONG)
             screen._body_text()
             drawn = []
-            saved, cli._printed_at = cli._printed_at, lambda source, width: drawn.append(width) or saved(source, width)
+            saved, ui.screen._printed_at = ui.screen._printed_at, lambda source, width: drawn.append(width) or saved(source, width)
             try:
                 for columns in range(149, 100, -1):   # every step of a drag
                     self.sized(screen, columns)
                     screen._body_text()
                 self.assertEqual(drawn, [])
-                screen._width_since -= 2 * cli.RESIZE_SETTLE_SECONDS   # the window has been still for a while
+                screen._width_since -= 2 * ui.screen.RESIZE_SETTLE_SECONDS   # the window has been still for a while
                 screen._body_text()
                 screen._body_text()
                 self.assertEqual(drawn, [100])
             finally:
-                cli._printed_at = saved
+                ui.screen._printed_at = saved
 
     def test_prompts_mid_line_raw_writes_and_failures_keep_what_they_drew(self):
         with sandbox(), bare_screen() as screen:
@@ -1363,18 +1366,18 @@ class ReflowTests(unittest.TestCase):
         with sandbox(), bare_screen() as screen:
             screen.side = False
             self.sized(screen, 120)
-            for n in range(cli.MAX_TRANSCRIPT_LINES + 300):
+            for n in range(ui.screen.MAX_TRANSCRIPT_LINES + 300):
                 screen.console.print(f"line {n} " + "word " * 15)
             t = screen.transcript
-            self.assertEqual(len(t.lines), cli.MAX_TRANSCRIPT_LINES)
-            self.assertEqual(t._count, cli.MAX_TRANSCRIPT_LINES)
+            self.assertEqual(len(t.lines), ui.screen.MAX_TRANSCRIPT_LINES)
+            self.assertEqual(t._count, ui.screen.MAX_TRANSCRIPT_LINES)
             self.assertIn("line 300 ", t.plain_text().splitlines()[0])
             self.sized(screen, 40)
             self.settle(screen)
-            self.assertEqual(len(t.lines), cli.MAX_TRANSCRIPT_LINES)   # each line now takes several rows
-            self.assertEqual(t._count, cli.MAX_TRANSCRIPT_LINES)
+            self.assertEqual(len(t.lines), ui.screen.MAX_TRANSCRIPT_LINES)   # each line now takes several rows
+            self.assertEqual(t._count, ui.screen.MAX_TRANSCRIPT_LINES)
             self.assertTrue(t.plain_text().splitlines()[-1].strip().endswith("word"))
-            self.assertIn(f"line {cli.MAX_TRANSCRIPT_LINES + 299} ", t.plain_text())
+            self.assertIn(f"line {ui.screen.MAX_TRANSCRIPT_LINES + 299} ", t.plain_text())
 
     def test_printing_and_resizing_at_once_lose_nothing(self):
         with sandbox(), bare_screen() as screen:
@@ -1435,9 +1438,9 @@ class ReflowTests(unittest.TestCase):
             pipe.send_text("/exit" + ENTER)
 
         with sandbox(client=client):
-            fullscreen(cli._session, script)
-        self.assertTrue(any(cli.cell_len(r) > 100 for r in seen["wide"]))
-        self.assertTrue(all(cli.cell_len(r) <= 49 for r in seen["narrow"]))
+            fullscreen(program.main._session, script)
+        self.assertTrue(any(cell_len(r) > 100 for r in seen["wide"]))
+        self.assertTrue(all(cell_len(r) <= 49 for r in seen["narrow"]))
         self.assertIn("Tell me about the report", "\n".join(seen["narrow"]))
 
 
@@ -1466,26 +1469,26 @@ class ScrollingTests(unittest.TestCase):
     """The conversation scrolls with the mouse wheel and by the line, not only a page at a time with PgUp/PgDn."""
 
     def setUp(self):
-        self.saved = cli._set_clipboard_text
+        self.saved = toolset.desktop._set_clipboard_text
 
     def tearDown(self):
-        cli._set_clipboard_text = self.saved
+        toolset.desktop._set_clipboard_text = self.saved
 
     def test_the_wheel_scrolls_over_the_conversation_and_stops_at_the_newest(self):
         def session():
             for n in range(200):
-                cli.console.print(f"line {n}")
-            cli._read_user_input([])
+                core.term.console.print(f"line {n}")
+            ui.commands._read_user_input([])
 
         def script(pipe, screen):
             mode(screen, "input")
             time.sleep(0.2)
             self.assertTrue(screen.app.mouse_support())
             pipe.send_text(WHEEL_UP)
-            wait_for(lambda: screen.scroll == cli.WHEEL_LINES)
+            wait_for(lambda: screen.scroll == ui.screen.WHEEL_LINES)
             pipe.send_text(WHEEL_UP)
-            wait_for(lambda: screen.scroll == 2 * cli.WHEEL_LINES)
-            self.assertTrue(body(screen).rstrip().endswith(f"line {199 - 2 * cli.WHEEL_LINES}"))
+            wait_for(lambda: screen.scroll == 2 * ui.screen.WHEEL_LINES)
+            self.assertTrue(body(screen).rstrip().endswith(f"line {199 - 2 * ui.screen.WHEEL_LINES}"))
             self.assertIn("Scrolled back", hint(screen))
             pipe.send_text(WHEEL_DOWN * 5)                     # past the newest stops there
             wait_for(lambda: screen.scroll == 0)
@@ -1498,8 +1501,8 @@ class ScrollingTests(unittest.TestCase):
     def test_ctrl_arrows_scroll_a_line_while_typing_and_ctrl_home_end_jump(self):
         def session():
             for n in range(200):
-                cli.console.print(f"line {n}")
-            cli._read_user_input([])
+                core.term.console.print(f"line {n}")
+            ui.commands._read_user_input([])
 
         def script(pipe, screen):
             mode(screen, "input")
@@ -1537,7 +1540,7 @@ class ScrollingTests(unittest.TestCase):
 
         def session():
             for n in range(200):
-                cli.console.print(f"line {n}")
+                core.term.console.print(f"line {n}")
             go_on.wait(10)
 
         def script(pipe, screen):
@@ -1601,7 +1604,7 @@ class ScrollingTests(unittest.TestCase):
                 screen.mode = "input"
                 self.assertTrue(screen.app.mouse_support())
                 self.assertIn("Wheel/PgUp", hint(screen))
-            with open(cli.CONFIG_PATH, "w") as f:
+            with open(core.env.CONFIG_PATH, "w") as f:
                 json.dump({"mouse": False}, f)
             with bare_screen() as screen:
                 screen._size = lambda: Size(rows=40, columns=140)
@@ -1619,56 +1622,56 @@ class ScrollingTests(unittest.TestCase):
                     screen._size = lambda c=columns: Size(rows=40, columns=c)
                     screen.mode, screen._request = name, {"options": []}
                     row = hint(screen)
-                    self.assertLessEqual(cli.cell_len(row), columns, (columns, name, row))
+                    self.assertLessEqual(cell_len(row), columns, (columns, name, row))
                     self.assertTrue(row.startswith(" Scrolled back."[:columns - 1].rstrip()) or columns < 20, row)
                     if columns >= 70:
-                        self.assertTrue(row.endswith(f"v{cli.VERSION} "), row)
+                        self.assertTrue(row.endswith(f"v{core.base.VERSION} "), row)
                         self.assertIn("newest", row)
 
     def test_copy_puts_the_last_reply_or_the_whole_conversation_on_the_clipboard(self):
         copied = []
-        cli._set_clipboard_text = lambda t: copied.append(t)
+        toolset.desktop._set_clipboard_text = lambda t: copied.append(t)
         messages = [{"role": "user", "content": "Draft it"},
                     {"role": "assistant", "content": "First draft."},
                     {"role": "assistant", "content": None, "tool_calls": [{"id": "1"}]},
                     {"role": "tool", "content": "tool output"},
                     {"role": "assistant", "content": [{"type": "text", "text": "Final memo."}]}]
         with sandbox():
-            cli._cmd_copy({"messages": messages}, "")
-            cli._cmd_copy({"messages": messages}, "all")
-            cli._cmd_copy({"messages": []}, "")
-            cli._cmd_copy({"messages": messages}, "everything")
-            cli._set_clipboard_text = lambda t: "Could not open Windows clipboard."
-            cli._cmd_copy({"messages": messages}, "")
+            ui.commands._cmd_copy({"messages": messages}, "")
+            ui.commands._cmd_copy({"messages": messages}, "all")
+            ui.commands._cmd_copy({"messages": []}, "")
+            ui.commands._cmd_copy({"messages": messages}, "everything")
+            toolset.desktop._set_clipboard_text = lambda t: "Could not open Windows clipboard."
+            ui.commands._cmd_copy({"messages": messages}, "")
             said = output()
         self.assertEqual(copied, ["Final memo.", "Draft it\n\nFirst draft.\n\nFinal memo."])
         self.assertIn("Copied the last reply", said)
         self.assertIn("nothing to copy", said)
         self.assertIn("/copy all", said)
         self.assertIn("Could not copy the last reply", said)
-        self.assertIn("/copy", cli.COMMANDS)
+        self.assertIn("/copy", ui.tips.COMMANDS)
 
     def test_quick_edit_is_off_while_the_view_runs_and_the_old_mode_comes_back(self):
-        saved = cli._console_input_mode, cli._set_console_input_mode
+        saved = ui.view._console_input_mode, ui.view._set_console_input_mode
         modes = []
-        cli._console_input_mode = lambda: 0x01F7          # Quick Edit (0x40) on, as the classic console ships
-        cli._set_console_input_mode = modes.append
+        ui.view._console_input_mode = lambda: 0x01F7          # Quick Edit (0x40) on, as the classic console ships
+        ui.view._set_console_input_mode = modes.append
         try:
             with sandbox():
                 fullscreen(lambda: None, lambda pipe, screen: None)
-                with open(cli.CONFIG_PATH, "w") as f:
+                with open(core.env.CONFIG_PATH, "w") as f:
                     json.dump({"mouse": False}, f)
                 fullscreen(lambda: None, lambda pipe, screen: None)
         finally:
-            cli._console_input_mode, cli._set_console_input_mode = saved
+            ui.view._console_input_mode, ui.view._set_console_input_mode = saved
         self.assertEqual(modes, [(0x01F7 | 0x80) & ~0x40, 0x01F7])   # and nothing at all with the mouse off
 
     def test_a_click_in_the_conversation_leaves_typing_in_the_box(self):
         seen = {}
 
         def session():
-            cli.console.print("hello")
-            seen["text"] = cli._read_user_input([])
+            core.term.console.print("hello")
+            seen["text"] = ui.commands._read_user_input([])
 
         def script(pipe, screen):
             mode(screen, "input")
@@ -1687,21 +1690,21 @@ class PlainSymbolTests(unittest.TestCase):
 
     @staticmethod
     def other_font(lacking=True):
-        cli._console_lacks_star_font = lambda: lacking
-        cli._refresh_star()
+        ui.status._console_lacks_star_font = lambda: lacking
+        ui.status._refresh_star()
 
     def test_only_a_classic_window_in_another_font_gets_the_stand_ins(self):
-        c, lacks = cli, PlainSymbolTests.real_check
+        lacks = PlainSymbolTests.real_check
         with sandbox():
             for face, hosted, star, expected in (("Consolas", False, "auto", True), ("Courier New", False, "auto", True),
                                                  ("Eustace Mono", False, "auto", False), ("Consolas", True, "auto", False),
                                                  ("Consolas", False, "on", False), ("Consolas", False, "off", True)):
-                c._console_font_face, c._console_is_hosted = (lambda face=face: face), (lambda hosted=hosted: hosted)
-                c._update_config(star=star)
+                ui.star._console_font_face, ui.star._console_is_hosted = (lambda face=face: face), (lambda hosted=hosted: hosted)
+                core.config._update_config(star=star)
                 self.assertEqual(lacks(), expected, (face, hosted, star))
 
     def test_every_stand_in_is_in_the_dos_character_set_and_no_original_is(self):
-        for original, stand_in in cli._PLAIN_SYMBOLS.items():
+        for original, stand_in in ui.star._PLAIN_SYMBOLS.items():
             stand_in.encode("cp437")   # raises if a console font might not have it
             with self.assertRaises(UnicodeEncodeError, msg=chr(original)):
                 chr(original).encode("cp437")
@@ -1710,7 +1713,7 @@ class PlainSymbolTests(unittest.TestCase):
         from rich.panel import Panel
         with sandbox(), bare_screen() as screen:
             self.other_font()
-            screen.console.print(Panel("the plan", box=cli.box.ROUNDED))
+            screen.console.print(Panel("the plan", box=box.ROUNDED))
             screen.console.print("  ✓ Approved")
             shown = screen.transcript.plain_text()
             self.assertIn("┌", shown)
@@ -1724,12 +1727,12 @@ class PlainSymbolTests(unittest.TestCase):
             self.other_font()
             corners = {w.char() for w in screen.app.layout.find_all_windows() if callable(w.char)}
             self.assertEqual(corners & set("╭╮╰╯┌┐└┘"), set("┌┐└┘"))
-            cli.set_tasks([{"text": "Read the emails", "status": "done"}, {"text": "Write the briefing", "status": "in_progress"}])
+            toolset.plan.set_tasks([{"text": "Read the emails", "status": "done"}, {"text": "Write the briefing", "status": "in_progress"}])
             try:
-                panel = next(w for w in screen.app.layout.find_all_windows() if w.width == cli.SIDE_PANEL_WIDTH)
+                panel = next(w for w in screen.app.layout.find_all_windows() if w.width == ui.screen.SIDE_PANEL_WIDTH)
                 side = "".join(t for _, t in panel.content.text())
             finally:
-                cli.set_tasks([])
+                toolset.plan.set_tasks([])
             self.assertIn("√ Read the emails", side)
             self.assertIn("> Write the briefing", side)
             self.assertIn("─", side)
@@ -1740,7 +1743,7 @@ class PlainSymbolTests(unittest.TestCase):
         from rich.panel import Panel
         with sandbox(), bare_screen() as screen:
             self.other_font(False)
-            screen.console.print(Panel("the plan", box=cli.box.ROUNDED))
+            screen.console.print(Panel("the plan", box=box.ROUNDED))
             self.assertIn("╭", screen.transcript.plain_text())
             self.assertEqual({w.char() for w in screen.app.layout.find_all_windows() if callable(w.char)} & set("╭╮╰╯┌┐└┘"),
                              set("╭╮╰╯"))
@@ -1765,4 +1768,4 @@ class PlainSymbolTests(unittest.TestCase):
             self.assertEqual(len(styles), 2)         # it brightens and fades instead
 
 
-PlainSymbolTests.real_check = staticmethod(cli._console_lacks_star_font)   # the harness replaces it in a sandbox
+PlainSymbolTests.real_check = staticmethod(ui.status._console_lacks_star_font)   # the harness replaces it in a sandbox

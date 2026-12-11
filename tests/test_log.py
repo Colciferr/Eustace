@@ -7,7 +7,8 @@ import sys
 import unittest
 import warnings
 
-from _harness import cli, ScriptedClient, RecordingApproval, sandbox, text, call, output
+from _harness import ScriptedClient, RecordingApproval, sandbox, text, call, output
+from eustace import agent, core, program, security, service, toolset, ui
 from test_screen import fullscreen, mode, wait_for, ENTER
 
 
@@ -16,16 +17,16 @@ def logging_set_up():
     """A sandbox with Eustace's logging switched on the way main() does it, and undone afterwards. Yields a
     function that returns the log's text, and the stand-in that catches anything written to the real stderr."""
     root = logging.getLogger()
-    saved = (list(root.handlers), sys.stderr, warnings.showwarning, cli._LOG_STATE["warnings"])
+    saved = (list(root.handlers), sys.stderr, warnings.showwarning, core.log._LOG_STATE["warnings"])
     with sandbox() as (ws, home):
         sys.stderr = console = io.StringIO()
-        cli._LOG_STATE["warnings"] = 0
+        core.log._LOG_STATE["warnings"] = 0
         try:
-            cli._setup_logging()
+            core.log._setup_logging()
 
             def log() -> str:
                 try:
-                    with open(os.path.join(home, cli.LOG_NAME), encoding="utf-8") as f:
+                    with open(os.path.join(home, core.log.LOG_NAME), encoding="utf-8") as f:
                         return f.read()
                 except FileNotFoundError:
                     return ""
@@ -33,7 +34,7 @@ def logging_set_up():
         finally:
             logging.captureWarnings(False)
             root.handlers[:] = saved[0]
-            sys.stderr, warnings.showwarning, cli._LOG_STATE["warnings"] = saved[1:]
+            sys.stderr, warnings.showwarning, core.log._LOG_STATE["warnings"] = saved[1:]
 
 
 def broken_pdf(path: str) -> None:
@@ -70,7 +71,7 @@ class LogTests(unittest.TestCase):
             self.assertEqual(console.getvalue(), "")
             self.assertIn("WARNING pypdf._reader: Invalid Root object in trailer", log())
             self.assertIn("ERROR some.library: it broke", log())
-            self.assertEqual(cli._LOG_STATE["warnings"], 2)
+            self.assertEqual(core.log._LOG_STATE["warnings"], 2)
 
     def test_warnings_go_to_the_file_too(self):
         with logging_set_up() as (log, console):
@@ -86,15 +87,15 @@ class LogTests(unittest.TestCase):
     def test_reading_a_pdf_that_makes_pypdf_complain_leaves_the_console_clean(self):
         with logging_set_up() as (log, console):
             broken_pdf("scan.pdf")
-            shown = cli._read_pdf("scan.pdf")
+            shown = toolset.files._read_pdf("scan.pdf")
             self.assertIn("PDF Pages: 1", shown)
             self.assertIn("pypdf", log(), "the file did not make pypdf report anything, so this test proves nothing")
             self.assertEqual(console.getvalue(), "")
-            self.assertGreaterEqual(cli._LOG_STATE["warnings"], 1)
+            self.assertGreaterEqual(core.log._LOG_STATE["warnings"], 1)
 
     def test_setting_up_twice_writes_each_record_once(self):
         with logging_set_up() as (log, console):
-            cli._setup_logging()
+            core.log._setup_logging()
             logging.getLogger("x").warning("only once")
             self.assertEqual(log().count("only once"), 1)
 
@@ -103,41 +104,41 @@ class LogTests(unittest.TestCase):
             logging.getLogger("pypdf._cmap").warning("font dictionary {'/Widths': [%s]}\nsecond line", ", ".join(["556"] * 2000))
             lines = log().splitlines()
             self.assertEqual(len(lines), 1)
-            self.assertLess(len(lines[0]), cli.LOG_LINE_MAX + 20)
+            self.assertLess(len(lines[0]), core.log.LOG_LINE_MAX + 20)
             self.assertTrue(lines[0].endswith("[cut]"))
 
     def test_a_log_that_cannot_be_written_stays_silent(self):
         with logging_set_up() as (log, console):
-            os.mkdir(os.path.join(cli.EUSTACE_HOME, cli.LOG_NAME))   # a folder where the file should be
+            os.mkdir(os.path.join(core.env.EUSTACE_HOME, core.log.LOG_NAME))   # a folder where the file should be
             logging.getLogger("x").warning("nowhere to go")
             self.assertEqual(console.getvalue(), "")
 
     def test_an_overgrown_log_keeps_its_newer_half(self):
         with logging_set_up() as (log, console):
-            path = os.path.join(cli.EUSTACE_HOME, cli.LOG_NAME)
+            path = os.path.join(core.env.EUSTACE_HOME, core.log.LOG_NAME)
             with open(path, "w", encoding="utf-8") as f:
                 for i in range(40000):
                     f.write(f"line {i:06d} of an old run of Eustace\n")
-            self.assertGreater(os.path.getsize(path), cli.LOG_MAX_BYTES)
-            cli._setup_logging()
+            self.assertGreater(os.path.getsize(path), core.log.LOG_MAX_BYTES)
+            core.log._setup_logging()
             lines = log().splitlines()
-            self.assertLessEqual(os.path.getsize(path), cli.LOG_MAX_BYTES // 2 + 100)
+            self.assertLessEqual(os.path.getsize(path), core.log.LOG_MAX_BYTES // 2 + 100)
             self.assertEqual(lines[-1], "line 039999 of an old run of Eustace")
             self.assertRegex(lines[0], r"^line \d{6} of an old run of Eustace$")   # starts on a whole line
 
     def test_status_names_the_log_and_counts_the_warnings(self):
         with logging_set_up() as (log, console):
             logging.getLogger("x").warning("one")
-            cli._cmd_status({"messages": []}, "")
+            ui.commands._cmd_status({"messages": []}, "")
             shown = " ".join(output().split())
-            self.assertIn(cli.LOG_NAME, shown)
+            self.assertIn(core.log.LOG_NAME, shown)
             self.assertIn("1 warning(s)", shown)
 
 
 class StderrStreamTests(unittest.TestCase):
     def test_whole_lines_are_logged_and_a_part_line_waits_for_its_end(self):
         with logging_set_up() as (log, console):
-            stream = cli._LogStream()
+            stream = core.log._LogStream()
             self.assertEqual(stream.write("Traceback (most recent"), 22)
             self.assertEqual(log(), "")
             stream.write(" call last):\n  File x\n\n")
@@ -158,12 +159,12 @@ class StderrStreamTests(unittest.TestCase):
             print("a library wrote this to stderr", file=sys.stderr)
             sys.stderr.write("and this without a newline")
             logging.getLogger("pypdf._reader").warning("Ignoring wrong pointing object 63 0 (offset 0)")
-            cli.console.print("done")
+            core.term.console.print("done")
 
         with logging_set_up() as (log, console):
             shown, screen = fullscreen(session, lambda pipe, screen: None)
             self.assertIs(sys.stderr, console, "the console's stderr is back once the view has closed")
-            self.assertIsInstance(seen["during"], cli._LogStream)
+            self.assertIsInstance(seen["during"], core.log._LogStream)
             self.assertEqual(console.getvalue(), "")
             for line in ("stderr: a library wrote this to stderr", "stderr: and this without a newline",
                          "pypdf._reader: Ignoring wrong pointing object"):
@@ -189,15 +190,15 @@ class StderrStreamTests(unittest.TestCase):
 
         client = ScriptedClient([call("read_file", '{"path": "scan.pdf"}', id="c1")], [text("One blank page.")])
         with logging_set_up() as (log, console):
-            cli.client, cli.APPROVAL_HANDLER = client, RecordingApproval(default=True)
-            saved = cli._init_client, cli._TURN["id"], cli._TURN.get("request", ""), cli.AUTOSAVE_NAME
-            cli._init_client = lambda: None
+            core.key.client, security.paths.APPROVAL_HANDLER = client, RecordingApproval(default=True)
+            saved = service.client._init_client, security.checkpoints._TURN["id"], security.checkpoints._TURN.get("request", ""), agent.sessions.AUTOSAVE_NAME
+            service.client._init_client = lambda: None
             try:
                 broken_pdf("scan.pdf")
-                shown, screen = fullscreen(cli._session, script)
+                shown, screen = fullscreen(program.main._session, script)
             finally:
-                cli._init_client, cli._TURN["id"], cli._TURN["request"], cli.AUTOSAVE_NAME = saved
-                cli.set_tasks([])
+                service.client._init_client, security.checkpoints._TURN["id"], security.checkpoints._TURN["request"], agent.sessions.AUTOSAVE_NAME = saved
+                toolset.plan.set_tasks([])
             self.assertEqual(console.getvalue(), "")
             self.assertIn("pypdf", log())
             self.assertNotIn("startxref", shown)

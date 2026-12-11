@@ -40,7 +40,7 @@ def _take_steering(messages: list[dict]) -> None:
     """Between two steps of a request: what the user sent while Eustace worked (the full-screen view's box takes
     it) joins the conversation, so the next step is taken with it in mind. The model sees it as the user's, with
     a note saying when it came."""
-    for text in ui.screen.SCREEN.take_steering() if ui.screen.SCREEN is not None else []:
+    for text in ui.view.SCREEN.take_steering() if ui.view.SCREEN is not None else []:
         ui.commands._show_user_message(text.strip(), f"{datetime.now():%H:%M} · while Eustace worked")
         messages.append({"role": "user", "content": STEERING_NOTE + text.strip(), agent.cost.MARK: {"steer": True}})
 
@@ -48,8 +48,8 @@ def _take_steering(messages: list[dict]) -> None:
 def _unsend() -> None:
     """After anything that was stopped or went wrong: what the user sent while Eustace worked goes back in the
     box. Nothing is sent by itself once the user has said stop."""
-    if ui.screen.SCREEN is not None:
-        ui.screen.SCREEN.unsend()
+    if ui.view.SCREEN is not None:
+        ui.view.SCREEN.unsend()
 
 
 def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
@@ -121,8 +121,8 @@ def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
                         full_reply += delta.content
                         partial_reply = full_reply
                         stream.reply_chars += len(delta.content)
-                        if ui.screen.SCREEN is not None:
-                            ui.screen.SCREEN.set_preview(security.paths._sanitize_for_display(full_reply))
+                        if ui.view.SCREEN is not None:
+                            ui.view.SCREEN.set_preview(security.paths._sanitize_for_display(full_reply))
                         elif not core.env.HEADLESS:
                             preview = Text(agent.calls._tail_lines(security.paths._sanitize_for_display(full_reply), max(core.term.console.size.height - 4, 5)))
                             if live is None:
@@ -153,8 +153,8 @@ def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
             finally:
                 if live is not None:
                     live.stop()
-                if ui.screen.SCREEN is not None:
-                    ui.screen.SCREEN.set_preview("")
+                if ui.view.SCREEN is not None:
+                    ui.view.SCREEN.set_preview("")
                 stream.cancel()
                 if first_chunk:
                     ui.status._clear_status_line()
@@ -165,7 +165,7 @@ def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
                 reason = toolset.plan._clean_line(finish_reason or "none given", 60)
                 if empty_replies == 0:
                     empty_replies += 1
-                    ui.screen._detail(f"  [dim]The model sent an empty reply (reason: {escape(reason)}); asking again.[/dim]")
+                    ui.view._detail(f"  [dim]The model sent an empty reply (reason: {escape(reason)}); asking again.[/dim]")
                     continue
                 note = (f"(No reply came back from the AI service, twice in a row. Reason it gave: {reason}.)")
                 core.term.console.print(f"\n  [bold yellow]Eustace got no reply from the AI service. Try again.[/bold yellow]\n"
@@ -208,7 +208,7 @@ def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
                     fn_name = tc["function"]["name"]
                     fn_args, arg_err = agent.calls._parse_tool_args(fn_name, tc["function"]["arguments"])
 
-                    if ui.screen.SCREEN is None:
+                    if ui.view.SCREEN is None:
                         core.term.console.print(f"  [yellow]●[/yellow] {agent.calls._summarize_args(fn_name, fn_args or {})}")
                     elif fn_name not in agent.calls.SELF_DESCRIBING_TOOLS:
                         # The full-screen view names what is being done on one row that the next action
@@ -216,9 +216,9 @@ def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
                         # count. "Step" is left to the plan's own steps, which the row names when there is one.
                         action = agent.calls._summarize_args(fn_name, fn_args or {}, plain=True)
                         security.checkpoints._TURN["actions"] += 1
-                        ui.screen._detail(f"  [yellow]●[/yellow] {action}")
-                        ui.screen.SCREEN.set_status(f"{Text.from_markup(action).plain} · {toolset.plan.task_progress() or 'action ' + str(security.checkpoints._TURN['actions'])}")
-                    ui.screen._detail(f"    [dim]{escape(fn_name)} {escape(security.paths._visible_controls(json.dumps(fn_args or {}, ensure_ascii=False)[:400]))}[/dim]")
+                        ui.view._detail(f"  [yellow]●[/yellow] {action}")
+                        ui.view.SCREEN.set_status(f"{Text.from_markup(action).plain} · {toolset.plan.task_progress() or 'action ' + str(security.checkpoints._TURN['actions'])}")
+                    ui.view._detail(f"    [dim]{escape(fn_name)} {escape(security.paths._visible_controls(json.dumps(fn_args or {}, ensure_ascii=False)[:400]))}[/dim]")
 
                     security.paths.APPROVAL_HANDLER.last_decision = "auto"
                     security.paths.APPROVAL_HANDLER.current_tool = fn_name
@@ -280,7 +280,7 @@ def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
                     break
                 continue
 
-            if ui.screen.SCREEN is None:
+            if ui.view.SCREEN is None:
                 print()
             messages.append({"role": "assistant", "content": full_reply})
             finished = True
@@ -324,7 +324,7 @@ def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
             # Only once the answer is given: a paused or stopped request is carried on from what it had read
             cleared = agent.trim.clear_old_results(messages, turn)
             if cleared:
-                ui.screen._detail(f"  [dim]Cleared {cleared:,} characters of old tool results from the conversation (kept in "
+                ui.view._detail(f"  [dim]Cleared {cleared:,} characters of old tool results from the conversation (kept in "
                         f"{escape(os.path.basename(agent.trim._results_path()))}).[/dim]")
         for notice in service.limits.service_notices():
             core.term.console.print(f"  [yellow]{escape(notice)}[/yellow]")
@@ -337,7 +337,7 @@ def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
         if changed:
             manifest = security.checkpoints._load_manifest(security.checkpoints._turn_dir(turn)) or {"files": []}
             security.checkpoints._LAST_RESULT[:] = [e["path"] for e in manifest["files"] if os.path.isfile(e["path"])]
-        if changed and ui.screen.SCREEN is not None:
+        if changed and ui.view.SCREEN is not None:
             security.checkpoints._print_result_card(turn)
         elif changed:
             core.term.console.print(f"  [dim]{escape(security.paths._visible_controls(changed))}[/dim]")

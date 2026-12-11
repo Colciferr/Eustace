@@ -9,7 +9,10 @@ from unittest import mock
 
 from rich.console import Console
 
-from _harness import cli, ScriptedClient, RecordingApproval, sandbox, text, call, output, program_source
+from _harness import ScriptedClient, RecordingApproval, sandbox, text, call, output, program_source
+from rich import box
+from rich.cells import cell_len
+from eustace import agent, core, program, security, service, toolset, ui
 from test_screen import fullscreen, bare_screen, mode, wait_for, ENTER, DOWN, ESC, CTRL_D
 from test_ui import keys
 
@@ -26,15 +29,15 @@ def drawn(parts) -> str:
 
 class SessionCase(unittest.TestCase):
     def setUp(self):
-        self.saved = (cli._init_client, cli.MODEL, cli.AUTOSAVE_NAME, cli._TURN["id"], cli._TURN.get("request", ""),
-                      cli._TURN["actions"], cli._TURN["tokens"])
-        cli._init_client = lambda: None
+        self.saved = (service.client._init_client, core.models.MODEL, agent.sessions.AUTOSAVE_NAME, security.checkpoints._TURN["id"], security.checkpoints._TURN.get("request", ""),
+                      security.checkpoints._TURN["actions"], security.checkpoints._TURN["tokens"])
+        service.client._init_client = lambda: None
 
     def tearDown(self):
-        (cli._init_client, cli.MODEL, cli.AUTOSAVE_NAME, cli._TURN["id"], cli._TURN["request"],
-         cli._TURN["actions"], cli._TURN["tokens"]) = self.saved
-        cli.set_tasks([])
-        cli._ACTIVITY.update(using=[], changed=[])
+        (service.client._init_client, core.models.MODEL, agent.sessions.AUTOSAVE_NAME, security.checkpoints._TURN["id"], security.checkpoints._TURN["request"],
+         security.checkpoints._TURN["actions"], security.checkpoints._TURN["tokens"]) = self.saved
+        toolset.plan.set_tasks([])
+        security.checkpoints._ACTIVITY.update(using=[], changed=[])
 
 
 class StepTests(SessionCase):
@@ -56,7 +59,7 @@ class StepTests(SessionCase):
             for name in files:
                 with open(name, "w", encoding="utf-8") as f:
                     f.write(f"contents of {name}\n")
-            shown, screen = fullscreen(cli._session, script)
+            shown, screen = fullscreen(program.main._session, script)
         return screen, statuses
 
     def test_actions_show_on_one_row_while_they_run_and_fold_into_one_line(self):
@@ -106,25 +109,25 @@ class StepTests(SessionCase):
         with sandbox(client=client, approval=RecordingApproval(default=True)):
             for name in ("a.txt", "b.txt"):
                 open(name, "w").close()
-            shown, screen = fullscreen(cli._session, script)
+            shown, screen = fullscreen(program.main._session, script)
         self.assertEqual(rows(screen, False).count("▸ 1 action · 1 file"), 2)
 
     def test_the_classic_layout_still_prints_each_step(self):
         client = ScriptedClient([call("read_file", '{"path": "a.txt"}', id="1")], [text("Done reading.")])
         with sandbox(client=client, approval=RecordingApproval(default=True)):
             open("a.txt", "w").close()
-            cli.run_agent_turn([{"role": "system", "content": "s"}, {"role": "user", "content": "read it"}])
+            agent.loop.run_agent_turn([{"role": "system", "content": "s"}, {"role": "user", "content": "read it"}])
             self.assertIn("● Reading file", output())
             self.assertNotIn("▸", output())
 
     def test_the_closing_line_counts_and_times_in_plain_words(self):
-        cli._ACTIVITY.update(using=[], changed=[])
-        self.assertEqual(cli._turn_summary(1, 0.4), "▸ 1 action · 0s")
-        self.assertEqual(cli._turn_summary(2, 59.4), "▸ 2 actions · 59s")
-        self.assertEqual(cli._turn_summary(12, 185.2), "▸ 12 actions · 3m 05s")
-        cli._ACTIVITY.update(using=["a.docx", "A.DOCX" if os.path.normcase("A") == "a" else "a.docx", "b.pdf"],
+        security.checkpoints._ACTIVITY.update(using=[], changed=[])
+        self.assertEqual(agent.loop._turn_summary(1, 0.4), "▸ 1 action · 0s")
+        self.assertEqual(agent.loop._turn_summary(2, 59.4), "▸ 2 actions · 59s")
+        self.assertEqual(agent.loop._turn_summary(12, 185.2), "▸ 12 actions · 3m 05s")
+        security.checkpoints._ACTIVITY.update(using=["a.docx", "A.DOCX" if os.path.normcase("A") == "a" else "a.docx", "b.pdf"],
                              changed=[("b.pdf", True), ("c.txt", False)])
-        self.assertEqual(cli._turn_summary(4, 7), "▸ 4 actions · 3 files · 7s")
+        self.assertEqual(agent.loop._turn_summary(4, 7), "▸ 4 actions · 3 files · 7s")
 
     def test_the_status_row_is_hidden_while_a_question_waits(self):
         with sandbox(), bare_screen() as screen:
@@ -140,7 +143,7 @@ class StepTests(SessionCase):
         seen = {}
 
         def session():
-            screen = cli.SCREEN
+            screen = ui.view.SCREEN
             screen.set_status("Reading file (big.pdf) · action 1")   # nothing calls tick() while a tool runs
             time.sleep(0.6)
             seen["frames"] = screen.frame
@@ -163,7 +166,7 @@ class StepTests(SessionCase):
         seen = {"beats": 0}
 
         def session():
-            screen = cli.SCREEN
+            screen = ui.view.SCREEN
             real = screen._ui_animate
             screen._ui_animate = lambda: (seen.__setitem__("beats", seen["beats"] + 1), real())[1]
             for n in range(1, 9):   # eight actions one after another, as a turn that reads eight files does
@@ -180,51 +183,51 @@ class StepTests(SessionCase):
 class SpeakerTests(SessionCase):
     @staticmethod
     def printed(renderable, width=60, theme="soft") -> str:
-        cli._update_config(theme=theme)
+        core.config._update_config(theme=theme)
         sink = io.StringIO()
-        Console(file=sink, width=width, **cli._SCREEN_CONSOLE).print(renderable)
+        Console(file=sink, width=width, **ui.screen._SCREEN_CONSOLE).print(renderable)
         return sink.getvalue()
 
     def test_every_line_of_the_users_message_carries_the_bar(self):
         with sandbox():
-            out = self.printed(cli._UserMessage("first line\nsecond line\n\nfourth after a gap"))
+            out = self.printed(ui.commands._UserMessage("first line\nsecond line\n\nfourth after a gap"))
             plain = re.sub(r"\x1b\[[0-9;]*m", "", out).splitlines()
             self.assertEqual(len(plain), 4)
             for line in plain:
                 self.assertTrue(line.startswith(" ▌ "), repr(line))
-                self.assertEqual(cli.cell_len(line), 59)   # the shade runs the whole width, short line or long
+                self.assertEqual(cell_len(line), 59)   # the shade runs the whole width, short line or long
             self.assertEqual(plain[0].rstrip(), " ▌ first line")
 
     def test_a_long_message_wraps_inside_the_width_and_keeps_the_bar(self):
         with sandbox():
-            out = self.printed(cli._UserMessage("word " * 40), width=50)
+            out = self.printed(ui.commands._UserMessage("word " * 40), width=50)
             plain = re.sub(r"\x1b\[[0-9;]*m", "", out).splitlines()
             self.assertGreater(len(plain), 3)
             for line in plain:
                 self.assertTrue(line.startswith(" ▌ "))
-                self.assertLessEqual(cli.cell_len(line), 50)
+                self.assertLessEqual(cell_len(line), 50)
             self.assertEqual(" ".join(plain).count("word"), 40)   # and none of it is cut off at the edge
 
     def test_the_shade_belongs_to_the_soft_theme_only(self):
         with sandbox():
-            panel = ";".join(str(int(cli.THEME["panel"][i:i + 2], 16)) for i in (1, 3, 5))
-            self.assertIn(f"48;2;{panel}", self.printed(cli._UserMessage("hello")))
-            self.assertNotIn("48;2", self.printed(cli._UserMessage("hello"), theme="console"))
-            self.assertIn("▌", self.printed(cli._UserMessage("hello"), theme="console"))
+            panel = ";".join(str(int(ui.screen.THEME["panel"][i:i + 2], 16)) for i in (1, 3, 5))
+            self.assertIn(f"48;2;{panel}", self.printed(ui.commands._UserMessage("hello")))
+            self.assertNotIn("48;2", self.printed(ui.commands._UserMessage("hello"), theme="console"))
+            self.assertIn("▌", self.printed(ui.commands._UserMessage("hello"), theme="console"))
 
     def test_a_resized_window_draws_the_message_again_with_its_bar(self):
         with sandbox(), bare_screen() as screen:
             class Size: rows, columns = 30, 90
             screen._size = lambda: Size
-            screen.console.print(cli._UserMessage("alpha " * 30))
+            screen.console.print(ui.commands._UserMessage("alpha " * 30))
             before = screen.transcript.plain_text().splitlines()
             Size.columns = 50
-            screen.transcript.reflow(screen.body_size()[0], cli._printed_at)
+            screen.transcript.reflow(screen.body_size()[0], ui.screen._printed_at)
             after = screen.transcript.plain_text().splitlines()
             self.assertGreater(len(after), len(before))
             for line in after:
                 self.assertTrue(line.startswith(" ▌ "))
-                self.assertLessEqual(cli.cell_len(line), 50)
+                self.assertLessEqual(cell_len(line), 50)
 
     def test_a_turn_is_a_timed_rule_the_marked_message_and_an_unlabelled_reply(self):
         def script(pipe, screen):
@@ -235,14 +238,14 @@ class SpeakerTests(SessionCase):
             pipe.send_text(CTRL_D)
 
         with sandbox(client=ScriptedClient([text("Two meetings.")]), approval=RecordingApproval()):
-            shown, screen = fullscreen(cli._session, script)
+            shown, screen = fullscreen(program.main._session, script)
         quiet = rows(screen, False)
         turn = quiet[quiet.index("What do you need done?"):]
         self.assertRegex(turn, r"\n─{20,} +\d\d:\d\d ?\n ▌ what is on today *\n\n  Two meetings\.")
         self.assertNotRegex(turn, r"(?m)^\s*You\s*$")
         self.assertNotRegex(turn, r"(?m)^\s*Eustace\s*$")
-        self.assertNotIn(cli.short_model_label(cli.MODEL), quiet)        # the model's name is a detail
-        self.assertIn(cli.short_model_label(cli.MODEL), rows(screen, True))
+        self.assertNotIn(core.models.short_model_label(core.models.MODEL), quiet)        # the model's name is a detail
+        self.assertIn(core.models.short_model_label(core.models.MODEL), rows(screen, True))
 
     def test_a_bare_question_has_no_label_in_the_view_and_keeps_it_in_the_classic_layout(self):
         ask = json.dumps({"question": "Which report?", "options": ["Weekly", "Monthly"]})
@@ -257,12 +260,12 @@ class SpeakerTests(SessionCase):
             pipe.send_text(CTRL_D)
 
         with sandbox(client=ScriptedClient([call("ask_user", ask, id="q")], [text("On it.")]), approval=RecordingApproval()):
-            shown, screen = fullscreen(cli._session, script)
+            shown, screen = fullscreen(program.main._session, script)
         self.assertNotRegex(shown, r"(?m)^\s*Eustace\s*$")
         with sandbox():
-            cli._ROUND["named"] = False
-            with mock.patch.object(cli, "_ui_enabled", lambda: False), mock.patch("builtins.input", lambda *a: "1"):
-                cli.ask_user("Which report?", ["Weekly", "Monthly"])
+            toolset.web._ROUND["named"] = False
+            with mock.patch.object(ui.widgets, "_ui_enabled", lambda: False), mock.patch("builtins.input", lambda *a: "1"):
+                toolset.web.ask_user("Which report?", ["Weekly", "Monthly"])
             self.assertRegex(output(), r"(?m)^\s*Eustace\s*$")
 
 
@@ -276,7 +279,7 @@ class TopRowTests(SessionCase):
 
     def test_the_last_request_is_not_in_the_top_row(self):
         with sandbox(), bare_screen() as screen:
-            cli._TURN["request"] = "I am back. I have to get x rays at 1300"
+            security.checkpoints._TURN["request"] = "I am back. I have to get x rays at 1300"
             bar = self.bar(screen)
             self.assertNotIn("x rays", bar)
             self.assertNotIn("New task", bar)
@@ -284,28 +287,28 @@ class TopRowTests(SessionCase):
 
     def test_it_names_the_folder_the_model_the_size_and_the_keys_state(self):
         with sandbox() as (ws, home), bare_screen() as screen:
-            cli.API_STATUS.update(state="ok")
-            cli._TURN["tokens"] = 12345
-            with mock.patch.object(cli, "_short_folder", lambda: "~\\Projects\\Vultron"):
+            service.keystatus.API_STATUS.update(state="ok")
+            security.checkpoints._TURN["tokens"] = 12345
+            with mock.patch.object(ui.commands, "_short_folder", lambda: "~\\Projects\\Vultron"):
                 bar = self.bar(screen)
-            order = ["~\\Projects\\Vultron", cli.short_model_label(cli.MODEL), "~12.3k / 100k tokens", "● API key OK"]
+            order = ["~\\Projects\\Vultron", core.models.short_model_label(core.models.MODEL), "~12.3k / 100k tokens", "● API key OK"]
             self.assertEqual(sorted(order, key=bar.index), order)
-            self.assertEqual(cli.cell_len(bar), 140)                 # it fills the row and ends at its edge
+            self.assertEqual(cell_len(bar), 140)                 # it fills the row and ends at its edge
             self.assertTrue(bar.endswith("● API key OK "))
-            cli._TURN["tokens"] = 0
+            security.checkpoints._TURN["tokens"] = 0
             self.assertNotIn("tokens", self.bar(screen))            # no size is better than "~0 tokens"
 
     def test_a_narrow_window_gives_up_the_size_then_the_model_then_the_folder(self):
         with sandbox(), bare_screen() as screen:
-            cli.API_STATUS.update(state="ok")
-            cli._TURN["tokens"] = 12345
-            cli.PERMISSION_MODE = "auto"
-            model = cli.short_model_label(cli.MODEL)
-            with mock.patch.object(cli, "_short_folder", lambda: "~\\Projects\\Vultron"):
+            service.keystatus.API_STATUS.update(state="ok")
+            security.checkpoints._TURN["tokens"] = 12345
+            security.permissions.PERMISSION_MODE = "auto"
+            model = core.models.short_model_label(core.models.MODEL)
+            with mock.patch.object(ui.commands, "_short_folder", lambda: "~\\Projects\\Vultron"):
                 kept = []
                 for columns in range(140, 12, -1):
                     bar = self.bar(screen, columns)
-                    self.assertLessEqual(cli.cell_len(bar), columns)
+                    self.assertLessEqual(cell_len(bar), columns)
                     kept.append(tuple(part in bar for part in ("tokens", model, "Vultron", ">> AUTO", "API key OK")))
             self.assertEqual(kept[0], (True, True, True, True, True))
             # once a part is gone it stays gone, and they go in this order
@@ -330,35 +333,35 @@ class TopRowTests(SessionCase):
         }
         for cwd, expected in cases.items():
             with mock.patch.object(os, "getcwd", lambda cwd=cwd: cwd), mock.patch.object(os.path, "expanduser", lambda _: home):
-                shown = cli._short_folder()
+                shown = ui.commands._short_folder()
             self.assertEqual(shown, expected, cwd)
-            self.assertLessEqual(cli.cell_len(shown), cli.FOLDER_ROOM)
+            self.assertLessEqual(cell_len(shown), ui.commands.FOLDER_ROOM)
             self.assertNotIn("1082194645A" + sep, shown + sep if expected.startswith("~") else "")
         with mock.patch.object(os, "getcwd", lambda: sep.join([home, "x" * 80])), mock.patch.object(os.path, "expanduser", lambda _: home):
-            shown = cli._short_folder()
-            self.assertEqual(cli.cell_len(shown), cli.FOLDER_ROOM)       # one name longer than the row: its end is kept
+            shown = ui.commands._short_folder()
+            self.assertEqual(cell_len(shown), ui.commands.FOLDER_ROOM)       # one name longer than the row: its end is kept
             self.assertTrue(shown.startswith("…") and shown.endswith("xxx"))
 
     def test_the_size_follows_the_conversation(self):
         def script(pipe, screen):
             mode(screen, "input")
-            seen["at_start"] = cli._TURN["tokens"]              # the instructions Eustace starts with
-            self.assertIn(f"~{cli._short_count(seen['at_start'])} / 100k tokens", self.bar(screen))
+            seen["at_start"] = security.checkpoints._TURN["tokens"]              # the instructions Eustace starts with
+            self.assertIn(f"~{ui.commands._short_count(seen['at_start'])} / 100k tokens", self.bar(screen))
             pipe.send_text("tell me a long story" + ENTER)
             wait_for(lambda: "The end." in screen.transcript.plain_text())
             mode(screen, "input")
-            seen["after_reply"] = cli._TURN["tokens"]
-            self.assertIn(f"~{cli._short_count(seen['after_reply'])} / 100k tokens", self.bar(screen))
+            seen["after_reply"] = security.checkpoints._TURN["tokens"]
+            self.assertIn(f"~{ui.commands._short_count(seen['after_reply'])} / 100k tokens", self.bar(screen))
             pipe.send_text("/clear" + ENTER)
             wait_for(lambda: "New conversation" in screen.transcript.plain_text())
             mode(screen, "input")
-            seen["after_clear"] = cli._TURN["tokens"]
+            seen["after_clear"] = security.checkpoints._TURN["tokens"]
             pipe.send_text(CTRL_D)
 
         seen = {}
         story = "Once upon a time. " * 400 + "The end."
         with sandbox(client=ScriptedClient([text(story)]), approval=RecordingApproval()):
-            fullscreen(cli._session, script)
+            fullscreen(program.main._session, script)
         self.assertGreater(seen["at_start"], 0)
         self.assertGreaterEqual(seen["after_reply"], seen["at_start"] + len(story) // 4)
         self.assertEqual(seen["after_clear"], seen["at_start"])
@@ -367,7 +370,7 @@ class TopRowTests(SessionCase):
         with sandbox(), bare_screen() as screen:        # the soft theme is the default
             self.assertEqual(screen.gap.style, "class:panel")
         with sandbox():
-            cli._update_config(theme="console")
+            core.config._update_config(theme="console")
             with bare_screen() as screen:               # the console's own colors: a line, as before
                 self.assertEqual(screen.gap.style, "class:bar.rule")
                 self.assertEqual(screen.gap.char, "│")
@@ -375,17 +378,17 @@ class TopRowTests(SessionCase):
 
 class MenuWindowTests(unittest.TestCase):
     def test_a_short_list_is_shown_whole(self):
-        self.assertEqual(cli._menu_window(0, None), (0, 0))
-        self.assertEqual(cli._menu_window(cli.MENU_ROWS, 3), (0, cli.MENU_ROWS))
+        self.assertEqual(ui.widgets._menu_window(0, None), (0, 0))
+        self.assertEqual(ui.widgets._menu_window(ui.widgets.MENU_ROWS, 3), (0, ui.widgets.MENU_ROWS))
 
     def test_a_long_list_shows_the_stretch_around_the_highlight(self):
-        rows_ = cli.MENU_ROWS
-        self.assertEqual(cli._menu_window(40, None), (0, rows_))
-        self.assertEqual(cli._menu_window(40, 0), (0, rows_))
-        self.assertEqual(cli._menu_window(40, 20), (20 - rows_ // 2, 20 - rows_ // 2 + rows_))
-        self.assertEqual(cli._menu_window(40, 39), (40 - rows_, 40))
+        rows_ = ui.widgets.MENU_ROWS
+        self.assertEqual(ui.widgets._menu_window(40, None), (0, rows_))
+        self.assertEqual(ui.widgets._menu_window(40, 0), (0, rows_))
+        self.assertEqual(ui.widgets._menu_window(40, 20), (20 - rows_ // 2, 20 - rows_ // 2 + rows_))
+        self.assertEqual(ui.widgets._menu_window(40, 39), (40 - rows_, 40))
         for current in range(40):
-            first, last = cli._menu_window(40, current)
+            first, last = ui.widgets._menu_window(40, current)
             self.assertTrue(first <= current < last)
             self.assertEqual(last - first, rows_)
 
@@ -394,29 +397,29 @@ class MenuWindowTests(unittest.TestCase):
         with sandbox(), bare_screen() as screen:
             screen._request = {"question": "Which?", "options": options, "index": 0}
             shown = drawn(screen._menu_text())
-            self.assertEqual(shown.count("choice"), cli.MENU_ROWS)
+            self.assertEqual(shown.count("choice"), ui.widgets.MENU_ROWS)
             self.assertNotIn("↑", shown)
-            self.assertIn(f"↓ {25 - cli.MENU_ROWS} more", shown)
+            self.assertIn(f"↓ {25 - ui.widgets.MENU_ROWS} more", shown)
             self.assertIn("❯ 1. choice 1 ", shown)
             screen._request["index"] = 24
             shown = drawn(screen._menu_text())
-            self.assertIn(f"↑ {25 - cli.MENU_ROWS} more", shown)
+            self.assertIn(f"↑ {25 - ui.widgets.MENU_ROWS} more", shown)
             self.assertNotIn("↓", shown)
             self.assertIn("❯ 25. choice 25", shown)
             screen._request["index"] = 12
             shown = drawn(screen._menu_text())
             self.assertIn("↑", shown)
             self.assertIn("↓", shown)
-            self.assertEqual(shown.count("choice"), cli.MENU_ROWS)
+            self.assertEqual(shown.count("choice"), ui.widgets.MENU_ROWS)
 
     def test_a_long_menu_scrolls_and_can_start_on_a_choice(self):
         options = [(f"k{i}", f"choice {i}") for i in range(1, 15)]   # more than nine: used to fail on the key "10"
         with sandbox(), keys(ENTER):
-            self.assertEqual(cli._ask_menu("Which?", options, index=11), "k12")
+            self.assertEqual(ui.widgets._ask_menu("Which?", options, index=11), "k12")
         with sandbox(), keys(DOWN * 12, ENTER):
-            self.assertEqual(cli._ask_menu("Which?", options, index=0), "k13")
+            self.assertEqual(ui.widgets._ask_menu("Which?", options, index=0), "k13")
         with sandbox(), keys(ENTER, ESC):   # with nothing highlighted, Enter still cannot choose
-            self.assertIsNone(cli._ask_menu("Which?", options))
+            self.assertIsNone(ui.widgets._ask_menu("Which?", options))
 
 
 class PickerTests(SessionCase):
@@ -424,31 +427,31 @@ class PickerTests(SessionCase):
         """Three saved conversations, oldest first, and this run's own autosave as the newest."""
         for n, (name, first) in enumerate([("vultron", "Brief me on the Vultron emails"), ("msl", "Draft the MSL-100 removal note"),
                                            ("leave", "When is everyone on leave in January")]):
-            cli.save_session([{"role": "system", "content": "s"}, {"role": "user", "content": first},
+            agent.sessions.save_session([{"role": "system", "content": "s"}, {"role": "user", "content": first},
                               {"role": "assistant", "content": f"reply about {name}"}], name=name, quiet=True)
-            path = os.path.join(cli.SESSIONS_DIR, name + ".json")
+            path = os.path.join(agent.sessions.SESSIONS_DIR, name + ".json")
             os.utime(path, (1_700_000_000 + n * 60, 1_700_000_000 + n * 60))
-        cli.save_session([{"role": "system", "content": "s"}, {"role": "user", "content": "the conversation in this window"}], quiet=True)
+        agent.sessions.save_session([{"role": "system", "content": "s"}, {"role": "user", "content": "the conversation in this window"}], quiet=True)
 
     def run_commands(self, script, client=None):
         state = {}
 
         def session():
-            cli.console.print("ready")
+            core.term.console.print("ready")
             messages = [{"role": "system", "content": "s"}]
             box = {"messages": messages}
             state["box"] = box
             while True:
-                typed_text = cli._read_user_input(box["messages"])
+                typed_text = ui.commands._read_user_input(box["messages"])
                 if typed_text.strip() == "/quit":
                     return
                 name, _, arg = typed_text.strip().partition(" ")
-                cli.COMMANDS[name][1](box, arg.strip())
+                ui.tips.COMMANDS[name][1](box, arg.strip())
 
         with sandbox(client=client or ScriptedClient(), approval=RecordingApproval()):
             self.saved_sessions()
             shown, screen = fullscreen(session, script)
-            return shown, screen, state["box"], cli.MODEL, cli.load_saved_model()
+            return shown, screen, state["box"], core.models.MODEL, core.models.load_saved_model()
 
     def test_resume_lists_the_saved_conversations_and_enter_takes_the_newest_earlier_one(self):
         def script(pipe, screen):
@@ -534,18 +537,18 @@ class PickerTests(SessionCase):
     def test_a_new_conversation_scrolled_back_starts_at_its_newest_line(self):
         from test_screen import bare_screen
         with sandbox(approval=RecordingApproval()), bare_screen() as screen:
-            saved = cli.SCREEN, cli.console
-            cli.SCREEN, cli.console = screen, screen.console
+            saved = ui.view.SCREEN, core.term.console
+            ui.view.SCREEN, core.term.console = screen, screen.console
             try:
                 for n in range(200):
-                    cli.console.print(f"line {n}")
+                    core.term.console.print(f"line {n}")
                 screen.scroll, screen.started = 50, True
                 screen.set_preview("half a reply")
-                cli.console.print("a question without its newline? ", end="")
-                cli._cmd_new({"messages": [{"role": "system", "content": "s"}]}, "")
+                core.term.console.print("a question without its newline? ", end="")
+                ui.commands._cmd_new({"messages": [{"role": "system", "content": "s"}]}, "")
                 shown = screen.transcript.plain_text()
             finally:
-                cli.SCREEN, cli.console = saved
+                ui.view.SCREEN, core.term.console = saved
         self.assertEqual((screen.scroll, screen.started, screen.preview), (0, False, ""))
         self.assertNotIn("line 199", shown)
         self.assertNotIn("a question without", shown)
@@ -578,23 +581,23 @@ class PickerTests(SessionCase):
         self.assertIn("reply about msl", json.dumps(box["messages"]))
 
     def test_with_nothing_saved_resume_says_so(self):
-        with sandbox(), keys(), mock.patch.object(cli, "_ask_menu", side_effect=AssertionError("no list to show")):
+        with sandbox(), keys(), mock.patch.object(ui.widgets, "_ask_menu", side_effect=AssertionError("no list to show")):
             box = {"messages": [{"role": "system", "content": "s"}]}
-            cli._cmd_resume(box, "")
+            ui.commands._cmd_resume(box, "")
             self.assertIn("No saved sessions yet", output())
 
     def test_without_the_input_box_the_typed_forms_are_unchanged(self):
         with sandbox():   # the harness has no console: the plain prompt
             self.saved_sessions()
             box = {"messages": [{"role": "system", "content": "s"}]}
-            with mock.patch.object(cli, "_ask_menu", side_effect=AssertionError("no arrow keys here")):
-                cli._cmd_sessions(box, "")
+            with mock.patch.object(ui.widgets, "_ask_menu", side_effect=AssertionError("no arrow keys here")):
+                ui.commands._cmd_sessions(box, "")
                 self.assertIn("Saved conversations", output())
-                cli._cmd_resume(box, "")   # as before: the newest one from an earlier run
+                ui.commands._cmd_resume(box, "")   # as before: the newest one from an earlier run
             self.assertIn("reply about leave", json.dumps(box["messages"]))
 
     def models(self):
-        return [m for m, _ in cli.AVAILABLE_MODELS]
+        return [m for m, _ in core.backend.AVAILABLE_MODELS]
 
     def test_model_lists_the_models_starting_on_the_one_in_use(self):
         def script(pipe, screen):
@@ -609,9 +612,9 @@ class PickerTests(SessionCase):
             pipe.send_text("/quit" + ENTER)
 
         seen = {}
-        with mock.patch.object(cli, "_live_models", lambda: []):
+        with mock.patch.object(service.keystatus, "_live_models", lambda: []):
             models = self.models()
-            before = cli.MODEL
+            before = core.models.MODEL
             shown, screen, box, model, saved_model = self.run_commands(script)
         at = models.index(before)
         self.assertEqual(seen["start"], at)
@@ -629,7 +632,7 @@ class PickerTests(SessionCase):
             pipe.send_text(ESC)
             wait_for(lambda: "Still using" in screen.transcript.plain_text())
             mode(screen, "input")
-            seen["after_escape"] = cli.MODEL
+            seen["after_escape"] = core.models.MODEL
             pipe.send_text(f"/model {target}" + ENTER)
             wait_for(lambda: "Switched model to" in screen.transcript.plain_text())
             self.assertNotEqual(screen.mode, "menu")
@@ -637,8 +640,8 @@ class PickerTests(SessionCase):
             pipe.send_text("/quit" + ENTER)
 
         seen = {}
-        with mock.patch.object(cli, "_live_models", lambda: []):
-            before = cli.MODEL
+        with mock.patch.object(service.keystatus, "_live_models", lambda: []):
+            before = core.models.MODEL
             target = next(m for m in self.models() if m != before and m.endswith("-withtools"))
             shown, screen, box, model, _ = self.run_commands(script)
         self.assertEqual(seen["after_escape"], before)
@@ -650,12 +653,12 @@ class ClassicPanelTests(unittest.TestCase):
         # (what the console prints cannot be compared here: the harness on Windows captures it in a code page
         # without box characters)
         with sandbox():
-            cli._refresh_star()
-            self.assertIs(cli._panel_box(), cli.box.ROUNDED)   # the star font, and any hosted terminal: as before
-            cli._console_lacks_star_font = lambda: True
-            cli._refresh_star()
-            self.assertIs(cli._panel_box(), cli.box.SQUARE)
-            self.assertTrue(set("┌┐└┘") <= set(str(cli._panel_box())))
+            ui.status._refresh_star()
+            self.assertIs(ui.status._panel_box(), box.ROUNDED)   # the star font, and any hosted terminal: as before
+            ui.status._console_lacks_star_font = lambda: True
+            ui.status._refresh_star()
+            self.assertIs(ui.status._panel_box(), box.SQUARE)
+            self.assertTrue(set("┌┐└┘") <= set(str(ui.status._panel_box())))
 
     def test_no_panel_asks_for_rounded_corners_outright(self):
         self.assertNotIn("box=box.ROUNDED", program_source())
@@ -674,7 +677,7 @@ class PersonaTests(unittest.TestCase):
         # "earned-go" on the work PC looked like a lost dash. Nothing here loses it: in a one-cell font an em
         # dash is drawn one cell wide, which reads as a hyphen. The persona now asks for no em dashes.
         with sandbox(), bare_screen() as screen:
-            screen.console.print(cli._render_markdown(cli._sanitize_for_display("Well earned—go enjoy lunch")))
+            screen.console.print(agent.calls._render_markdown(security.paths._sanitize_for_display("Well earned—go enjoy lunch")))
             self.assertIn("earned—go", screen.transcript.plain_text())
 
 

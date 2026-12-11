@@ -31,7 +31,7 @@ def _note_start() -> None:
 def _session() -> None:
     """One sitting: the opening screen, then requests until the user leaves. Runs on the worker thread in the
     full-screen view and on the main thread at the plain prompt."""
-    if ui.screen.SCREEN is None:
+    if ui.view.SCREEN is None:
         ui.startscreen._print_banner()
     state = {"messages": [{"role": "system", "content": agent.trim.build_system_prompt()}]}  # also loads skills, which may ask
     ui.tips._print_opening()
@@ -196,7 +196,7 @@ def main():
         _session()
         return
     try:
-        ui.screen._run_fullscreen(_session)
+        ui.view._run_fullscreen(_session)
         core.term.console.print("[dim]Eustace closed. Your conversation is saved: type /resume next time to pick it up.[/dim]")
     except Exception as e:
         core.term.console.print(f"[bold red]The full-screen view stopped:[/bold red] {escape(type(e).__name__)}: {escape(str(e))}\n"

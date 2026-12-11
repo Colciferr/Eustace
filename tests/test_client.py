@@ -12,7 +12,10 @@ import time
 import unittest
 from unittest import mock
 
-from _harness import cli, program_source
+from _harness import program_source
+import ssl
+import urllib
+from eustace import agent, core, service, toolset
 
 FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures")
 
@@ -75,10 +78,10 @@ class Base(unittest.TestCase):
         self.port = self.server.server_address[1]
         # no proxy, whatever this machine is set to use; the proxy tests say otherwise themselves
         for name, value in (("getproxies", lambda: {}), ("proxy_bypass", lambda host: True)):
-            patch = mock.patch.object(cli.urllib.request, name, value)
+            patch = mock.patch.object(urllib.request, name, value)
             patch.start()
             self.addCleanup(patch.stop)
-        sleep = mock.patch.object(cli.time, "sleep", lambda s: self.slept.append(s))
+        sleep = mock.patch.object(time, "sleep", lambda s: self.slept.append(s))
         self.slept: list = []
         sleep.start()
         self.addCleanup(sleep.stop)
@@ -87,7 +90,7 @@ class Base(unittest.TestCase):
     def client(self, **kw):
         options = dict(base_url=f"http://127.0.0.1:{self.port}/v1/", api_key="KEY-123", connect_timeout=5, read_timeout=5,
                        max_retries=0, on_response=self.noted.append)
-        return cli.ServiceClient(**{**options, **kw})
+        return service.client.ServiceClient(**{**options, **kw})
 
     def stream(self, *pieces, client=None, status=200, headers=None, **body):
         Gateway.script.append((status, headers or {}, list(pieces)))
@@ -103,7 +106,7 @@ class Base(unittest.TestCase):
         buffer: dict = {}
         for c in chunks:
             for tc in (c.choices[0].delta.tool_calls or []) if c.choices else []:
-                cli._accumulate_tool_call(buffer, tc)
+                agent.calls._accumulate_tool_call(buffer, tc)
         return [buffer[i] for i in sorted(buffer)]
 
 
@@ -117,7 +120,7 @@ class RequestTests(Base):
         self.assertEqual(sent["headers"]["Authorization"], "Bearer KEY-123")
         self.assertEqual(sent["headers"]["Content-Type"], "application/json")
         self.assertEqual(sent["headers"]["Accept"], "text/event-stream")
-        self.assertEqual(sent["headers"]["User-Agent"], f"Eustace/{cli.VERSION}")
+        self.assertEqual(sent["headers"]["User-Agent"], f"Eustace/{core.base.VERSION}")
         self.assertEqual(sent["body"], {"model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": True,
                                         "tools": [{"type": "function"}], "tool_choice": "auto",
                                         "stream_options": {"include_usage": True}, "web_search_options": {}})
@@ -132,14 +135,14 @@ class RequestTests(Base):
         client = self.client()
         got = client.chat.completions.create(model="m", messages=[], extra_body={"web_search_options": {}})
         self.assertEqual(got.choices[0].message.content, "Found.")
-        self.assertEqual(cli._search_sources(got.choices[0].message), [("A", "https://example.com/a")])
+        self.assertEqual(toolset.web._search_sources(got.choices[0].message), [("A", "https://example.com/a")])
         self.assertEqual(Gateway.seen[0]["headers"]["Accept"], "application/json")
-        self.assertEqual(cli._headers_of(self.noted[0])["x-ratelimit-remaining-credits-day"], "7")   # every answer is noted
+        self.assertEqual(service.limits._headers_of(self.noted[0])["x-ratelimit-remaining-credits-day"], "7")   # every answer is noted
         listed = client.models.list()
         self.assertEqual((Gateway.seen[1]["method"], Gateway.seen[1]["path"]), ("GET", "/v1/models"))
-        with mock.patch.dict(cli.MODEL_INFO, {}, clear=True):
-            self.assertEqual([cli._remember_model(m) for m in listed.data], ["g"])
-            self.assertEqual(cli.MODEL_INFO["g"], {"tools": True, "weights": (1.0, 2.0)})
+        with mock.patch.dict(core.models.MODEL_INFO, {}, clear=True):
+            self.assertEqual([service.keystatus._remember_model(m) for m in listed.data], ["g"])
+            self.assertEqual(core.models.MODEL_INFO["g"], {"tools": True, "weights": (1.0, 2.0)})
 
     def test_with_options_keeps_everything_but_the_patience(self):
         client = self.client(max_retries=1)
@@ -200,17 +203,17 @@ class StreamTests(Base):
 
     def test_an_error_sent_inside_the_stream_is_raised_with_its_message(self):
         got = []
-        with self.assertRaises(cli.APIStatusError) as caught:
+        with self.assertRaises(service.client.APIStatusError) as caught:
             for chunk in self.stream(fixture("error_mid_stream.sse")):
                 got.append(chunk)
         self.assertEqual(self.text(got), "Partial ")
         self.assertIn("upstream model overloaded", str(caught.exception))
         self.assertIsNone(caught.exception.status_code)
-        self.assertEqual(cli._error_body(caught.exception)["type"], "server_error")
+        self.assertEqual(service.client._error_body(caught.exception)["type"], "server_error")
 
     def test_a_connection_cut_mid_stream_is_a_connection_failure(self):
         got = []
-        with self.assertRaises(cli.APIConnectionError):
+        with self.assertRaises(service.client.APIConnectionError):
             for chunk in self.stream(event({"choices": [{"delta": {"content": "Half"}}]}), "drop"):
                 got.append(chunk)
         self.assertEqual(self.text(got), "Half")
@@ -218,11 +221,11 @@ class StreamTests(Base):
     def test_silence_longer_than_the_timeout_is_a_timeout(self):
         stream = self.stream(event({"choices": [{"delta": {"content": "x"}}]}), 3, client=self.client(read_timeout=0.4))
         started = time.monotonic()
-        with self.assertRaises(cli.APITimeoutError) as caught:
+        with self.assertRaises(service.client.APITimeoutError) as caught:
             list(stream)
         self.assertLess(time.monotonic() - started, 2.5)
-        self.assertIsInstance(caught.exception, cli.APIConnectionError)   # what the key's status reads as unreachable
-        self.assertEqual(cli._api_state_for(caught.exception)[0], "unreachable")
+        self.assertIsInstance(caught.exception, service.client.APIConnectionError)   # what the key's status reads as unreachable
+        self.assertEqual(service.keystatus._api_state_for(caught.exception)[0], "unreachable")
 
     def test_closing_from_another_thread_stops_a_read_that_is_waiting(self):
         stream = self.stream(event({"choices": [{"delta": {"content": "x"}}]}), 30)
@@ -233,7 +236,7 @@ class StreamTests(Base):
                 for _ in stream:
                     pass
                 ended.append("done")
-            except cli.APIConnectionError:
+            except service.client.APIConnectionError:
                 ended.append("broken")
 
         worker = threading.Thread(target=read, daemon=True)
@@ -250,8 +253,8 @@ class StreamTests(Base):
 
     def test_through_the_worker_eustace_uses_esc_stops_at_once(self):
         Gateway.script.append((200, {}, [event({"choices": [{"delta": {"content": "x"}}]}), 30]))
-        with mock.patch.object(cli, "client", self.client()):
-            worker = cli._StreamWorker(model="m", messages=[], stream=True)
+        with mock.patch.object(core.key, "client", self.client()):
+            worker = service.client._StreamWorker(model="m", messages=[], stream=True)
             threading.Event().wait(0.5)
             started = time.monotonic()
             worker.cancel()
@@ -268,45 +271,45 @@ class FailureTests(Base):
     def test_a_refusal_carries_its_status_headers_text_and_body(self):
         body = {"error": {"type": "forbidden", "code": "key_locked", "message": "Key locked", "unlock_url": "https://genai.mil/unlock"}}
         Gateway.script = [(403, {"Content-Type": "application/json", "X-Stark-Key-Expiring-Soon": "true"}, [json.dumps(body).encode()])]
-        with self.assertRaises(cli.APIStatusError) as caught:
+        with self.assertRaises(service.client.APIStatusError) as caught:
             self.ask()
         e = caught.exception
         self.assertEqual(e.status_code, 403)
         self.assertEqual(e.body, body)
-        self.assertEqual(cli._error_body(e)["code"], "key_locked")
-        self.assertEqual(cli._headers_of(e)["x-stark-key-expiring-soon"], "true")
+        self.assertEqual(service.client._error_body(e)["code"], "key_locked")
+        self.assertEqual(service.limits._headers_of(e)["x-stark-key-expiring-soon"], "true")
         self.assertEqual(json.loads(e.response.text), body)
         self.assertTrue(e.response.url.endswith("/v1/chat/completions"))
-        self.assertIn("Key locked", cli._format_api_error(e))
-        self.assertEqual(cli._api_state_for(e)[0], "locked")
+        self.assertIn("Key locked", service.client._format_api_error(e))
+        self.assertEqual(service.keystatus._api_state_for(e)[0], "locked")
         self.assertEqual([a.status_code for a in self.noted], [403])   # a refusal's headers are noted too
 
     def test_gemini_sends_its_error_as_a_list(self):
         body = [{"error": {"code": 400, "message": "The input token count exceeds the maximum number of tokens allowed", "status": "INVALID_ARGUMENT"}}]
         Gateway.script = [(400, {"Content-Type": "application/json"}, [json.dumps(body).encode()])]
-        with self.assertRaises(cli.APIStatusError) as caught:
+        with self.assertRaises(service.client.APIStatusError) as caught:
             self.ask()
-        self.assertEqual(cli._error_body(caught.exception)["status"], "INVALID_ARGUMENT")
-        self.assertTrue(cli._is_context_error(caught.exception))
+        self.assertEqual(service.client._error_body(caught.exception)["status"], "INVALID_ARGUMENT")
+        self.assertTrue(agent.cost._is_context_error(caught.exception))
 
     def test_a_web_page_from_a_proxy_is_named_by_its_title(self):
         page = b"<html><head><title>Access Denied - Web Gateway</title></head><body><h1>Blocked</h1></body></html>"
         Gateway.script = [(403, {"Content-Type": "text/html"}, [page])]
-        with self.assertRaises(cli.APIStatusError) as caught:
+        with self.assertRaises(service.client.APIStatusError) as caught:
             self.ask()
         self.assertIsNone(caught.exception.body)
-        self.assertIn("web page titled: Access Denied - Web Gateway", cli._format_api_error(caught.exception))
+        self.assertIn("web page titled: Access Denied - Web Gateway", service.client._format_api_error(caught.exception))
 
     def test_nothing_listening_is_a_connection_failure(self):
         closed = socket.socket()
         closed.bind(("127.0.0.1", 0))
         port = closed.getsockname()[1]
         closed.close()
-        with self.assertRaises(cli.APIConnectionError) as caught:
+        with self.assertRaises(service.client.APIConnectionError) as caught:
             self.ask(self.client(base_url=f"http://127.0.0.1:{port}/v1", max_retries=1))
-        self.assertNotIsInstance(caught.exception, cli.APITimeoutError)
+        self.assertNotIsInstance(caught.exception, service.client.APITimeoutError)
         self.assertEqual(self.slept, [0.5])   # asked twice, as the SDK did with one retry
-        self.assertEqual(cli._api_state_for(caught.exception)[0], "unreachable")
+        self.assertEqual(service.keystatus._api_state_for(caught.exception)[0], "unreachable")
 
     def test_a_fault_that_may_pass_is_asked_once_more(self):
         Gateway.script = [(500, {}, [b"oops"]), (200, {}, [fixture("stark_text.sse")])]
@@ -321,23 +324,23 @@ class FailureTests(Base):
 
     def test_a_wait_of_hours_is_not_waited_or_asked_again(self):
         Gateway.script = [(429, {"Retry-After": "57840", "Content-Type": "application/json"}, [b'{"error": {"code": "credit_quota_exhausted"}}'])]
-        with self.assertRaises(cli.APIStatusError) as caught:
+        with self.assertRaises(service.client.APIStatusError) as caught:
             self.ask(self.client(max_retries=1))
         self.assertEqual((caught.exception.status_code, len(Gateway.seen), self.slept), (429, 1, []))
 
     def test_no_more_tries_than_asked_for_and_none_for_a_plain_refusal(self):
         Gateway.script = [(503, {}, [b"a"]), (503, {}, [b"b"])]
-        with self.assertRaises(cli.APIStatusError) as caught:
+        with self.assertRaises(service.client.APIStatusError) as caught:
             self.ask(self.client(max_retries=1))
         self.assertEqual((caught.exception.status_code, len(Gateway.seen)), (503, 2))
         Gateway.script, Gateway.seen = [(400, {}, [b"{}"])], []
-        with self.assertRaises(cli.APIStatusError):
+        with self.assertRaises(service.client.APIStatusError):
             self.ask(self.client(max_retries=1))
         self.assertEqual(len(Gateway.seen), 1)
 
     def test_an_answer_that_is_not_json(self):
         Gateway.script = [(200, {}, [b"<html>signed in elsewhere</html>"])]
-        with self.assertRaises(cli.APIStatusError):
+        with self.assertRaises(service.client.APIStatusError):
             self.client().models.list()
 
 
@@ -352,15 +355,15 @@ class RedirectTests(Base):
 
     def test_the_key_is_never_sent_to_another_host(self):
         Gateway.script = [(307, {"Location": "http://localhost:1/v1/chat/completions"}, [])]
-        with self.assertRaises(cli.APIStatusError) as caught:
+        with self.assertRaises(service.client.APIStatusError) as caught:
             self.client().chat.completions.create(model="m", messages=[], stream=True)
         self.assertEqual((caught.exception.status_code, len(Gateway.seen)), (307, 1))
 
     def test_a_redirect_that_never_ends_does(self):
         Gateway.script = [(307, {"Location": f"/hop{i}"}, []) for i in range(10)]
-        with self.assertRaises(cli.APIStatusError):
+        with self.assertRaises(service.client.APIStatusError):
             self.client().models.list()
-        self.assertEqual(len(Gateway.seen), cli._MAX_REDIRECTS + 1)
+        self.assertEqual(len(Gateway.seen), service.client._MAX_REDIRECTS + 1)
 
 
 class ProxyTests(Base):
@@ -368,7 +371,7 @@ class ProxyTests(Base):
 
     def via(self, proxies: dict, bypass: bool):
         for name, value in (("getproxies", lambda: proxies), ("proxy_bypass", lambda host: bypass)):
-            patch = mock.patch.object(cli.urllib.request, name, value)
+            patch = mock.patch.object(urllib.request, name, value)
             patch.start()
             self.addCleanup(patch.stop)
 
@@ -385,7 +388,7 @@ class ProxyTests(Base):
     def test_a_secure_request_asks_the_proxy_for_a_tunnel_and_the_key_stays_out_of_that(self):
         self.via({"https": f"http://127.0.0.1:{self.port}"}, bypass=False)
         Gateway.script = [(502, {}, [b"no tunnel today"])]
-        with self.assertRaises(cli.APIConnectionError):
+        with self.assertRaises(service.client.APIConnectionError):
             self.client(base_url="https://service.invalid/v1").models.list()
         sent = Gateway.seen[0]
         self.assertEqual((sent["method"], sent["path"]), ("CONNECT", "service.invalid:443"))
@@ -401,7 +404,7 @@ class ProxyTests(Base):
         def broken():
             raise OSError("registry")
         self.via({}, bypass=False)
-        with mock.patch.object(cli.urllib.request, "getproxies", broken):
+        with mock.patch.object(urllib.request, "getproxies", broken):
             Gateway.script = [(200, {}, [b'{"data": []}'])]
             self.client().models.list()
         self.assertEqual(len(Gateway.seen), 1)
@@ -482,7 +485,7 @@ class SecureTests(Base):
         self.url = f"https://localhost:{self.port}/v1"
 
     def trust(self):
-        patch = mock.patch.object(cli.ssl, "create_default_context", lambda: self.trusting)
+        patch = mock.patch.object(ssl, "create_default_context", lambda: self.trusting)
         patch.start()
         self.addCleanup(patch.stop)
 
@@ -494,14 +497,14 @@ class SecureTests(Base):
 
     def test_a_certificate_nobody_vouches_for_is_refused_and_said_so(self):
         Gateway.script = [(200, {}, [b'{"data": []}'])]
-        with self.assertRaises(cli.APIConnectionError) as caught:
+        with self.assertRaises(service.client.APIConnectionError) as caught:
             self.client(base_url=self.url).models.list()
         self.assertIn("certificate", str(caught.exception).lower())
         self.assertEqual(Gateway.seen, [])   # the key was not sent
 
     def test_silence_and_closing_over_tls(self):
         self.trust()
-        with self.assertRaises(cli.APITimeoutError):
+        with self.assertRaises(service.client.APITimeoutError):
             list(self.stream(event({"choices": [{"delta": {"content": "x"}}]}), 3, client=self.client(base_url=self.url, read_timeout=0.4)))
         stream = self.stream(event({"choices": [{"delta": {"content": "x"}}]}), 30, client=self.client(base_url=self.url))
         ended: list = []
@@ -509,7 +512,7 @@ class SecureTests(Base):
         def read():
             try:
                 ended.append([c for c in stream] and "done")
-            except cli.APIConnectionError:
+            except service.client.APIConnectionError:
                 ended.append("broken")
 
         worker = threading.Thread(target=read, daemon=True)
@@ -528,7 +531,7 @@ class SecureTests(Base):
         proxy = TunnelProxy()
         self.addCleanup(proxy.close)
         for name, value in (("getproxies", lambda: {"https": f"http://me:pw@127.0.0.1:{proxy.port}"}), ("proxy_bypass", lambda host: False)):
-            patch = mock.patch.object(cli.urllib.request, name, value)
+            patch = mock.patch.object(urllib.request, name, value)
             patch.start()
             self.addCleanup(patch.stop)
         chunks = list(self.stream(fixture("stark_usage_chunk.sse"), client=self.client(base_url=self.url)))
@@ -542,16 +545,16 @@ class SecureTests(Base):
 
 class FallbackTests(Base):
     def init(self, env: dict):
-        saved = cli.client
-        self.addCleanup(lambda: setattr(cli, "client", saved))
-        with mock.patch.object(cli, "ensure_api_url", lambda: f"http://127.0.0.1:{self.port}/v1"), \
-                mock.patch.object(cli, "ensure_api_key", lambda: "KEY-123"), mock.patch.dict(cli.os.environ, env):
-            cli._init_client()
-        return cli.client
+        saved = core.key.client
+        self.addCleanup(lambda: setattr(core.key, "client", saved))
+        with mock.patch.object(core.key, "ensure_api_url", lambda: f"http://127.0.0.1:{self.port}/v1"), \
+                mock.patch.object(core.key, "ensure_api_key", lambda: "KEY-123"), mock.patch.dict(os.environ, env):
+            service.client._init_client()
+        return core.key.client
 
     def test_eustaces_own_client_is_the_one_used(self):
-        self.assertIsInstance(self.init({}), cli.ServiceClient)
-        self.assertIsInstance(self.init({"EUSTACE_SDK": "1"}), cli.ServiceClient)   # the switch from 2.13 is gone
+        self.assertIsInstance(self.init({}), service.client.ServiceClient)
+        self.assertIsInstance(self.init({"EUSTACE_SDK": "1"}), service.client.ServiceClient)   # the switch from 2.13 is gone
 
 
 class NoCompiledPartsTests(unittest.TestCase):

@@ -209,7 +209,7 @@ def _confirm_skills(pending: list[dict]) -> list[dict]:
         border_style="yellow", box=ui.status._panel_box(), padding=(0, 1),
     ))
     core.term.console.print("  [bold yellow]Trust which? (a = all, numbers like 1,3, or Enter for none):[/bold yellow] ", end="")
-    choice = ui.screen._typed().strip().lower()
+    choice = ui.view._typed().strip().lower()
     if choice in ("a", "all", "y", "yes"):
         picked = list(range(len(pending)))
     else:

@@ -11,7 +11,10 @@ import unittest
 from types import SimpleNamespace as NS
 from unittest import mock
 
-from _harness import cli
+import _harness  # noqa: F401  (puts the repository on the module path and loads the program)
+import time
+import urllib
+from eustace import agent, core, install
 
 MAIN = "1" * 40
 TAG_OBJECT = "2" * 40
@@ -54,16 +57,16 @@ def _read(path):
 def _patched(run=None, installed="", git="C:\\Git\\cmd\\git.exe"):
     with tempfile.TemporaryDirectory() as home, contextlib.ExitStack() as stack:
         run = run or _git()
-        popen = stack.enter_context(mock.patch.object(cli.subprocess, "Popen"))
-        stack.enter_context(mock.patch.object(cli.subprocess, "run", run))
-        stack.enter_context(mock.patch.object(cli, "_git_exe", lambda: git))
-        stack.enter_context(mock.patch.object(cli, "_installed_commit", lambda: installed))
-        stack.enter_context(mock.patch.object(cli, "_install_source", lambda: ("git", installed) if installed
+        popen = stack.enter_context(mock.patch.object(subprocess, "Popen"))
+        stack.enter_context(mock.patch.object(subprocess, "run", run))
+        stack.enter_context(mock.patch.object(install.update, "_git_exe", lambda: git))
+        stack.enter_context(mock.patch.object(install.update, "_installed_commit", lambda: installed))
+        stack.enter_context(mock.patch.object(install.update, "_install_source", lambda: ("git", installed) if installed
                                               else ("folder", "")))
-        stack.enter_context(mock.patch.object(cli, "_UPDATE_HOME", os.path.join(home, ".eustace")))
-        stack.enter_context(mock.patch.object(cli, "SHIPPED_PROMPT_PATH", os.path.join(home, "shipped.md")))
+        stack.enter_context(mock.patch.object(install.update, "_UPDATE_HOME", os.path.join(home, ".eustace")))
+        stack.enter_context(mock.patch.object(install.update, "SHIPPED_PROMPT_PATH", os.path.join(home, "shipped.md")))
         # an update also installs the star font; never on the machine running the tests (test_star covers it)
-        stack.enter_context(mock.patch.object(cli, "_install_star_font", lambda brief=False: 0))
+        stack.enter_context(mock.patch.object(install.font, "_install_star_font", lambda brief=False: 0))
         out = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
         yield NS(home=home, run=run, popen=popen, out=out)
 
@@ -71,35 +74,35 @@ def _patched(run=None, installed="", git="C:\\Git\\cmd\\git.exe"):
 class ResolveRefTests(unittest.TestCase):
     def test_a_branch_resolves_to_its_newest_commit(self):
         with _patched() as p:
-            self.assertEqual(cli._resolve_update_ref("main"), (MAIN, "branch main"))
+            self.assertEqual(install.update._resolve_update_ref("main"), (MAIN, "branch main"))
             argv, kwargs = p.run.calls[0]
-            self.assertEqual(argv[:3], ["C:\\Git\\cmd\\git.exe", "ls-remote", cli.UPDATE_REPO_URL])
+            self.assertEqual(argv[:3], ["C:\\Git\\cmd\\git.exe", "ls-remote", install.update.UPDATE_REPO_URL])
             self.assertEqual(kwargs["timeout"], 60)
 
     def test_an_annotated_tag_resolves_to_the_commit_not_the_tag_object(self):
         with _patched():
-            self.assertEqual(cli._resolve_update_ref("v1.5.0"), (TAG_COMMIT, "tag v1.5.0"))
+            self.assertEqual(install.update._resolve_update_ref("v1.5.0"), (TAG_COMMIT, "tag v1.5.0"))
 
     def test_a_lightweight_tag_resolves(self):
         with _patched():
-            self.assertEqual(cli._resolve_update_ref("1.6.0"), (LIGHT, "tag 1.6.0"))
+            self.assertEqual(install.update._resolve_update_ref("1.6.0"), (LIGHT, "tag 1.6.0"))
 
     def test_a_full_commit_hash_is_taken_as_given(self):
         with _patched():
-            self.assertEqual(cli._resolve_update_ref("a" * 40), ("a" * 40, "commit"))
+            self.assertEqual(install.update._resolve_update_ref("a" * 40), ("a" * 40, "commit"))
 
     def test_an_unknown_name_or_a_short_hash_is_refused(self):
         with _patched():
             for ref in ("nope", "abc1234"):
                 with self.subTest(ref=ref), self.assertRaisesRegex(RuntimeError, "no branch or tag named"):
-                    cli._resolve_update_ref(ref)
+                    install.update._resolve_update_ref(ref)
 
     def test_names_that_are_not_refs_never_reach_git(self):
         with _patched() as p:
             for ref in ("", "-main", "--upload-pack=calc", "a..b", "main;calc", "a b", "main@{1}", "x" * 101,
                         "https://evil.example/x.git", "main\nother"):
                 with self.subTest(ref=ref), self.assertRaisesRegex(RuntimeError, "not a branch, tag or commit"):
-                    cli._resolve_update_ref(ref)
+                    install.update._resolve_update_ref(ref)
             self.assertEqual(p.run.calls, [])
 
     def test_git_problems_are_explained(self):
@@ -112,11 +115,11 @@ class ResolveRefTests(unittest.TestCase):
         for kwargs, message in cases:
             with self.subTest(message=message), _patched(**kwargs):
                 with self.assertRaisesRegex(RuntimeError, message):
-                    cli._resolve_update_ref("main")
+                    install.update._resolve_update_ref("main")
 
     def test_lines_that_are_not_ref_lines_are_ignored(self):
         with _patched(run=_git(stdout=f"not-a-hash\trefs/heads/main\n{MAIN}\trefs/heads/main\n")):
-            self.assertEqual(cli._resolve_update_ref("main")[0], MAIN)
+            self.assertEqual(install.update._resolve_update_ref("main")[0], MAIN)
 
 
 class GitLookupTests(unittest.TestCase):
@@ -131,9 +134,9 @@ class GitLookupTests(unittest.TestCase):
             os.chdir(here)
             try:
                 with mock.patch.dict(os.environ, {"PATH": os.pathsep.join(["", ".", "bin", f'"{real}"'])}):
-                    self.assertEqual(cli._git_exe(), os.path.join(real, "git.exe"))
+                    self.assertEqual(install.update._git_exe(), os.path.join(real, "git.exe"))
                 with mock.patch.dict(os.environ, {"PATH": os.pathsep.join(["", ".", "bin"])}):
-                    self.assertIsNone(cli._git_exe())  # the planted git.exe in the current folder is not used
+                    self.assertIsNone(install.update._git_exe())  # the planted git.exe in the current folder is not used
             finally:
                 os.chdir(cwd)
 
@@ -141,28 +144,28 @@ class GitLookupTests(unittest.TestCase):
 class SelfUpdateTests(unittest.TestCase):
     def test_the_same_commit_installs_nothing(self):
         with _patched(installed=MAIN) as p:
-            self.assertEqual(cli._self_update(["main"]), 0)
+            self.assertEqual(install.update._self_update(["main"]), 0)
             p.popen.assert_not_called()
             self.assertIn("Already up to date.", p.out.getvalue())
             self.assertIn(f"commit {MAIN[:7]}", p.out.getvalue())
 
     def test_a_newer_commit_starts_the_installer_pinned_to_that_commit(self):
         with _patched(installed="9" * 40) as p:
-            with open(cli.SHIPPED_PROMPT_PATH, "w", encoding="utf-8") as f:
+            with open(install.update.SHIPPED_PROMPT_PATH, "w", encoding="utf-8") as f:
                 f.write("old persona\n")
-            self.assertEqual(cli._self_update(["main"]), 0)
+            self.assertEqual(install.update._self_update(["main"]), 0)
             (argv,), kwargs = p.popen.call_args
-            self.assertEqual(argv[:3], [sys.executable, "-c", cli._UPDATE_HELPER])
-            self.assertEqual(argv[3:6], [str(os.getpid()), f"git+{cli.UPDATE_REPO_URL}@{MAIN}", cli.VERSION])
-            self.assertEqual(argv[6], cli._persona_hash("old persona"))
+            self.assertEqual(argv[:3], [sys.executable, "-c", install.update._UPDATE_HELPER])
+            self.assertEqual(argv[3:6], [str(os.getpid()), f"git+{install.update.UPDATE_REPO_URL}@{MAIN}", core.base.VERSION])
+            self.assertEqual(argv[6], install.update._persona_hash("old persona"))
             # not the project folder: pip starts git by bare name, and Windows looks in the current folder first
-            self.assertEqual(kwargs["cwd"], cli._UPDATE_HOME)
-            self.assertTrue(os.path.isdir(cli._UPDATE_HOME))
+            self.assertEqual(kwargs["cwd"], install.update._UPDATE_HOME)
+            self.assertTrue(os.path.isdir(install.update._UPDATE_HOME))
             self.assertIn("Updating in a new window", p.out.getvalue())
 
     def test_an_install_from_a_folder_is_always_updated_and_has_no_persona_hash(self):
         with _patched(installed="") as p:
-            self.assertEqual(cli._self_update(["v1.5.0"]), 0)
+            self.assertEqual(install.update._self_update(["v1.5.0"]), 0)
             argv = p.popen.call_args[0][0]
             self.assertTrue(argv[4].endswith("@" + TAG_COMMIT))
             self.assertEqual(argv[6], "-")
@@ -171,19 +174,19 @@ class SelfUpdateTests(unittest.TestCase):
 
     def test_a_commit_hash_is_reported_plainly(self):
         with _patched() as p:
-            cli._self_update(["a" * 40])
+            install.update._self_update(["a" * 40])
             self.assertIn("Available: commit aaaaaaa\n", p.out.getvalue())
 
     def test_a_name_that_cannot_be_resolved_fails_without_installing(self):
         with _patched() as p:
-            self.assertEqual(cli._self_update(["nope"]), 1)
+            self.assertEqual(install.update._self_update(["nope"]), 1)
             p.popen.assert_not_called()
             self.assertIn("Update failed:", p.out.getvalue())
 
     def test_an_installer_that_cannot_start_is_reported(self):
         with _patched() as p:
             p.popen.side_effect = OSError("blocked")
-            self.assertEqual(cli._self_update(["main"]), 1)
+            self.assertEqual(install.update._self_update(["main"]), 1)
             self.assertIn("could not be started (blocked)", p.out.getvalue())
 
 
@@ -209,7 +212,7 @@ class HelperTests(unittest.TestCase):
                 stack.enter_context(mock.patch.dict(os.environ))
                 out = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
                 with self.assertRaises(SystemExit) as done:
-                    exec(compile(cli._UPDATE_HELPER, "<update helper>", "exec"), {"__name__": "__main__"})
+                    exec(compile(install.update._UPDATE_HELPER, "<update helper>", "exec"), {"__name__": "__main__"})
                 with open("update.log", encoding="utf-8") as f:
                     log = f.read()
             finally:
@@ -249,9 +252,9 @@ class PostUpdateTests(unittest.TestCase):
 
     def _run(self, mine, shipped, old_hash, answer=""):
         with _patched() as p:
-            os.makedirs(cli._UPDATE_HOME)
-            mine_path = os.path.join(cli._UPDATE_HOME, "system_prompt.md")
-            for path, text in ((mine_path, mine), (cli.SHIPPED_PROMPT_PATH, shipped)):
+            os.makedirs(install.update._UPDATE_HOME)
+            mine_path = os.path.join(install.update._UPDATE_HOME, "system_prompt.md")
+            for path, text in ((mine_path, mine), (install.update.SHIPPED_PROMPT_PATH, shipped)):
                 if text is not None:
                     with open(path, "w", encoding="utf-8", newline="") as f:
                         f.write(text)
@@ -264,16 +267,16 @@ class PostUpdateTests(unittest.TestCase):
                 return answer
 
             with mock.patch("builtins.input", fake_input):
-                self.assertEqual(cli._post_update(["1.6.0", old_hash]), 0)
+                self.assertEqual(install.update._post_update(["1.6.0", old_hash]), 0)
             return NS(mine=_read(mine_path), bak=_read(mine_path + ".bak"), asked=asked, out=p.out.getvalue())
 
     def test_reports_the_version_change(self):
         r = self._run(self.NEW, self.NEW, "-")
-        self.assertIn(f"Eustace updated: v1.6.0 -> v{cli.VERSION}", r.out)
+        self.assertIn(f"Eustace updated: v1.6.0 -> v{core.base.VERSION}", r.out)
         self.assertEqual(r.asked, [])
 
     def test_an_unedited_copy_of_the_previous_persona_is_brought_up_to_date_without_asking(self):
-        r = self._run(self.OLD, self.NEW, cli._persona_hash(self.OLD.strip()))
+        r = self._run(self.OLD, self.NEW, install.update._persona_hash(self.OLD.strip()))
         self.assertEqual(r.mine, self.NEW)
         self.assertEqual(r.asked, [])
         self.assertIsNone(r.bak)
@@ -281,7 +284,7 @@ class PostUpdateTests(unittest.TestCase):
 
     def test_an_edited_persona_is_shown_and_replaced_only_on_yes_with_a_backup(self):
         mine = "line one\nmy own line\n"
-        r = self._run(mine, self.NEW, cli._persona_hash(self.OLD.strip()), answer="y")
+        r = self._run(mine, self.NEW, install.update._persona_hash(self.OLD.strip()), answer="y")
         self.assertEqual(r.mine, self.NEW)
         self.assertEqual(r.bak, mine)
         self.assertIn("  -my own line", r.out)
@@ -304,7 +307,7 @@ class PostUpdateTests(unittest.TestCase):
         self.assertEqual(r.bak, self.OLD)
 
     def test_nothing_is_offered_when_this_update_did_not_change_the_shipped_persona(self):
-        r = self._run("entirely my own\n", self.NEW, cli._persona_hash(self.NEW.strip()))
+        r = self._run("entirely my own\n", self.NEW, install.update._persona_hash(self.NEW.strip()))
         self.assertEqual(r.mine, "entirely my own\n")
         self.assertEqual(r.asked, [])
 
@@ -324,8 +327,8 @@ class PostUpdateTests(unittest.TestCase):
 class PostUpdateNameTests(unittest.TestCase):
     def test_the_same_version_from_the_index_says_it_is_installed(self):
         with _patched() as p:
-            self.assertEqual(cli._post_update([cli.VERSION, "-"]), 0)
-            self.assertIn(f"Eustace v{cli.VERSION} is installed.", p.out.getvalue())
+            self.assertEqual(install.update._post_update([core.base.VERSION, "-"]), 0)
+            self.assertIn(f"Eustace v{core.base.VERSION} is installed.", p.out.getvalue())
             self.assertNotIn("newest commit", p.out.getvalue())
 
 INDEX_OUT = "eustace (2.4.0)\nAvailable versions: 2.4.0, 2.10.0, 2.3.0, 2.5.0rc1, 2.2.0\n  LATEST:    2.10.0\n"
@@ -355,29 +358,29 @@ def _index(source=("index", ""), version="2.3.0", dates=None, min_days=3, **pip)
     """dates: release -> days since it came out, as PyPI would report it (None: PyPI's record cannot be read)."""
     dates = {release: NOW - days * DAY for release, days in (dates or {}).items()}
     with _patched(run=_pip_index(**pip)) as p, \
-            mock.patch.object(cli, "_install_source", lambda: source), \
-            mock.patch.object(cli, "VERSION", version), \
-            mock.patch.object(cli, "_release_dates", lambda: dates), \
-            mock.patch.object(cli, "_update_min_days", lambda: min_days), \
-            mock.patch.object(cli.time, "time", lambda: NOW):
+            mock.patch.object(install.update, "_install_source", lambda: source), \
+            mock.patch.object(core.base, "VERSION", version), \
+            mock.patch.object(install.update, "_release_dates", lambda: dates), \
+            mock.patch.object(install.update, "_update_min_days", lambda: min_days), \
+            mock.patch.object(time, "time", lambda: NOW):
         yield p
 
 
 class IndexUpdateTests(unittest.TestCase):
     def test_no_name_installs_the_newest_release_pinned_by_number(self):
         with _index() as p:
-            self.assertEqual(cli._self_update([]), 0)
+            self.assertEqual(install.update._self_update([]), 0)
             argv = p.popen.call_args[0][0]
             self.assertEqual(argv[3:6], [str(os.getpid()), "eustace==2.10.0", "2.3.0"])  # 2.10 is newer than 2.4
             self.assertIn("Available: v2.10.0 on the package index (the newest release)", p.out.getvalue())
             argv, kwargs = p.run.calls[0]
             self.assertEqual(argv[:6], [sys.executable, "-m", "pip", "index", "versions", "eustace"])
             self.assertIn("--no-cache-dir", argv)   # pip's ten-minute memory of the list hid 2.13.0 behind 2.12.1
-            self.assertEqual(kwargs["cwd"], cli._UPDATE_HOME)  # not the project folder
+            self.assertEqual(kwargs["cwd"], install.update._UPDATE_HOME)  # not the project folder
 
     def test_the_newest_release_already_installed_from_the_index_installs_nothing(self):
         with _index(version="2.10.0") as p:
-            self.assertEqual(cli._self_update([]), 0)
+            self.assertEqual(install.update._self_update([]), 0)
             p.popen.assert_not_called()
             self.assertIn("Already up to date.", p.out.getvalue())
             self.assertIn("a release from the package index", p.out.getvalue())
@@ -385,33 +388,33 @@ class IndexUpdateTests(unittest.TestCase):
     def test_a_commit_or_folder_install_at_the_same_number_moves_to_the_release(self):
         for source in (("git", MAIN), ("folder", "")):
             with self.subTest(source=source[0]), _index(source=source, version="2.10.0") as p:
-                self.assertEqual(cli._self_update([]), 0)
+                self.assertEqual(install.update._self_update([]), 0)
                 self.assertEqual(p.popen.call_args[0][0][4], "eustace==2.10.0")
 
     def test_a_named_release_is_installed_even_when_it_is_older(self):
         with _index(version="2.10.0") as p:
-            self.assertEqual(cli._self_update(["2.2.0"]), 0)
+            self.assertEqual(install.update._self_update(["2.2.0"]), 0)
             self.assertEqual(p.popen.call_args[0][0][4], "eustace==2.2.0")
             self.assertNotIn("(the newest release)", p.out.getvalue())
 
     def test_a_release_that_does_not_exist_is_refused_with_the_list(self):
         with _index() as p:
-            self.assertEqual(cli._self_update(["9.9.9"]), 1)
+            self.assertEqual(install.update._self_update(["9.9.9"]), 1)
             p.popen.assert_not_called()
             self.assertIn("no release 9.9.9", p.out.getvalue())
             self.assertIn("2.10.0, 2.4.0, 2.3.0, 2.2.0", p.out.getvalue())  # newest first; 2.5.0rc1 is no release
 
     def test_an_install_newer_than_every_release_is_left_alone(self):
         with _index(version="3.0.0") as p:
-            self.assertEqual(cli._self_update([]), 0)
+            self.assertEqual(install.update._self_update([]), 0)
             p.popen.assert_not_called()
             self.assertIn("eustace --update 2.10.0", p.out.getvalue())
 
     def test_release_shaped_names_never_reach_git_and_other_names_do(self):
         with _index() as p:
-            cli._self_update(["2.3.0"])  # _pip_index fails the test if this asks git
+            install.update._self_update(["2.3.0"])  # _pip_index fails the test if this asks git
         with _patched() as p:
-            self.assertEqual(cli._self_update(["v1.5.0"]), 0)
+            self.assertEqual(install.update._self_update(["v1.5.0"]), 0)
             self.assertEqual(p.run.calls[0][0][1], "ls-remote")
 
     def test_problems_reading_the_index_are_explained(self):
@@ -425,14 +428,14 @@ class IndexUpdateTests(unittest.TestCase):
         ]
         for pip, message in cases:
             with self.subTest(message=message), _index(source=("folder", ""), **pip) as p:
-                self.assertEqual(cli._self_update([]), 1)
+                self.assertEqual(install.update._self_update([]), 1)
                 p.popen.assert_not_called()
                 self.assertIn(message, p.out.getvalue())
                 self.assertIn("eustace --update main", p.out.getvalue())  # the git route is offered instead
 
     def test_an_older_pip_that_prints_only_the_newest_release_is_understood(self):
         with _index(stdout="eustace (2.4.0)\n") as p:
-            self.assertEqual(cli._self_update([]), 0)
+            self.assertEqual(install.update._self_update([]), 0)
             self.assertEqual(p.popen.call_args[0][0][4], "eustace==2.4.0")
 
 
@@ -443,7 +446,7 @@ class SettledReleaseTests(unittest.TestCase):
 
     def test_a_release_that_just_came_out_waits_and_the_one_before_is_installed(self):
         with _index(version="2.3.0", dates=self.AGES) as p:
-            self.assertEqual(cli._self_update([]), 0)
+            self.assertEqual(install.update._self_update([]), 0)
             self.assertEqual(p.popen.call_args[0][0][4], "eustace==2.4.0")
             said = p.out.getvalue()
             self.assertIn("v2.10.0, which has not been out for 3 days yet", said)
@@ -452,78 +455,78 @@ class SettledReleaseTests(unittest.TestCase):
 
     def test_already_on_the_newest_settled_release_installs_nothing(self):
         with _index(version="2.4.0", dates=self.AGES) as p:
-            self.assertEqual(cli._self_update([]), 0)
+            self.assertEqual(install.update._self_update([]), 0)
             p.popen.assert_not_called()
             self.assertIn("Nothing to install: this is the newest release that has been out for 3 days.", p.out.getvalue())
             self.assertIn("eustace --update latest", p.out.getvalue())
 
     def test_latest_takes_the_newest_whatever_its_age(self):
         with _index(version="2.4.0", dates=self.AGES) as p:
-            self.assertEqual(cli._self_update(["latest"]), 0)
+            self.assertEqual(install.update._self_update(["latest"]), 0)
             self.assertEqual(p.popen.call_args[0][0][4], "eustace==2.10.0")
             self.assertNotIn("has not been out", p.out.getvalue())
             self.assertEqual([c for c in p.run.calls if c[0][1] == "ls-remote"], [])   # "latest" is no branch
 
     def test_latest_on_the_newest_says_up_to_date(self):   # what the release workflow checks
         with _index(version="2.10.0", dates=self.AGES) as p:
-            self.assertEqual(cli._self_update(["latest"]), 0)
+            self.assertEqual(install.update._self_update(["latest"]), 0)
             p.popen.assert_not_called()
             self.assertIn("Already up to date.", p.out.getvalue())
             self.assertIn("a release from the package index", p.out.getvalue())
 
     def test_an_install_ahead_of_the_settled_release_is_not_taken_back(self):
         with _index(version="2.10.0", dates=self.AGES) as p:   # got there with --update latest
-            self.assertEqual(cli._self_update([]), 0)
+            self.assertEqual(install.update._self_update([]), 0)
             p.popen.assert_not_called()
             self.assertIn("Already up to date.", p.out.getvalue())
         with _index(version="2.10.0", dates={**self.AGES, "2.11.0": 0},
                     stdout="eustace (2.11.0)\nAvailable versions: 2.11.0, 2.10.0, 2.4.0, 2.3.0\n") as p:
-            self.assertEqual(cli._self_update([]), 0)
+            self.assertEqual(install.update._self_update([]), 0)
             p.popen.assert_not_called()
             self.assertIn("Nothing to install", p.out.getvalue())
 
     def test_a_named_release_is_installed_whatever_its_age(self):
         with _index(version="2.3.0", dates=self.AGES) as p:
-            self.assertEqual(cli._self_update(["2.10.0"]), 0)
+            self.assertEqual(install.update._self_update(["2.10.0"]), 0)
             self.assertEqual(p.popen.call_args[0][0][4], "eustace==2.10.0")
 
     def test_when_no_release_is_old_enough(self):
         fresh = {"2.10.0": 0, "2.4.0": 1, "2.3.0": 2, "2.2.0": 2}
         with _index(version="2.3.0", dates=fresh) as p:
-            self.assertEqual(cli._self_update([]), 0)
+            self.assertEqual(install.update._self_update([]), 0)
             p.popen.assert_not_called()
             self.assertIn("Nothing to install", p.out.getvalue())
         with _index(source=("folder", ""), version="2.3.0", dates=fresh) as p:
-            self.assertEqual(cli._self_update([]), 0)
+            self.assertEqual(install.update._self_update([]), 0)
             p.popen.assert_not_called()
             self.assertIn("No release has been out for 3 days yet.", p.out.getvalue())
 
     def test_when_pypi_cannot_say_how_old_releases_are_the_newest_is_taken_and_that_is_said(self):
         with _index(version="2.3.0", dates=None) as p:
-            self.assertEqual(cli._self_update([]), 0)
+            self.assertEqual(install.update._self_update([]), 0)
             self.assertEqual(p.popen.call_args[0][0][4], "eustace==2.10.0")
             self.assertIn("Could not read from pypi.org when each release came out", p.out.getvalue())
 
     def test_a_release_whose_date_is_missing_is_not_taken_for_settled(self):
         with _index(version="2.3.0", dates={"2.4.0": 9, "2.3.0": 30}) as p:   # nothing known about 2.10.0
-            self.assertEqual(cli._self_update([]), 0)
+            self.assertEqual(install.update._self_update([]), 0)
             self.assertEqual(p.popen.call_args[0][0][4], "eustace==2.4.0")
 
     def test_zero_days_takes_every_release_at_once(self):
         with _index(version="2.3.0", dates=self.AGES, min_days=0) as p:
-            self.assertEqual(cli._self_update([]), 0)
+            self.assertEqual(install.update._self_update([]), 0)
             self.assertEqual(p.popen.call_args[0][0][4], "eustace==2.10.0")
 
     def test_the_setting(self):
-        with tempfile.TemporaryDirectory() as home, mock.patch.object(cli, "_UPDATE_HOME", home):
-            self.assertEqual(cli._update_min_days(), cli.UPDATE_MIN_DAYS)
+        with tempfile.TemporaryDirectory() as home, mock.patch.object(install.update, "_UPDATE_HOME", home):
+            self.assertEqual(install.update._update_min_days(), install.update.UPDATE_MIN_DAYS)
             for value, days in ((0, 0), (10, 10), (-1, 3), ("5", 3), (True, 3), (9999, 3)):
                 with open(os.path.join(home, "config.json"), "w", encoding="utf-8") as f:
                     json.dump({"update_min_days": value}, f)
-                self.assertEqual(cli._update_min_days(), days, value)
+                self.assertEqual(install.update._update_min_days(), days, value)
             with open(os.path.join(home, "config.json"), "w", encoding="utf-8") as f:
                 f.write("[1, 2")
-            self.assertEqual(cli._update_min_days(), 3)
+            self.assertEqual(install.update._update_min_days(), 3)
 
     def test_release_dates_come_from_pypis_record_and_yanked_files_do_not_count(self):
         record = {"releases": {
@@ -543,15 +546,15 @@ class SettledReleaseTests(unittest.TestCase):
         def urlopen(url, timeout=None):
             seen.update(url=url, timeout=timeout)
             return Answer(json.dumps(record).encode())
-        with mock.patch.object(cli.urllib.request, "urlopen", urlopen):
-            dates = cli._release_dates()
+        with mock.patch.object(urllib.request, "urlopen", urlopen):
+            dates = install.update._release_dates()
         self.assertEqual(seen["url"], "https://pypi.org/pypi/eustace/json")
         self.assertTrue(seen["timeout"])
         self.assertEqual(list(dates), ["2.4.0"])
         self.assertEqual(dates["2.4.0"], datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc).timestamp())
         for broken in (OSError("no route"), ValueError("not json")):
-            with mock.patch.object(cli.urllib.request, "urlopen", mock.Mock(side_effect=broken)):
-                self.assertEqual(cli._release_dates(), {})
+            with mock.patch.object(urllib.request, "urlopen", mock.Mock(side_effect=broken)):
+                self.assertEqual(install.update._release_dates(), {})
 
 
 class _Dist:
@@ -582,8 +585,8 @@ class InstallSourceTests(unittest.TestCase):
             for dist in table.values():
                 dist.site = site
             with mock.patch.object(importlib.metadata, "distribution", _dists(table)), \
-                    mock.patch.object(cli, "CLI_FILE", running_from or os.path.join(site, "cli.py")):
-                return cli._install_source(), cli._installed_commit()
+                    mock.patch.object(core.base, "CLI_FILE", running_from or os.path.join(site, "cli.py")):
+                return install.update._install_source(), install.update._installed_commit()
 
     def test_a_record_that_is_not_this_programs_own_is_ignored(self):
         # run from a source checkout, where a build left eustace.egg-info beside cli.py's copy elsewhere
@@ -613,21 +616,21 @@ class ShippedPersonaTests(unittest.TestCase):
             with open(shipped, "w", encoding="utf-8") as f:
                 f.write("shipped persona")
             missing = os.path.join(tmp, "missing.md")
-            with mock.patch.object(cli, "GLOBAL_PROMPT_PATH", missing), \
-                    mock.patch.object(cli, "BUNDLED_PROMPT_PATH", missing), \
-                    mock.patch.object(cli, "SHIPPED_PROMPT_PATH", shipped):
-                self.assertEqual(cli._load_persona(), "shipped persona")
+            with mock.patch.object(agent.prompt, "GLOBAL_PROMPT_PATH", missing), \
+                    mock.patch.object(agent.prompt, "BUNDLED_PROMPT_PATH", missing), \
+                    mock.patch.object(install.update, "SHIPPED_PROMPT_PATH", shipped):
+                self.assertEqual(agent.prompt._load_persona(), "shipped persona")
 
     def test_pyproject_ships_the_persona_where_the_code_looks_for_it(self):
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with open(os.path.join(root, "pyproject.toml"), encoding="utf-8") as f:
             self.assertIn('"share/eustace" = ["system_prompt.md", ', f.read())  # the star font follows it
-        self.assertEqual(cli.SHIPPED_PROMPT_PATH, os.path.join(sys.prefix, "share", "eustace", "system_prompt.md"))
+        self.assertEqual(install.update.SHIPPED_PROMPT_PATH, os.path.join(sys.prefix, "share", "eustace", "system_prompt.md"))
 
     def test_the_distribution_name_matches_pyproject(self):
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with open(os.path.join(root, "pyproject.toml"), encoding="utf-8") as f:
-            self.assertIn(f'name = "{cli._DIST_NAME}"', f.read())
+            self.assertIn(f'name = "{install.update._DIST_NAME}"', f.read())
 
 
 class UnknownArgumentTests(unittest.TestCase):
@@ -639,26 +642,26 @@ class UnknownArgumentTests(unittest.TestCase):
                      ["--install-font"], ["--install-font", "auto"], ["--remove-font"], ["--fix-start"],
                      ["--handover"], ["--uninstall"], ["--uninstall", "--yes"], ["--auto", "--update", "main"],
                      ["--post-update", "2.12.1", "abc", "anything", "--at-all"]):
-            self.assertEqual(cli._unknown_argument(args), "", args)
+            self.assertEqual(core.flags._unknown_argument(args), "", args)
 
     def test_a_mistyped_flag_is_named_with_the_one_that_was_meant(self):
         for typed, meant in (("--upadte", "--update"), ("--udpate", "--update"), ("--verison", "--version"),
                              ("--unistall", "--uninstall"), ("--Auto", "--auto"), ("-update", "--update"),
                              ("--hand-over", "--handover"), ("--install-fonts", "--install-font")):
-            said = cli._unknown_argument([typed])
+            said = core.flags._unknown_argument([typed])
             self.assertIn(f"does not know the flag {typed}. Did you mean {meant}?", said)
             self.assertIn("eustace --help", said)
 
     def test_a_flag_like_nothing_eustace_has_gets_no_guess(self):
-        said = cli._unknown_argument(["--auto", "--frobnicate"])
+        said = core.flags._unknown_argument(["--auto", "--frobnicate"])
         self.assertIn("does not know the flag --frobnicate.\n", said)
         self.assertNotIn("Did you mean", said)
 
     def test_a_bare_word_is_refused_too_except_where_a_flag_takes_one(self):
-        self.assertIn('does not take "update"', cli._unknown_argument(["update"]))
-        self.assertIn('does not take "extra"', cli._unknown_argument(["--update", "main", "extra"]))
-        self.assertIn('does not take "auto"', cli._unknown_argument(["--remove-font", "auto"]))
-        self.assertIn("--upadte", cli._unknown_argument(["--upadte", "main"]))   # the flag, not the word after it
+        self.assertIn('does not take "update"', core.flags._unknown_argument(["update"]))
+        self.assertIn('does not take "extra"', core.flags._unknown_argument(["--update", "main", "extra"]))
+        self.assertIn('does not take "auto"', core.flags._unknown_argument(["--remove-font", "auto"]))
+        self.assertIn("--upadte", core.flags._unknown_argument(["--upadte", "main"]))   # the flag, not the word after it
 
     def test_typed_for_real_it_exits_with_the_message_and_starts_nothing(self):
         repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

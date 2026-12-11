@@ -237,15 +237,15 @@ def _ask_skill_details(skill: dict) -> str | None:
     lines = []
     for p in skill["parameters"]:
         question = p["ask"] + (f" (Enter: {p['default']})" if p["default"] else "" if p["required"] else " (Enter skips)")
-        if p["options"] and ui.screen.SCREEN is not None:
+        if p["options"] and ui.view.SCREEN is not None:
             picked = ui.widgets._ask_menu(question, [(str(i), o) for i, o in enumerate(p["options"])] + [("other", "Something else (type it)")])
             answer = "" if picked is None else ui.widgets._ask_line("Your answer: ") if picked == "other" else p["options"][int(picked)]
-        elif ui.screen.SCREEN is not None:
+        elif ui.view.SCREEN is not None:
             answer = ui.widgets._ask_line(question + " ")
         else:
             core.term.console.print(f"  [bold cyan]?[/bold cyan] {escape(question)}"
                           + (f" [dim]({escape(', '.join(p['options']))})[/dim]" if p["options"] else "") + " ", end="")
-            answer = ui.screen._typed()
+            answer = ui.view._typed()
         answer = toolset.plan._clean_line(answer, 500) or p["default"]
         if not answer and p["required"]:
             core.term.console.print(f"  [dim]/{escape(skill['name'])} was not started: it needs that answer.[/dim]")
@@ -354,7 +354,7 @@ START_POINTERS = "[cyan]/tips[/cyan] [dim]shows what Eustace can do ·[/dim] [cy
 
 def _print_opening() -> None:
     """What an empty conversation shows: the start screen, or the plain prompt's few lines."""
-    ui.startscreen._print_where_things_stand() if ui.screen.SCREEN is None else ui.startscreen._print_start_screen()
+    ui.startscreen._print_where_things_stand() if ui.view.SCREEN is None else ui.startscreen._print_start_screen()
 
 
 def _last_conversation_line() -> str:

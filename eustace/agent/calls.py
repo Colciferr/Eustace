@@ -21,12 +21,12 @@ def _render_markdown(text: str) -> Markdown:
 def _show_reply(reply: str, model: str = "") -> None:
     """One of Eustace's replies in the conversation. model names what wrote it, when that is known."""
     core.term.console.print()
-    if ui.screen.SCREEN is not None:
+    if ui.view.SCREEN is not None:
         # In the full-screen view only the user's messages are marked (_UserMessage). Everything
         # unmarked is Eustace, so a reply has no label and no box.
         core.term.console.print(Padding(_render_markdown(reply), (0, 2, 0, 2)))
         if model:
-            ui.screen._detail(f"  [dim]{escape(model)}[/dim]")
+            ui.view._detail(f"  [dim]{escape(model)}[/dim]")
         return
     core.term.console.print(
         Panel(

@@ -64,8 +64,8 @@ def note_headers(headers: dict) -> None:
         expires = None
     if soon or expires is not None:
         SERVICE.update(key_expiring=True, key_expires=expires if expires is not None else SERVICE.get("key_expires"))
-    if ui.screen.SCREEN is not None:
-        ui.screen.SCREEN.invalidate()
+    if ui.view.SCREEN is not None:
+        ui.view.SCREEN.invalidate()
 
 
 def note_response(response) -> None:

@@ -1,19 +1,16 @@
-"""The full-screen view. This is the only module that uses prompt_toolkit."""
+"""The full-screen view, built with prompt_toolkit. This is the only module that uses that library; the rest of
+Eustace reaches the view through eustace/ui/view.py."""
 
 import collections
-import ctypes
-from ctypes import wintypes
 import io
 import os
-import sys
 import threading
 import time
 from rich.cells import cell_len, set_cell_size
 from rich.console import Console, ConsoleDimensions
-from rich.markup import escape
 from rich.text import Text
 
-import eustace.ui.widgets  # noqa: F401  (the module before this one: see eustace/__init__.py)
+import eustace.ui.view  # noqa: F401  (the module before this one: see eustace/__init__.py)
 from eustace import core, security, service, toolset, ui
 
 # =====================================================================
@@ -23,7 +20,6 @@ from eustace import core, security, service, toolset, ui
 # _read_user_input, _ask_menu, _ask_line, _typed, _show_status_line and check_user_abort.
 # =====================================================================
 
-SCREEN = None            # the running _Screen, or None at the plain prompt
 MAX_TRANSCRIPT_LINES = 5000
 SIDE_PANEL_WIDTH = 32
 SIDE_PANEL_MIN_COLUMNS = 100
@@ -101,30 +97,6 @@ def mouse_wanted() -> bool:
     with Shift held); /copy puts the last reply on the clipboard either way."""
     value = core.config._read_config().get("mouse", True)
     return not (value is False or value == 0 or str(value).strip().lower() in ("false", "off", "no"))
-
-
-def _typed() -> str:
-    """One typed line for the plain yes/no questions: input() at the plain prompt, the docked line otherwise.
-    A run with -p has nobody to type one, and what is piped in is the request, never an answer: every question
-    gets the empty line, which each of them takes as no."""
-    if core.env.HEADLESS:
-        core.term.console.print()
-        return ""
-    if SCREEN is None:
-        return input()
-    answer = SCREEN.ask_line("")
-    core.term.console.print(escape(security.paths._sanitize_for_display(answer)))  # ends the question's line in the conversation
-    return answer
-
-
-def _detail(markup: str) -> None:
-    """A line that only shows after Ctrl+O in the full-screen view; the plain prompt does not print it."""
-    if SCREEN is not None:
-        SCREEN.transcript.tag = "detail"
-        try:
-            core.term.console.print(markup)
-        finally:
-            SCREEN.transcript.tag = None
 
 
 def _merge_fragments(fragments) -> list[tuple[str, str]]:
@@ -323,9 +295,14 @@ def _printed_at(source, width: int) -> str:
     return sink.getvalue()
 
 
-class _Screen:
+class _Screen(ui.view.View):
     """The full-screen view. Methods named ask_*/read_input/check_abort are called from the worker thread and
     block until the person answers; everything prefixed _ui_ runs on the view's own (main) thread."""
+
+    @classmethod
+    def available(cls) -> bool:
+        toolset.files._need("prompt_toolkit", ui.widgets.UI_FEATURE)
+        return True
 
     def __init__(self):
         self.transcript = _Transcript()
@@ -1128,6 +1105,21 @@ class _Screen:
         self.preview = text
         self.invalidate()
 
+    def print_detail(self, markup: str) -> None:
+        self.transcript.tag = "detail"
+        try:
+            self.console.print(markup)
+        finally:
+            self.transcript.tag = None
+
+    def plain_text(self) -> str:
+        return self.transcript.plain_text()
+
+    def clear(self, started: bool) -> None:
+        self.transcript.clear()
+        self.scroll, self.started = 0, started
+        self.set_preview("")
+
     def close(self) -> None:
         """Ends the view (the session is over, or the worker failed)."""
         self.closed = True
@@ -1161,52 +1153,3 @@ class _Screen:
             self._result = EOFError()
             self._answered.set()
         thread.join(timeout=5)
-
-
-_ENABLE_QUICK_EDIT_MODE, _ENABLE_EXTENDED_FLAGS = 0x0040, 0x0080
-
-
-def _console_input_mode() -> int | None:
-    """The console's input mode, or None when there is no console to ask (a pipe, a test)."""
-    try:
-        mode = wintypes.DWORD()
-        if toolset.desktop._kernel32.GetConsoleMode(toolset.desktop._kernel32.GetStdHandle(ui.esc._STD_INPUT_HANDLE), ctypes.byref(mode)):
-            return int(mode.value)
-    except Exception:
-        pass
-    return None
-
-
-def _set_console_input_mode(mode: int) -> None:
-    try:
-        toolset.desktop._kernel32.SetConsoleMode(toolset.desktop._kernel32.GetStdHandle(ui.esc._STD_INPUT_HANDLE), wintypes.DWORD(mode))
-    except Exception:
-        pass
-
-
-def _run_fullscreen(session) -> None:
-    """Runs session() inside the full-screen view, then puts the plain console back."""
-    global SCREEN
-    plain = core.term.console
-    screen = _Screen()
-    SCREEN, core.term.console = screen, screen.console
-    # The classic console keeps mouse drags for selecting text (Quick Edit) and never passes the wheel on while
-    # it does. With the mouse on, Quick Edit is off while the view runs and the window gets exactly its old
-    # mode back afterward, so selecting works again at the prompt Eustace returns to.
-    saved_mode = _console_input_mode() if screen.mouse else None
-    if saved_mode is not None:
-        _set_console_input_mode((saved_mode | _ENABLE_EXTENDED_FLAGS) & ~_ENABLE_QUICK_EDIT_MODE)
-    # Anything a library writes to stderr would be drawn straight over the view; it goes to the log instead
-    saved_stderr, sys.stderr = sys.stderr, core.log._LogStream()
-    try:
-        screen.run(session)
-    finally:
-        SCREEN, core.term.console = None, plain
-        try:
-            sys.stderr.flush()
-        finally:
-            sys.stderr = saved_stderr
-        if saved_mode is not None:
-            _set_console_input_mode(saved_mode)
-    if screen.error is not None and not isinstance(screen.error, (SystemExit, ui.commands._Quit, EOFError)):
-        raise screen.error

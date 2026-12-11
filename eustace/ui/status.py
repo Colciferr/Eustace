@@ -55,32 +55,32 @@ def _show_status_line(text: str) -> None:
     turns), or one dim line at the plain prompt. _clear_status_line takes it away."""
     if core.env.HEADLESS:
         return   # nobody is watching, and the line would end up in whatever file collects the run's messages
-    if ui.screen.SCREEN is not None:
-        ui.screen.SCREEN.set_status(text.replace(" (press ESC or Ctrl+C to stop)", ""))  # the key hints already say so
+    if ui.view.SCREEN is not None:
+        ui.view.SCREEN.set_status(text.replace(" (press ESC or Ctrl+C to stop)", ""))  # the key hints already say so
         return
     core.term.console.print(f"  [dim cyan]{escape(text)}[/dim cyan]", end="\r")
 
 
 def _star_tick() -> None:
     """Draws the next frame of the star if a status line is showing and a frame's time has passed."""
-    if ui.screen.SCREEN is not None:
-        ui.screen.SCREEN.tick()
+    if ui.view.SCREEN is not None:
+        ui.view.SCREEN.tick()
 
 
 def _clear_status_line() -> None:
     """Blanks the transient status line."""
     if core.env.HEADLESS:
         return
-    if ui.screen.SCREEN is not None:
-        ui.screen.SCREEN.set_status(None)
+    if ui.view.SCREEN is not None:
+        ui.view.SCREEN.set_status(None)
         return
     print(" " * 70, end="\r", flush=True)
 
 
 def _abandon_status_line() -> None:
     """Safety net for exits that skipped _clear_status_line."""
-    if ui.screen.SCREEN is not None:
-        ui.screen.SCREEN.set_status(None)
+    if ui.view.SCREEN is not None:
+        ui.view.SCREEN.set_status(None)
 
 
 atexit.register(_abandon_status_line)

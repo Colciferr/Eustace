@@ -19,7 +19,7 @@ Two rules keep this working as one program:
    it first. program.main is the last, and importing it loads everything. Flags such as --version and --update
    are handled as core.flags loads, before any setting is read.
 
-2. A name that lives in another module is written through its group: core.term.console, ui.screen.SCREEN,
+2. A name that lives in another module is written through its group: core.term.console, ui.view.SCREEN,
    security.paths._canonical_path. A module imports the groups it uses (from eustace import core, ui), never a
    name out of another module, so there is one copy of every name and replacing it (a test does, and so does
    Eustace itself, for the console and the model) is seen everywhere.
@@ -39,6 +39,6 @@ MODULES = (
     "toolset.emailpdf", "toolset.skilltool", "toolset.plan", "toolset.notes", "toolset.charts", "toolset.todo",
     "toolset.web", "toolset.report", "agent.prompt", "agent.groups", "agent.cost", "agent.trim", "agent.skills",
     "ui.esc", "agent.calls", "ui.star", "ui.title", "ui.status", "agent.loop", "agent.compact",
-    "agent.sessions", "ui.widgets", "ui.screen", "ui.commands", "ui.tips", "ui.startscreen", "program.support",
+    "agent.sessions", "ui.widgets", "ui.view", "ui.screen", "ui.commands", "ui.tips", "ui.startscreen", "program.support",
     "program.main",
 )

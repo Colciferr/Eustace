@@ -194,7 +194,7 @@ def scratchpad(section: str, content: str = "") -> str:
         return said
     if name not in _PAD:
         core.term.console.print(f"  [dim green]✓ Notes: {escape(name)} removed[/dim green]")
-    elif pad_hidden() or (ui.screen.SCREEN is not None and ui.screen.SCREEN.side_shown()):
+    elif pad_hidden() or (ui.view.SCREEN is not None and ui.view.SCREEN.side_shown()):
         core.term.console.print(f"  [dim green]✓ Noted: {escape(name)}[/dim green]")   # the side panel has the text, or the user folded it away
     else:
         core.term.console.print(_pad_panel({name: _PAD[name]}, "Eustace's notes"))

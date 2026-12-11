@@ -19,7 +19,8 @@ def name_of(requirement: str) -> str:
 
 def main() -> int:
     sys.argv = sys.argv[:1]
-    import cli   # everything Eustace loads to start
+    import cli  # noqa: F401  (everything Eustace loads to start)
+    import eustace
     own = [os.path.normcase(os.path.realpath(p)) for p in {sys.base_prefix, sys.base_exec_prefix}]
     packages = os.sep + "site-packages" + os.sep
     loaded = []
@@ -41,7 +42,7 @@ def main() -> int:
         print("the package asks for:", name)
     if loaded or asked:
         return 1
-    print(f"Eustace {cli.VERSION} starts with no compiled file from outside Python, and does not ask for the OpenAI SDK.")
+    print(f"Eustace {eustace.core.base.VERSION} starts with no compiled file from outside Python, and does not ask for the OpenAI SDK.")
     return 0
 
 

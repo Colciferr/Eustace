@@ -94,8 +94,8 @@ def _set_todos(items: list[dict]) -> str | None:
     except OSError as e:
         return f"the list could not be saved ({e.strerror or e})"
     _TODO.update(items=items, before=before, stamp=_todo_stamp())
-    if ui.screen.SCREEN is not None:
-        ui.screen.SCREEN.invalidate()
+    if ui.view.SCREEN is not None:
+        ui.view.SCREEN.invalidate()
     return None
 
 
@@ -231,7 +231,7 @@ def _show_todo_change(note: str, undoable: bool = False) -> None:
     """One line in the conversation for a change to the list. The side panel shows the list itself; when it is
     hidden (a narrow window, Ctrl+B, the plain prompt) the list follows the line."""
     core.term.console.print(f"  [green]✓[/green] [dim]Your list ·[/dim] {escape(note)}" + (" [dim](/todo undo puts it back)[/dim]" if undoable else ""))
-    if ui.screen.SCREEN is None or not ui.screen.SCREEN.side_shown():
+    if ui.view.SCREEN is None or not ui.view.SCREEN.side_shown():
         _print_todos(TODO_PRINT_ROWS)
 
 

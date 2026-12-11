@@ -4,7 +4,8 @@ import os
 import random
 import unittest
 
-from _harness import cli, RecordingApproval, sandbox
+from _harness import RecordingApproval, sandbox
+from eustace import toolset
 
 
 def _put(path: str, data: bytes) -> None:
@@ -23,7 +24,7 @@ class EditFileExactnessTests(unittest.TestCase):
         with sandbox(approval=approval) as (ws, _):
             p = os.path.join(ws, "f.txt")
             _put(p, data)
-            result = cli.edit_file("f.txt", old, new)
+            result = toolset.textio.edit_file("f.txt", old, new)
             return result, _get(p), approval
 
     def test_crlf_file_stays_crlf(self):
@@ -112,7 +113,7 @@ class EditFileExactnessTests(unittest.TestCase):
         with sandbox(approval=approval) as (ws, _):
             approval.path = os.path.join(ws, "f.txt")
             _put(approval.path, b"a\nb\n")
-            result = cli.edit_file("f.txt", "a", "A")
+            result = toolset.textio.edit_file("f.txt", "a", "A")
             self.assertIn("changed between preview and write", result)
             self.assertEqual(_get(approval.path), b"someone else wrote this\n")
 
@@ -131,7 +132,7 @@ class EditFileExactnessTests(unittest.TestCase):
             new = rng.choice(["", "one", "one\ntwo", "one\ntwo\n\nthree"])
             start = raw.index("FIRST@@")
             end = raw.index("SECOND@@") + len("SECOND@@") if multi else start + len("FIRST@@")
-            expected = raw[:start] + new.replace("\n", cli._dominant_newline(raw)) + raw[end:]
+            expected = raw[:start] + new.replace("\n", toolset.textio._dominant_newline(raw)) + raw[end:]
             with self.subTest(i=i):
                 result, out, _ = self._edit(raw.encode("utf-8"), old, new)
                 self.assertIn("Success", result)
@@ -145,7 +146,7 @@ class WriteFileExactnessTests(unittest.TestCase):
             p = os.path.join(ws, name)
             if existing is not None:
                 _put(p, existing)
-            result = cli.write_file(name, content)
+            result = toolset.textio.write_file(name, content)
             return result, (_get(p) if os.path.exists(p) else None), approval
 
     def test_overwrite_keeps_existing_line_endings(self):
@@ -179,7 +180,7 @@ class WriteFileExactnessTests(unittest.TestCase):
         approval = RecordingApproval(default=True)
         with sandbox(approval=approval) as (ws, _):
             os.mkdir(os.path.join(ws, "d"))
-            self.assertIn("is a directory", cli.write_file("d", "x"))
+            self.assertIn("is a directory", toolset.textio.write_file("d", "x"))
             self.assertEqual(approval.calls, [])
 
     def test_file_changed_or_created_during_approval_aborts(self):
@@ -195,7 +196,7 @@ class WriteFileExactnessTests(unittest.TestCase):
                     approval.path = os.path.join(ws, "f.txt")
                     if existing is not None:
                         _put(approval.path, existing)
-                    result = cli.write_file("f.txt", "mine\n")
+                    result = toolset.textio.write_file("f.txt", "mine\n")
                     self.assertIn("changed between preview and write", result)
                     self.assertEqual(_get(approval.path), b"raced\n")
 
@@ -204,7 +205,7 @@ class ReadFileEncodingTests(unittest.TestCase):
     def _read(self, data: bytes) -> str:
         with sandbox(approval=RecordingApproval()) as (ws, _):
             _put(os.path.join(ws, "f.txt"), data)
-            return cli.read_file("f.txt")
+            return toolset.files.read_file("f.txt")
 
     def test_utf16_is_decoded(self):
         self.assertEqual(self._read("﻿Get-Process\n".encode("utf-16-le")), "Get-Process\n")

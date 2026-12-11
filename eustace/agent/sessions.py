@@ -326,7 +326,7 @@ def select_model_interactive(arg: str = "") -> str:
         title = f"[bold cyan]Select AI Model ({escape(core.backend.BACKEND_NAME)})[/bold cyan]"
         core.term.console.print(Panel(tbl, title=title, border_style="cyan", box=ui.status._panel_box()))
         core.term.console.print("[bold cyan]Enter model # or name (or press Enter to keep current):[/bold cyan] ", end="")
-        choice = ui.screen._typed().strip()
+        choice = ui.view._typed().strip()
         if not choice:
             return core.models.MODEL
 

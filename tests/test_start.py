@@ -12,10 +12,11 @@ import unittest
 from types import SimpleNamespace as NS
 from unittest import mock
 
-from _harness import cli
+from _harness import cli, everywhere, owner
+from eustace import agent, core, install, ui
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-OURS = f"Eustace v{cli.VERSION}"
+OURS = f"Eustace v{core.base.VERSION}"
 PYTHON = os.path.join(os.sep, "envs", "eustace", "Scripts", "python.exe")
 
 
@@ -62,7 +63,7 @@ class _Registry:
 def _registry(**kwargs):
     reg = _Registry(**kwargs)
     # Windows' own rules for paths (drive letters, case, backslashes), whatever system the tests run on
-    with mock.patch.object(cli, "winreg", reg), mock.patch.object(cli, "_announce_environment") as told, \
+    with everywhere("winreg", reg), mock.patch.object(install.startcmd, "_announce_environment") as told, \
             mock.patch.object(os, "path", ntpath):
         reg.told = told
         yield reg
@@ -73,39 +74,39 @@ class UserPathTests(unittest.TestCase):
 
     def test_end_adds_after_everything_and_keeps_the_rest_as_it_was(self):
         with _registry(user=f"{self.A};{self.B}") as reg:
-            self.assertTrue(cli._user_path_set(self.NEW, "end"))
+            self.assertTrue(install.startcmd._user_path_set(self.NEW, "end"))
             self.assertEqual(reg.writes, [("HKCU", "Path", 2, f"{self.A};{self.B};{self.NEW}")])
             reg.told.assert_called_once()
 
     def test_front_goes_before_everything_and_moves_an_entry_already_there(self):
         with _registry(user=f"{self.A};{self.NEW};{self.B}") as reg:
-            self.assertTrue(cli._user_path_set(self.NEW, "front"))
+            self.assertTrue(install.startcmd._user_path_set(self.NEW, "front"))
             self.assertEqual(reg.values["HKCU"][0], f"{self.NEW};{self.A};{self.B}")
 
     def test_nothing_is_written_when_nothing_would_change(self):
         for where, user in (("end", f"{self.A};{self.NEW}"), ("end", f"{self.NEW};{self.A}"),
                             ("front", f"{self.NEW};{self.A}"), ("gone", self.A), ("gone", None)):
             with _registry(user=user) as reg:
-                self.assertFalse(cli._user_path_set(self.NEW, where), (where, user))
+                self.assertFalse(install.startcmd._user_path_set(self.NEW, where), (where, user))
                 self.assertEqual(reg.writes, [])
                 reg.told.assert_not_called()
 
     def test_gone_removes_every_spelling_of_the_folder_and_nothing_else(self):
         with _registry(user=f"{self.A};%HOME%\\.eustace\\bin;{self.B};\"{self.NEW}\\\"") as reg:
-            self.assertTrue(cli._user_path_set(self.NEW, "gone"))
+            self.assertTrue(install.startcmd._user_path_set(self.NEW, "gone"))
             self.assertEqual(reg.values["HKCU"][0], f"{self.A};{self.B}")
 
     def test_an_entry_spelled_with_a_variable_counts_as_already_there(self):
         with _registry(user="%HOME%\\.eustace\\bin") as reg:
-            self.assertFalse(cli._user_path_set(self.NEW, "end"))
+            self.assertFalse(install.startcmd._user_path_set(self.NEW, "end"))
             self.assertEqual(reg.writes, [])
 
     def test_the_stored_type_is_kept_and_a_path_never_set_is_created(self):
         with _registry(user=self.A, kind=_Registry.REG_SZ) as reg:
-            cli._user_path_set(self.NEW, "end")
+            install.startcmd._user_path_set(self.NEW, "end")
             self.assertEqual(reg.writes[0][2], _Registry.REG_SZ)
         with _registry(user=None) as reg:
-            self.assertTrue(cli._user_path_set(self.NEW, "front"))
+            self.assertTrue(install.startcmd._user_path_set(self.NEW, "front"))
             self.assertEqual(reg.writes, [("HKCU", "Path", _Registry.REG_EXPAND_SZ, self.NEW)])
 
     def test_a_path_that_cannot_be_read_is_never_written(self):
@@ -113,25 +114,25 @@ class UserPathTests(unittest.TestCase):
         for problem in (PermissionError("denied"), OSError("broken")):
             with _registry(user=self.A, read_error=problem) as reg:
                 with self.assertRaises(OSError):
-                    cli._user_path_set(self.NEW, "front")
+                    install.startcmd._user_path_set(self.NEW, "front")
                 self.assertEqual(reg.writes, [])
         with _registry(user=self.A, kind=_Registry.REG_DWORD) as reg:
             with self.assertRaises(OSError):
-                cli._user_path_set(self.NEW, "end")
+                install.startcmd._user_path_set(self.NEW, "end")
             self.assertEqual(reg.writes, [])
 
     def test_a_folder_that_would_split_the_path_or_is_relative_is_refused(self):
         with _registry(user=self.A) as reg:
             for folder in ("C:\\a;b", "bin", ""):
                 with self.assertRaises(OSError):
-                    cli._user_path_set(folder, "end")
+                    install.startcmd._user_path_set(folder, "end")
             self.assertEqual(reg.writes, [])
 
     def test_a_new_window_gets_the_machine_path_then_the_users(self):
         with _registry(user="%HOME%\\bin;", machine="C:\\Windows;C:\\Windows\\System32;"):
-            self.assertEqual(cli._new_window_path(), "C:\\Windows;C:\\Windows\\System32;C:\\Users\\me\\bin")
+            self.assertEqual(install.startcmd._new_window_path(), "C:\\Windows;C:\\Windows\\System32;C:\\Users\\me\\bin")
         with _registry(user=None, machine="C:\\Windows"):
-            self.assertEqual(cli._new_window_path(), "C:\\Windows")
+            self.assertEqual(install.startcmd._new_window_path(), "C:\\Windows")
 
 
 class ProbeTests(unittest.TestCase):
@@ -141,10 +142,10 @@ class ProbeTests(unittest.TestCase):
             if error:
                 raise error
             return NS(stdout=stdout, stderr=stderr, returncode=code)
-        with mock.patch.object(cli.subprocess, "run", run), \
-                mock.patch.object(cli, "_new_window_path", lambda: "C:\\fresh"), \
-                mock.patch.object(cli, "_quiet_cwd", tempfile.gettempdir):
-            return cli._probe_start("powershell.exe")
+        with mock.patch.object(subprocess, "run", run), \
+                mock.patch.object(install.startcmd, "_new_window_path", lambda: "C:\\fresh"), \
+                mock.patch.object(install.update, "_quiet_cwd", tempfile.gettempdir):
+            return install.startcmd._probe_start("powershell.exe")
 
     def test_the_installed_command_answering_with_this_version_works(self):
         out = (f"EUSTACE-PROBE kind=Application\r\nEUSTACE-PROBE source=C:\\bin\\eustace.exe\r\n"
@@ -158,10 +159,10 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(kwargs["env"]["PATH"], "C:\\fresh")
         self.assertNotIn("-NoProfile", argv)
         self.assertNotIn("-EncodedCommand", argv)   # security tools flag encoded commands
-        self.assertEqual(argv[-2:], ["-Command", cli._START_PROBE])
-        self.assertNotIn('"', cli._START_PROBE)      # one argument, no quoting to go wrong
-        self.assertNotIn("\n", cli._START_PROBE)
-        self.assertIn("$_.Exception.Message", cli._START_PROBE)  # the error alone, without "At line:1 char:310"
+        self.assertEqual(argv[-2:], ["-Command", install.startcmd._START_PROBE])
+        self.assertNotIn('"', install.startcmd._START_PROBE)      # one argument, no quoting to go wrong
+        self.assertNotIn("\n", install.startcmd._START_PROBE)
+        self.assertIn("$_.Exception.Message", install.startcmd._START_PROBE)  # the error alone, without "At line:1 char:310"
         self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
 
     def test_another_version_or_any_other_output_does_not_work(self):
@@ -221,23 +222,23 @@ class RunsThisVersionTests(unittest.TestCase):
         cases = ((OURS.encode() + b"\r\n", True), (b"Eustace v0.0.1\n", False), (b"", False),
                  (b"warning\n" + OURS.encode(), True), (OURS.encode() + b"0", False))
         for stdout, want in cases:
-            with mock.patch.object(cli.subprocess, "run", lambda argv, **k: NS(stdout=stdout, returncode=0)), \
-                    mock.patch.object(cli, "_quiet_cwd", tempfile.gettempdir):
-                self.assertEqual(cli._runs_this_version(["x"]), want, stdout)
+            with mock.patch.object(subprocess, "run", lambda argv, **k: NS(stdout=stdout, returncode=0)), \
+                    mock.patch.object(install.update, "_quiet_cwd", tempfile.gettempdir):
+                self.assertEqual(install.startcmd._runs_this_version(["x"]), want, stdout)
 
     def test_a_program_that_cannot_be_started_does_not_count(self):
         for problem in (PermissionError(13, "Access is denied"), OSError(1260, "blocked by group policy"),
                         FileNotFoundError("gone"), subprocess.TimeoutExpired("x", 1)):
             def run(argv, **k):
                 raise problem
-            with mock.patch.object(cli.subprocess, "run", run), mock.patch.object(cli, "_quiet_cwd", tempfile.gettempdir):
-                self.assertFalse(cli._runs_this_version(["x"]))
+            with mock.patch.object(subprocess, "run", run), mock.patch.object(install.update, "_quiet_cwd", tempfile.gettempdir):
+                self.assertFalse(install.startcmd._runs_this_version(["x"]))
 
     def test_version_is_what_is_asked(self):
         seen = []
-        with mock.patch.object(cli.subprocess, "run", lambda argv, **k: seen.append(argv) or NS(stdout=b"", returncode=0)), \
-                mock.patch.object(cli, "_quiet_cwd", tempfile.gettempdir):
-            cli._runs_this_version(["cmd.exe", "/d", "/c", "x.cmd"])
+        with mock.patch.object(subprocess, "run", lambda argv, **k: seen.append(argv) or NS(stdout=b"", returncode=0)), \
+                mock.patch.object(install.update, "_quiet_cwd", tempfile.gettempdir):
+            install.startcmd._runs_this_version(["cmd.exe", "/d", "/c", "x.cmd"])
         self.assertEqual(seen, [["cmd.exe", "/d", "/c", "x.cmd", "--version"]])
 
 
@@ -246,7 +247,7 @@ class ProfileBlockTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.path = os.path.join(self.tmp.name, "WindowsPowerShell", "Microsoft.PowerShell_profile.ps1")
-        patcher = mock.patch.object(cli.sys, "executable", PYTHON)
+        patcher = mock.patch.object(sys, "executable", PYTHON)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -260,30 +261,30 @@ class ProfileBlockTests(unittest.TestCase):
             return f.read()
 
     def test_a_new_profile_holds_the_function_and_nothing_else(self):
-        cli._write_start_block(self.path)
+        install.startcmd._write_start_block(self.path)
         text = self._bytes().decode("ascii")
         lines = text.splitlines()
         self.assertEqual(len(lines), 3)
-        self.assertTrue(lines[0].startswith(cli._START_BLOCK_BEGIN))
+        self.assertTrue(lines[0].startswith(install.startcmd._START_BLOCK_BEGIN))
         self.assertEqual(lines[1], f"function eustace {{ & '{PYTHON}' -P -m eustace @args }}")
-        self.assertEqual(lines[2], cli._START_BLOCK_END)
-        self.assertTrue(cli._has_start_block(self.path))
+        self.assertEqual(lines[2], install.startcmd._START_BLOCK_END)
+        self.assertTrue(install.startcmd._has_start_block(self.path))
 
     def test_it_goes_after_what_is_there_and_what_is_there_is_untouched(self):
         mine = b"Set-Alias ll Get-ChildItem\r\nfunction eustace { python C:\\old\\cli.py @args }"
         self._write(mine)
-        cli._write_start_block(self.path)
+        install.startcmd._write_start_block(self.path)
         data = self._bytes()
-        self.assertTrue(data.startswith(mine + b"\r\n" + cli._START_BLOCK_BEGIN.encode()))
+        self.assertTrue(data.startswith(mine + b"\r\n" + install.startcmd._START_BLOCK_BEGIN.encode()))
         self.assertGreater(data.index(b"-m eustace"), data.index(b"C:\\old\\cli.py"))  # defined later, so it wins
 
     def test_writing_again_replaces_the_block_instead_of_adding_a_second(self):
         self._write(b"$x = 1\r\n")
-        cli._write_start_block(self.path)
-        with mock.patch.object(cli.sys, "executable", os.path.join(os.sep, "moved", "python.exe")):
-            cli._write_start_block(self.path)
+        install.startcmd._write_start_block(self.path)
+        with mock.patch.object(sys, "executable", os.path.join(os.sep, "moved", "python.exe")):
+            install.startcmd._write_start_block(self.path)
         text = self._bytes().decode("ascii")
-        self.assertEqual(text.count(cli._START_BLOCK_BEGIN), 1)
+        self.assertEqual(text.count(install.startcmd._START_BLOCK_BEGIN), 1)
         self.assertIn("moved", text)
         self.assertNotIn("envs", text)
         self.assertTrue(text.startswith("$x = 1\r\n"))
@@ -292,111 +293,111 @@ class ProfileBlockTests(unittest.TestCase):
         for mine in (b"$x = 1\r\n", b"$x = 1\n# note\n", b"\xef\xbb\xbf$name = 'Ren\xc3\xa9'\r\n",
                      "$name = 'René'\r\n".encode("utf-16")):
             self._write(mine)
-            cli._write_start_block(self.path)
+            install.startcmd._write_start_block(self.path)
             self.assertNotEqual(self._bytes(), mine)
-            self.assertTrue(cli._remove_start_block(self.path))
+            self.assertTrue(install.startcmd._remove_start_block(self.path))
             self.assertEqual(self._bytes(), mine)
-            self.assertFalse(cli._remove_start_block(self.path))  # nothing of ours left
+            self.assertFalse(install.startcmd._remove_start_block(self.path))  # nothing of ours left
 
     def test_a_profile_that_was_only_ours_is_deleted(self):
-        cli._write_start_block(self.path)
-        self.assertTrue(cli._remove_start_block(self.path))
+        install.startcmd._write_start_block(self.path)
+        self.assertTrue(install.startcmd._remove_start_block(self.path))
         self.assertFalse(os.path.exists(self.path))
-        self.assertFalse(cli._remove_start_block(self.path))  # and no error for a profile that is not there
+        self.assertFalse(install.startcmd._remove_start_block(self.path))  # and no error for a profile that is not there
 
     def test_a_marked_file_keeps_its_encoding(self):
         self._write("$name = 'René'\r\n".encode("utf-16"))
-        cli._write_start_block(self.path)
+        install.startcmd._write_start_block(self.path)
         self.assertIn("-m eustace", self._bytes().decode("utf-16"))
         self._write(b"\xef\xbb\xbf$x = 1\r\n")
-        cli._write_start_block(self.path)
+        install.startcmd._write_start_block(self.path)
         self.assertTrue(self._bytes().startswith(b"\xef\xbb\xbf$x = 1\r\n"))
 
     def test_a_python_path_outside_ascii_is_written_so_both_powershells_read_it(self):
-        with mock.patch.object(cli.sys, "executable", os.path.join(os.sep, "Users", "René", "python.exe")):
+        with mock.patch.object(sys, "executable", os.path.join(os.sep, "Users", "René", "python.exe")):
             self._write(b"$x = 1\r\n")
-            cli._write_start_block(self.path)
+            install.startcmd._write_start_block(self.path)
         data = self._bytes()
         self.assertTrue(data.startswith(b"\xef\xbb\xbf"))
         self.assertIn("René", data.decode("utf-8-sig"))
 
     def test_a_quote_in_the_python_path_cannot_end_the_string(self):
-        with mock.patch.object(cli.sys, "executable", os.path.join(os.sep, "Users", "O'Brien", "python.exe")):
-            self.assertIn("O''Brien", cli._start_block())
+        with mock.patch.object(sys, "executable", os.path.join(os.sep, "Users", "O'Brien", "python.exe")):
+            self.assertIn("O''Brien", install.startcmd._start_block())
 
     def test_a_begin_line_without_its_end_line_cuts_nothing(self):
-        text = f"$a = 1\n{cli._START_BLOCK_BEGIN} half\nfunction keep-me {{ }}\n"
-        self.assertEqual(cli._without_start_block(text), text)
-        whole = f"$a = 1\n{cli._START_BLOCK_BEGIN}\nfunction eustace {{ }}\n{cli._START_BLOCK_END}\n$b = 2\n"
-        self.assertEqual(cli._without_start_block(whole), "$a = 1\n$b = 2\n")
-        self.assertEqual(cli._without_start_block(whole + whole), "$a = 1\n$b = 2\n$a = 1\n$b = 2\n")
+        text = f"$a = 1\n{install.startcmd._START_BLOCK_BEGIN} half\nfunction keep-me {{ }}\n"
+        self.assertEqual(install.startcmd._without_start_block(text), text)
+        whole = f"$a = 1\n{install.startcmd._START_BLOCK_BEGIN}\nfunction eustace {{ }}\n{install.startcmd._START_BLOCK_END}\n$b = 2\n"
+        self.assertEqual(install.startcmd._without_start_block(whole), "$a = 1\n$b = 2\n")
+        self.assertEqual(install.startcmd._without_start_block(whole + whole), "$a = 1\n$b = 2\n$a = 1\n$b = 2\n")
 
     def test_an_unreadable_profile_has_no_block_and_is_not_removed_from(self):
         os.makedirs(self.path)  # a folder where the file should be
-        self.assertFalse(cli._has_start_block(self.path))
-        self.assertFalse(cli._remove_start_block(self.path))
+        self.assertFalse(install.startcmd._has_start_block(self.path))
+        self.assertFalse(install.startcmd._remove_start_block(self.path))
 
 
 class ShimTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        for patcher in (mock.patch.object(cli, "_UPDATE_HOME", self.tmp.name),
-                        mock.patch.object(cli.sys, "executable", PYTHON)):
+        for patcher in (mock.patch.object(install.update, "_UPDATE_HOME", self.tmp.name),
+                        mock.patch.object(sys, "executable", PYTHON)):
             patcher.start()
             self.addCleanup(patcher.stop)
 
     def test_the_shim_runs_the_module_with_this_python_and_passes_every_argument(self):
-        path = cli._write_shim()
+        path = install.startcmd._write_shim()
         self.assertEqual(path, os.path.join(self.tmp.name, "bin", "eustace.cmd"))
         with open(path, "rb") as f:
             self.assertEqual(f.read(), b'@echo off\r\n"' + PYTHON.encode() + b'" -P -m eustace %*\r\n')
 
     def test_a_percent_sign_in_the_path_is_doubled(self):
-        with mock.patch.object(cli.sys, "executable", os.path.join(os.sep, "100%", "python.exe")):
-            with open(cli._write_shim(), "rb") as f:
+        with mock.patch.object(sys, "executable", os.path.join(os.sep, "100%", "python.exe")):
+            with open(install.startcmd._write_shim(), "rb") as f:
                 self.assertIn(b"100%%", f.read())
 
     def test_no_shim_when_its_folder_cannot_be_made_or_the_path_cannot_be_spelled(self):
         with open(os.path.join(self.tmp.name, "bin"), "w") as f:
             f.write("a file where the folder should be")
-        self.assertIsNone(cli._write_shim())
+        self.assertIsNone(install.startcmd._write_shim())
         os.remove(os.path.join(self.tmp.name, "bin"))
         if os.name != "nt":  # there the code page decides; here it is ASCII
-            with mock.patch.object(cli.sys, "executable", os.path.join(os.sep, "René", "python.exe")):
-                self.assertIsNone(cli._write_shim())
+            with mock.patch.object(sys, "executable", os.path.join(os.sep, "René", "python.exe")):
+                self.assertIsNone(install.startcmd._write_shim())
                 self.assertFalse(os.path.exists(os.path.join(self.tmp.name, "bin", "eustace.cmd")))
 
     def test_removing_takes_the_file_the_folder_and_the_path_entry(self):
-        cli._write_shim()
-        with mock.patch.object(cli, "_user_path_set", return_value=True) as path_set:
-            self.assertTrue(cli._remove_shim())
+        install.startcmd._write_shim()
+        with mock.patch.object(install.startcmd, "_user_path_set", return_value=True) as path_set:
+            self.assertTrue(install.startcmd._remove_shim())
         path_set.assert_called_once_with(os.path.join(self.tmp.name, "bin"), "gone")
         self.assertFalse(os.path.exists(os.path.join(self.tmp.name, "bin")))
-        with mock.patch.object(cli, "_user_path_set", return_value=False):
-            self.assertFalse(cli._remove_shim())  # nothing was there
+        with mock.patch.object(install.startcmd, "_user_path_set", return_value=False):
+            self.assertFalse(install.startcmd._remove_shim())  # nothing was there
 
     def test_left_for_later_the_file_stays_and_its_path_entry_goes(self):
         # an uninstall started through eustace.cmd: cmd.exe is still reading that file
-        shim, later = cli._write_shim(), []
-        with mock.patch.object(cli, "_user_path_set", return_value=True) as path_set:
-            self.assertTrue(cli._remove_shim(later))
+        shim, later = install.startcmd._write_shim(), []
+        with mock.patch.object(install.startcmd, "_user_path_set", return_value=True) as path_set:
+            self.assertTrue(install.startcmd._remove_shim(later))
         self.assertEqual(later, [shim])
         self.assertTrue(os.path.isfile(shim))
         path_set.assert_called_once_with(os.path.join(self.tmp.name, "bin"), "gone")
         later = []
         os.remove(shim)
-        with mock.patch.object(cli, "_user_path_set", return_value=False):
-            self.assertFalse(cli._remove_shim(later))
+        with mock.patch.object(install.startcmd, "_user_path_set", return_value=False):
+            self.assertFalse(install.startcmd._remove_shim(later))
         self.assertEqual(later, [])  # no file, nothing to leave for later
 
     def test_a_folder_holding_something_else_is_kept(self):
-        cli._write_shim()
+        install.startcmd._write_shim()
         other = os.path.join(self.tmp.name, "bin", "mine.txt")
         with open(other, "w") as f:
             f.write("x")
-        with mock.patch.object(cli, "_user_path_set", return_value=False):
-            cli._remove_shim()
+        with mock.patch.object(install.startcmd, "_user_path_set", return_value=False):
+            install.startcmd._remove_shim()
         self.assertTrue(os.path.exists(other))
 
 
@@ -452,7 +453,7 @@ class _PC:
         profile = next(path for _, exe, path in self.shells if exe == shell)
         text = ""
         if self.profile_loads and os.path.isfile(profile):
-            text = cli._read_profile(profile)[0]
+            text = install.startcmd._read_profile(profile)[0]
         functions = [line for line in text.splitlines() if line.startswith("function eustace")]
         if self.alias:
             found.update(kind="Alias", source=self.alias, out=["not Eustace"])
@@ -504,8 +505,8 @@ class FixStartTests(unittest.TestCase):
                                 ("_probe_start", pc.probe), ("_runs_this_version", pc.runs),
                                 ("_user_path_set", pc.path_set), ("_exe_candidates", lambda: [pc.exe]),
                                 ("_new_window_path", lambda: ";".join(pc.path))):
-                stack.enter_context(mock.patch.object(cli, name, value))
-            stack.enter_context(mock.patch.object(cli.sys, "executable", PYTHON))
+                stack.enter_context(mock.patch.object(owner(name), name, value))
+            stack.enter_context(mock.patch.object(sys, "executable", PYTHON))
             pc.settings = settings
 
             def record():
@@ -521,7 +522,7 @@ class FixStartTests(unittest.TestCase):
 
     def test_a_pc_where_the_command_works_is_left_exactly_as_it_is(self):
         with self._pc() as pc:
-            result = cli._fix_start()
+            result = install.startcmd._fix_start()
             self.assertEqual((result["works"], result["changed"], result["kind"]), (True, False, "exe"))
             self.assertEqual(pc.path, [os.path.dirname(pc.exe)])
             self.assertFalse(os.path.exists(pc.shim_dir))
@@ -529,12 +530,12 @@ class FixStartTests(unittest.TestCase):
             self.assertEqual(pc.probes, 1)  # one look, no more
             self.assertIn("Nothing needed changing", result["notes"][-1])
             self.assertNotIn("From now on", "\n".join(result["notes"]))
-            self.assertEqual(pc.record(), {"python": PYTHON, "version": cli.VERSION, "kind": "exe", "profiles": []})
+            self.assertEqual(pc.record(), {"python": PYTHON, "version": core.base.VERSION, "kind": "exe", "profiles": []})
 
     def test_an_exe_that_runs_but_is_not_on_the_path_gets_its_folder_added_at_the_end(self):
         with self._pc(exe_on_path=False) as pc:
             pc.path = ["C:\\other"]
-            result = cli._fix_start()
+            result = install.startcmd._fix_start()
             self.assertEqual((result["works"], result["changed"], result["kind"]), (True, True, "exe"))
             self.assertEqual(pc.path, ["C:\\other", os.path.dirname(pc.exe)])
             self.assertFalse(os.path.exists(pc.shim_dir))
@@ -544,7 +545,7 @@ class FixStartTests(unittest.TestCase):
     def test_a_blocked_exe_is_passed_over_for_the_cmd_file_at_the_front_of_the_path(self):
         for on_path in (True, False):
             with self._pc(exe_runs=False, exe_on_path=on_path) as pc:
-                result = cli._fix_start()
+                result = install.startcmd._fix_start()
                 self.assertEqual((result["works"], result["changed"], result["kind"]), (True, True, "cmd"), on_path)
                 self.assertEqual(pc.path[0], pc.shim_dir)
                 self.assertTrue(os.path.isfile(os.path.join(pc.shim_dir, "eustace.cmd")))
@@ -557,7 +558,7 @@ class FixStartTests(unittest.TestCase):
 
     def test_when_cmd_files_are_blocked_too_a_profile_function_is_used_and_the_cmd_file_is_taken_back(self):
         with self._pc(exe_runs=False, cmd_runs=False) as pc:
-            result = cli._fix_start()
+            result = install.startcmd._fix_start()
             self.assertEqual((result["works"], result["changed"], result["kind"]), (True, True, "function"))
             self.assertFalse(os.path.exists(pc.shim_dir))
             # a .cmd file that fails its own test never reaches the PATH, not even for a moment
@@ -575,8 +576,8 @@ class FixStartTests(unittest.TestCase):
                 if found["source"].endswith("eustace.cmd"):
                     found.update(out=[], works=False, error="blocked by group policy")
                 return found
-            with mock.patch.object(cli, "_probe_start", probe):
-                result = cli._fix_start()
+            with mock.patch.object(install.startcmd, "_probe_start", probe):
+                result = install.startcmd._fix_start()
             self.assertEqual(result["kind"], "function")
             self.assertFalse(os.path.exists(pc.shim_dir))
             self.assertNotIn(pc.shim_dir, pc.path)
@@ -584,7 +585,7 @@ class FixStartTests(unittest.TestCase):
     def test_when_nothing_works_nothing_is_left_behind_and_the_user_is_given_the_line_that_always_works(self):
         with self._pc(exe_runs=False, cmd_runs=False, profile_loads=False) as pc:
             path_before = list(pc.path)
-            result = cli._fix_start()
+            result = install.startcmd._fix_start()
             self.assertEqual((result["works"], result["changed"], result["kind"]), (False, False, "none"))
             self.assertEqual(pc.path, path_before)
             self.assertFalse(os.path.exists(pc.shim_dir))
@@ -601,7 +602,7 @@ class FixStartTests(unittest.TestCase):
     def test_a_function_of_the_users_own_is_named_and_never_overridden_without_a_yes(self):
         for ask in (None, lambda question: False):
             with self._pc(profile="$x = 1\r\n" + self.OLD) as pc:
-                result = cli._fix_start(ask=ask)
+                result = install.startcmd._fix_start(ask=ask)
                 self.assertEqual((result["works"], result["changed"]), (False, False))
                 self.assertEqual(self._text(pc.profile), "$x = 1\r\n" + self.OLD)
                 said = "\n".join(result["notes"])
@@ -616,7 +617,7 @@ class FixStartTests(unittest.TestCase):
     def test_with_a_yes_ours_goes_after_theirs_and_theirs_is_kept(self):
         asked = []
         with self._pc(profile="$x = 1\r\n" + self.OLD) as pc:
-            result = cli._fix_start(ask=lambda question: asked.append(question) or True)
+            result = install.startcmd._fix_start(ask=lambda question: asked.append(question) or True)
             self.assertEqual((result["works"], result["changed"], result["kind"]), (True, True, "function"))
             text = self._text(pc.profile)
             self.assertTrue(text.startswith("$x = 1\r\n" + self.OLD))
@@ -626,18 +627,18 @@ class FixStartTests(unittest.TestCase):
             self.assertTrue(pc.types_eustace())
 
     def test_our_own_function_pointing_at_a_python_that_moved_is_rewritten_without_asking(self):
-        stale = (f"{cli._START_BLOCK_BEGIN} x\r\nfunction eustace {{ & 'C:\\gone\\python.exe' -P -m eustace @args }}\r\n"
-                 f"{cli._START_BLOCK_END}\r\n")
+        stale = (f"{install.startcmd._START_BLOCK_BEGIN} x\r\nfunction eustace {{ & 'C:\\gone\\python.exe' -P -m eustace @args }}\r\n"
+                 f"{install.startcmd._START_BLOCK_END}\r\n")
         with self._pc(profile="$x = 1\r\n" + stale) as pc:
-            result = cli._fix_start(ask=None)
+            result = install.startcmd._fix_start(ask=None)
             self.assertEqual((result["works"], result["kind"]), (True, "function"))
             text = self._text(pc.profile)
             self.assertNotIn("gone", text)
             self.assertEqual(text.count("function eustace"), 1)
 
     def test_an_alias_is_reported_and_nothing_is_changed(self):
-        with self._pc(alias="C:\\old\\run.ps1") as pc, mock.patch.object(cli, "_write_start_block") as write:
-            result = cli._fix_start(ask=lambda question: True)
+        with self._pc(alias="C:\\old\\run.ps1") as pc, mock.patch.object(install.startcmd, "_write_start_block") as write:
+            result = install.startcmd._fix_start(ask=lambda question: True)
             write.assert_not_called()  # a function never wins over an alias, so there is nothing to try
             self.assertIn("remove the alias", "\n".join(result["notes"]))
             self.assertEqual((result["works"], result["changed"]), (False, False))
@@ -646,8 +647,8 @@ class FixStartTests(unittest.TestCase):
             self.assertIn("alias", "\n".join(result["notes"]))
 
     def test_when_powershell_cannot_be_asked_nothing_is_changed(self):
-        with self._pc(powershell_runs=False, exe_on_path=False) as pc, mock.patch.object(cli, "_write_start_block") as write:
-            result = cli._fix_start(ask=lambda question: True)
+        with self._pc(powershell_runs=False, exe_on_path=False) as pc, mock.patch.object(install.startcmd, "_write_start_block") as write:
+            result = install.startcmd._fix_start(ask=lambda question: True)
             write.assert_not_called()  # nothing is written that cannot be checked afterwards
             self.assertEqual(pc.path_seen, [[]])
             self.assertEqual((result["works"], result["changed"]), (False, False))
@@ -657,52 +658,52 @@ class FixStartTests(unittest.TestCase):
 
     def test_a_path_that_cannot_be_changed_falls_through_to_the_profile(self):
         with self._pc(exe_runs=False, path_error=PermissionError("denied")) as pc, self.assertLogs("eustace", "WARNING"):
-            result = cli._fix_start()
+            result = install.startcmd._fix_start()
             self.assertEqual((result["works"], result["kind"]), (True, "function"))
             self.assertFalse(os.path.exists(os.path.join(pc.shim_dir, "eustace.cmd")))
         with self._pc(exe_on_path=False, path_error=PermissionError("denied")) as pc, self.assertLogs("eustace", "WARNING"):
-            result = cli._fix_start()
+            result = install.startcmd._fix_start()
             self.assertEqual((result["works"], result["kind"]), (True, "function"))
 
     def test_an_older_copy_earlier_on_the_path_loses_to_the_cmd_file(self):
         with tempfile.TemporaryDirectory() as old:
             with self._pc(stale_exe=os.path.join(old, "eustace.exe")) as pc:
-                result = cli._fix_start()
+                result = install.startcmd._fix_start()
                 self.assertIn("another copy of Eustace (v1.2.0), not this one", result["notes"][0])
                 self.assertEqual((result["works"], result["kind"]), (True, "cmd"))
                 self.assertEqual(pc.path[0], pc.shim_dir)
 
     def test_each_powershell_is_looked_at_and_the_first_decides_whether_it_works(self):
         with self._pc(shells=("Windows PowerShell", "PowerShell 7"), exe_runs=False, cmd_runs=False) as pc:
-            result = cli._fix_start()
+            result = install.startcmd._fix_start()
             self.assertTrue(result["works"])
             self.assertEqual(sorted(pc.record()["profiles"]), sorted(p for _, _, p in pc.shells))
         with self._pc(shells=("Windows PowerShell", "PowerShell 7")) as pc:
             os.makedirs(os.path.dirname(pc.shells[1][2]), exist_ok=True)
             with open(pc.shells[1][2], "w", newline="") as f:
                 f.write(self.OLD)
-            result = cli._fix_start(ask=None)
+            result = install.startcmd._fix_start(ask=None)
             self.assertEqual((result["works"], result["changed"]), (True, False))
             self.assertIn("PowerShell 7 is not set up", "\n".join(result["notes"]))
         with self._pc(shells=("Windows PowerShell", "PowerShell 7")) as pc:
             os.makedirs(os.path.dirname(pc.profile), exist_ok=True)
             with open(pc.profile, "w", newline="") as f:
                 f.write(self.OLD)
-            result = cli._fix_start(ask=None)  # the PowerShell every PC has is the one that does not work
+            result = install.startcmd._fix_start(ask=None)  # the PowerShell every PC has is the one that does not work
             self.assertEqual((result["works"], result["kind"]), (False, "none"))
 
     def test_no_powershell_at_all_is_said_plainly(self):
         with self._pc(shells=()) as pc:
-            result = cli._fix_start()
+            result = install.startcmd._fix_start()
             self.assertFalse(result["works"])
             self.assertIn("No PowerShell was found", "\n".join(result["notes"]))
 
     def test_running_it_twice_changes_nothing_the_second_time(self):
         for kwargs in ({"exe_runs": False}, {"exe_runs": False, "cmd_runs": False}, {"exe_on_path": False}):
             with self._pc(**kwargs) as pc:
-                first = cli._fix_start()
+                first = install.startcmd._fix_start()
                 path, profile = list(pc.path), os.path.exists(pc.profile) and self._text(pc.profile)
-                second = cli._fix_start()
+                second = install.startcmd._fix_start()
                 self.assertEqual((second["works"], second["changed"], second["kind"]), (True, False, first["kind"]))
                 self.assertEqual(pc.path, path)
                 self.assertEqual(os.path.exists(pc.profile) and self._text(pc.profile), profile)
@@ -712,9 +713,9 @@ class FixStartTests(unittest.TestCase):
         mine = "$x = 1\r\n"
         for kwargs in ({"exe_runs": False}, {"exe_runs": False, "cmd_runs": False, "profile": mine}):
             with self._pc(**kwargs) as pc:
-                cli._fix_start()
+                install.startcmd._fix_start()
                 self.assertTrue(pc.types_eustace())
-                removed = cli._remove_start_command()
+                removed = install.startcmd._remove_start_command()
                 self.assertEqual(len(removed), 1)
                 self.assertFalse(os.path.exists(pc.shim_dir))
                 self.assertNotIn(pc.shim_dir, pc.path)
@@ -722,13 +723,13 @@ class FixStartTests(unittest.TestCase):
                 if "profile" in kwargs:
                     self.assertEqual(self._text(pc.profile), mine)
                 self.assertFalse(pc.types_eustace())
-                self.assertEqual(cli._remove_start_command(), [])  # and nothing to remove a second time
+                self.assertEqual(install.startcmd._remove_start_command(), [])  # and nothing to remove a second time
 
     def test_uninstall_finds_the_profile_lines_without_the_record_of_them(self):
         with self._pc(exe_runs=False, cmd_runs=False, profile="$x = 1\r\n") as pc:
-            cli._fix_start()
+            install.startcmd._fix_start()
             os.remove(os.path.join(pc.settings, "start.json"))
-            self.assertEqual(len(cli._remove_start_command()), 1)
+            self.assertEqual(len(install.startcmd._remove_start_command()), 1)
             self.assertEqual(self._text(pc.profile), "$x = 1\r\n")
 
 
@@ -756,32 +757,32 @@ class FirstStartTests(unittest.TestCase):
                 return enter
             for name, value in (("_UPDATE_HOME", home), ("_STARTED_BY_EXE", by_exe), ("_is_installed", lambda: installed),
                                 ("_on_windows", lambda: windows), ("_fix_start", fix)):
-                stack.enter_context(mock.patch.object(cli, name, value))
-            stack.enter_context(mock.patch.object(cli.sys, "executable", PYTHON))
+                stack.enter_context(mock.patch.object(owner(name), name, value))
+            stack.enter_context(mock.patch.object(sys, "executable", PYTHON))
             stack.enter_context(mock.patch("builtins.input", fake_input))
             out = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
             yield NS(home=home, calls=calls, waits=waits, out=out)
 
     def test_the_real_check_is_what_the_harness_switched_off(self):
-        self.assertEqual(cli._check_start_command.__name__, "_check_start_command")
+        self.assertEqual(install.startcmd._check_start_command.__name__, "_check_start_command")
 
     def test_a_start_through_the_exe_a_source_folder_or_another_system_checks_nothing(self):
         for kwargs in ({"by_exe": True}, {"installed": False}, {"windows": False}):
             with self._start(**kwargs) as s:
-                cli._check_start_command()
+                install.startcmd._check_start_command()
                 self.assertEqual((s.calls, s.waits, s.out.getvalue()), ([], [], ""), kwargs)
 
     def test_a_python_already_checked_is_not_checked_again_and_another_python_is(self):
         with self._start(record={"python": PYTHON, "kind": "none"}) as s:
-            cli._check_start_command()
+            install.startcmd._check_start_command()
             self.assertEqual(s.calls, [])
         with self._start(record={"python": PYTHON + ".old", "kind": "cmd"}) as s:
-            cli._check_start_command()
+            install.startcmd._check_start_command()
             self.assertEqual(len(s.calls), 1)
 
     def test_a_command_that_already_works_starts_eustace_without_a_pause(self):
         with self._start() as s:
-            cli._check_start_command()
+            install.startcmd._check_start_command()
             self.assertEqual(len(s.calls), 1)
             self.assertEqual(s.waits, [])
             self.assertNotIn("fine", s.out.getvalue())
@@ -790,7 +791,7 @@ class FirstStartTests(unittest.TestCase):
         notes = ["[..] eustace.exe does not run on this PC.", "[ok] Made eustace.cmd", "[ok] From now on: type eustace"]
         for enter in ("", EOFError()):
             with self._start(result={"works": True, "changed": True, "kind": "cmd", "notes": notes}, enter=enter) as s:
-                cli._check_start_command()
+                install.startcmd._check_start_command()
                 shown = s.out.getvalue()
                 self.assertIn("From now on", shown)
                 self.assertNotIn("does not run", shown)  # when it ends well, the detours are not the user's concern
@@ -799,14 +800,14 @@ class FirstStartTests(unittest.TestCase):
     def test_a_failure_shows_everything_that_was_found(self):
         notes = ["[..] eustace.exe does not run on this PC.", "[!!] This line always does: & python -m eustace"]
         with self._start(result={"works": False, "changed": False, "kind": "none", "notes": notes}) as s:
-            cli._check_start_command()
+            install.startcmd._check_start_command()
             self.assertIn("does not run", s.out.getvalue())
             self.assertIn("always does", s.out.getvalue())
             self.assertEqual(len(s.waits), 1)
 
     def test_a_check_that_breaks_never_stops_the_start_and_is_not_repeated_every_time(self):
         with self._start(error=RuntimeError("boom")) as s, self.assertLogs("eustace", "WARNING"):
-            cli._check_start_command()  # no exception
+            install.startcmd._check_start_command()  # no exception
             self.assertEqual(s.waits, [])
             with open(os.path.join(s.home, "start.json"), encoding="utf-8") as f:
                 self.assertEqual(json.load(f)["python"], PYTHON)
@@ -817,8 +818,8 @@ class FirstStartTests(unittest.TestCase):
                  "_refresh_star", "_init_client", "start_api_key_check", "_session")
         with contextlib.ExitStack() as stack:
             for name in names:
-                stack.enter_context(mock.patch.object(cli, name, lambda name=name: order.append(name)))
-            stack.enter_context(mock.patch.object(cli, "_ui_enabled", lambda: False))
+                stack.enter_context(mock.patch.object(owner(name), name, lambda name=name: order.append(name)))
+            stack.enter_context(mock.patch.object(ui.widgets, "_ui_enabled", lambda: False))
             cli.main()
         self.assertEqual(order[:4], ["_setup_logging", "_check_start_command", "_adopt_window_title", "_ensure_star_font"])
         self.assertEqual(order[-1], "_session")
@@ -831,7 +832,7 @@ class StartedByTests(unittest.TestCase):
                               ("C:\\x\\Lib\\site-packages\\eustace.py", False),
                               ("C:\\x\\Lib\\site-packages\\cli.py", False), ("-c", False), ("", False)):
             with mock.patch.object(os, "path", ntpath):
-                self.assertEqual(cli._started_by_exe(argv0), by_exe, argv0)
+                self.assertEqual(install.startcmd._started_by_exe(argv0), by_exe, argv0)
 
 
 class IsInstalledTests(unittest.TestCase):
@@ -848,7 +849,7 @@ class IsInstalledTests(unittest.TestCase):
                 raise importlib.metadata.PackageNotFoundError(name)
             return dists[name]
         with mock.patch.object(importlib.metadata, "distribution", distribution):
-            return cli._is_installed()
+            return install.startcmd._is_installed()
 
     def test_pips_record_of_this_very_file_is_an_install(self):
         self.assertTrue(self._installed({"eustace": self._dist(cli.__file__, "cli.py,sha256=x,1\n")}))
@@ -867,12 +868,12 @@ class IsInstalledTests(unittest.TestCase):
 class FixStartCommandTests(unittest.TestCase):
     def _run(self, works=True, installed=True, windows=True):
         with contextlib.ExitStack() as stack:
-            stack.enter_context(mock.patch.object(cli, "_is_installed", lambda: installed))
-            stack.enter_context(mock.patch.object(cli, "_on_windows", lambda: windows))
+            stack.enter_context(mock.patch.object(install.startcmd, "_is_installed", lambda: installed))
+            stack.enter_context(mock.patch.object(install.startcmd, "_on_windows", lambda: windows))
             fix = stack.enter_context(mock.patch.object(
-                cli, "_fix_start", return_value={"works": works, "changed": False, "kind": "exe", "notes": ["[ok] the note"]}))
+                install.startcmd, "_fix_start", return_value={"works": works, "changed": False, "kind": "exe", "notes": ["[ok] the note"]}))
             out = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
-            code = cli._fix_start_command()
+            code = install.startcmd._fix_start_command()
         return code, out.getvalue(), fix
 
     def test_the_exit_code_says_whether_typing_eustace_works(self):
@@ -898,11 +899,11 @@ class ExeCandidateTests(unittest.TestCase):
             for path in (os.path.join(prefix, "pipx_metadata.json"), os.path.join(prefix, "Scripts", "eustace.exe"),
                          os.path.join(bin_dir, "eustace.exe")):
                 open(path, "w").close()
-            with mock.patch.object(cli.sys, "prefix", prefix), mock.patch.dict(os.environ, {"PIPX_BIN_DIR": bin_dir}):
-                self.assertEqual(cli._exe_candidates(), [os.path.join(bin_dir, "eustace.exe")])
+            with mock.patch.object(sys, "prefix", prefix), mock.patch.dict(os.environ, {"PIPX_BIN_DIR": bin_dir}):
+                self.assertEqual(install.startcmd._exe_candidates(), [os.path.join(bin_dir, "eustace.exe")])
             os.remove(os.path.join(bin_dir, "eustace.exe"))
-            with mock.patch.object(cli.sys, "prefix", prefix), mock.patch.dict(os.environ, {"PIPX_BIN_DIR": bin_dir}):
-                self.assertEqual(cli._exe_candidates(), [])
+            with mock.patch.object(sys, "prefix", prefix), mock.patch.dict(os.environ, {"PIPX_BIN_DIR": bin_dir}):
+                self.assertEqual(install.startcmd._exe_candidates(), [])
 
     def test_without_pipxs_own_setting_its_usual_folder_is_the_one(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -912,9 +913,9 @@ class ExeCandidateTests(unittest.TestCase):
             open(os.path.join(prefix, "pipx_metadata.json"), "w").close()
             open(os.path.join(bin_dir, "eustace.exe"), "w").close()
             env = {k: v for k, v in os.environ.items() if k != "PIPX_BIN_DIR"}
-            with mock.patch.object(cli.sys, "prefix", prefix), mock.patch.dict(os.environ, env, clear=True), \
-                    mock.patch.object(cli.os.path, "expanduser", lambda p: p.replace("~", tmp)):
-                self.assertEqual(cli._exe_candidates(), [os.path.join(bin_dir, "eustace.exe")])
+            with mock.patch.object(sys, "prefix", prefix), mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(os.path, "expanduser", lambda p: p.replace("~", tmp)):
+                self.assertEqual(install.startcmd._exe_candidates(), [os.path.join(bin_dir, "eustace.exe")])
 
     def test_another_environments_scripts_folder_is_never_offered(self):
         # on the PATH it would put that environment's python.exe and pip.exe in front of the user's own
@@ -923,9 +924,9 @@ class ExeCandidateTests(unittest.TestCase):
             scripts = os.path.join(prefix, "Scripts")
             os.makedirs(scripts)
             open(os.path.join(scripts, "eustace.exe"), "w").close()
-            with mock.patch.object(cli.sys, "prefix", prefix), mock.patch.object(cli.sys, "base_prefix", prefix + "-base"), \
+            with mock.patch.object(sys, "prefix", prefix), mock.patch.object(sys, "base_prefix", prefix + "-base"), \
                     mock.patch.object(sysconfig, "get_path", lambda name, scheme=None: scripts):
-                self.assertEqual(cli._exe_candidates(), [])
+                self.assertEqual(install.startcmd._exe_candidates(), [])
 
     def test_a_plain_python_offers_its_scripts_folders_that_hold_the_exe(self):
         import sysconfig
@@ -936,8 +937,8 @@ class ExeCandidateTests(unittest.TestCase):
             open(os.path.join(user, "eustace.exe"), "w").close()
             paths = {"nt_user": user, None: main}
             with mock.patch.object(sysconfig, "get_path", lambda name, scheme=None: paths[scheme]), \
-                    mock.patch.object(cli.sys, "prefix", tmp), mock.patch.object(cli.sys, "base_prefix", tmp):
-                self.assertEqual(cli._exe_candidates(), [os.path.join(user, "eustace.exe")])
+                    mock.patch.object(sys, "prefix", tmp), mock.patch.object(sys, "base_prefix", tmp):
+                self.assertEqual(install.startcmd._exe_candidates(), [os.path.join(user, "eustace.exe")])
 
 
 class UserInstallTests(unittest.TestCase):
@@ -948,11 +949,11 @@ class UserInstallTests(unittest.TestCase):
         here = os.path.dirname(os.path.realpath(cli.__file__))
         with mock.patch.object(site, "getusersitepackages", lambda: here), \
                 mock.patch.object(site, "getuserbase", lambda: os.path.join(os.sep, "appdata", "Python")):
-            self.assertTrue(cli._in_user_site())
-            self.assertEqual(cli._share_root(), os.path.join(os.sep, "appdata", "Python", "share", "eustace"))
+            self.assertTrue(install.update._in_user_site())
+            self.assertEqual(install.update._share_root(), os.path.join(os.sep, "appdata", "Python", "share", "eustace"))
         with mock.patch.object(site, "getusersitepackages", lambda: os.path.join(here, "elsewhere")):
-            self.assertFalse(cli._in_user_site())
-            self.assertEqual(cli._share_root(), os.path.join(sys.prefix, "share", "eustace"))
+            self.assertFalse(install.update._in_user_site())
+            self.assertEqual(install.update._share_root(), os.path.join(sys.prefix, "share", "eustace"))
 
     def test_python_refusing_to_name_a_user_folder_is_not_a_user_install(self):
         import site
@@ -960,18 +961,18 @@ class UserInstallTests(unittest.TestCase):
         def refuse():
             raise RuntimeError("no user site")
         with mock.patch.object(site, "getusersitepackages", refuse):
-            self.assertFalse(cli._in_user_site())
+            self.assertFalse(install.update._in_user_site())
 
     def test_the_font_and_the_starter_skills_come_from_the_same_folder_as_the_persona(self):
-        share = os.path.dirname(cli.SHIPPED_FONT_PATH)
-        self.assertEqual(share, cli._share_root())
-        self.assertEqual(cli.BUILTIN_SKILLS_DIRS[0], os.path.join(share, "skills"))
+        share = os.path.dirname(install.font.SHIPPED_FONT_PATH)
+        self.assertEqual(share, install.update._share_root())
+        self.assertEqual(agent.skills.BUILTIN_SKILLS_DIRS[0], os.path.join(share, "skills"))
 
     def _update_window_argv(self, user):
-        with tempfile.TemporaryDirectory() as home, mock.patch.object(cli.subprocess, "Popen") as popen, \
-                mock.patch.object(cli, "_UPDATE_HOME", home), mock.patch.object(cli, "_in_user_site", lambda: user), \
+        with tempfile.TemporaryDirectory() as home, mock.patch.object(subprocess, "Popen") as popen, \
+                mock.patch.object(install.update, "_UPDATE_HOME", home), mock.patch.object(install.update, "_in_user_site", lambda: user), \
                 contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(cli._start_update_window("eustace==9.9.9"), 0)
+            self.assertEqual(install.update._start_update_window("eustace==9.9.9"), 0)
         return popen.call_args[0][0]
 
     def test_an_update_of_a_user_install_is_told_so(self):
@@ -991,7 +992,7 @@ class UserInstallTests(unittest.TestCase):
                 stack.enter_context(mock.patch("builtins.input", lambda *a: ""))
                 stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
                 with self.assertRaises(SystemExit):
-                    exec(compile(cli._UPDATE_HELPER, "<update helper>", "exec"), {"__name__": "__main__"})
+                    exec(compile(install.update._UPDATE_HELPER, "<update helper>", "exec"), {"__name__": "__main__"})
             finally:
                 os.chdir(cwd)
         return calls
@@ -1068,11 +1069,11 @@ class PackagingTests(unittest.TestCase):
                 self.assertEqual((done.returncode, done.stdout.strip()), (0, OURS), done.stderr)
 
     def test_every_command_eustace_sets_up_passes_dash_p(self):
-        with mock.patch.object(cli.sys, "executable", PYTHON), tempfile.TemporaryDirectory() as home, \
-                mock.patch.object(cli, "_UPDATE_HOME", home):
-            self.assertTrue(cli._start_command_line().endswith(" -P -m eustace"))
-            self.assertIn(" -P -m eustace @args", cli._start_block())
-            with open(cli._write_shim(), "rb") as f:
+        with mock.patch.object(sys, "executable", PYTHON), tempfile.TemporaryDirectory() as home, \
+                mock.patch.object(install.update, "_UPDATE_HOME", home):
+            self.assertTrue(install.startcmd._start_command_line().endswith(" -P -m eustace"))
+            self.assertIn(" -P -m eustace @args", install.startcmd._start_block())
+            with open(install.startcmd._write_shim(), "rb") as f:
                 self.assertIn(b" -P -m eustace %*", f.read())
 
     def test_python_dash_m_eustace_handles_flags_like_the_exe(self):
@@ -1107,10 +1108,10 @@ class UninstallRemovesStartTests(unittest.TestCase):
             for name, value in (("_UPDATE_HOME", home), ("_remove_star_font", lambda: 0),
                                 ("_installed_font_files", lambda: []), ("_on_windows", lambda: True),
                                 ("_remove_start_command", removal), ("_uninstall_command", lambda: (["py", "-m", "x"], "hint"))):
-                stack.enter_context(mock.patch.object(cli, name, value))
-            popen = stack.enter_context(mock.patch.object(cli.subprocess, "Popen"))
+                stack.enter_context(mock.patch.object(owner(name), name, value))
+            popen = stack.enter_context(mock.patch.object(subprocess, "Popen"))
             out = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
-            code = cli._uninstall(["--uninstall", "--yes"])
+            code = install.uninstall._uninstall(["--uninstall", "--yes"])
         return code, out.getvalue(), popen
 
     def test_uninstall_removes_the_start_command_and_says_so(self):
@@ -1144,7 +1145,7 @@ class UninstallRemovesStartTests(unittest.TestCase):
                 stack.enter_context(mock.patch("builtins.input", lambda *a: ""))
                 stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
                 with self.assertRaises(SystemExit) as done:
-                    exec(compile(cli._UNINSTALL_HELPER, "<uninstall helper>", "exec"), {"__name__": "__main__"})
+                    exec(compile(install.uninstall._UNINSTALL_HELPER, "<uninstall helper>", "exec"), {"__name__": "__main__"})
             finally:
                 os.chdir(cwd)
             self.assertEqual(done.exception.code, 0)
@@ -1161,9 +1162,9 @@ class UninstallRemovesStartTests(unittest.TestCase):
 
     def test_answering_no_removes_nothing(self):
         called = []
-        with mock.patch.object(cli, "_remove_start_command", lambda later=None: called.append(1) or []), \
+        with mock.patch.object(install.startcmd, "_remove_start_command", lambda later=None: called.append(1) or []), \
                 mock.patch("builtins.input", lambda *a: "n"), contextlib.redirect_stdout(io.StringIO()):
-            cli._uninstall(["--uninstall"])
+            install.uninstall._uninstall(["--uninstall"])
         self.assertEqual(called, [])
 
 
