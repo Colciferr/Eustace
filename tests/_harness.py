@@ -16,6 +16,9 @@ import time
 from types import SimpleNamespace as NS
 
 sys.argv = ["cli"]  # never let unittest flags reach cli's flag parser
+# The tests of the prompt_toolkit view type their keys into a pipe, so the view they start is that one. The Textual
+# view's own tests (test_textual.py) make theirs directly.
+os.environ["EUSTACE_VIEW"] = "classic"
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 import cli  # noqa: E402, F401  (loads the whole program)
@@ -48,6 +51,11 @@ def everywhere(name: str, value):
 def program_files() -> list[str]:
     """The files the program is made of: every module of the eustace package in the order they load, then cli.py."""
     return [os.path.join(REPO, "eustace", *name.split(".")) + ".py" for name in eustace.MODULES] + [os.path.join(REPO, "cli.py")]
+
+
+def lazy_files() -> list[str]:
+    """The modules that load only when they are needed (eustace.LAZY_MODULES)."""
+    return [os.path.join(REPO, "eustace", *name.split(".")) + ".py" for name in eustace.LAZY_MODULES]
 
 
 def program_source() -> str:

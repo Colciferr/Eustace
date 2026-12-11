@@ -3,7 +3,7 @@ My AI harness with built-in tools for local files, PowerShell, Microsoft Office 
 
 ## Prerequisites
 * **Windows Workstation** (No administrator rights required)
-* **Python 3.11 or later** (check with `py --version`; if it's missing, see "Other ways to install")
+* **Python 3.11 or later** (check with `py --version`; if it's missing, the install block below gets it for you)
 * **An API Key and API address** (Eustace will prompt you for both)
 
 ---
@@ -11,33 +11,38 @@ My AI harness with built-in tools for local files, PowerShell, Microsoft Office 
 ## Installation
 
 ### 1. Install Eustace
-Open PowerShell and run:
-```powershell
-py -m pip install --user pipx; py -m pipx install eustace; py -m pipx ensurepath
-```
-If `py` isn't recognized, use `python` in its place.
+1. Open [`install-block.ps1`](https://github.com/Colciferr/eustace/blob/main/install-block.ps1) and copy all of it, from `& {` to the last `}` (the **Copy raw file** button does this).
+2. Open PowerShell, paste it, and press Enter.
+
+If someone you know already has Eustace, they can send you the same block: `eustace --handover` prints it and puts it on their clipboard.
 
 **What this does:**
+* Finds Python 3.11 or later. If there is none, it unpacks python.org's signed Python into your user folder (no installer, no administrator rights), and tries `winget` if that doesn't work.
 * Installs `pipx`, which keeps Eustace and everything it needs in its own folder.
-* Downloads Eustace from [PyPI](https://pypi.org/project/eustace/) and registers the `eustace` command for your user account.
+* Downloads Eustace from [PyPI](https://pypi.org/project/eustace/), registers the `eustace` command for your user account, and starts Eustace.
 
-If a download times out, run `$env:PIP_DEFAULT_TIMEOUT=180` and then the same line again. Finished downloads are kept, so each run gets further.
+Each step says how long it has been running and stops after a limit. If a step fails, the block says why in plain words and writes what happened to `~/.eustace/install.log`, which it also puts on your clipboard. Pasting the block again is safe: it updates an Eustace that works and reinstalls one that doesn't.
 
 ---
 
 ### 2. Launch & Enter Your API Address and Key
-1. **Close your current PowerShell window** and open a **new** PowerShell terminal (so your updated `PATH` loads).
-2. Navigate to any folder you want to work in and run:
+1. The install block starts Eustace when it finishes. After that, open a **new** PowerShell terminal (so your updated `PATH` loads), navigate to any folder you want to work in, and run:
    ```powershell
    eustace
    ```
-3. On your first run, Eustace will prompt you to paste your **API address** **API Key**. It saves both to `~/.eustace/.env` (as `EUSTACE_API_URL` and `STARK_API_KEY`).
-4. To use a different OpenAI-compatible service, change `EUSTACE_API_URL` in that file.
+2. On your first run, Eustace will prompt you to paste your **API address** and **API Key**. It saves both to `~/.eustace/.env` (as `EUSTACE_API_URL` and `STARK_API_KEY`).
+3. To use a different OpenAI-compatible service, change `EUSTACE_API_URL` in that file.
 
 ---
 
 ### Other ways to install
-Use these if your PC can't reach PyPI, or has no Python. Download the repository, then run its installer, which also installs Python (via `winget`, user-scope) when it's missing.
+**By hand, with Python already installed:**
+```powershell
+py -m pip install --user pipx; py -m pipx install eustace; py -m pipx ensurepath
+```
+If `py` isn't recognized, use `python` in its place. If a download times out, run `$env:PIP_DEFAULT_TIMEOUT=180` and then the same line again. Finished downloads are kept, so each run gets further.
+
+**From a copy of the repository:** use this if your PC can't reach PyPI. Download the repository, then run its installer, which also gets Python when it's missing.
 
 **Download, Option A - Using Git:** (use http to bypass signing in)
 ```powershell
@@ -58,7 +63,7 @@ powershell -ExecutionPolicy Bypass -File .\setup.ps1
 ---
 
 ## Using the Screen
-Eustace opens in a full-screen view. `eustace --classic` starts the older scrolling layout.
+Eustace opens in a full-screen view. Adding `"view": "classic"` to `~/.eustace/config.json` brings back the one it had before 2.24.
 
 * **Scrolling:** the mouse wheel moves the conversation three lines at a time. **Ctrl+Up/Down** moves one line, **PgUp/PgDn** a page, and **Ctrl+Home/End** jumps to the oldest or newest line. While Eustace is working, plain Up/Down and Home/End do the same.
 * **Choosing:** when Eustace asks a question, use Up/Down and Enter, or click a choice once to highlight it and again to confirm it.
