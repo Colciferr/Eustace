@@ -1027,6 +1027,14 @@ class ThemeAndChoiceTests(unittest.TestCase):
             self.assertIs(ui.view._view_class(), ui.screen._Screen)      # not tried again at every question
             with open(security.guard.AUDIT_LOG_PATH, encoding="utf-8") as f:
                 self.assertIn("view_fallback", f.read())
+            # and the person is told, once, on the screen they got instead: nobody has to guess which one it is
+            self.assertFalse(ui.view._TEXTUAL["told"])
+            said = ui.view._fallback_notice()
+            self.assertIn("older screen", said)
+            self.assertIn("blocked by application control", said)
+            self.assertEqual(ui.view._fallback_notice(), "")
+        with mock.patch.dict(ui.view._TEXTUAL, {"failed": None, "told": False}):
+            self.assertEqual(ui.view._fallback_notice(), "")             # nothing to say where Textual loaded, or the classic view was asked for
 
     def test_help_lists_the_keys_of_the_view_that_is_running(self):
         async def script(pilot, view):

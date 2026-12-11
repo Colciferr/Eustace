@@ -2,12 +2,16 @@
 the two are kept in step in one approved write, hand edits on either side are found and folded in, and status
 questions are answered from the record with the day counts worked out."""
 import datetime as dt
+import io
 import os
 import random
 import time
 import unittest
 
 import openpyxl
+
+from rich.cells import cell_len
+from rich.console import Console
 
 from _harness import RecordingApproval, sandbox
 from eustace import core, security, toolset
@@ -765,6 +769,31 @@ class StatusTests(unittest.TestCase):
         self.assertIn("2 of 3 projects need attention.", lines)
         self.assertIn("No _project.md yet: New Idea.", lines)
         self.assertTrue(any(line.startswith("Broken: Error:") and "no closing ---" in line for line in lines))
+
+    def test_the_table_of_all_projects_keeps_one_line_a_project_and_fits_the_window(self):
+        who = "TSgt Nicholas Davis / SSgt Levi Montiel (SCXP), TSgt Daniel Delgado Carmona (SCOSA - BECO), SSgt Nathan Brown (SCXX - USM), & TSgt Hunter Futch (SCOO)"
+        write_record(os.path.join("all", "Dorm 310"), "Dorm 310 Fiber", log_day="2026-11-03", actions=[["B-1", "WAITING ON EXTERNAL", "Dig permit", who, "", "2026-11-17", "Open"]])
+        write_record(os.path.join("all", "Bldg 4410"), "Bldg 4410 Cabling Upgrade and Comm Closet Refit, Phase 2")
+        write_record(os.path.join("all", "Clinic"), "Clinic Phones", actions=[["C-1", "MY ACTION", "Test plan", "", "2026-12-05", "2026-12-20", "Open"]])
+        for shared in ("_SLIDES", "_Unit Info", ".git", "New Idea"):
+            os.makedirs(os.path.join("all", shared))
+        for width in (68, 80, 100, 124, 160, 240):
+            core.term.console = Console(file=io.StringIO(), width=width, force_terminal=False)
+            lines = toolset.project.project_status("all").splitlines()
+            shown = self.shown().splitlines()
+            rows = [line for line in shown if line.startswith(("  RED", "  AMBER", "  GREEN"))]
+            self.assertEqual(len(rows), 3, shown)                                         # a long list of people does not make a row taller
+            self.assertTrue(all(cell_len(line) <= width for line in shown), (width, shown))
+            self.assertTrue(rows[0].startswith("  RED     Dorm 310") and rows[1].startswith("  AMBER   Bldg 4410"), rows)   # the flag is never cut
+            self.assertRegex(rows[0], r"34 days ago   20 days   1      TSgt N")            # nor the day counts; who it waits on, from its start
+            self.assertNotIn("(SCXP)", self.shown())                                       # an office in brackets is for the record
+            self.assertEqual("B-1 is 20 days" in rows[0], width >= 160)                    # the reason is a column in a wide window,
+            self.assertIn("B-1 is 20 days past suspense; nothing", self.shown())           # and a line under the table in any other
+            self.assertIn(f"| {who} |", lines[1])                                          # and the model is told all of it
+            self.assertIn("No _project.md yet: New Idea.", lines)                          # _SLIDES and _Unit Info are not projects without a record
+            self.assertNotIn("_SLIDES", self.shown())
+        write_record(os.path.join("all", "_Archive"), "Old Fiber Run")                    # one that has a record is still a project
+        self.assertIn("Old Fiber Run", toolset.project.project_status("all"))
 
     def test_what_cannot_be_shown(self):
         os.makedirs("empty")

@@ -130,7 +130,7 @@ SCREEN: View | None = None   # the running view, or None at the plain prompt
 
 
 VIEWS = ("textual", "classic")
-_TEXTUAL: dict = {"failed": None}   # why Textual could not be loaded, once that has been tried and has failed
+_TEXTUAL: dict = {"failed": None, "told": False}   # why Textual could not be loaded, once that has failed; whether the user was told
 
 
 def view_wanted() -> str:
@@ -143,7 +143,8 @@ def view_wanted() -> str:
 def _view_class() -> type[View]:
     """The class of the view Eustace shows. The one place that picks which. The Textual view's module is loaded
     here, the first time a view is wanted: a run with -p, a piped run and the plain prompt never load it. A PC
-    where it does not load gets the classic view, and the log says why."""
+    where it does not load gets the classic view; the log says why, and so does the view's first line
+    (_fallback_notice), so nobody is left wondering which screen they are looking at."""
     if view_wanted() == "textual" and _TEXTUAL["failed"] is None:
         try:
             return importlib.import_module("eustace.ui.textual_view")._TextualView
@@ -151,6 +152,16 @@ def _view_class() -> type[View]:
             _TEXTUAL["failed"] = f"{type(e).__name__}: {e}"[:300]
             security.paths.log_event("view_fallback", error=_TEXTUAL["failed"])
     return ui.screen._Screen
+
+
+def _fallback_notice() -> str:
+    """What to tell the user, once, when the classic view is shown only because Textual did not load; else ""."""
+    if _TEXTUAL["failed"] is None or _TEXTUAL["told"]:
+        return ""
+    _TEXTUAL["told"] = True
+    return ("[yellow]This is Eustace's older screen: the current one could not start on this PC.[/yellow]\n"
+            f"[dim]Why: {escape(_TEXTUAL['failed'])}\nEverything works here too. eustace --update latest puts a missing part "
+            "back, and eustace --support writes a file with the reason in it.[/dim]")
 
 
 def _new_view() -> View:
@@ -213,8 +224,13 @@ def _run_fullscreen(session) -> None:
         _set_console_input_mode((saved_mode | _ENABLE_EXTENDED_FLAGS) & ~_ENABLE_QUICK_EDIT_MODE)
     # Anything a library writes to stderr would be drawn straight over the view; it goes to the log instead
     saved_stderr, sys.stderr = sys.stderr, core.log._LogStream()
+    notice = _fallback_notice()
+
+    def told():
+        core.term.console.print(notice)
+        session()
     try:
-        screen.run(session)
+        screen.run(told if notice else session)
     finally:
         SCREEN, core.term.console = None, plain
         try:

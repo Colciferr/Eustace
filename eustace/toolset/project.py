@@ -7,6 +7,7 @@ import math
 import os
 import re
 from rich import box
+from rich.cells import cell_len
 from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
@@ -1071,27 +1072,67 @@ def _pf_show_check(folder: str, f: dict, tracker: str) -> list[str]:
     return lines
 
 
+_PF_ASIDE_RE = re.compile(r"\([^()]*\)")   # an aside in brackets: an office, a phone number
+
+
+PF_WIDE = {1: 30, 5: 24}     # the most cells a project's name and who it waits on get in the table of all projects
+PF_NARROW = ((5, 14), (1, 16), (5, 8), (1, 10))   # and the least, in the order they give way in a narrow window
+PF_WHY = 28                  # the reason is a column when it can have this many cells (or all it needs)
+
+
+class _Portfolio:
+    """The table of all projects, laid out when it is drawn, for the width it is drawn at: the Textual view draws
+    a print again whenever the conversation changes width (the side panel opening is enough). Rich left to
+    itself shrinks every column alike, the flag included. Here a project is one line whatever the window, the
+    flag and the day counts are whole, and a long name or a long list of people ends in "…". The reason is the
+    last column where there is room for it, and a line per project under the table where there is not."""
+
+    HEADS = ("", "Project", "Last log", "Overdue", "Open", "Waiting on", "Why")
+
+    def __init__(self, title: str, rows: list[list[str]]):
+        self.title, self.rows = title, rows
+
+    def __rich_console__(self, console, options):
+        rows = self.rows
+        widths = [max(cell_len(self.HEADS[n]), *(cell_len(row[n]) for row in rows)) for n in range(7)]
+        widths = [min(w, PF_WIDE.get(n, w)) for n, w in enumerate(widths)]
+        spare = lambda columns: options.max_width - sum(widths[:6]) - 3 * columns - 1   # SIMPLE_HEAD: three cells between two columns, two at each end
+        why = min(widths[6], spare(7)) if widths[6] and spare(7) >= min(widths[6], PF_WHY) else 0
+        for n, least in PF_NARROW:
+            widths[n] -= max(min(-spare(6), widths[n] - least), 0)
+        grid = Table(box=box.SIMPLE_HEAD, title=self.title, title_justify="left", title_style="bold cyan")
+        for n in range(6):
+            grid.add_column(self.HEADS[n], no_wrap=True, overflow="ellipsis", width=widths[n])
+        if why:
+            grid.add_column(self.HEADS[6], overflow="fold", width=why)
+        for row in rows:
+            grid.add_row(Text(row[0], _PF_COLOR[row[0]]), *map(escape, row[1:7 if why else 6]))
+        yield grid
+        for row in rows if not why else ():
+            if row[6]:
+                yield Text(" ").append(row[0], _PF_COLOR[row[0]]).append(f" {row[1]}: ", "bold").append(row[6])
+
+
 def _pf_show_portfolio(folder: str, records: list[dict], missing: list[str]) -> list[str]:
-    """Prints one row per project, the ones that need attention first, and returns them as plain lines."""
+    """Prints one row per project, the ones that need attention first, and returns them as plain lines, in which
+    the model gets every cell whole."""
     rank = {"RED": 0, "AMBER": 1, "GREEN": 2}
     records = sorted(records, key=lambda f: (rank[f["flag"]], -(f["idle"] or 0), f["name"]))
-    grid = Table(box=box.SIMPLE_HEAD, title=f"Projects in {os.path.basename(folder.rstrip(chr(92) + '/')) or folder}", title_justify="left", title_style="bold cyan")
-    for head in ("", "Project", "Last log", "Worst overdue", "Open", "Waiting on", "Why"):
-        grid.add_column(head, overflow="fold")
     lines = ["Flag | Project | Last log | Worst overdue | Open actions | Waiting on | Why"]
+    rows = []
     for f in records:
         acts = f["actions"]
         worst = max((a["overdue"] for a in acts), default=0)
         oldest = max(acts, key=lambda a: (a["overdue"], a["waiting"] or 0), default=None)
         cells = [f["name"], f"{_pf_days(f['idle'])} ago" if f["idle"] is not None else "", _pf_days(worst) if worst else "none", str(len(acts)),
                  ("you" if oldest["mine"] else oldest["who"] or oldest["court"]) if oldest else "", f["why"]]
-        grid.add_row(Text(f["flag"], _PF_COLOR[f["flag"]]), *map(escape, cells))
         lines.append(" | ".join([f["flag"], *cells]))
+        rows.append([f["flag"], *cells[:4], " ".join(_PF_ASIDE_RE.sub(" ", cells[4]).split()) or cells[4], cells[5]])   # "(374 CS/SCX)" is for the record
     need = sum(f["flag"] != "GREEN" for f in records)
     lines.append(f"{need} of {len(records)} projects need attention.")
     if missing:
         lines.append(f"No {PF_NAME} yet: {', '.join(missing)}.")
-    core.term.console.print(grid)
+    core.term.console.print(_Portfolio(f"Projects in {os.path.basename(folder.rstrip(chr(92) + '/')) or folder}", rows))
     core.term.console.print("[dim]" + escape("\n".join(lines[len(records) + 1:])) + "[/dim]")
     return lines
 
@@ -1170,7 +1211,8 @@ def project_status(path: str, view: str = "summary") -> str:
         for n in have:
             facts = _pf_read(os.path.join(folder, n), today)
             records.append(facts) if isinstance(facts, dict) else problems.append(f"{n}: {facts}")
-        lines = _pf_show_portfolio(folder, records, [n for n in inside if n not in have]) if records else []
+        # A folder named with a leading underscore or dot holds what the projects share (slides, templates), not a project
+        lines = _pf_show_portfolio(folder, records, [n for n in inside if n not in have and not n.startswith(("_", "."))]) if records else []
         return "\n".join(lines + problems) + (seen if records else "")
     except Exception as e:
         return f"Error reading project status for '{path}': {e}"
