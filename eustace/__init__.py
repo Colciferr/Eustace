@@ -24,6 +24,9 @@ Two rules keep this working as one program:
    name out of another module, so there is one copy of every name and replacing it (a test does, and so does
    Eustace itself, for the console and the model) is seen everywhere.
 
+One module stands outside rule 1: ui.textual_view, the full-screen view, loads only when the view is about to be
+shown (ui.view._view_class), so a run that shows no view never loads Textual. It follows rule 2 like the rest.
+
 This file imports nothing: "python -m eustace" runs it before __main__.py has taken the working folder off
 Python's module path.
 """
@@ -42,3 +45,6 @@ MODULES = (
     "agent.sessions", "ui.widgets", "ui.view", "ui.screen", "ui.commands", "ui.tips", "ui.startscreen", "program.support",
     "program.main",
 )
+
+# Modules loaded only when they are needed, outside the order above.
+LAZY_MODULES = ("ui.textual_view",)

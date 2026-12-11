@@ -299,6 +299,9 @@ class _Screen(ui.view.View):
     """The full-screen view. Methods named ask_*/read_input/check_abort are called from the worker thread and
     block until the person answers; everything prefixed _ui_ runs on the view's own (main) thread."""
 
+    help_keys = (("Alt+Enter, or \\ at the end", "Add a line"),
+                 ("Shift while dragging", "Select text in Windows Terminal; /copy is easier"))
+
     @classmethod
     def available(cls) -> bool:
         toolset.files._need("prompt_toolkit", ui.widgets.UI_FEATURE)

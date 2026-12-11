@@ -35,6 +35,12 @@ dependencies = [
     # compile it and the install fails; every other release is fine.
     "lxml!=6.2.1",
     "pywin32",
+    # The full-screen view. One exact release: its look and its keys are tested against that one, and it and
+    # everything it needs (markdown-it-py, mdit-py-plugins, linkify-it-py, platformdirs, pygments,
+    # typing-extensions) are pure Python, which application control lets through. No extras: "syntax" brings
+    # tree-sitter, which is compiled.
+    "textual==8.2.8",
+    # The earlier view, shown when config.json says "view": "classic" or Textual cannot be loaded
     "prompt_toolkit",
     # prompt_toolkit needs wcwidth; 0.9+ ships compiled Windows wheels, which application control can block
     "wcwidth<0.9"
