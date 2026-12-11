@@ -689,6 +689,8 @@ class BoxTests(unittest.TestCase):
             theirs.store_string("from the other view\nsecond line")
             sitting(session, script)
             self.assertEqual(list(FileHistory(path).load_history_strings())[0], "draft")   # and it reads what this one wrote
+            with open(path, "rb") as f:
+                self.assertNotIn(b"\r", f.read())                  # also on Windows, where a text file gets them unasked
 
     def test_ctrl_v_pastes_the_clipboard_as_text_and_never_sends(self):
         clip = {"text": "first line\r\nsecond\x07 line\n"}

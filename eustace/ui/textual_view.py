@@ -483,7 +483,7 @@ class _History:
             return
         self.entries.append(text)
         try:
-            with open(self.path, "a", encoding="utf-8") as f:
+            with open(self.path, "a", encoding="utf-8", newline="\n") as f:   # the other view reads the file as bytes
                 f.write(f"\n# {datetime.datetime.now()}\n" + "".join(f"+{line}\n" for line in text.split("\n")))
         except OSError:
             pass   # the message is still sent; it just cannot be brought back with Up next time
