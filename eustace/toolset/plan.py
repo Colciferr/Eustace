@@ -164,7 +164,7 @@ def _plan_notes_nudge() -> str:
 
 def _ask_plan(can_skip_prompts: bool) -> tuple[str, str]:
     """(choice, what the user typed) with choice in go, go_files, change, cancel."""
-    if ui.screen.SCREEN is not None:
+    if ui.view.SCREEN is not None:
         options = [("go", "Yes, go ahead (ask me before each change)")]
         if can_skip_prompts:
             options.append(("go_files", "Yes, and don't ask me about each file it reads or saves"))
@@ -173,7 +173,7 @@ def _ask_plan(can_skip_prompts: bool) -> tuple[str, str]:
     else:
         keys = "y = yes" + (", f = yes without asking about each file" if can_skip_prompts else "") + ", c = change it, n = cancel"
         core.term.console.print(f"  [bold yellow]Start this plan? ({escape(keys)}) \\[default: n]:[/bold yellow] ", end="")
-        answer = ui.screen._typed().strip().lower()
+        answer = ui.view._typed().strip().lower()
         choice = {"y": "go", "yes": "go", "c": "change", "change": "change"}.get(answer, "cancel")
         if answer in ("f", "files") and can_skip_prompts:
             choice = "go_files"
@@ -262,7 +262,7 @@ def update_tasks(tasks: list[dict]) -> str:
         return err
     set_tasks(clean)
     done = sum(t["status"] == "done" for t in clean)
-    if ui.screen.SCREEN is not None and ui.screen.SCREEN.side_shown():
+    if ui.view.SCREEN is not None and ui.view.SCREEN.side_shown():
         now = next((t["text"] for t in clean if t["status"] == "in_progress"), "")
         if now:
             core.term.console.print(f"  [cyan]❯[/cyan] [dim]{escape(now)}[/dim]")   # the side panel holds the whole list

@@ -48,8 +48,8 @@ toolset.desktop._kernel32.PeekConsoleInputW.argtypes = [
 
 def check_user_abort():
     """Raises KeyboardInterrupt if ESC is waiting in the console input buffer (or was pressed in the full-screen view)."""
-    if ui.screen.SCREEN is not None:
-        ui.screen.SCREEN.check_abort()
+    if ui.view.SCREEN is not None:
+        ui.view.SCREEN.check_abort()
         return
     try:
         handle = toolset.desktop._kernel32.GetStdHandle(_STD_INPUT_HANDLE)

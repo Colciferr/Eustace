@@ -632,7 +632,7 @@ def _chart_fits_panel(spec: dict, pad: dict[str, str]) -> bool:
     """Whether the chart goes in the side panel: the window has room for the panel (a chart brings it up, as a
     note does) with the notes unfolded, the chart drawn at the panel's width loses nothing and is short, and the
     notes have a place and the rows for it."""
-    if ui.screen.SCREEN is None or not ui.screen.SCREEN.side_fits() or toolset.notes.pad_hidden():
+    if ui.view.SCREEN is None or not ui.view.SCREEN.side_fits() or toolset.notes.pad_hidden():
         return False
     rows, tight, left_out = chart_rows(spec, CHART_PANEL_WIDTH, _chart_fine(), False)
     name = _chart_pad_name(spec)
@@ -642,7 +642,7 @@ def _chart_fits_panel(spec: dict, pad: dict[str, str]) -> bool:
     if held is None and len(pad) >= toolset.notes.MAX_PAD_SECTIONS:
         return False
     others = sum(1 + len(toolset.notes._pad_rows(text, CHART_PANEL_WIDTH)) for key, text in pad.items() if key != held)
-    return others + 1 + len(rows) <= ui.screen.SCREEN.side_note_rows()
+    return others + 1 + len(rows) <= ui.view.SCREEN.side_note_rows()
 
 
 def _chart_styled(rows: list[Row], indent: str = "") -> Text:

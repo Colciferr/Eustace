@@ -144,12 +144,12 @@ def ask_user(question: str, options: list[str] | None = None) -> str:
         core.term.console.print(f"  [dim]? {escape(q)} (nobody to ask)[/dim]")
         return security.paths.HEADLESS_NO_ANSWER
     core.term.console.print()
-    if not _ROUND["named"] and ui.screen.SCREEN is None:
+    if not _ROUND["named"] and ui.view.SCREEN is None:
         # The model asked without saying anything first, so nothing on screen says who is asking. (The
         # full-screen view marks the user's messages instead; anything unmarked is Eustace.)
         core.term.console.print(Text("  Eustace", style=f"bold {ui.star._accent()}"))
         _ROUND["named"] = True
-    if ui.screen.SCREEN is not None:
+    if ui.view.SCREEN is not None:
         if opts:
             picked = ui.widgets._ask_menu(q, [(str(i), o) for i, o in enumerate(opts)] + [("other", "Something else (type it)")])
             answer = "" if picked is None else ui.widgets._ask_line("Your answer: ") if picked == "other" else opts[int(picked)]
@@ -162,7 +162,7 @@ def ask_user(question: str, options: list[str] | None = None) -> str:
             core.term.console.print(f"    [bold]{i}.[/bold] {escape(o)}")
         prompt = "Type a number or your own answer" if opts else "Your answer"
         core.term.console.print(f"  [bold yellow]{prompt} (Enter skips):[/bold yellow] ", end="")
-        raw = ui.screen._typed().strip()
+        raw = ui.view._typed().strip()
         answer = opts[int(raw) - 1] if raw.isdigit() and 1 <= int(raw) <= len(opts) else raw
     answer = answer.strip()
     if not answer:

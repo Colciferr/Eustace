@@ -67,8 +67,8 @@ def _api_state_for(e: Exception) -> tuple[str, str] | None:
 
 def _set_api_status(state: str, detail: str = "") -> None:
     API_STATUS.update(state=state, detail=detail)
-    if ui.screen.SCREEN is not None:
-        ui.screen.SCREEN.invalidate()
+    if ui.view.SCREEN is not None:
+        ui.view.SCREEN.invalidate()
 
 
 def note_api_error(e: Exception) -> None:

@@ -530,7 +530,7 @@ class CLIApprovalHandler:
 
         can_approve_all = not always_ask and bool(self.current_tool)
         rule = self.rule_candidate
-        interactive = ui.screen.SCREEN is not None
+        interactive = ui.view.SCREEN is not None
         keys = "[bold yellow]\\[Y][/bold yellow] Approve   [bold yellow]\\[N][/bold yellow] Deny"
         if can_approve_all:
             keys += f"   [bold yellow]\\[A][/bold yellow] Approve all {escape(self.current_tool)} this session"
@@ -541,7 +541,7 @@ class CLIApprovalHandler:
 
         cut = False
         core.term.console.print()
-        if ui.screen.SCREEN is not None and self.context:
+        if ui.view.SCREEN is not None and self.context:
             cut = self._plain_card(action_title, detail_text, diff_text)
         else:
             if rows and detail_text:
@@ -655,7 +655,7 @@ class CLIApprovalHandler:
         if detail_text:
             core.term.console.print(f"  {detail_text}")
         if target:
-            ui.screen._detail(f"  [dim]{escape(_visible_controls(action_title))}[/dim]")
+            ui.view._detail(f"  [dim]{escape(_visible_controls(action_title))}[/dim]")
         return more > 0
 
     def _ask_typed(self, can_approve_all: bool, can_view: bool, rule: str | None = None) -> str:
@@ -663,7 +663,7 @@ class CLIApprovalHandler:
         options = ["y", "n"] + (["a"] if can_approve_all else []) + (["r"] if rule else []) + (["v"] if can_view else [])
         core.term.console.print(f"  [bold yellow]Choice ({'/'.join(options)}) \\[default: N]:[/bold yellow] ", end="")
         # Whole-word answers only: stray typed-ahead text that merely starts with "y" must not approve
-        answer = ui.screen._typed().strip().lower()
+        answer = ui.view._typed().strip().lower()
         if answer in ("v", "view") and can_view:
             return "view"
         if answer in ("a", "all") and can_approve_all:
@@ -675,7 +675,7 @@ class CLIApprovalHandler:
     def _ask_menu(self, can_approve_all: bool, can_view: bool, rule: str | None = None) -> str:
         """Arrow-key menu. Choosing "tell Eustace what to do instead" denies the action and records the user's
         words in last_feedback, which the agent loop passes to the model with the tool result."""
-        plain = ui.screen.SCREEN is not None and bool(self.context)
+        plain = ui.view.SCREEN is not None and bool(self.context)
         kind = (self.context or {}).get("kind")
         yes = {"write": "Yes, save it", "write_instructions": "Yes, save it", "shell": "Yes, run it",
                "web_search": "Yes, search"}.get(kind, "Yes") if plain else "Yes"

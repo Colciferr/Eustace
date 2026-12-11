@@ -171,7 +171,7 @@ def build_system_prompt() -> str:
     agent.skills.discover_skills(cwd)
     if agent.skills.SKILLS:
         loaded = f"  [dim]Loaded {len(agent.skills.SKILLS)} skill{'s' if len(agent.skills.SKILLS) != 1 else ''}: {escape(', '.join(agent.skills.SKILLS))}[/dim]"
-        ui.screen._detail(loaded) if ui.screen.SCREEN is not None else core.term.console.print(loaded)  # the start screen lists them itself
+        ui.view._detail(loaded) if ui.view.SCREEN is not None else core.term.console.print(loaded)  # the start screen lists them itself
     env_context += agent.skills._skills_prompt_section(agent.skills.SKILLS)
 
     return base_prompt + env_context
@@ -255,7 +255,7 @@ def _load_agent_md(path: str, trusted: bool) -> str | None:
         )
     )
     core.term.console.print("  [bold yellow]Trust this file and load it as instructions? (y/N):[/bold yellow] ", end="")
-    choice = ui.screen._typed().strip().lower()
+    choice = ui.view._typed().strip().lower()
     if choice in ("y", "yes"):
         core.config._update_config(trusted_agent_md={**pinned, key: digest})
         security.paths.log_event("instructions_trusted", path=path, sha256=digest)

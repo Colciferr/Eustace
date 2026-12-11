@@ -29,14 +29,13 @@ AUTO_BADGE = ">> AUTO "  # plain characters: the arrows used before are in neith
 
 def _ui_enabled() -> bool:
     """True when the full-screen view can be shown: a real console on both ends, not switched off with
-    EUSTACE_PLAIN=1, and prompt_toolkit loadable. Otherwise Eustace uses plain typed prompts."""
+    EUSTACE_PLAIN=1, and the view's library loadable. Otherwise Eustace uses plain typed prompts."""
     if core.env.HEADLESS or os.environ.get("EUSTACE_PLAIN", "").strip() not in ("", "0"):
         return False
     try:
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
             return False
-        toolset.files._need("prompt_toolkit", UI_FEATURE)
-        return True
+        return ui.screen._Screen.available()
     except Exception:
         return False
 
@@ -171,15 +170,15 @@ def _ask_menu(question: str, options: list[tuple[str, str]], allow_view: bool = 
     menu appeared can choose an option. A list the user asked for by name (/resume, /model) passes index to start
     on a choice: Enter then takes it. Menus belong to the full-screen view; without it nothing is chosen, and
     every caller asks its question as a typed line instead."""
-    if ui.screen.SCREEN is not None:
-        return ui.screen.SCREEN.ask_menu(question, options, allow_view, index, notes)
+    if ui.view.SCREEN is not None:
+        return ui.view.SCREEN.ask_menu(question, options, allow_view, index, notes)
     return None
 
 
 def _ask_line(prompt_text: str) -> str:
     """One line of free text ("" if cancelled)."""
-    if ui.screen.SCREEN is not None:
-        return ui.screen.SCREEN.ask_line(prompt_text)
+    if ui.view.SCREEN is not None:
+        return ui.view.SCREEN.ask_line(prompt_text)
     return input("  " + prompt_text).strip()
 
 
