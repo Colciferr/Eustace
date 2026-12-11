@@ -1,4 +1,4 @@
-"""/cd (2.23.2): the user moves Eustace to another working folder from inside a conversation. Only the user can:
+"""/cd (2.24.1): the user moves Eustace to another working folder from inside a conversation. Only the user can:
 it is a command, no tool reaches it, and a cd inside a command changes that command's process alone. What
 belongs to a folder (its instruction files, its skills, reads that do not ask) follows the move."""
 import contextlib
