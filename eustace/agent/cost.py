@@ -79,6 +79,8 @@ class _ChatRequest:
         self.status = status   # the line showing while the reply is awaited, put back after a wait took its place
         self.kwargs = dict(model=core.models.MODEL, messages=_wire(messages), tools=agent.groups.tools_for(messages) if tools is None else tools,
                            tool_choice=tool_choice, stream=True)
+        if not self.kwargs["tools"]:   # a request that is not part of a conversation: a service may refuse an empty tool list
+            del self.kwargs["tools"], self.kwargs["tool_choice"]
         self.worker = None
         self.reply_chars = 0
 
@@ -160,7 +162,7 @@ class _ChatRequest:
             completion = completion if isinstance(completion, int) else self.reply_chars // 4
             _USAGE.update(real=True, anchor_tokens=prompt, anchor_chars=chars)
         else:
-            prompt, completion = chars // 4 + _tools_tokens(self.kwargs["tools"]), self.reply_chars // 4
+            prompt, completion = chars // 4 + _tools_tokens(self.kwargs.get("tools", [])), self.reply_chars // 4
         for key, n in (("prompt", prompt), ("completion", completion)):
             _USAGE[key] += n
             _USAGE["turn_" + key] += n

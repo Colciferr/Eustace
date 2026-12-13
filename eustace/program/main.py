@@ -51,7 +51,9 @@ def _session() -> None:
         try:
             user_input = ui.commands._read_user_input(state["messages"], state.pop("prefill", "")).strip()
             if user_input and ui.startscreen._submit(state, user_input):
-                ui.tips.offer_tip(state, user_input)
+                # one line under a reply at most: a tip the request earned, or else the offer to keep the work as a skill
+                if not ui.tips.offer_tip(state, user_input) and not user_input.startswith("/"):
+                    ui.skillify.offer_skill(state)
         except ui.commands._Quit:
             core.term.console.print("[dim]Goodbye![/dim]")
             break
