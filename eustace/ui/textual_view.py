@@ -59,6 +59,9 @@ PREVIEW_SECONDS = 0.1   # a reply being streamed is drawn again at most this oft
 CLICK_GRACE_SECONDS = 0.4   # a click on a choice in the first moments of a question only highlights it
 PASTE_GAP_SECONDS = 0.012   # an Enter this soon after the key before it was pasted, not pressed
 SIDE_WIDTH_RANGE = (ui.screen.SIDE_PANEL_WIDTH, 70)
+PREVIEW_SHARE = 0.45        # of the window's width the side column takes while the preview pane is in it
+PREVIEW_MAIN_COLUMNS = 58   # what the conversation keeps beside it, however wide the pane is dragged
+PREVIEW_POLL_SECONDS = 1.0  # how often the file in the pane is looked at for a change
 TOOL_MARK = "●"        # a detail line that starts with this names an action (eustace/agent/loop.py prints it)
 
 
@@ -294,6 +297,48 @@ class _Section(Static):
             self.view._ui_todo_click(event.y - self.heading_row - 1)
 
 
+class _PreviewPane(Widget):
+    """The preview pane, at the top of the side column: the workbook, deck or document Eustace is working on. What
+    it shows, and what a click on it does, is decided in eustace/ui/preview.py; this widget puts those rows on the
+    screen in the theme's colors. The wheel scrolls a sheet (with Shift, sideways) and turns a deck's slides."""
+
+    DEFAULT_CSS = "_PreviewPane { height: 12; display: none; background: $background; }"
+
+    def __init__(self, view):
+        super().__init__(id="pane")
+        self.view = view
+
+    def render(self) -> Text:
+        out, soft = Text(no_wrap=True, overflow="crop", end=""), self.view.palette.soft
+        try:
+            rows = ui.preview.PANE.draw(self.size.width, self.size.height)
+        except Exception as e:   # a file that cannot be drawn must not take the view with it
+            rows = [Text(f" (the preview could not be drawn: {type(e).__name__}) ", style=self.view.palette.named("class:bad"))]
+        for n, row in enumerate(rows):
+            if n:
+                out.append("\n")
+            for segment in row.render(self.app.console):
+                if segment.text and segment.text != "\n":
+                    out.append(ui.status._sym(segment.text), soft(segment.style or Style()))
+        return out
+
+    def _moved(self, event) -> None:
+        event.stop()
+        self.view._ui_refresh()
+
+    def on_click(self, event: events.Click) -> None:
+        ui.preview.PANE.click(event.x, event.y)
+        self._moved(event)
+
+    def on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
+        ui.preview.PANE.scroll(right=3) if event.shift else ui.preview.PANE.scroll(down=3)
+        self._moved(event)
+
+    def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
+        ui.preview.PANE.scroll(right=-3) if event.shift else ui.preview.PANE.scroll(down=-3)
+        self._moved(event)
+
+
 class _Divider(Static):
     """The line between the conversation and the side panel. Dragging it makes the panel wider or narrower; a
     double click puts it back. While it is dragged only the line moves: the conversation is drawn again once, when
@@ -330,7 +375,7 @@ class _Divider(Static):
 
     def on_click(self, event: events.Click) -> None:
         if event.chain == 2:
-            self.view._ui_set_side_width(ui.screen.SIDE_PANEL_WIDTH, keep=True)
+            self.view._ui_reset_side_width()
 
 
 class _Choice(Static):
@@ -662,6 +707,11 @@ class _ViewApp(App):
         Binding("ctrl+o", "details", priority=True, show=False),
         Binding("ctrl+b", "side", priority=True, show=False),
         Binding("ctrl+t", "theme", priority=True, show=False),
+        Binding("ctrl+p", "preview", priority=True, show=False),
+        Binding("alt+left", "pane(-1, 0)", priority=True, show=False),
+        Binding("alt+right", "pane(1, 0)", priority=True, show=False),
+        Binding("alt+up", "pane(0, -1)", priority=True, show=False),
+        Binding("alt+down", "pane(0, 1)", priority=True, show=False),
         Binding("pageup", "scroll(1, True)", priority=True, show=False),
         Binding("pagedown", "scroll(-1, True)", priority=True, show=False),
         Binding("ctrl+up", "scroll(1, False)", priority=True, show=False),
@@ -736,6 +786,7 @@ class _ViewApp(App):
                     yield Input(id="line")
             yield _Divider(view)
             with VerticalScroll(id="side", can_focus=False):
+                yield _PreviewPane(view)
                 for name in ("progress", "notes", "files", "todos"):
                     yield _Section(view, name)
         yield Static(id="hints")
@@ -824,6 +875,16 @@ class _ViewApp(App):
         self.view.side = not self.view.side
         self.view._ui_refresh()
 
+    def action_preview(self) -> None:
+        self.view._ui_toggle_preview()
+
+    def action_pane(self, tab: int, rows: int) -> None:
+        """Alt+Left/Right: the sheet or slide before or after. Alt+Up/Down: half a pane up or down."""
+        if self.view._preview_up():
+            pane = ui.preview.PANE
+            pane.step(tab) if tab else pane.scroll(down=rows * max(self.view._part("#pane").size.height // 2, 3))
+            self.view._ui_refresh()
+
     def action_theme(self) -> None:
         self.view._ui_set_light(not self.view.palette.light, keep=True)
 
@@ -832,6 +893,10 @@ class _ViewApp(App):
 
     def action_scroll_to(self, oldest: bool) -> None:
         self.view.scroll_by(ui.screen.MAX_TRANSCRIPT_LINES * 4) if oldest else self.view._ui_scroll_end()
+
+
+class _NoRoom(Exception):
+    """The preview pane has the whole side column: the panel's parts are not drawn."""
 
 
 _Size = collections.namedtuple("_Size", "columns rows")
@@ -854,13 +919,16 @@ class _TextualView(ui.view.View):
     _il5_rows, _il5_text = _SHARED._il5_rows, _SHARED._il5_text
     _side_entry, _side_progress, _side_notes = staticmethod(_SHARED._side_entry), _SHARED._side_progress, _SHARED._side_notes
     _side_files, _side_todos = _SHARED._side_files, _SHARED._side_todos
-    side_fits, side_shown, side_note_rows = _SHARED.side_fits, _SHARED.side_shown, _SHARED.side_note_rows
+    side_fits = _SHARED.side_fits
+    preview = True
 
     help_keys = (("Ctrl+J, or \\ at the end", "Add a line"),
                  ("Drag across text, then Ctrl+C", "Copy it (the right button copies too, and pastes when nothing is selected)"),
                  ("Click", "An action's line shows its details, a side panel heading folds it, an item of your list ticks it"),
                  ("Drag the side panel's edge", "Make it wider or narrower (a double click puts it back)"),
-                 ("Ctrl+T", "Light or dark colors"))
+                 ("Ctrl+T", "Light or dark colors"),
+                 ("Ctrl+P", "Show or hide the preview of the file Eustace is working on"),
+                 ("Wheel over the preview", "Scroll the sheet (with Shift, sideways) or turn the slides; Alt+arrows do the same"))
 
     @classmethod
     def available(cls) -> bool:
@@ -889,7 +957,10 @@ class _TextualView(ui.view.View):
         self.mode = "busy"          # busy | input | menu | line
         self.details = False
         self.side = True            # Ctrl+B hides or shows the side panel
-        self.side_width = self._saved_side_width()
+        self.panel_width = self._saved_side_width()    # the side column's width without the preview pane in it
+        self.preview_width = self._saved_preview_width()   # and with it (None: a share of the window)
+        self._applied_width = None
+        self._fed = self._watched = self._pane_drawn = None
         self.started = False        # set by the first message sent
         self.scroll = 0             # rows scrolled back from the newest, as far as the key row needs to know
         self.status: str | None = None
@@ -954,8 +1025,73 @@ class _TextualView(ui.view.View):
             wanted = ui.screen.SIDE_PANEL_WIDTH
         return max(SIDE_WIDTH_RANGE[0], min(wanted, SIDE_WIDTH_RANGE[1]))
 
+    def _saved_preview_width(self) -> int | None:
+        try:
+            return max(int(core.config._read_config().get("preview_width")), ui.preview.MIN_PANE_WIDTH)
+        except (TypeError, ValueError):
+            return None
+
     def _side_width_limits(self) -> tuple[int, int]:
+        if self._preview_up():
+            return ui.preview.MIN_PANE_WIDTH, max(self._size().columns - PREVIEW_MAIN_COLUMNS, ui.preview.MIN_PANE_WIDTH)
         return SIDE_WIDTH_RANGE[0], max(min(SIDE_WIDTH_RANGE[1], self._size().columns - 60), SIDE_WIDTH_RANGE[0])
+
+    @property
+    def side_width(self) -> int:
+        """How wide the side column is: the user's width for the panel, or the wider one while the preview pane
+        is in it (a share of the window until its edge is dragged)."""
+        if not self._preview_up():
+            return self.panel_width
+        low, high = self._side_width_limits()
+        return max(low, min(self.preview_width or round(self._size().columns * PREVIEW_SHARE), high))
+
+    # ---- the preview pane and the side panel under it ---------------------------------------------------
+
+    def _preview_up(self) -> bool:
+        """Whether the preview pane is on the screen: it is wanted, there is a file in it, and the window is wide
+        enough for the side column."""
+        return ui.preview.PANE.state is not None and ui.preview.preview_wanted() and self.side_fits()
+
+    def side_shown(self) -> bool:
+        return _SHARED.side_shown(self) or self._preview_up()
+
+    def _side_split(self, rows: int) -> tuple[int, int]:
+        """(rows for the preview pane, rows left for the side panel's parts) out of the side column's rows. The
+        pane takes what the parts do not need, and at least three fifths; parts left with too little to say
+        anything give the pane the whole column."""
+        if not self._preview_up():
+            return 0, rows
+        lines = lambda parts: sum(text.count("\n") for _, text in parts)
+        need = lines(self._side_progress() + self._side_notes() + self._side_files(8) + self._side_todos(rows))
+        pane = max(rows - need, min(rows, max(12, rows * 3 // 5)))
+        return (rows, 0) if rows - pane < 4 else (pane, rows - pane)
+
+    def side_note_rows(self) -> int:
+        rows = self._side_split(max(self._size().rows - 3 - self._il5_rows(), 1) + 1)[1]
+        lines = lambda parts: sum(text.count("\n") for _, text in parts)
+        return rows - lines(self._side_progress()) - min(lines(self._side_todos(rows)), ui.screen.SIDE_TODO_MIN_ROWS) - 2
+
+    def _ui_preview_poll(self) -> None:
+        """Looks at the watched file (never waiting on it) and takes a new reading into the pane."""
+        feed = ui.preview.FEED
+        if ui.preview.preview_wanted() and self.side_fits():
+            feed.poll()
+        if feed.serial != self._fed:
+            self._fed = feed.serial
+            ui.preview.PANE.show(feed.state)
+            self._ui_refresh()
+
+    def _ui_toggle_preview(self) -> None:
+        on = not ui.preview.preview_wanted()
+        ui.preview.set_wanted(on)
+        if not on:
+            self._flash = "Preview off. Ctrl+P or /preview on brings it back."
+        elif not self.side_fits():
+            self._flash = "Preview on. It needs a wider window" + ("." if self.side else ", and the side panel (Ctrl+B).")
+        elif ui.preview._WATCH["path"] is None:
+            self._flash = "Preview on. It shows when Eustace changes a workbook, deck or document, or with /preview <file>."
+        self._ui_preview_poll()
+        self._ui_refresh()
 
     # ---- from the worker thread to the view -----------------------------------------------------------
 
@@ -1017,11 +1153,13 @@ class _TextualView(ui.view.View):
         self.app.watch(self.transcript, "scroll_y", lambda: self._do(), init=False)
         self.composer.focus()
         self.app.set_interval(ui.star.STAR_FRAME_SECONDS, self._ui_tick)
+        ui.preview.FEED.wake = lambda: self._do(self._ui_preview_poll)
+        self.app.set_interval(PREVIEW_POLL_SECONDS, self._ui_preview_poll)
         try:
             self.app.begin_capture_print(self.app, stdout=False, stderr=True)
         except Exception:
             pass
-        self._ui_set_side_width(self.side_width)
+        self._ui_set_side_width()
         self._ui_drain()
         self._ui_refresh()
         if self._work is not None:
@@ -1132,14 +1270,31 @@ class _TextualView(ui.view.View):
     def _ui_side(self) -> None:
         """The side panel: Eustace's progress on the plan, its notes, the files of this request, the user's own
         list, each under a heading that folds. The room is shared out as in ui.screen._Screen._side_text."""
+        if ui.preview._WATCH["serial"] != self._watched:   # another file to show: read it now, not at the next poll
+            self._watched = ui.preview._WATCH["serial"]
+            self._ui_preview_poll()
         shown = self.side_shown()
         for part in ("#side", "#divider"):
             self._part(part).display = shown
         if not shown:
             return
+        if self.side_width != self._applied_width:   # the preview pane came or went: the column is wider with it
+            self._ui_set_side_width()
+            return
         rows = max(self._size().rows - 3 - self._il5_rows(), 1) + 1
         lines = lambda parts: sum(text.count("\n") for _, text in parts)
+        pane = self._part("#pane", _PreviewPane)
+        pane_rows, rows = self._side_split(rows)
+        pane.display = bool(pane_rows)
+        if pane_rows:
+            drawn = (ui.preview.PANE.version, pane_rows, self.side_width, self.palette)
+            pane.styles.height = pane_rows
+            if drawn != self._pane_drawn:
+                self._pane_drawn = drawn
+                pane.refresh()
         try:
+            if pane_rows and not rows:
+                raise _NoRoom()
             floor = min(lines(self._side_todos(rows)), ui.screen.SIDE_TODO_MIN_ROWS)
             progress, notes = self._side_progress(), self._side_notes()
             for most in (8, 3, 1, 0):
@@ -1151,6 +1306,8 @@ class _TextualView(ui.view.View):
                 notes = self._side_notes(room) if notes and room >= ui.screen.SIDE_NOTES_MIN_ROWS else []
             todos = self._side_todos(max(rows - lines(progress + notes + files), 3))
             parts = {"progress": progress, "notes": notes, "files": files, "todos": todos}
+        except _NoRoom:
+            parts = {"progress": [], "notes": [], "files": [], "todos": []}
         except Exception as e:
             parts = {"progress": [("class:bad", f"\n (this part could not be drawn: {type(e).__name__}) \n")], "notes": [], "files": [], "todos": []}
         for name, fragments in parts.items():
@@ -1182,14 +1339,32 @@ class _TextualView(ui.view.View):
                 return
             at += height
 
-    def _ui_set_side_width(self, width: int, keep: bool = False) -> None:
-        low, high = self._side_width_limits()
-        self.side_width = ui.screen.SIDE_PANEL_WIDTH = max(low, min(int(width), high))
-        self._part("#side").styles.width = self.side_width
-        if keep:
-            core.config._update_config(side_width=self.side_width)
+    def _ui_set_side_width(self, width: int | None = None, keep: bool = False) -> None:
+        """Makes the side column `width` wide (None: as wide as it should be now). With the preview pane in it
+        the width set is the pane's, kept apart from the panel's own, so each comes back as it was left."""
+        wide = self._preview_up()
+        if width is not None:
+            low, high = self._side_width_limits()
+            value = max(low, min(int(width), high))
+            if wide:
+                self.preview_width = value
+            else:
+                self.panel_width = value
+            if keep:
+                core.config._update_config(**{"preview_width" if wide else "side_width": value})
+        self._applied_width = ui.screen.SIDE_PANEL_WIDTH = self.side_width
+        self._part("#side").styles.width = self._applied_width
         self._shown.clear()
         self._ui_refresh()
+
+    def _ui_reset_side_width(self) -> None:
+        """A double click on the edge: the width Eustace starts with."""
+        if self._preview_up():
+            self.preview_width = None
+            core.config._update_config(preview_width=None)
+            self._ui_set_side_width()
+        else:
+            self._ui_set_side_width(SIDE_WIDTH_RANGE[0], keep=True)
 
     def _ui_set_details(self, on: bool) -> None:
         self.details = on
@@ -1220,8 +1395,11 @@ class _TextualView(ui.view.View):
             self._resize_timer.stop()
         self._resize_timer = self.app.set_timer(RESIZE_SETTLE_SECONDS, self._ui_settled)
         low, high = self._side_width_limits()
-        if not low <= self.side_width <= high:
-            self._ui_set_side_width(self.side_width)
+        if self._preview_up():
+            if self.side_width != self._applied_width:   # a share of the window, or held in by its limits
+                self._ui_set_side_width()
+        elif not low <= self.panel_width <= high:
+            self._ui_set_side_width(self.panel_width)
         self._shown.clear()
         self._ui_refresh()
 

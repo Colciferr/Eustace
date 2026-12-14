@@ -28,6 +28,7 @@ class View:
     error: BaseException | None = None    # what ended the session, once run() has returned
     mouse = False                         # whether the view takes the mouse (the wheel scrolls, a click picks)
     help_keys: tuple = ()                 # (key, what it does) rows for /help that only this view has
+    preview = False                       # whether the view has the preview pane (eustace/ui/preview.py)
 
     @classmethod
     def available(cls) -> bool:
