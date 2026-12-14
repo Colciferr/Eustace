@@ -92,9 +92,9 @@ def fed(feed, seconds=10.0):
     end = time.monotonic() + seconds
     serial = feed.serial
     while time.monotonic() < end:
-        feed.poll()
-        if feed.serial != serial and not feed._busy:
+        if feed.serial != serial:
             return feed.state
+        feed.poll()
         time.sleep(0.02)
     raise AssertionError("the feed never read the file")
 

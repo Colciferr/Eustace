@@ -207,6 +207,8 @@ def read_bytes(path: str) -> bytes:
     """The file's bytes, read at once and let go of. A file another program holds shut, or one too large to
     draw, is said so."""
     try:
+        if os.path.isdir(path):
+            raise PreviewError("It could not be read (it is a folder).")
         size = os.path.getsize(path)
         if size > MAX_PREVIEW_BYTES:
             raise PreviewError(f"It is {size / 1048576:.0f} MB, more than the preview draws ({MAX_PREVIEW_BYTES // 1048576} MB).")
