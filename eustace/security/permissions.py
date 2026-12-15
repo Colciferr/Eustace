@@ -286,7 +286,13 @@ _NOT_READ = ("Error", "Security", "Operation aborted", "(Clipboard is empty", "N
 # email that begins "Security notice" must not pass for a refusal. Those two say, by setting this before they
 # read, that text did come in; the result's first word is only trusted for tools that put their own header first.
 _RAW_TEXT_TOOLS = ("read_file", "read_clipboard")
-_OUTSIDE_TEXT = {"returned": False}
+# "outside": the call was let through to read outside the working folder (_confirm_outside_workspace)
+_OUTSIDE_TEXT = {"returned": False, "outside": False}
+OUTSIDE_FILE = "a file from outside the working folder"
+TODO_FROM_OUTSIDE = "a to-do item written while text from outside was in the conversation"
+# A path in a command that leaves the working folder however the folder is spelled: a drive, a share, the home
+# folder, a variable, or a step up. A drive path is then resolved, and one inside the working folder is no such path.
+_COMMAND_PATH = re.compile(r"""(?:[A-Za-z]:[\\/]|\\\\|//|~[\\/]|\$(?:home|env:)|\.\.[\\/])[^\s"'|;<>]*""", re.IGNORECASE)
 
 # Files Eustace made from emails (emails_to_pdf's PDFs and the attachments it saved). They are emails, wherever
 # they sit, and they stay on disk after the conversation that made them, so the list is kept in EUSTACE_HOME.
@@ -319,11 +325,28 @@ def remember_from_email(paths: list[str]) -> None:
         install.font._LOG.warning("the list of files made from emails could not be saved: %s", e)
 
 
-def _untrusted_label(name: str, args: dict, result: str, returned: bool | None = None) -> str:
+def _command_reads_outside(command: str) -> str:
+    """What a command that ran may have printed that someone else wrote: it names an email, a file made from
+    one, or a path outside the working folder. "" when it names none of those."""
+    low = command.lower()
+    if re.search(r"\.(msg|eml)(?![\w-])", low) or any(os.path.basename(p).lower() in low for p in _from_email_files()):
+        return "an email"
+    for found in _COMMAND_PATH.findall(command):
+        try:
+            inside = re.match(r"[A-Za-z]:", found) and security.guard._is_under(security.paths._canonical_path(found),
+                                                                              security.paths._workspace_root())
+        except (ValueError, OSError):
+            inside = False
+        if not inside:
+            return OUTSIDE_FILE
+    return ""
+
+
+def _untrusted_label(name: str, args: dict, result: str, returned: bool | None = None, outside: bool = False) -> str:
     """What a finished tool call brought into the conversation that someone else wrote, or "". `returned` is
     whether read_file or read_clipboard got as far as reading (_OUTSIDE_TEXT); None when that is not known, as
     for a result saved before results carried their own label, and then a read is taken to have happened
-    whatever its result says."""
+    whatever its result says. `outside` is whether the call was let through to read outside the working folder."""
     if not isinstance(args, dict):
         return ""
     if name in _RAW_TEXT_TOOLS:
@@ -349,8 +372,12 @@ def _untrusted_label(name: str, args: dict, result: str, returned: bool | None =
             if (key in made if name == "read_file" else any(security.guard._is_under(p, key) for p in made)):
                 return "an email"
             if not security.guard._is_under(canon, security.paths._workspace_root()):
-                return "a file from outside the working folder"
-    return ""
+                return OUTSIDE_FILE
+    if name == "run_powershell" and str(result).startswith("Exit code"):
+        return _command_reads_outside(str(args.get("command") or ""))
+    if name == "update_todo_list" and any(t.get("outside") for t in toolset.todo.todo_items()):
+        return TODO_FROM_OUTSIDE   # every answer of that tool holds the whole list
+    return OUTSIDE_FILE if outside else ""
 
 
 def note_untrusted(label: str) -> None:

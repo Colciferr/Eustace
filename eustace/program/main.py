@@ -147,6 +147,9 @@ def _headless_refusal() -> str:
     return ""
 
 
+PIPED_TEXT = "text piped in with the request"
+
+
 def _run_headless(asked: str | None) -> int:
     """Carries out one request and prints the answer. Returns the exit code: 0 answered, 1 stopped or failed,
     2 nothing to do, 3 answered with a problem reported along the way (report_problem)."""
@@ -169,7 +172,8 @@ def _run_headless(asked: str | None) -> int:
         ui.startscreen._check_saved_model()
         _note_start()
         if (asked or "").strip() and piped.strip():   # what the request is about, written by whoever wrote it
-            security.permissions.note_untrusted("text piped in with the request")
+            security.permissions.note_untrusted(PIPED_TEXT)
+            state["pending_mark"] = {"untrusted": [PIPED_TEXT]}   # kept with the request, so a resumed run knows too
         finished = ui.startscreen._submit(state, request)
         if finished is None:   # a shortcut that could not be loaded, or a /word Eustace does not know
             return 2

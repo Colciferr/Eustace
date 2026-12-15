@@ -222,7 +222,7 @@ def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
 
                     security.paths.APPROVAL_HANDLER.last_decision = "auto"
                     security.paths.APPROVAL_HANDLER.current_tool = fn_name
-                    security.permissions._OUTSIDE_TEXT["returned"] = False
+                    security.permissions._OUTSIDE_TEXT.update(returned=False, outside=False)
                     if arg_err:
                         # Never run a tool on arguments the model did not actually send
                         core.term.console.print(f"  [bold red]{escape(arg_err)}[/bold red]")
@@ -236,7 +236,7 @@ def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
 
                     security.checkpoints._note_reading(fn_name, fn_args or {}, result)
                     brought = "" if arg_err else security.permissions._untrusted_label(fn_name, fn_args or {}, str(result),
-                                                                  security.permissions._OUTSIDE_TEXT["returned"])
+                                                                  **security.permissions._OUTSIDE_TEXT)
                     security.permissions.note_untrusted(brought)
                     if security.paths.APPROVAL_HANDLER.last_decision == security.paths.HEADLESS_DENIED:
                         result = f"{result}\n{security.paths.HEADLESS_DENIAL_NOTE}"

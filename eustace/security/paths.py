@@ -334,12 +334,16 @@ def _confirm_outside_workspace(canon: str, action: str) -> bool:
     ws = _workspace_root()
     if security.guard._is_under(canon, ws) or _in_loaded_skill(canon):   # a loaded skill's own files are part of its instructions
         return True
-    return security.permissions._permission(
+    allowed = security.permissions._permission(
         "read_outside",
         f"{action} outside the working directory",
         f"[dim]Path:      {escape(_visible_controls(canon))}\nWorkspace: {escape(ws)}[/dim]",
         target=canon,
     )
+    # Whatever tool asked, what it hands back now holds names or text from another folder. Said here, where the
+    # read is let through, so a tool added later is covered without anyone remembering to list it.
+    security.permissions._OUTSIDE_TEXT["outside"] = security.permissions._OUTSIDE_TEXT["outside"] or allowed
+    return allowed
 
 
 def _check_phi_guardrail(target: str, content: str = "") -> str | None:
