@@ -60,7 +60,52 @@ def ensure_api_url() -> str:
     core.term.console.print(f"[dim]Saved to {escape(core.env.global_env_path)}[/dim]")
     security.paths.log_event("service_address_set", host=urlsplit(url).hostname or "")
     core.backend.BACKEND_BASE_URL, core.backend.BACKEND_NAME = url, core.backend._backend_name(url)
+    _remember_service_host(url)   # typed here just now: nothing to ask about
     return url
+
+
+# --- The key goes with every request to whatever address is set, and the address can come from a place Eustace
+# does not own: an environment variable set for the account outranks Eustace's own file. So Eustace remembers the
+# host it last used (config.json "service_host"), and when the address names another one it says both and asks
+# before anything is sent there. Dev mode has one fixed address and is not asked about.
+def _service_host(url: str) -> str:
+    try:
+        return (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _remember_service_host(url: str) -> None:
+    core.config._update_config(service_host=_service_host(url))
+
+
+def confirm_service_host(url: str) -> None:
+    """Returns when the key may go to `url`: the host is the one used last time, there was none before, or the
+    user has just said yes to the new one. Otherwise the run ends, with nothing sent."""
+    host, before = _service_host(url), str(core.config._read_config().get("service_host") or "").lower()
+    if core.env.DEV_MODE or host == before:
+        return
+    if not before:
+        _remember_service_host(url)
+        return
+    shown, shown_before = (escape(security.paths._visible_controls(h)) for h in (host, before))
+    held = _env_file_value(core.env.global_env_path, core.backend.API_URL_ENV)
+    source = (f"Eustace's own file ({core.env.global_env_path})" if held is not None and _service_host(held.strip("\"'")) == host
+              else f"the {core.backend.API_URL_ENV} environment variable, not Eustace's own file")
+    if core.env.HEADLESS:
+        raise SystemExit(f"The AI service's address has changed from {before} to {host} (set in {source}). "
+                         "Start Eustace once in a window to confirm it: eustace")
+    core.term.console.print(f"[bold yellow]The AI service's address has changed.[/bold yellow]\n"
+                            f"  Last time Eustace talked to [bold]{shown_before}[/bold]. Now it is set to [bold]{shown}[/bold],\n"
+                            f"  in {escape(source)}.\n"
+                            f"  Your API key and everything you ask would be sent to {shown}.")
+    answer = core.term.console.input(f"Use {shown}? Type yes to go on, anything else to stop: ").strip().lower()
+    if answer not in ("y", "yes"):
+        security.paths.log_event("service_address_refused", host=host, before=before)
+        raise SystemExit(f"Nothing was sent. To go back to {before}, remove {core.backend.API_URL_ENV} from where it is set "
+                         f"({source}) and start Eustace again.")
+    security.paths.log_event("service_address_changed", host=host, before=before)
+    _remember_service_host(url)
 
 
 # --- The key at rest. In <EUSTACE_HOME>/.env the key is kept as "dpapi:<base64>": encrypted by Windows for this
@@ -114,6 +159,8 @@ def _wrap_key(key: str) -> str:
         return KEY_WRAP + base64.b64encode(_dpapi(key.encode("ascii"), True)).decode("ascii")
     except Exception as e:
         install.font._LOG.warning("the API key is stored in plain text: %s", e)
+        core.term.console.print("[yellow]Windows could not encrypt your API key, so it is kept in plain text in "
+                                f"{escape(core.env.global_env_path)}. Eustace works as usual.[/yellow]")
         return key
 
 

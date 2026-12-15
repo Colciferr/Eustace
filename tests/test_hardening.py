@@ -12,8 +12,8 @@ from unittest import mock
 
 from _harness import cli, ScriptedClient, RecordingApproval, sandbox, text, call, typed, output, everywhere
 import subprocess
-from eustace import agent, core, install, program, security, toolset, ui
-from test_permissions import mode, write_config
+from eustace import agent, core, install, program, security, service, toolset, ui
+from test_permissions import mode, read_config, write_config
 from test_skills import make_skill
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -383,6 +383,76 @@ class CodeRootWriteTests(unittest.TestCase):
             self.assertIsNone(security.paths._guard_write(os.path.join(ws, "notes.txt"))[1])
 
 
+class ServiceAddressChangeTests(unittest.TestCase):
+    """The key goes wherever the address points, so a new host is named and asked about before anything is sent."""
+
+    def asked(self, url, answer=None):
+        with mock.patch.object(core.term.console, "input", mock.Mock(return_value=answer)) as ask:
+            core.key.confirm_service_host(url)
+        return ask.call_count
+
+    def test_the_first_host_is_remembered_and_the_same_one_is_never_asked_about(self):
+        with sandbox() as (_, home):
+            self.assertEqual(self.asked("https://api.example.com/v1"), 0)
+            self.assertEqual(read_config(home)["service_host"], "api.example.com")
+            self.assertEqual(self.asked("https://API.example.com:443/v2/"), 0)    # the host is what the key is sent to
+
+    def test_another_host_is_named_and_needs_a_yes(self):
+        with sandbox() as (_, home):
+            write_config(home, service_host="api.example.com")
+            with self.assertRaises(SystemExit) as stopped:
+                self.asked("https://x.example/v1", "")
+            self.assertIn("Nothing was sent", str(stopped.exception))
+            said = " ".join(output().split())
+            self.assertIn("Last time Eustace talked to api.example.com. Now it is set to x.example", said)
+            self.assertIn(f"the {core.backend.API_URL_ENV} environment variable, not Eustace's own file", said)
+            self.assertEqual(read_config(home)["service_host"], "api.example.com")
+            self.assertEqual([(r["host"], r["before"]) for r in audit(home, "service_address_refused")], [("x.example", "api.example.com")])
+            self.assertEqual(self.asked("https://x.example/v1", " Yes "), 1)
+            self.assertEqual(read_config(home)["service_host"], "x.example")
+            self.assertEqual(len(audit(home, "service_address_changed")), 1)
+            self.assertEqual(self.asked("https://x.example/v1"), 0)
+
+    def test_it_says_when_the_new_address_is_in_eustaces_own_file(self):
+        with sandbox() as (_, home), mock.patch.object(core.env, "global_env_path", os.path.join(home, ".env")):
+            write_config(home, service_host="api.example.com")
+            core.key._merge_env_line(core.env.global_env_path, core.backend.API_URL_ENV, "https://x.example/v1")
+            with self.assertRaises(SystemExit):
+                self.asked("https://x.example/v1", "no")
+            self.assertIn("Eustace's own file", " ".join(output().split()))
+            self.assertNotIn("environment variable", " ".join(output().split()))
+
+    def test_with_nobody_to_ask_the_run_ends_before_the_key_is_read(self):
+        with sandbox() as (_, home), mock.patch.object(core.env, "HEADLESS", True), \
+                mock.patch.object(core.backend, "BACKEND_BASE_URL", "https://x.example/v1"), \
+                mock.patch.object(core.key, "ensure_api_key", mock.Mock(side_effect=AssertionError("the key was read"))):
+            write_config(home, service_host="api.example.com")
+            with self.assertRaises(SystemExit) as stopped:
+                service.client._init_client()
+            self.assertIn("Start Eustace once in a window", str(stopped.exception))
+
+    def test_an_address_typed_at_the_first_run_is_not_asked_about_again(self):
+        with sandbox() as (_, home), mock.patch.object(core.env, "global_env_path", os.path.join(home, ".env")), \
+                mock.patch.object(core.backend, "BACKEND_BASE_URL", ""), mock.patch.object(core.backend, "BACKEND_NAME", ""), \
+                mock.patch.object(core.term.console, "input", mock.Mock(return_value="https://new.example/v1")):
+            write_config(home, service_host="api.example.com")
+            url = core.key.ensure_api_url()
+            self.assertEqual(read_config(home)["service_host"], "new.example")
+            core.key.confirm_service_host(url)
+
+    def test_dev_mode_has_one_address_and_is_never_asked(self):
+        with sandbox() as (_, home), mock.patch.object(core.env, "DEV_MODE", True):
+            write_config(home, service_host="api.example.com")
+            self.assertEqual(self.asked("https://generativelanguage.googleapis.com/v1beta/openai/"), 0)
+            self.assertEqual(read_config(home)["service_host"], "api.example.com")
+
+    def test_only_the_env_file_beside_the_program_is_a_fallback(self):
+        with open(os.path.join(os.path.dirname(os.path.abspath(core.env.__file__)), "env.py"), encoding="utf-8") as f:
+            source = f.read()
+        self.assertNotRegex(source, r"load_dotenv\(\s*\)")      # no search up through the folders above the program
+        self.assertNotIn("find_dotenv(", source)
+
+
 class ShellRiskLineTests(unittest.TestCase):
     def test_what_a_command_does_in_plain_words(self):
         with sandbox():
@@ -570,6 +640,7 @@ class KeyAtRestTests(unittest.TestCase):
         with sandbox(), mock.patch.object(install.startcmd, "_on_windows", lambda: True), \
                 mock.patch.object(core.key, "_dpapi", mock.Mock(side_effect=OSError("no profile loaded"))):
             self.assertEqual(core.key._wrap_key("plain-key"), "plain-key")
+            self.assertIn("could not encrypt your API key, so it is kept in plain text", " ".join(output().split()))
 
     def test_a_plain_key_from_an_earlier_version_is_wrapped_at_the_next_start(self):
         key = "sk-" + "a1" * 20
