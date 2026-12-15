@@ -343,7 +343,7 @@ COMMANDS: dict[str, tuple[str, typing.Callable[[dict, str], str | None]]] = {
     "/open": ("Open a file Eustace just saved: /open [number]", security.checkpoints._cmd_open),
     "/show": ("Show a file Eustace just saved in its folder: /show [number]", security.checkpoints._cmd_show),
     "/copy": ("Copy the last reply to the clipboard: /copy [all]", ui.commands._cmd_copy),
-    "/permissions": ("List allow rules: /permissions [remove N]", ui.commands._cmd_permissions),
+    "/permissions": ("List allow rules: /permissions [remove N | replay]", ui.commands._cmd_permissions),
     "/skills": ("List the skills loaded for this folder", _cmd_skills),
     "/skillify": ("Keep how this conversation's work was done as a skill: /skillify [what it is for]", ui.skillify._cmd_skillify),
     "/init": ("Have Eustace look over this folder and write its instruction file (AGENT.md)", _cmd_init),

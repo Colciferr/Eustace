@@ -595,11 +595,13 @@ def _cmd_exit(state: dict, arg: str) -> None:
 
 
 AUTO_MODE_SUMMARY = (
-    "Runs without asking: file reads anywhere, file writes, and shell commands.\n"
-    "  Commands ask again once the conversation contains an email, a web result, clipboard text or a file from\n"
-    "  another folder: other people wrote those, and they can carry instructions. /new starts without them.\n"
-    "  Still asks: shell commands on the deny-list (deleting, registry, downloads, and similar), writes to\n"
-    "  AGENT.md, AGENTS.md, system_prompt.md, .git, .github and .eustace, Outlook, clipboard, opening files, and dev-mode data.\n"
+    "Runs without asking: file reads anywhere, file writes, and shell commands that only look things up in\n"
+    "  the working folder (listing, reading, searching, sorting).\n"
+    "  Any other command asks, and \"always allow\" on its prompt saves it as a rule. Every command asks once the\n"
+    "  conversation contains an email, a web result, clipboard text or a file from another folder: other people\n"
+    "  wrote those, and they can carry instructions. /new starts without them.\n"
+    "  Still asks: writes to AGENT.md, AGENTS.md, system_prompt.md, .git, .github and .eustace, Outlook, clipboard,\n"
+    "  opening files, and dev-mode data.\n"
     "  Never allowed in any mode: protected folders, secrets files, PHI."
 )
 
@@ -617,7 +619,7 @@ def _cmd_auto(state: dict, arg: str) -> None:
     if security.permissions.PERMISSION_MODE != wanted:
         core.term.console.print("[bold red]Auto mode isn't available while Eustace runs as Administrator.[/bold red]\n"
                       "[dim]Restart Eustace from a normal (non-elevated) PowerShell window to use it.\n"
-                      "Approvals, \"approve all this session\", and allow rules still work as usual.[/dim]")
+                      "Approvals and \"approve all this session\" still work as usual; saved allow rules are off too.[/dim]")
         return
     if security.permissions.PERMISSION_MODE == "auto":
         core.term.console.print(f"[bold yellow]Auto mode on.[/bold yellow] [dim]{AUTO_MODE_SUMMARY}[/dim]")
@@ -892,8 +894,19 @@ def _cmd_permissions(state: dict, arg: str) -> None:
         else:
             core.term.console.print(f"[dim cyan]✓ Removed {escape(security.paths._visible_controls(removed))}[/dim cyan]")
         return
+    if word.lower() == "replay" and not rest.strip():
+        runs, asks, first_words = security.permissions.replay_auto_mode()
+        if not runs + asks:
+            core.term.console.print("  [dim]The audit log holds no command that auto mode ran by itself.[/dim]")
+            return
+        core.term.console.print(f"  Of {runs + asks} commands auto mode ran by itself, {runs} would still run and "
+                                f"[bold]{asks}[/bold] would ask first now.")
+        if first_words:
+            core.term.console.print("  [dim]They begin with:[/dim] " + ", ".join(
+                f"{escape(security.paths._visible_controls(w[:30]))} ({n})" for w, n in first_words[:12]))
+        return
     if word:
-        core.term.console.print("[dim yellow]Usage: /permissions, or /permissions remove <number>[/dim yellow]")
+        core.term.console.print("[dim yellow]Usage: /permissions, /permissions remove <number>, or /permissions replay[/dim yellow]")
         return
     switch = ("  [red](auto mode unavailable: running as Administrator)[/red]" if security.permissions.ELEVATED
               else "  [dim](Shift+Tab or /auto to switch)[/dim]")

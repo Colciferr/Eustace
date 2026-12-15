@@ -388,7 +388,7 @@ class ShellRiskLineTests(unittest.TestCase):
         with sandbox():
             for command, said in (
                 ("Get-ChildItem | Sort-Object Length", "Only looks things up"),
-                ("git status", "Only looks things up"),
+                ("git status", "May change files or settings"),   # git runs what the folder's own .git/config names
                 ("Get-Content notes.txt | Select-String budget", "Only looks things up"),
                 ("Remove-Item old.txt", "Deletes files"),
                 ("Invoke-WebRequest https://example.com", "Sends data out of this PC"),
