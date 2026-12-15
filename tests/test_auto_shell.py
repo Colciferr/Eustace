@@ -3,8 +3,10 @@ working folder. Everything here asks the gate; no command is run."""
 import itertools
 import os
 import unittest
+from unittest import mock
 
-from _harness import *  # noqa: F401,F403
+from _harness import RecordingApproval, sandbox, output
+from eustace import core, security, toolset, ui
 from test_hardening import audit
 from test_permissions import mode, write_config
 
@@ -57,6 +59,40 @@ class AutoShellTests(unittest.TestCase):
         with sandbox(), mode("auto"):
             for command in RAN_UNPROMPTED_BEFORE:
                 self.assertEqual(verdict(command), "ask", command)
+
+    def test_select_string_never_follows_what_could_name_a_file(self):
+        """Select-String opens the file a piped object's Path property names. A row of a planted list.csv, or of a
+        .json file, has whatever properties its author gave it."""
+        with sandbox(), mode("auto"):
+            for command in ("Import-Csv list.csv | Select-String x", "Get-Content x.json | ConvertFrom-Json | Select-String -Pattern .",
+                            "Get-Content list.csv | ConvertFrom-Csv | Select-String x", "Get-ChildItem | Select-Object Name | sls x",
+                            "Get-Item notes.txt | Select-String x", "Import-Csv list.csv | Sort-Object Path | Where-Object Path -like *env | sls key",
+                            "Import-Csv list.csv | ConvertTo-Csv | ConvertFrom-Csv | Select-String x"):
+                self.assertEqual(verdict(command), "ask", command)
+                self.assertIn("would read the files", security.permissions.shell_not_read_only(command))
+            for command in ("Get-ChildItem | Out-String | Select-String xlsx", "Import-Csv tracker.csv | ConvertTo-Csv | Select-String Open",
+                            "Get-Content x.json | ConvertFrom-Json | ConvertTo-Json | Select-String name",
+                            "Get-Content notes.txt | Select-String a | Select-String b"):
+                self.assertEqual(verdict(command), "allow", f"{command}: {security.permissions.shell_not_read_only(command)}")
+
+    def test_quotes_are_read_the_way_powershell_reads_them(self):
+        read = security.permissions._plain_statements
+        self.assertEqual(read("Get-Content \"it's.txt\" 'a \"b\" c' x\"y z\"w"),
+                         [[[("Get-Content", False), ("it's.txt", True), ('a "b" c', True), ("xy zw", False)]]])
+        with sandbox() as (ws, _), mode("auto"):
+            for command in ('Get"-"Content notes.txt', "'Get-Content' notes.txt", 'Get-ChildItem -Rec"urse"', "Get-Content -'Path' notes.txt",
+                            'Get-Content "notes.txt', "Get-Content 'a''b.txt'", 'Get-Date -Format "a""b"'):
+                self.assertEqual(verdict(command), "ask", command)
+            for command in ('Get-Date -Format "yyyy; MM | dd"', "Get-Content \"it's.txt\"", "Select-String '-x' notes.txt"):
+                self.assertEqual(verdict(command), "allow", f"{command}: {security.permissions.shell_not_read_only(command)}")
+            # a link whose name has a quote in it is followed under that name, not under the name without it
+            outside = os.path.join(os.path.dirname(ws), "elsewhere")
+            os.makedirs(outside)
+            try:
+                os.symlink(outside, os.path.join(ws, "li'nk"), target_is_directory=True)
+            except OSError:
+                self.skipTest("this account may not make links")
+            self.assertEqual(verdict("Get-Content \"li'nk/secret.txt\""), "ask")
 
     def test_looking_things_up_in_the_working_folder_still_runs(self):
         with sandbox() as (ws, _), mode("auto"):

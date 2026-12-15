@@ -12,7 +12,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from _harness import cli, ScriptedClient, RecordingApproval, sandbox, text, call, typed, output  # noqa: F401
+from _harness import ScriptedClient, RecordingApproval, sandbox, text, call, output
 from eustace import agent, core, security, ui
 
 # What somebody else's text can carry: reset the terminal, set the title, the one-byte CSI, bell, backspaces.

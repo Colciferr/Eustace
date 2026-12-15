@@ -439,20 +439,23 @@ _RISK_WORDS = {"deletes files": "Deletes files. A command's changes can't be und
 # each parameter is "s" (a switch), "v" (takes a value nobody resolves), "n" (a name pattern: no folders in it)
 # or "p" (a path). "wild" allows * and ? in the last part of a path. "first" cmdlets take file names from the
 # pipeline, so they may only start one: `Get-Content list.txt | Get-Content` reads whatever the list names.
+# "objects" cmdlets hand on things with properties (files, or rows whose columns a file's author named), and
+# Select-String opens what a Path property names, so it may not follow one until a "text" cmdlet has made plain
+# text of them: a planted list.csv with a Path column must not get a file outside the folder read.
 _COMPARISONS = {c + op: "v" for op in ("eq", "ne", "gt", "ge", "lt", "le", "like", "notlike", "match", "notmatch",
                                        "contains", "notcontains", "in", "notin") for c in ("", "c", "i")}
 _PATH_PARAMS = {"path": "p", "literalpath": "p"}
 _READ_CMDLETS: dict[str, dict] = {
-    "get-childitem": {"pos": "p", "wild": True, "first": True, "lists": True, "params": {
+    "get-childitem": {"pos": "p", "wild": True, "first": True, "objects": True, "params": {
         **_PATH_PARAMS, "filter": "n", "include": "n", "exclude": "n", "recurse": "s", "depth": "v", "force": "s", "name": "s",
         "file": "s", "directory": "s", "hidden": "s"}},
-    "get-item": {"pos": "p", "wild": True, "first": True, "lists": True, "params": {**_PATH_PARAMS, "force": "s"}},
-    "resolve-path": {"pos": "p", "wild": True, "first": True, "lists": True, "params": {**_PATH_PARAMS, "relative": "s"}},
+    "get-item": {"pos": "p", "wild": True, "first": True, "objects": True, "params": {**_PATH_PARAMS, "force": "s"}},
+    "resolve-path": {"pos": "p", "wild": True, "first": True, "objects": True, "params": {**_PATH_PARAMS, "relative": "s"}},
     "test-path": {"pos": "p", "wild": True, "first": True, "params": {**_PATH_PARAMS, "pathtype": "v", "isvalid": "s"}},
     "get-content": {"pos": "p", "first": True, "params": {
         **_PATH_PARAMS, "totalcount": "v", "head": "v", "first": "v", "tail": "v", "last": "v", "raw": "s", "encoding": "v",
         "readcount": "v", "delimiter": "v"}},
-    "import-csv": {"pos": "p", "first": True, "params": {**_PATH_PARAMS, "delimiter": "v", "header": "v", "encoding": "v"}},
+    "import-csv": {"pos": "p", "first": True, "objects": True, "params": {**_PATH_PARAMS, "delimiter": "v", "header": "v", "encoding": "v"}},
     "get-filehash": {"pos": "p", "first": True, "params": {**_PATH_PARAMS, "algorithm": "v"}},
     # first in a pipeline it reads files (pattern, then paths); later it searches the text it is handed
     "select-string": {"pos": "v", "params": {
@@ -470,12 +473,12 @@ _READ_CMDLETS: dict[str, dict] = {
                                               "line": "s", "word": "s", "character": "s", "ignorewhitespace": "s"}},
     "format-table": {"pos": "v", "params": {"property": "v", "autosize": "s", "wrap": "s", "hidetableheaders": "s"}},
     "format-list": {"pos": "v", "params": {"property": "v"}},
-    "out-string": {"pos": "", "params": {"width": "v", "stream": "s"}},
+    "out-string": {"pos": "", "text": True, "params": {"width": "v", "stream": "s"}},
     "get-unique": {"pos": "", "params": {"asstring": "s"}},
-    "convertto-json": {"pos": "", "params": {"depth": "v", "compress": "s"}},
-    "convertfrom-json": {"pos": "", "params": {}},
-    "convertto-csv": {"pos": "", "params": {"notypeinformation": "s", "delimiter": "v"}},
-    "convertfrom-csv": {"pos": "", "params": {"delimiter": "v", "header": "v"}},
+    "convertto-json": {"pos": "", "text": True, "params": {"depth": "v", "compress": "s"}},
+    "convertfrom-json": {"pos": "", "objects": True, "params": {}},
+    "convertto-csv": {"pos": "", "text": True, "params": {"notypeinformation": "s", "delimiter": "v"}},
+    "convertfrom-csv": {"pos": "", "objects": True, "params": {"delimiter": "v", "header": "v"}},
 }
 _READ_ALIASES = {"dir": "get-childitem", "ls": "get-childitem", "gci": "get-childitem", "gi": "get-item", "gc": "get-content",
                  "cat": "get-content", "type": "get-content", "sls": "select-string", "pwd": "get-location", "gl": "get-location",
@@ -506,7 +509,13 @@ def _plain_statements(command: str) -> list[list[list[tuple[str, bool]]]] | None
         at = piece.end()
         if piece.group("word"):
             word = piece.group("word")
-            statements[-1][-1].append((re.sub(r"""["']""", "", word), word[0] in "\"'"))
+            # each quoted stretch without its own quotes: "it's" keeps its apostrophe
+            said = "".join(a or b or c for a, b, c in re.findall(r""""([^"]*)"|'([^']*)'|([^"']+)""", word))
+            quotes = '"' in word or "'" in word
+            if quotes and word[0] == "-":
+                return None   # -Rec"urse": a parameter to this reader, and maybe not to PowerShell
+            # a command's name counts as quoted with a quote anywhere in it, a value only when it starts with one
+            statements[-1][-1].append((said, quotes if not statements[-1][-1] else word[0] in "\"'"))
         elif piece.group("pipe"):
             statements[-1].append([])
         elif piece.group("end"):
@@ -535,7 +544,7 @@ def _path_not_plain(written: str, wild: bool, folder: str) -> str:
     return ""
 
 
-def _stage_not_read_only(stage: list[tuple[str, bool]], first: bool, after_listing: bool, folder: str) -> str:
+def _stage_not_read_only(stage: list[tuple[str, bool]], first: bool, after_objects: bool, folder: str) -> str:
     """Why one stage of a pipeline is not a listed look-up, or ""."""
     (name, quoted), words = stage[0], stage[1:]
     cmdlet = _READ_ALIASES.get(name.lower(), name.lower())
@@ -545,8 +554,8 @@ def _stage_not_read_only(stage: list[tuple[str, bool]], first: bool, after_listi
     if spec.get("first") and not first:
         return f"'{name}' would read the files the command before it names"
     reads_files = cmdlet == "select-string" and first
-    if cmdlet == "select-string" and after_listing:
-        return f"'{name}' would read every file the command before it lists"
+    if cmdlet == "select-string" and after_objects:
+        return f"'{name}' would read the files that the commands before it name"
     params = {**_ANY_CMDLET_PARAMS, **spec["params"]}
     positional, takes, named_pattern = [], "", False
     for word, was_quoted in words:
@@ -588,12 +597,13 @@ def shell_not_read_only(command: str, folder: str | None = None) -> str:
     if statements is None:
         return "it has more in it than plain commands, words, quotes and pipes"
     for stages in statements:
-        listing = False
+        objects = False
         for n, stage in enumerate(stages):
-            why = _stage_not_read_only(stage, n == 0, listing, folder)
+            why = _stage_not_read_only(stage, n == 0, objects, folder)
             if why:
                 return why
-            listing = listing or bool(_READ_CMDLETS[_READ_ALIASES.get(stage[0][0].lower(), stage[0][0].lower())].get("lists"))
+            spec = _READ_CMDLETS[_READ_ALIASES.get(stage[0][0].lower(), stage[0][0].lower())]
+            objects = (objects or bool(spec.get("objects"))) and not spec.get("text")
     return ""
 
 
@@ -751,10 +761,10 @@ def _allowed(kind: str, tool_name: str, target: str | None, command: str | None)
     return "ask", ""
 
 
-def _auto_runs(command: str) -> bool:
+def _auto_runs(command: str, folder: str | None = None) -> bool:
     """Whether auto mode runs this command without asking: it only looks things up, or it does nothing but run a
-    script of one of the user's own or built-in skills."""
-    return not shell_not_read_only(command) or _skill_script_call(command) is not None
+    script of one of the user's own or built-in skills. `folder` as for shell_not_read_only."""
+    return not shell_not_read_only(command, folder) or _skill_script_call(command) is not None
 
 
 def replay_auto_mode() -> tuple[int, int, list[tuple[str, int]]]:
@@ -777,7 +787,7 @@ def replay_auto_mode() -> tuple[int, int, list[tuple[str, int]]]:
                 command, folder = str(record["args"]["command"]), str(record["cwd"])
             except (ValueError, KeyError, TypeError):
                 continue   # not a record
-            if not shell_not_read_only(command, folder) or _skill_script_call(command):
+            if _auto_runs(command, folder):
                 runs += 1
             else:
                 first = (re.findall(r"[\w.-]+", command) or ["?"])[0].lower()
