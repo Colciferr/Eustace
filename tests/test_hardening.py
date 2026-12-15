@@ -1055,6 +1055,19 @@ class ReleaseDisciplineTests(unittest.TestCase):
         self.assertNotIn("Production/Stable", project)
         self.assertIn("requirements-locked.txt", self.read(".github", "workflows", "publish.yml"))
 
+    def test_only_a_commit_on_main_is_released_and_with_the_tools_named(self):
+        workflow = self.read(".github", "workflows", "publish.yml")
+        build = workflow[workflow.index("\n  build:"):workflow.index("\n  publish:")]
+        self.assertIn('git merge-base --is-ancestor "$GITHUB_SHA" origin/main', build)
+        self.assertIn("fetch-depth: 0", build)                              # without the history every commit looks unmerged
+        self.assertLess(build.index("merge-base --is-ancestor"), build.index("python -m build"))
+        self.assertIn("needs: [tests, build]", workflow)                    # so a failed check uploads nothing
+        self.assertRegex(workflow, r"(?m)^permissions:\n  contents: read$")
+        self.assertEqual(re.findall(r"(?m)^\s+([\w-]+): write", workflow), ["id-token"])
+        for line in re.findall(r"pip install (?!--user pipx)(.+)", build):
+            for package in line.split():
+                self.assertRegex(package, r"^[a-z]+==\d+(\.\d+)+$", line)
+
     def test_the_release_check_asks_for_the_newest_release_by_name(self):
         # a plain --update would answer "not out for 3 days yet" minutes after a release
         self.assertIn("eustace --update latest", self.read(".github", "workflows", "publish.yml"))
