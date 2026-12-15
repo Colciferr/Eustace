@@ -229,6 +229,16 @@ def _credit_lines() -> list[str]:
     return out
 
 
+def _cache_line() -> str:
+    """Whether the service reuses what it has already read. It matters for how much the tool list and the start
+    of a long conversation cost on every request, and only the service can say."""
+    cached, sent = agent.cost._USAGE["cached"], agent.cost._USAGE["prompt"]
+    if cached is None:
+        return "The service has not said whether it reads any of this from its cache."
+    return (f"The service read {_short_count(cached)} of the tokens sent since Eustace started from its cache "
+            f"({round(100 * cached / sent) if sent else 0}%).")
+
+
 def _cmd_cost(state: dict, arg: str) -> None:
     """/cost: what this session has used, and what is taking up room in the conversation."""
     def line(requests: int, prompt: int, completion: int) -> str:
@@ -245,6 +255,7 @@ def _cmd_cost(state: dict, arg: str) -> None:
         f"  [dim]Every request also carries a list of tools, about {_short_count(agent.cost._tools_tokens(sent))} tokens now"
         f"{' (with ' + ', '.join(groups) + ')' if groups else ''}; all {len(every)} tools would be {_short_count(agent.cost._tools_tokens(every))}.[/dim]\n"
         + "".join(f"  [dim]{escape(line)}[/dim]\n" for line in _credit_lines())
+        + (f"  [dim]{_cache_line()}[/dim]\n" if exact else "")
         + ("  [dim]Token counts are the service's own.[/dim]" if exact else
            "  [dim]Token counts are estimates (about four characters each): the service has not sent its own.[/dim]"))
     items = [(size, what) for size, what in _largest_items(state["messages"]) if size]

@@ -946,6 +946,16 @@ class RegressionsFromTheFirstRealRunTests(unittest.TestCase):
             agent.loop.run_agent_turn(messages)                       # one empty reply, and the script then runs out
             self.assertIn("Try again", output()[before:])
 
+    def test_each_empty_reply_is_on_record_with_the_reason_given(self):
+        """So how often a model sends none (a malformed tool call is one reason) can be counted afterwards."""
+        client = ScriptedClient([], [text("Hello!")])
+        with sandbox(client=client) as (_, home):
+            agent.loop.run_agent_turn([{"role": "system", "content": "s"}, {"role": "user", "content": "hello"}])
+            with open(os.path.join(home, "audit.jsonl"), encoding="utf-8") as f:
+                events = [json.loads(line) for line in f]
+        empty = [e for e in events if e.get("event") == "empty_reply"]
+        self.assertEqual([(e["reason"], e["model"]) for e in empty], [("none given", core.models.MODEL)])
+
     def test_one_empty_reply_followed_by_an_answer_is_invisible(self):
         client = ScriptedClient([], [text("Hello!")])
         with sandbox(client=client):

@@ -115,6 +115,7 @@ def tool_groups_for(messages: list[dict]) -> list[str]:
             break
         role = m.get("role")
         if role == "user":
+            found.update(g for g in (m.get(agent.cost.MARK) or {}).get("groups", ()) if g in TOOL_GROUPS)   # a summary's
             # Words count only in what the user typed. A skill's instructions and a summary count for the tools
             # they name: "attach nothing to the email" in a skill for summaries is no call for Outlook.
             named(ui.commands._message_text(m))

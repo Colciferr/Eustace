@@ -164,6 +164,7 @@ def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
                 # The model sent nothing at all (Gemini does this for a blocked or malformed answer). Saying nothing
                 # back looks like Eustace ignored the user, so try once more and then say what happened.
                 reason = toolset.plan._clean_line(finish_reason or "none given", 60)
+                security.paths.log_event("empty_reply", reason=reason, model=core.models.MODEL)   # countable afterwards
                 if empty_replies == 0:
                     empty_replies += 1
                     ui.view._detail(f"  [dim]The model sent an empty reply (reason: {escape(reason)}); asking again.[/dim]")
