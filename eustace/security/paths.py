@@ -284,7 +284,15 @@ def _is_protected_path(target: str) -> bool:
     if any(security.guard._is_under(target, own) for own in security.guard._OWN_CODE):
         return True
     folder, name = os.path.split(os.path.normpath(target).lower())
-    return fnmatch.fnmatch(name, "*profile.ps1") and os.path.basename(folder) in ("windowspowershell", "powershell")
+    if fnmatch.fnmatch(name, "*profile.ps1") and os.path.basename(folder) in ("windowspowershell", "powershell"):
+        return True
+    # Two more places whose files run by themselves, found by name because Documents and AppData can be anywhere:
+    # a PowerShell module folder (a module there can take the place of Get-Content in every later command), and
+    # Windows Terminal's settings and fragments (a profile's command line runs when its tab opens).
+    parts = folder.split(os.sep) + [name]
+    pairs = set(zip(parts, parts[1:]))
+    return (("windowspowershell", "modules") in pairs or ("powershell", "modules") in pairs or ("microsoft", "windows terminal") in pairs
+            or any(a.startswith("microsoft.windowsterminal") and b == "localstate" for a, b in pairs))
 
 
 def _recheck_after_approval(canon: str, writing: bool = True) -> str | None:
@@ -612,6 +620,7 @@ class CLIApprovalHandler:
         return False
 
     PLAIN_PREVIEW_LINES = 6
+    PLAIN_PREVIEW_CHARS = 200
 
     def _plain_card(self, action_title: str, detail_text: str, diff_text: str) -> bool:
         """The full-screen view's approval card: what will happen, in plain words, with a short preview. Nothing
@@ -665,9 +674,12 @@ class CLIApprovalHandler:
         else:
             head = "Allow this?"
             body.append(action_title)
-        lines = diff_text.replace("\r\n", "\n").split("\n") if diff_text else []
-        added = [ln[1:] for ln in lines if ln.startswith("+") and not ln.startswith("+++")]
-        removed = [ln[1:] for ln in lines if ln.startswith("-") and not ln.startswith("---")]
+        # From the same rows V shows: a line of the file that itself begins "++" or "--" reads like a diff's header
+        # when the diff's text is searched for them, and was left out of the preview.
+        rows = ui.widgets._diff_rows(_visible_controls(diff_text.replace("\r\n", "\n"))) if diff_text else []
+        added = [new for kind, _, _, _, new in rows if kind == "chg" and new is not None]
+        removed = [old for kind, _, old, _, _ in rows if kind == "chg" and old is not None]
+        clipped = False
         if added or removed:
             if removed:
                 body.append(f"\n\n{len(added)} line{'s' if len(added) != 1 else ''} added, {len(removed)} removed:", style="dim")
@@ -676,7 +688,10 @@ class CLIApprovalHandler:
             shown = ([("- ", ln, "red") for ln in removed] + [("+ ", ln, "green") for ln in added]) if removed \
                 else [("", ln, "") for ln in added]
             for mark, ln, style in shown[:self.PLAIN_PREVIEW_LINES]:
-                body.append("\n  " + mark + _visible_controls(ln)[:200], style=style)
+                body.append("\n  " + mark + ln[:self.PLAIN_PREVIEW_CHARS], style=style)
+                if len(ln) > self.PLAIN_PREVIEW_CHARS:
+                    clipped = True
+                    body.append(f" ... ({len(ln) - self.PLAIN_PREVIEW_CHARS:,} more characters on this line; press V)", style="dim")
             more = len(shown) - self.PLAIN_PREVIEW_LINES
             if more > 0:
                 body.append(f"\n  ... and {more} more line{'s' if more != 1 else ''} (press V to see every change)", style="dim")
@@ -686,7 +701,7 @@ class CLIApprovalHandler:
             core.term.console.print(f"  {detail_text}")
         if target:
             ui.view._detail(f"  [dim]{escape(_visible_controls(action_title))}[/dim]")
-        return more > 0
+        return more > 0 or clipped
 
     def _ask_typed(self, can_approve_all: bool, can_view: bool, rule: str | None = None) -> str:
         """Plain typed prompt (no real console, EUSTACE_PLAIN=1, or prompt_toolkit unavailable)."""
