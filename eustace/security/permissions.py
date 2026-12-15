@@ -530,6 +530,8 @@ def _path_not_plain(written: str, wild: bool, folder: str) -> str:
     if not written or written.startswith("~") or (":" in written and not re.fullmatch(r"[A-Za-z]:[\\/][^:]*", written)):
         return f"'{written}' is not a plain path"   # home, a PowerShell drive (Env:, HKCU:), a stream, a drive's own folder
     head, last = re.split(r"[\\/]", written)[:-1], re.split(r"[\\/]", written)[-1]
+    if any(part.split(".")[0].strip().lower() in toolset.emailpdf._WINDOWS_RESERVED for part in head + [last]):
+        return f"'{written}' names a device, not a file"   # con, nul.txt, sub/aux: which of these Windows opens as a device depends on its version
     if re.search(r"[*?]", written) and (not wild or any(re.search(r"[*?]", part) for part in head)):
         return f"'{written}' uses a wildcard"
     fixed = written if not re.search(r"[*?]", last) else (written[:len(written) - len(last)] or ".")

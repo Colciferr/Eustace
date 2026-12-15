@@ -138,6 +138,15 @@ class AutoShellTests(unittest.TestCase):
                 self.assertEqual(verdict(f"Get-Content '{path}'"), "allow", path)
 
     @unittest.skipUnless(hasattr(os, "symlink"), "needs links")
+    def test_a_device_name_is_never_a_file_whatever_this_windows_makes_of_it(self):
+        with sandbox(), mode("auto"):
+            os.makedirs("sub")
+            for path in ("con", "CON", "nul", "nul.txt", "sub/aux", "prn/notes.txt", "com1", "LPT9.log", "'con '", "sub/con.tar.gz"):
+                self.assertEqual(verdict(f"Get-Content {path}"), "ask", path)
+                self.assertIn("names a device", security.permissions.shell_not_read_only(f"Get-Content {path}"))
+            for path in ("console.txt", "contacts.csv", "com10.txt", "sub/nullable.txt"):
+                self.assertEqual(verdict(f"Get-Content {path}"), "allow", path)
+
     def test_a_link_out_of_the_working_folder_asks(self):
         with sandbox() as (ws, _), mode("auto"):
             outside = os.path.join(os.path.dirname(ws), "elsewhere")
