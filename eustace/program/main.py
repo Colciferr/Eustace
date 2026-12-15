@@ -3,7 +3,6 @@
 from datetime import datetime
 import os
 import sys
-from rich.console import Console
 from rich.markup import escape
 
 import eustace.program.support  # noqa: F401  (the module before this one: see eustace/__init__.py)
@@ -155,7 +154,7 @@ def _run_headless(asked: str | None) -> int:
     2 nothing to do, 3 answered with a problem reported along the way (report_problem)."""
     pass  # (its names live in other modules now)
     answer_to, sys.stdout = _answer_stream(sys.stdout), sys.stderr   # nothing but the answer may reach standard output
-    core.term.console = Console(file=sys.stderr)
+    core.term.console = core.term.Console(file=sys.stderr)
     try:
         piped = _piped_text()
         request, problem = _headless_request(asked, piped)

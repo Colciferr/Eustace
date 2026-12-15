@@ -88,7 +88,7 @@ def confirm_service_host(url: str) -> None:
     if not before:
         _remember_service_host(url)
         return
-    shown, shown_before = (escape(security.paths._visible_controls(h)) for h in (host, before))
+    shown, shown_before = (escape(core.term.visible_controls(h)) for h in (host, before))
     held = _env_file_value(core.env.global_env_path, core.backend.API_URL_ENV)
     source = (f"Eustace's own file ({core.env.global_env_path})" if held is not None and _service_host(held.strip("\"'")) == host
               else f"the {core.backend.API_URL_ENV} environment variable, not Eustace's own file")
@@ -99,6 +99,7 @@ def confirm_service_host(url: str) -> None:
                             f"  Last time Eustace talked to [bold]{shown_before}[/bold]. Now it is set to [bold]{shown}[/bold],\n"
                             f"  in {escape(source)}.\n"
                             f"  Your API key and everything you ask would be sent to {shown}.")
+    core.term.forget_typed_ahead()
     answer = core.term.console.input(f"Use {shown}? Type yes to go on, anything else to stop: ").strip().lower()
     if answer not in ("y", "yes"):
         security.paths.log_event("service_address_refused", host=host, before=before)

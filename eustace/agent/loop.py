@@ -32,6 +32,7 @@ def _turn_summary(actions: int, seconds: float) -> str:
     return "▸ " + " · ".join(parts + [took])
 
 
+UNKNOWN_TOOL = "a tool Eustace does not have"
 STEERING_NOTE = ("[Note from Eustace: the user sent this while you were working on their request. Take it into "
                  "account and carry on, unless it says to stop or to do something else.]\n\n")
 
@@ -207,6 +208,8 @@ def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
                     ui.esc.check_user_abort()
                     fn_name = tc["function"]["name"]
                     fn_args, arg_err = agent.calls._parse_tool_args(fn_name, tc["function"]["arguments"])
+                    if fn_name not in toolset.registry.AVAILABLE_FUNCTIONS:
+                        fn_name = UNKNOWN_TOOL   # a made-up name is not shown (the status row is not a print); the audit keeps it
 
                     if ui.view.SCREEN is None:
                         core.term.console.print(f"  [yellow]●[/yellow] {agent.calls._summarize_args(fn_name, fn_args or {})}")
@@ -246,7 +249,7 @@ def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
                         result = f"{result}\nThe user said: {feedback}"
                         security.paths.APPROVAL_HANDLER.last_feedback = ""
 
-                    security.paths.log_audit_event(fn_name, fn_args or {}, security.paths.APPROVAL_HANDLER.last_decision, result)
+                    security.paths.log_audit_event(tc["function"]["name"], fn_args or {}, security.paths.APPROVAL_HANDLER.last_decision, result)
 
                     content = str(result)
                     if len(content) > agent.calls.MAX_TOOL_RESULT_CHARS:

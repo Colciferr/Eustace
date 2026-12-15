@@ -154,15 +154,8 @@ def set_working_folder(folder: str) -> None:
 
 
 def _visible_controls(text: str) -> str:
-    """Makes every control character except newline and tab visible (\\xNN) so what is shown is what runs."""
-    out = []
-    for ch in str(text):
-        o = ord(ch)
-        if ch in "\n\t" or (0x20 <= o < 0x7F) or o >= 0xA0:
-            out.append(ch)
-        else:
-            out.append(f"\\x{o:02x}")
-    return "".join(out)
+    """Makes every control, unseen and reordering character except newline and tab visible, so what is shown is what runs."""
+    return core.term.visible_controls(text)
 
 
 def _sanitize_for_display(text: str) -> str:
