@@ -158,7 +158,8 @@ def build_system_prompt() -> str:
         f"{toolset.todo.TODO_GUIDANCE}"
         f"{toolset.plan.ECONOMY_GUIDANCE}"
     )
-    env_context += agent.projects.prompt_section(cwd)   # the project this folder is in, and where it stands
+    env_context += agent.projects.prompt_section(cwd)   # the project this folder is in, where it stands, and what is remembered of it
+    env_context += agent.memory.personal_section()      # the user's own notes
 
     # Instruction files (AGENTS.md and AGENT.md): the ones in ~/.eustace load silently (it is the protected
     # home). A project's, from cwd up to the enclosing git root, load only after an explicit, displayed trust

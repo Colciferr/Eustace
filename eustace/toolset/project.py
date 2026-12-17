@@ -39,6 +39,11 @@ from eustace import core, security, toolset, ui
 
 PF_NAME = "PROJECT.md"
 PF_OLD_NAME = "_project.md"      # the record's name before 2.28: read for good, renamed by the first write
+# Two tables of the record are Eustace's memory of the project, kept in the file only (agent.memory writes them):
+PF_NOTES, PF_NOTES_HEADERS = "Notes for Eustace", ["Note", "Added"]      # short lines worth knowing next time
+PF_CHATS, PF_CHATS_HEADERS = "Eustace Log", ["Date", "Asked", "Changed", "Chat"]      # a line per conversation that changed something
+PF_MAX_NOTES, PF_NOTE_CHARS = 40, 160      # notes are never dropped unseen: past the most, the user says which go
+_PF_DONE: list[str] = []      # the changes update_project has saved since agent.memory last took them for its line
 PF_MAX_TABLE_ROWS = 2000      # a table longer than this is not a tracker table; it is left out of the file
 PF_RED_IDLE, PF_AMBER_IDLE, PF_RED_OVERDUE = 30, 14, 14     # days: see _pf_flag
 PF_VIEWS = ("summary", "actions", "schedule", "check")
@@ -272,6 +277,18 @@ def _pf_pick(tables: list[_PfTable], name: str) -> _PfTable | None:
     return None
 
 
+def _pf_note_problem(table: _PfTable | None, note: str) -> str:
+    """Why a new note cannot be kept ("" when it can): it is empty or long, or the project has all it keeps."""
+    if not note.strip():
+        return "a note needs its words in the 'Note' column"
+    if len(note) > PF_NOTE_CHARS:
+        return f"a note is one short line, at most {PF_NOTE_CHARS} characters; this one has {len(note)}. Say it shorter"
+    if table is not None and len(table.rows) >= PF_MAX_NOTES:
+        return (f"this project already has {PF_MAX_NOTES} notes, the most it keeps, and none is dropped without the user choosing. "
+                "Tell the user that /notes lists them and /notes remove <number> drops one")
+    return ""
+
+
 def _pf_apply(tables: list[_PfTable], changes: list[dict], create: bool, marks: dict, notes: list[str] | None = None) -> list[str]:
     """Makes the changes a call asked for in the record's tables. marks gets, per changed row (by id), the row as
     it was before the call (None for a new row) and the columns the call set. Returns one line per change.
@@ -281,6 +298,10 @@ def _pf_apply(tables: list[_PfTable], changes: list[dict], create: bool, marks: 
     for n, change in enumerate(changes, start=1):
         name, find, values = str(change.get("table") or ""), change.get("find") or {}, change["values"]
         table = _pf_pick(tables, name)
+        noting = toolset.tracker._xl_norm(name) == toolset.tracker._xl_norm(PF_NOTES)
+        if table is None and noting:      # the notes table is there for the asking
+            table = _PfTable(PF_NOTES, list(PF_NOTES_HEADERS))
+            tables.append(table)
         if table is None:
             if not create or find or not name.strip() or "/" in name:
                 raise ValueError(f"change {n}: no table named '{name}'. Tables: {'; '.join(t.title for t in tables) or '(none)'}"
@@ -322,6 +343,13 @@ def _pf_apply(tables: list[_PfTable], changes: list[dict], create: bool, marks: 
             row = [new.get(c, "") for c in range(len(table.headers))]
             if not any(row):
                 raise ValueError(f"change {n}: the new row for '{table.title}' is empty")
+            if noting:
+                problem = _pf_note_problem(table, row[0])
+                if problem:
+                    raise ValueError(f"change {n}: {problem}")
+                added = table.col(PF_NOTES_HEADERS[1])
+                if added is not None and not row[added]:
+                    row[added] = f"{_pf_today():%Y-%m-%d}"
             opened = table.find(*_PF_OPENED) if table.find("court") is not None else None
             if opened is not None and not row[opened]:          # waiting time is counted from the day an action is opened
                 row[opened] = f"{_pf_today():%Y-%m-%d}"
@@ -533,6 +561,51 @@ def _pf_merge(wb, grids: dict, tables: list[_PfTable], marks: dict, fresh: dict,
     return changes, gave, took, conflicts, _pf_digest(final, True)
 
 
+def _pf_bytes(old_text: str, body: str, enc: str) -> bytes:
+    """A record's new text as the bytes to save: in the encoding, with the line ends and the mark at the top that
+    the file had."""
+    return (("\ufeff" if old_text.startswith("\ufeff") else "") + body).replace("\n", toolset.textio._dominant_newline(old_text) if old_text else "\n").encode(enc)
+
+
+def _pf_edit(folder: str, edit) -> str:
+    """Eustace's own small write to the record of the project in `folder`, with nobody asked: a note the user
+    typed, the line a conversation leaves. edit(tables) changes the record's tables and returns "" or why it
+    will not. Returns "" when the record is saved (or already says it), else why not. The tracker is not touched,
+    and neither is the file's saved time: the tracker workbook counts as newer than the record by that time, and
+    this write brings nothing over from it."""
+    source, err = security.paths._guard_write(_pf_record(folder))
+    if err:
+        return err
+    if not os.path.isfile(source) or not security.guard._is_under(source, os.path.realpath(folder)):
+        return "this project's record cannot be written (it is missing, or is a link out of the folder)"
+    before = toolset.textio._read_bytes_or_none(source)
+    decoded = toolset.textio._decode_exact(before) if before is not None else None
+    if decoded is None:
+        return "this project's record is not a text file"
+    old_text, enc = decoded
+    try:
+        meta, preamble, tables = _pf_parse(old_text)
+    except ValueError as e:
+        return f"this project's record cannot be read: {e}"
+    said = edit(tables)
+    if said:
+        return said
+    body = _pf_render(meta, preamble, tables)
+    if body == old_text.lstrip("\ufeff").replace("\r\n", "\n"):
+        return ""
+    if security.paths._check_phi_guardrail(source, body):
+        return "the record would hold text that is not allowed in it"
+    st = os.stat(source)
+    if toolset.textio._read_bytes_or_none(source) != before:
+        return "the record was changed by someone else just now; nothing was saved"
+    toolset.textio._swap_in(_pf_bytes(old_text, body, enc), source)
+    try:
+        os.utime(source, ns=(st.st_atime_ns, st.st_mtime_ns))
+    except OSError:
+        pass
+    return ""
+
+
 _PF_CHANGES_SCHEMA = {
     "type": "array",
     "items": {"type": "object",
@@ -637,7 +710,7 @@ def update_project(path: str, changes: list[dict] | None = None, tracker: str = 
         phi_err = security.paths._check_phi_guardrail(target, body)
         if phi_err:
             return phi_err
-        out = (("﻿" if old_text.startswith("﻿") else "") + body).replace("\n", toolset.textio._dominant_newline(old_text) if old_text else "\n").encode(enc)
+        out = _pf_bytes(old_text, body, enc)
 
         name = os.path.basename(book_path) if book_path else ""
         detail = [f"Record:   {target}" + ("" if before is not None else "  (new)")]
@@ -685,6 +758,7 @@ def update_project(path: str, changes: list[dict] | None = None, tracker: str = 
 
         core.term.console.print(f"[bold green]✓ Project record {'updated' if before is not None else 'created'}: {escape(target)}[/bold green]"
                       + (f"\n[bold green]✓ Tracker updated: {escape(book_target)}[/bold green]" if book else "") + "\n")
+        _PF_DONE.extend(made)
         result = [f"Success: project record {'updated' if before is not None else 'created'}: {target}"]
         if book_path:
             result.append(f"Tracker {name}: " + (f"{len(gave)} change(s) written, checked before saving." if book else "not changed."))
@@ -1028,7 +1102,8 @@ def _pf_loose(folder: str, tracker: str) -> list[str]:
 
 def _pf_unlogged(tables: list[_PfTable], loose: list[str]) -> list[str]:
     """The loose files that the record names nowhere, by whole name or by a name long enough to mean something."""
-    text = toolset.tracker._xl_norm(_pf_render({}, [], tables))
+    chats = toolset.tracker._xl_norm(PF_CHATS)      # the line a conversation leaves names the files it changed: that is not filing them
+    text = toolset.tracker._xl_norm(_pf_render({}, [], [t for t in tables if toolset.tracker._xl_norm(t.title) != chats]))
     stem = lambda n: toolset.tracker._xl_norm(os.path.splitext(n)[0])
     return [n for n in loose if toolset.tracker._xl_norm(n) not in text and (len(stem(n)) < 6 or stem(n) not in text)]      # a short name is in any text
 
