@@ -364,7 +364,6 @@ class _Attached(Static):
         if self._drawn == (tuple(paths), palette):
             return
         self._drawn, self._spans = (tuple(paths), palette), []
-        self.display = bool(paths)
         out = Text(no_wrap=True, overflow="ellipsis", end="")
         out.append(" With ", palette.named("class:hint"))
         for path in paths:
@@ -613,14 +612,16 @@ class _Composer(TextArea):
         if not self._take_dropped(text):
             self.insert(text)
 
-    def _take_dropped(self, text: str, start=None, end=None) -> bool:
+    def _take_dropped(self, text: str, start=None, end=None, whole: bool = True) -> bool:
         """Whether text is a dropped file (or several). It then goes above the box by name, and what the console
-        typed of it into the box, from start to end, is taken out again."""
+        typed of it into the box, from start to end, is taken out again. whole: text is known to be complete.
+        Text still being typed may be the start of a longer path, and the start of a path is a folder that exists
+        (C:\\Users\\), so there a folder counts only once the quote that closes its path has come."""
         try:
             paths = ui.widgets.dropped_paths(text)
         except Exception:
             paths = []
-        if not paths:
+        if not paths or (not whole and not text.rstrip().endswith('"') and any(os.path.isdir(path) for path in paths)):
             return False
         if start is not None:
             self.replace("", start, end)
@@ -642,14 +643,15 @@ class _Composer(TextArea):
 
     def _run_over(self) -> None:
         """A run of quick keys has paused. If what it typed is a file's path, the file is taken. If not, the run
-        stays open: on a slow PC the pause can fall in the middle of a path, and the keys still to come join it."""
+        stays open: on a slow PC the pause can fall in the middle of a path, and the keys still to come join it.
+        (A folder dropped by itself, with no space in its path, therefore stays in the box as its path.)"""
         self._run_timer = None
         run, end = self._run, self.cursor_location
         if run is None or not run[0] < end or run[0][0] != end[0]:
             return
         typed = self.get_text_range(run[0], end)
         start = (run[0][0], run[0][1] + len(typed) - len(typed.lstrip()))   # a space typed just before is not part of it
-        if self._take_dropped(typed, start, end):
+        if self._take_dropped(typed, start, end, whole=False):
             self._run = None
 
     def _send(self) -> None:

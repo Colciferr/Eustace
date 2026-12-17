@@ -333,7 +333,7 @@ COMMANDS: dict[str, tuple[str, typing.Callable[[dict, str], str | None]]] = {
     "/cost": ("What this session has used, the credits left today, and what takes up room", ui.commands._cmd_cost),
     "/model": ("Choose the model: /model [id]", ui.commands._cmd_model),
     "/auto": ("Switch auto mode (also Shift+Tab): /auto [on|off]", ui.commands._cmd_auto),
-    "/undo": ("Take back your last request, and the files it changed: /undo [number]", ui.commands._cmd_undo),
+    "/undo": ("Take back your last request, and the files it changed: /undo [number | list]", ui.commands._cmd_undo),
     "/fork": ("Carry on in a copy of this conversation; /resume goes back to this point", ui.commands._cmd_fork),
     "/tasks": ("Show the current plan's checklist", ui.commands._cmd_tasks),
     "/todo": ("Your own to-do list: /todo [what to do], /todo done 2, /todo remove 2, /todo help", ui.commands._cmd_todo),

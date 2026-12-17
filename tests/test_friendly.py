@@ -336,14 +336,23 @@ class DropInTheViewTests(Sitting):
                 await pilot.pause(tv.DROP_SETTLE_SECONDS * 4)
             self.assertEqual(view.composer.text, "about ")
             self.assertEqual(view.attached, [path])
+            view.attached = []
+            view.composer.put("")
+            with mock.patch.object(tv, "PASTE_GAP_SECONDS", 3600):     # a pause in the middle of the path, on a slow PC:
+                await pilot.press(*(elsewhere + os.sep))               # the folder so far is not what was dropped
+                await pilot.pause(tv.DROP_SETTLE_SECONDS * 4)
+                self.assertEqual((view.composer.text, view.attached), (elsewhere + os.sep, []))
+                await pilot.press(*"notes.txt")
+                await pilot.pause(tv.DROP_SETTLE_SECONDS * 4)
+            self.assertEqual((view.composer.text, view.attached), ("", [path]))
+            view.composer.put("about ")
             with mock.patch.object(tv, "PASTE_GAP_SECONDS", 3600):     # pasted text that is not a path stays text
                 await pilot.press(*"see notes.txt")
                 await pilot.pause(tv.DROP_SETTLE_SECONDS * 4)
             self.assertEqual(view.composer.text, "about see notes.txt")
             view.composer.put("")
-            await pilot.press(*path)                                   # typed by hand, key by key: it is the user's text
-            await pilot.pause(tv.DROP_SETTLE_SECONDS * 4)
-            self.assertEqual(view.composer.text, path)
+            await pilot.press(*"/tmp")                                 # typed by hand, key by key: no run, so nothing is looked at
+            self.assertEqual((view.composer._run[1], view.composer._run_timer), (1, None))
             self.assertEqual(view.attached, [path])
 
         with sandbox(client=ScriptedClient(), approval=RecordingApproval()):
