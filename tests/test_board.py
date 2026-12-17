@@ -371,7 +371,7 @@ class CommandTests(BoardCase):
         self.assertEqual(lines[lines.index("With others (2)") + 1], "21 days late A-01 Get the quote J. Doe, 35 days")
         self.assertEqual(lines[lines.index("Schedule (1 of 4 steps done)") + 1:lines.index("Schedule (1 of 4 steps done)") + 3],
                          ["3 days late Step 2, Design R. Roe", "ends Sat 12 Dec Step 3, Install Vendor"])
-        self.assertIn("Unfiled (1) loose one.txt", lines)
+        self.assertIn("Unfiled (1, /file files them) loose one.txt", lines)
 
     def test_markup_in_a_record_is_printed_not_obeyed(self):
         make_project(self.kept, "Alpha", text=BUSY.replace("Get the quote", "Get [bold red]the[/] [link=http://x]quote").replace("J. Doe", "[/dim]"))

@@ -327,6 +327,8 @@ COMMANDS: dict[str, tuple[str, typing.Callable[[dict, str], str | None]]] = {
     "/today": ("What is overdue, due or waiting across your projects", ui.commands._cmd_today),
     "/remember": ("Keep a short note for next time: /remember [me:] <a line>", ui.commands._cmd_remember),
     "/notes": ("What Eustace remembers of this project and of you: /notes [remove <number>]", ui.commands._cmd_notes),
+    "/file": ("This project's unfiled files: /file [number | all | ignore <number>]", ui.commands._cmd_file),
+    "/inbox": ("Your newest emails beside the project each belongs to: /inbox [number task|pdf|save]", ui.commands._cmd_inbox),
     "/new": ("Start a new conversation on a clean screen (this one stays saved)", ui.commands._cmd_new),
     "/save": ("Save this conversation under a name: /save [name]", ui.commands._cmd_save),
     "/resume": ("Go back to an earlier conversation: pick from the list, or /resume [name or number]", ui.commands._cmd_resume),

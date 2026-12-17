@@ -1,0 +1,171 @@
+"""Filing: a project's unfiled files, and which project an email most likely belongs to."""
+
+import re
+
+import eustace.agent.memory  # noqa: F401  (the module before this one: see eustace/__init__.py)
+from eustace import agent, security, toolset
+
+# =====================================================================
+# FILING
+#
+# What comes into a project (a file saved or dragged into its folder, an email) ends the same way: Eustace is
+# handed the one item, and proposes where it goes and what the record should say, through the tools that ask
+# the user. This module is the part before that, worked out on this PC with no request made:
+#   - a project's unfiled files: the loose files in its root that its record names nowhere (the same rule as
+#     project_status's check view and the board's count). "Ignore" names a file in the record's table
+#     "Ignored Files", which by that rule ends its being unfiled;
+#   - which project an email belongs to, from its subject line alone. Outlook on a managed PC gives a program
+#     the subject and the time, not the sender or the body, so the match is the subject against what each
+#     record knows: its reference numbers (a quote, a work order, a building), the project's name, and the
+#     surnames of its people. An email that fits no project, or two equally, is left under "No project".
+# =====================================================================
+
+MATCH_AT = 3                 # the least score that puts an email with a project
+REF_SCORE, NAME_SCORE, WORD_SCORE, PERSON_SCORE = 5, 4, 1, 2
+# A reference number: letters, then digits, as in PRC-2026-0417, WO 88123 or Bldg 1220. The letters are capitals
+# (a code) or one of the words such a number goes by; a word in front of a date or a count is not one.
+_REF_RE = re.compile(r"\b([A-Za-z]{1,10})(?:[-#/ ]|\.? ?|:? ?)(\d{3,}(?:[-/]\d+)*)\b")
+_REF_LABELS = {"bldg", "rm", "suite", "po", "wo", "ticket", "case", "quote", "contract", "order", "invoice", "task", "req", "requisition", "no", "work order"}
+_SAME_LABEL = (("building", "bldg"), ("room", "rm"))      # the long word and the short one are one label
+_DATE_RE = re.compile(r"\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}")
+_PLAIN = {"project", "projects", "the", "and", "for", "with", "from", "new", "update", "upgrade", "phase", "site", "plan", "work", "team",
+          "this", "that", "your", "our", "request", "meeting", "status", "report", "review", "email", "question", "follow", "reply"}
+_TITLES = {"mr", "mrs", "ms", "miss", "dr", "sir", "prof"}
+_NOT_A_REF = {"DSN", "TEL", "EXT", "FAX", "CELL", "COMM", "FY", "CY", "PH"}      # capitals in front of digits that are a phone number or a year
+_NOT_PEOPLE = {"office", "board", "shop", "vendor", "customer", "contractor", "group", "staff", "desk", "branch", "section", "division",
+               "department", "company", "tracker", "manager", "lead", "support", "services", "service", "center", "centre"}      # an office is not a surname
+_PEOPLE_COLS = ("poc", "owner", "contact", "who", "assigned", "court")
+_PEOPLE_TABLES = ("contact", "people", "stakeholder", "team", "roster")      # where a column headed Name holds people
+_WORD_RE = re.compile(r"[a-z0-9]+")
+_NAME_WORD_RE = re.compile(r"[A-Z][a-z'-]+|[A-Z]\.")
+
+
+def _flat(text: str) -> str:
+    """Text as it is compared: lower case, letters and digits only, a label's long word as its short one."""
+    text = text.lower()
+    for long, short in _SAME_LABEL:
+        text = re.sub(rf"\b{long}\b", short, text)
+    return "".join(_WORD_RE.findall(text))
+
+
+def _surname(cell: str) -> str:
+    """The surname of the person a cell names ("" when it does not read as a person's name): "Mr. Greer (CE
+    shop)" and "Dana Whitfield" give greer and whitfield; "Vendor", "Blocked" and "Me" give nothing."""
+    words = re.sub(r"\(.*?\)|\S+@\S+|[,;/].*", " ", cell).split()
+    # A title is one of the usual ones, or any short word in front of a name that is not itself written like a name
+    titled = len(words) >= 2 and (words[0].lower().strip(".") in _TITLES or (len(words[0]) <= 5 and words[0].isalpha() and not _NAME_WORD_RE.fullmatch(words[0])))
+    words = words[1:] if titled else words
+    if not (1 <= len(words) <= 3) or not all(_NAME_WORD_RE.fullmatch(w) for w in words) or (len(words) == 1 and not titled):
+        return ""
+    last = words[-1].lower()
+    return last if len(last) >= 4 and last not in _PLAIN and last not in _NOT_PEOPLE else ""
+
+
+def unfiled(folder: str) -> list[str] | str:
+    """The unfiled files of the project in `folder`, by name, or why its record cannot be read."""
+    facts = agent.projects._facts(folder)
+    if isinstance(facts, str):
+        return facts.removeprefix("Error: ")
+    return toolset.project._pf_unlogged(facts["tables"], toolset.project._pf_loose(folder, facts["tracker"]))
+
+
+def ignore(folder: str, name: str) -> str:
+    """Stops listing the file `name` of the project in `folder` as unfiled, by naming it in the record's table of
+    ignored files. Returns "" or why not."""
+    def edit(tables):
+        t = agent.memory._table(tables, toolset.project.PF_IGNORED)
+        if t is None:
+            t = toolset.project._PfTable(toolset.project.PF_IGNORED, list(toolset.project.PF_IGNORED_HEADERS))
+            tables.append(t)
+        if t.col(toolset.project.PF_IGNORED_HEADERS[0]) != 0:
+            return f"the table '{toolset.project.PF_IGNORED}' no longer starts with a 'File' column"
+        if not any(row[0] == name for row in t.rows):
+            row = [""] * len(t.headers)
+            row[0] = toolset.project._pf_text(name)
+            if len(row) > 1:
+                row[1] = f"{toolset.project._pf_today():%Y-%m-%d}"
+            t.rows.append(row)
+        return ""
+    said = toolset.project._pf_edit(folder, edit)
+    if not said:
+        security.paths.log_event("project_file_ignored", folder=folder)
+    return said
+
+
+# ---- which project an email belongs to -----------------------------------------------------------------
+
+def keys_of(name: str, tables: list) -> dict:
+    """What a project's record gives to match an email by: {"refs": its reference numbers as compared (letters
+    and digits run together) with how each is written, "people": surnames of the people it names, "name": the
+    project's name as compared, "words": the name's telling words}."""
+    chats = toolset.tracker._xl_norm(toolset.project.PF_CHATS)
+    refs, people = {}, set()
+    for t in tables:
+        if toolset.tracker._xl_norm(t.title) == chats:
+            continue
+        of_people = any(w in t.title.lower() for w in _PEOPLE_TABLES)
+        cols = [i for i, h in enumerate(t.headers) if any(w in _WORD_RE.findall(h.lower()) for w in _PEOPLE_COLS + (("name",) if of_people else ()))]
+        for row in t.rows:
+            for cell in row:
+                for m in _REF_RE.finditer(cell):
+                    label = m.group(1)
+                    if _DATE_RE.fullmatch(m.group(2)) or label in _NOT_A_REF or not ((label.isupper() and len(label) <= 6) or label.lower() in _REF_LABELS or label.lower() in dict(_SAME_LABEL)):
+                        continue
+                    refs.setdefault(_flat(m.group(0)), " ".join(m.group(0).split()))
+            people.update(filter(None, (_surname(row[i]) for i in cols)))
+    words = [w.lower() for w in re.findall(r"[A-Za-z0-9]+", name) if (len(w) >= 4 or (len(w) == 3 and w.isupper())) and w.lower() not in _PLAIN]
+    return {"refs": refs, "people": sorted(people), "name": _flat(name), "words": words}
+
+
+def match(subject: str, projects: list[dict]) -> tuple[int, str]:
+    """(which of the projects an email with this subject most likely belongs to, why), from each project's
+    keys_of. (-1, "") when none scores MATCH_AT, or two score the same."""
+    flat, words = _flat(subject), set(_WORD_RE.findall(subject.lower()))
+    if not flat:
+        return -1, ""
+    shared_refs, shared_words, shared_people = _shared(projects, "refs"), _shared(projects, "words"), _shared(projects, "people")
+    scored = []
+    for n, keys in enumerate(projects):
+        score, why = 0, []
+        for ref, written in keys["refs"].items():
+            if ref in flat and ref not in shared_refs:      # a number two projects share (a building) tells them apart from nothing
+                score += REF_SCORE
+                why.append(written)
+        if len(keys["name"]) >= 6 and keys["name"] in flat:
+            score += NAME_SCORE
+            why.append("its name")
+        else:
+            hits = [w for w in keys["words"] if w in words and w not in shared_words]
+            score += WORD_SCORE * len(hits) + (1 if len(hits) >= 2 else 0)
+            why += [f"'{w}'" for w in hits]
+        hits = [p for p in keys["people"] if p in words and p not in shared_people]
+        score += PERSON_SCORE * len(hits)
+        why += [p.capitalize() for p in hits]
+        if score >= MATCH_AT:
+            scored.append((score, n, ", ".join(why[:3])))
+    scored.sort(key=lambda s: -s[0])
+    if not scored or (len(scored) > 1 and scored[0][0] == scored[1][0]):
+        return -1, ""
+    return scored[0][1], scored[0][2]
+
+
+def _shared(projects: list[dict], kind: str) -> set:
+    """The keys of one kind that more than one project has."""
+    seen, twice = set(), set()
+    for keys in projects:
+        for key in set(keys[kind]):
+            (twice if key in seen else seen).add(key)
+    return twice
+
+
+def sort_mail(mail: list[dict]) -> list[dict]:
+    """Each email (as toolset.outlook._recent_mail gives them) with "project" (the project it most likely belongs
+    to, as agent.projects.find_projects gives it with its number, or None) and "why"."""
+    projects = [(n, p) for n, p in enumerate(agent.projects.find_projects()[0], start=1) if p["record"]]
+    read = [(n, p, facts) for n, p in projects if isinstance(facts := agent.projects._facts(p["folder"]), dict)]
+    keyed = [keys_of(p["name"], facts["tables"]) for _, p, facts in read]
+    out = []
+    for m in mail:
+        i, why = match(m["subject"], keyed)
+        out.append({**m, "project": {**read[i][1], "number": read[i][0]} if i >= 0 else None, "why": why})
+    return out
