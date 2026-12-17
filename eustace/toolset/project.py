@@ -43,6 +43,7 @@ PF_OLD_NAME = "_project.md"      # the record's name before 2.28: read for good,
 PF_NOTES, PF_NOTES_HEADERS = "Notes for Eustace", ["Note", "Added"]      # short lines worth knowing next time
 PF_CHATS, PF_CHATS_HEADERS = "Eustace Log", ["Date", "Asked", "Changed", "Chat"]      # a line per conversation that changed something
 PF_IGNORED, PF_IGNORED_HEADERS = "Ignored Files", ["File", "Ignored"]      # loose files the user said not to list as unfiled (agent.filing)
+PF_FACTS = "PROJECT.facts.json"      # beside the record: what each document was found to say, read once (agent.connections)
 PF_MAX_NOTES, PF_NOTE_CHARS = 40, 160      # notes are never dropped unseen: past the most, the user says which go
 _PF_DONE: list[str] = []      # the changes update_project has saved since agent.memory last took them for its line
 PF_MAX_TABLE_ROWS = 2000      # a table longer than this is not a tracker table; it is left out of the file
@@ -1088,7 +1089,7 @@ def _pf_money_close(a: int, b: int) -> bool:
 
 def _pf_not_a_document(name: str) -> bool:
     """True for a file that is nobody's document: hidden, an Office lock file, or one Windows keeps for itself."""
-    return name.startswith((".", "~$")) or ":" in name or name.lower() in ("desktop.ini", "thumbs.db")
+    return name.startswith((".", "~$")) or ":" in name or name.lower() in ("desktop.ini", "thumbs.db", PF_FACTS.lower())
 
 
 def _pf_loose(folder: str, tracker: str) -> list[str]:
@@ -1128,6 +1129,25 @@ def _pf_documents(folder: str, skip: set[str]) -> tuple[list[str], list[str]]:
     return sorted(docs), loose
 
 
+def _pf_document_text(folder: str, rel: str) -> str | None:
+    """The text of one document of a project folder, or None when it is not to be read: it passes the checks
+    read_file makes (protected paths, links out of the folder, and PHI, by name and by content) or it is left."""
+    try:
+        target, err = security.paths._resolve_model_path(os.path.join(folder, rel))
+        if err or security.paths._is_sensitive_canon(target) or not security.guard._is_under(target, folder) or security.paths._check_phi_guardrail(target) \
+                or os.path.getsize(target) > PF_CHECK_MAX_BYTES:
+            return None
+        ext = os.path.splitext(target)[1].lower()
+        if ext in toolset.files._DOC_READERS:
+            text = toolset.files._DOC_READERS[ext](target)
+        else:
+            with toolset.textio._open_text_lenient(target) as f:
+                text = f.read()
+        return None if security.paths._check_phi_guardrail(target, text) else text
+    except Exception:
+        return None
+
+
 def _pf_document_money(folder: str, docs: list[str]) -> tuple[dict[int, list[str]], int, list[str]]:
     """({a dollar figure in cents: the documents that state it}, how many documents were read, what was left
     unread and why). Only figures leave this function, never a document's text. Every document passes the checks
@@ -1141,22 +1161,8 @@ def _pf_document_money(folder: str, docs: list[str]) -> tuple[dict[int, list[str
         unread.append(f"{len(docs) - PF_CHECK_MAX_FILES} document(s) past the first {PF_CHECK_MAX_FILES}")
     blocked = 0
     for rel in docs[:PF_CHECK_MAX_FILES]:
-        try:
-            target, err = security.paths._resolve_model_path(os.path.join(folder, rel))
-            if err or security.paths._is_sensitive_canon(target) or not security.guard._is_under(target, folder) or security.paths._check_phi_guardrail(target) \
-                    or os.path.getsize(target) > PF_CHECK_MAX_BYTES:
-                blocked += 1
-                continue
-            ext = os.path.splitext(target)[1].lower()
-            if ext in toolset.files._DOC_READERS:
-                text = toolset.files._DOC_READERS[ext](target)
-            else:
-                with toolset.textio._open_text_lenient(target) as f:
-                    text = f.read()
-            if security.paths._check_phi_guardrail(target, text):
-                blocked += 1
-                continue
-        except Exception:
+        text = _pf_document_text(folder, rel)
+        if text is None:
             blocked += 1
             continue
         read += 1

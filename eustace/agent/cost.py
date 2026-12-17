@@ -160,7 +160,7 @@ class _ChatRequest:
             completion = completion if isinstance(completion, int) else self.reply_chars // 4
             _USAGE.update(real=True, anchor_tokens=prompt, anchor_chars=chars)
         else:
-            prompt, completion = chars // 4 + _tools_tokens(self.kwargs["tools"]), self.reply_chars // 4
+            prompt, completion = chars // 4 + _tools_tokens(self.kwargs.get("tools") or []), self.reply_chars // 4
         for key, n in (("prompt", prompt), ("completion", completion)):
             _USAGE[key] += n
             _USAGE["turn_" + key] += n
