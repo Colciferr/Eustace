@@ -266,7 +266,7 @@ class LimitTests(Base):
             agent.loop.run_agent_turn(messages)
             self.assertGreaterEqual(time.monotonic() - began, 0.2)
             self.assertEqual(messages[-1]["content"], "Here.")
-            self.assertNotIn("System Loop Error", output())
+            self.assertNotIn(agent.loop.FAILED_HEADING, output())
             self.assertEqual(len(core.key.client.requests), 2)
 
     def test_it_is_not_waited_out_for_ever(self):
@@ -284,7 +284,7 @@ class LimitTests(Base):
             with sandbox(client=ScriptedClient(refusal, [text("never")])):
                 agent.loop.run_agent_turn(TURN())
                 self.assertEqual(len(core.key.client.requests), 1)
-                self.assertIn("System Loop Error", output())
+                self.assertIn(agent.loop.FAILED_HEADING, output())
 
     def test_a_reply_that_broke_off_partway_is_not_sent_again(self):
         def partway():

@@ -1118,6 +1118,9 @@ class _Screen(ui.view.View):
     def plain_text(self) -> str:
         return self.transcript.plain_text()
 
+    def offer(self, requests: list[str]) -> None:
+        pass   # this view shows no requests to start from: the start screen stays as short as it was
+
     def clear(self, started: bool) -> None:
         self.transcript.clear()
         self.scroll, self.started = 0, started

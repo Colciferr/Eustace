@@ -106,7 +106,9 @@ def _show_user_message(text: str, when: str = "") -> None:
         return
     core.term.console.print()
     core.term.console.print(Rule(Text(f" {when} ", style=ui.screen.THEME["dim"]) if when else "", align="right", style=ui.screen.THEME["line"]))
-    core.term.console.print(_UserMessage(security.paths._sanitize_for_display(text)))
+    typed, dropped = ui.widgets.split_dropped(text)   # files dragged in are shown by name, under what was typed
+    shown = "\n".join([typed] + [f"File: {ui.widgets.dropped_label(path)}" for path in dropped])
+    core.term.console.print(_UserMessage(security.paths._sanitize_for_display(shown)))
 
 
 class _Quit(Exception):
@@ -462,6 +464,7 @@ def _open_conversation(state: dict, messages: list[dict]) -> None:
     """Makes messages the conversation Eustace is in: what was approved, measured, listed and noted for the one
     before does not apply to it."""
     security.paths.APPROVAL_HANDLER.reset_session()
+    security.paths._DROPPED.clear()
     agent.cost._reset_usage_anchor()
     security.permissions._UNTRUSTED["sources"] = security.permissions.untrusted_from_messages(messages)
     toolset.outlook._DEV_FILES["ok"] = False
@@ -691,10 +694,14 @@ def _cmd_undo(state: dict, arg: str) -> None:
     """/undo: takes back the latest request, or offers a list to go further back when there is more than one
     thing to take back. Taking back a request of the open conversation puts back the files it changed and
     rewinds the conversation to before it. File changes from other conversations (the last 7 days) are listed
-    after those; undoing one of them only puts files back. /undo N goes back to before the N-th on the list."""
+    after those; undoing one of them only puts files back. /undo N goes back to before the N-th on the list.
+    /undo list always shows the list first, even for one thing: it is what a click on Undo sends, so that a click
+    never takes anything back by itself."""
     a = arg.strip()
+    listed = a.lower() == "list"
+    a = "" if listed else a
     if a and not a.isdigit():
-        core.term.console.print("[dim yellow]Usage: /undo \\[number][/dim yellow]")
+        core.term.console.print("[dim yellow]Usage: /undo \\[number], or /undo list[/dim yellow]")
         return
     points = _undo_points(state.get("messages") or [])
     own = {os.path.normcase(p["turn_dir"]) for p in points if p["turn_dir"]}
@@ -709,10 +716,11 @@ def _cmd_undo(state: dict, arg: str) -> None:
                       f"no file changes on record from the last {security.checkpoints.CHECKPOINT_MAX_AGE_DAYS} days.[/dim yellow]")
         return
     count = int(a) if a else 1
-    if not a and len(options) > 1:
+    if not a and (len(options) > 1 or listed):
         numbered = [(str(i), label) for i, label in enumerate(options, 1)]
         if ui.view.SCREEN is not None:
-            picked = ui.widgets._ask_menu("Go back to before which request? Newer ones are undone with it.", numbered)
+            picked = ui.widgets._ask_menu("Go back to before which request? Newer ones are undone with it." if len(numbered) > 1
+                                          else "Take this back? Esc leaves everything as it is.", numbered)
         else:
             core.term.console.print("[bold cyan]What can be taken back, newest first:[/bold cyan]")
             for key, label in numbered:

@@ -8,7 +8,7 @@ from rich.padding import Padding
 from rich.panel import Panel
 
 import eustace.ui.tips  # noqa: F401  (the module before this one: see eustace/__init__.py)
-from eustace import agent, core, security, service, toolset, ui
+from eustace import agent, core, install, security, service, toolset, ui
 
 
 def _greeting() -> str:
@@ -55,6 +55,9 @@ def _print_start_screen() -> None:
         core.term.console.print()
         core.term.console.print("  [bold yellow]DEV MODE: public Gemini API. Test data only. Never CUI / PII / PHI.[/bold yellow]")
     core.term.console.print()
+    if install.shortcut.NOTICE["text"]:   # once, at the start that made the shortcut
+        core.term.console.print(Padding(f"[green]{escape(install.shortcut.NOTICE['text'])}[/green]", (0, 2)))
+        install.shortcut.NOTICE["text"] = ""
     last = ui.tips._last_conversation_line()
     if last:
         core.term.console.print("  " + last, no_wrap=True, overflow="ellipsis")
@@ -62,6 +65,8 @@ def _print_start_screen() -> None:
         core.term.console.print("  " + _standing_rules_line(), no_wrap=True, overflow="ellipsis")
     core.term.console.print(Padding(f"{ui.tips.START_POINTERS}\n[dim]{ui.tips.AI_NOTICE}[/dim]", (0, 2)))   # a narrow window wraps it inside the margin
     core.term.console.print()
+    if ui.view.SCREEN is not None:
+        ui.view.SCREEN.offer(ui.tips.starters())
 
 
 def _print_banner() -> None:

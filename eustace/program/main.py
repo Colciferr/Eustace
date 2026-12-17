@@ -180,12 +180,41 @@ def _run_headless(asked: str | None) -> int:
 
 
 def main():
+    """Starts Eustace. In a window of its own (--window, which the shortcut passes) a start or a sitting that ends
+    in an error waits for Enter: the window closes with the program, and what went wrong would go with it."""
+    if "--window" not in core.flags._ARGS:
+        return _main()
+    try:
+        _main()
+    except SystemExit as e:
+        if e.code not in (0, None):
+            _wait_before_closing()
+        raise
+    except KeyboardInterrupt:
+        raise
+    except BaseException:
+        import traceback
+        traceback.print_exc()
+        _wait_before_closing()
+        raise SystemExit(1)
+
+
+def _wait_before_closing() -> None:
+    try:
+        input("\nPress Enter to close this window.")
+    except (EOFError, KeyboardInterrupt):
+        pass
+
+
+def _main():
     core.log._setup_logging()  # first, so nothing a library reports is ever written to the console
     if "--support" in core.flags._ARGS:
         raise SystemExit(program.support._write_support_file())
     if core.env.HEADLESS:
         raise SystemExit(_run_headless(core.flags._flag_value(core.flags._ARGS, *core.flags._PRINT_FLAGS)))
     install.startcmd._check_start_command()  # before the screen is taken over: it may have something to say, once
+    if not core.env.DEV_MODE:
+        install.shortcut._ensure_shortcuts()  # the first start puts Eustace on the desktop and in the Start menu
     ui.title._adopt_window_title()  # the tab reads "Eustace" with a star until Eustace exits
     install.font._ensure_star_font()  # before the window's font is chosen, so the first start already shows the star
     ui.star._adopt_star_font()  # before anything is printed, so the banner is drawn once, in the font it will keep

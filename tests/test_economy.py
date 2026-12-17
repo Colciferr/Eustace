@@ -664,7 +664,7 @@ class CompactionTests(Base):
         self.assertIn("read big.txt and count", final[-1]["content"])
         self.assertIn("Carry on with this request", final[-1]["content"])
         self.assertEqual(messages[-1]["content"], "finished")
-        self.assertNotIn("System Loop Error", shown)
+        self.assertNotIn(agent.loop.FAILED_HEADING, shown)
 
     def test_a_second_refusal_for_size_is_an_error_not_a_loop(self):
         too_long = ApiRefusal(400, "This model's maximum context length is 8192 tokens.")
@@ -676,7 +676,7 @@ class CompactionTests(Base):
             agent.loop.run_agent_turn(messages)
             shown = output()
         self.assertEqual(len(client.requests), 3)
-        self.assertIn("System Loop Error", shown)
+        self.assertIn(agent.loop.FAILED_HEADING, shown)
         self.assertIn("maximum context length", shown)
 
     def test_which_refusals_are_about_size(self):

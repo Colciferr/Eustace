@@ -111,6 +111,11 @@ class View:
         """Everything in the conversation, as text without colors."""
         raise NotImplementedError
 
+    def offer(self, requests: list[str]) -> None:
+        """Requests to start from, shown under an empty conversation: a click on one puts it in the box, to
+        change or send. They go when the first message is sent. A view with nothing to click shows none."""
+        raise NotImplementedError
+
     # ---- the side panel -----------------------------------------------------------------------------
 
     def side_fits(self) -> bool:
