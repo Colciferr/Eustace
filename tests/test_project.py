@@ -1,4 +1,4 @@
-"""update_project and project_status: one _project.md per project folder mirrors the tracker workbook's tables,
+"""update_project and project_status: one PROJECT.md per project folder mirrors the tracker workbook's tables,
 the two are kept in step in one approved write, hand edits on either side are found and folded in, and status
 questions are answered from the record with the day counts worked out."""
 import datetime as dt
@@ -18,7 +18,7 @@ from eustace import core, security, toolset
 from test_tracker import banner, grid, make_tracker, merges, table
 
 BOOK = os.path.join("proj", "MSL_Project_Tracker.xlsx")
-RECORD = os.path.join("proj", "_project.md")
+RECORD = os.path.join("proj", "PROJECT.md")
 TABS = ["Overview", "Action Tracker", "Timeline & History", "Specs & Contacts"]
 
 
@@ -145,11 +145,11 @@ class CreateTests(ProjectCase):
 
     def test_a_folder_with_no_tracker_keeps_a_record_alone(self):
         os.makedirs("bare")
-        self.assertIn("no _project.md and no tracker workbook", toolset.project.update_project("bare"))
+        self.assertIn("no PROJECT.md and no tracker workbook", toolset.project.update_project("bare"))
         self.assertIn("no table named 'Schedule'", toolset.project.update_project("bare", [{"table": "Schedule", "values": {"Step": "1"}}]))
         result = toolset.project.update_project("bare", [{"table": "Schedule", "values": {"Step": "1", "Name": "Survey", "Start": "2026-12-01", "End": "2026-12-12", "Done": ""}}], create=True)
         self.assertIn("Success", result)
-        with open(os.path.join("bare", "_project.md"), encoding="utf-8") as f:
+        with open(os.path.join("bare", "PROJECT.md"), encoding="utf-8") as f:
             text = f.read()
         self.assertNotIn("synced", text)
         self.assertIn("| 1 | Survey | 2026-12-01 | 2026-12-12 |", text)
@@ -163,7 +163,7 @@ class CreateTests(ProjectCase):
             make_tracker(os.path.join("two", name))
         self.assertIn("has 2 workbooks (A_Tracker.xlsx, B_Tracker.xlsx)", toolset.project.update_project("two"))
         self.assertIn("Success", toolset.project.update_project("two", tracker="B_Tracker.xlsx"))
-        with open(os.path.join("two", "_project.md"), encoding="utf-8") as f:
+        with open(os.path.join("two", "PROJECT.md"), encoding="utf-8") as f:
             self.assertIn("tracker: B_Tracker.xlsx", f.read())
         self.assertIn("Nothing to change", toolset.project.update_project("two"))      # the record now says which
 
@@ -191,7 +191,7 @@ class ChangeTests(ProjectCase):
         title, detail, diff = self.approval.calls[1]
         self.assertIn("Update project record and tracker", title)
         self.assertIn("MSL_Project_Tracker.xlsx [Specs & Contacts]", diff)
-        self.assertIn("_project.md", diff)
+        self.assertIn("PROJECT.md", diff)
         at = grid(BOOK, "Action Tracker")
         self.assertEqual(at[5][:2] + at[5][5:], ["A-02", "CLOSED", "Closed"])
         self.assertEqual(at[7], ["A-04", None, "Book outage window", None, "2026-12-15", None])
@@ -622,7 +622,7 @@ def write_record(folder, name, actions=ACTIONS, log_day="2026-12-03", schedule=S
               toolset.project._PfTable("Timeline & History", ["Date", "Milestone / Event"], [["2026-09-08", "Requirement received"], [log_day, "Customer added six drops"], ["2027-01-01", "Planned, not yet"]])]
     if schedule:
         tables.append(toolset.project._PfTable("Schedule", ["Step", "Name", "Phase", "Owner", "Start", "End", "Done"], [list(r) for r in schedule]))
-    with open(os.path.join(folder, "_project.md"), "w", encoding="utf-8") as f:
+    with open(os.path.join(folder, "PROJECT.md"), "w", encoding="utf-8") as f:
         f.write(toolset.project._pf_render({"project": name}, [], tables))
 
 
@@ -652,7 +652,7 @@ class StatusTests(unittest.TestCase):
         self.assertNotIn("Empty", result)
         self.assertIn("██████████████░░░░░░░░░░░░░░  2 of 4 done", self.shown())
         self.assertEqual(self.approval.calls, [])            # reading asks nothing and writes nothing
-        self.assertEqual(result, toolset.project.project_status(os.path.join("p", "_project.md")))
+        self.assertEqual(result, toolset.project.project_status(os.path.join("p", "PROJECT.md")))
 
     def test_who_owes_what(self):
         write_record("p", "Bldg 4410 Cabling")
@@ -682,7 +682,7 @@ class StatusTests(unittest.TestCase):
                  ["5", "Install", "2027-01-11", "2027-01-25", "", "4; Test and certify, 1"], ["6", "Step-down test", "2027-01-26", "2027-01-27", "", "5"],
                  ["7", "Closeout", "2027-02-01", "2027-02-02", "", "step-down test & step #5."]]
         os.makedirs("p")
-        with open(os.path.join("p", "_project.md"), "w", encoding="utf-8") as f:
+        with open(os.path.join("p", "PROJECT.md"), "w", encoding="utf-8") as f:
             f.write(toolset.project._pf_render({"project": "Deps"}, [], [toolset.project._PfTable("Schedule", ["Step", "Name", "Start", "End", "Done", "Depends on"], steps)]))
         lines = toolset.project.project_status("p", "schedule").splitlines()
         self.assertEqual(lines[1:6], ["1 | Survey |  | 2026-09-21 | 2026-10-02 | done",
@@ -707,7 +707,7 @@ class StatusTests(unittest.TestCase):
                                 ["A-2", "MY ACTION", "SOW", "2026-11-03", "2026-12-20", "Open", "logged call.txt"], ["A-3", "CLOSED", "Survey", "", "", "Done", ""]]),
                   toolset.project._PfTable("Timeline & History", ["Date", "Milestone / Event"], [["2026-09-14", "Kickoff"]]),
                   toolset.project._PfTable("Schedule", ["Step", "Name", "Start", "End"], [["1", "Install", "2026-01-11", "2026-01-25"]])]
-        with open(os.path.join("p", "_project.md"), "w", encoding="utf-8") as f:
+        with open(os.path.join("p", "PROJECT.md"), "w", encoding="utf-8") as f:
             f.write(toolset.project._pf_render({"project": "Bldg 1220", "tracker": "T_Tracker.xlsx"}, [], tables))
         for name, text in {"01_Key_Docs/quote.txt": "TOTAL $48,750.00, fee $75", "email one.txt": "the quote is $48,750 and CE says $1,800.",
                            "logged call.txt": "nothing", "a.txt": "", "~$lock.txt": "$46,750.00", "T_Tracker.xlsx": "", "medical_record_x.txt": "$46,750.00",
@@ -760,14 +760,14 @@ class StatusTests(unittest.TestCase):
         write_record(os.path.join("all", "Clinic"), "Clinic Phones", actions=[["C-1", "MY ACTION", "Test plan", "", "2026-12-05", "2026-12-20", "Open"]])
         os.makedirs(os.path.join("all", "New Idea"))
         os.makedirs(os.path.join("all", "Broken"))
-        with open(os.path.join("all", "Broken", "_project.md"), "w") as f:
+        with open(os.path.join("all", "Broken", "PROJECT.md"), "w") as f:
             f.write("---\nproject: x\n")
         lines = toolset.project.project_status("all", "actions").splitlines()
         self.assertEqual(lines[1:4], ["RED | Dorm 310 Fiber | 34 days ago | 20 days | 1 | CE | B-1 is 20 days past suspense; nothing logged for 34 days",
                                       "AMBER | Bldg 4410 Cabling | 4 days ago | 10 days | 3 | Ms. Okafor | A-04 is 10 days past suspense",
                                       "GREEN | Clinic Phones | 4 days ago | none | 1 | you | "])
         self.assertIn("2 of 3 projects need attention.", lines)
-        self.assertIn("No _project.md yet: New Idea.", lines)
+        self.assertIn("No PROJECT.md yet: New Idea.", lines)
         self.assertTrue(any(line.startswith("Broken: Error:") and "no closing ---" in line for line in lines))
 
     def test_the_table_of_all_projects_keeps_one_line_a_project_and_fits_the_window(self):
@@ -790,18 +790,18 @@ class StatusTests(unittest.TestCase):
             self.assertEqual("B-1 is 20 days" in rows[0], width >= 160)                    # the reason is a column in a wide window,
             self.assertIn("B-1 is 20 days past suspense; nothing", self.shown())           # and a line under the table in any other
             self.assertIn(f"| {who} |", lines[1])                                          # and the model is told all of it
-            self.assertIn("No _project.md yet: New Idea.", lines)                          # _SLIDES and _Unit Info are not projects without a record
+            self.assertIn("No PROJECT.md yet: New Idea.", lines)                          # _SLIDES and _Unit Info are not projects without a record
             self.assertNotIn("_SLIDES", self.shown())
         write_record(os.path.join("all", "_Archive"), "Old Fiber Run")                    # one that has a record is still a project
         self.assertIn("Old Fiber Run", toolset.project.project_status("all"))
 
     def test_what_cannot_be_shown(self):
         os.makedirs("empty")
-        self.assertIn("has no _project.md, and no folder inside it has one", toolset.project.project_status("empty"))
+        self.assertIn("has no PROJECT.md, and no folder inside it has one", toolset.project.project_status("empty"))
         self.assertIn("'view' must be one of: summary, actions, schedule, check", toolset.project.project_status("empty", "gantt"))
         self.assertIn("is not a project folder", toolset.project.project_status("nowhere"))
         write_record("thin", "Thin")
-        with open(os.path.join("thin", "_project.md"), "w") as f:
+        with open(os.path.join("thin", "PROJECT.md"), "w") as f:
             f.write("---\nproject: Thin\n---\n")
         self.assertIn("Thin: GREEN", toolset.project.project_status("thin"))
         self.assertIn("no open actions", toolset.project.project_status("thin", "actions"))

@@ -31,7 +31,7 @@ A user who wants their office's specifics built in can keep their own skill name
 
 Inside an organized project folder:
 
-- `_project.md`: the project's record, and what you read and write. It is a plain-text file that holds every table of the tracker under the same column headers, plus anything kept for you alone (a schedule, the date an action was opened).
+- `PROJECT.md`: the project's record, and what you read and write. (A folder set up before Eustace 2.28 has it as `_project.md`; `update_project` reads that and saves it under the new name.) It is a plain-text file that holds every table of the tracker under the same column headers, plus anything kept for you alone (a schedule, the date an action was opened).
 - `<ProjectName>_Project_Tracker.xlsx`: the same project as a workbook, for the user to read, sort, print, and edit. `update_project` keeps it in step with the record.
 - `01_Key_Docs_and_Designs\`: contracts, agreements, PWS, designs, briefing slides, screenshots, AI digests.
 - `02_Email_Traffic_PDFs\`: PDFs of email threads (`YYYY-MM-DD HHMM - Subject.pdf`). Made only when the user asks for one.
@@ -46,12 +46,12 @@ For "where is this project?", "who owes me what?", "what's on my plate?", "what'
 
 - One project: pass its folder. `view` is `summary` (where it stands), `actions` (open actions by whose court they are in), `schedule` (a bar per step, with the steps each one waits on), or `check` (what in the record needs correcting).
 - All projects at once: pass the folder that holds the project folders. Each project gets a row and a flag: red when nothing has been logged for 30 days or an action is 14 days past its suspense, amber at 14 days without a log entry or any overdue action.
-- If it says a folder has no `_project.md`, call `update_project` on that folder once to create the record from its tracker, then ask again.
+- If it says a folder has no `PROJECT.md`, call `update_project` on that folder once to create the record from its tracker, then ask again.
 - Questions that need the user's office rules (a dollar threshold, an approval step) are not in the record. See "What to ask, never guess".
 
 ## Picking up or reviewing a project (start here)
 
-1. **Bring the record up to date, then read it.** Call `update_project` on the project folder with no `changes`. It takes in anything the user changed in the tracker by hand and tells you what; pass that on in a line. Then read `_project.md` with `read_file`. Do not read the tracker workbook as well: the record holds the same tables.
+1. **Bring the record up to date, then read it.** Call `update_project` on the project folder with no `changes`. It takes in anything the user changed in the tracker by hand and tells you what; pass that on in a line. Then read `PROJECT.md` with `read_file`. Do not read the tracker workbook as well: the record holds the same tables.
 2. **Check the record against the folder.** Call `project_status` with `view` `check`. It lists dollar figures in the record that no document in the folder states, loose files that were never logged, open actions with no `Opened` date, and schedule dates that cannot be right. For each point, read the source it names, correct the record with `update_project` when the source settles it, and ask the user when it does not. Never change a figure on the strength of the list alone.
 3. **Check loose root files.** List the project folder and read any loose `.txt` notes or `.msg` emails in the project root.
 4. **Leave Outlook alone unless asked.** Search Outlook only when the user asks whether anything new has come in on the project ("anything new on this?", "check my email for this"). Then search the inbox and Sent Items with `list_inbox` by project keywords, flag any thread that is newer than the record, and offer to open it with `open_email` or have the user drag it into the project folder as a `.msg`.
@@ -86,11 +86,11 @@ Processing a drop zone:
 3. **File everything out of the root.**
    - Move `.msg` files, scratch `.txt` notes, and superseded drafts into `03_Originals_and_Archive\`. Do not convert emails to PDF unless the user asks for a PDF.
    - Move contracts, agreements, PWS, designs, and schematics into `01_Key_Docs_and_Designs\`.
-   - End state: only `_project.md` and the tracker remain in the project root.
+   - End state: only `PROJECT.md` and the tracker remain in the project root.
 
 ## Changing a project
 
-Every change to a project goes through `update_project`, which writes the record and the tracker together and asks the user once. Do not edit `_project.md` with `write_file` or `edit_file`, and do not write a project tracker with `insert_tracker_row`, `update_tracker_row`, or `update_excel`: the record would no longer match it.
+Every change to a project goes through `update_project`, which writes the record and the tracker together and asks the user once. Do not edit `PROJECT.md` with `write_file` or `edit_file`, and do not write a project tracker with `insert_tracker_row`, `update_tracker_row`, or `update_excel`: the record would no longer match it.
 
 - `changes` is a list. Each change names a `table` (a heading of the record, such as `Action Tracker` or `Timeline & History`) and gives `values`: column header and value for each cell. Put everything from one email or one request in one call.
 - **New row** (a timeline entry, a new action, a new POC, a new overview field): give the `values` for the row. A dated log keeps its date order by itself.
