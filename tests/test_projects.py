@@ -403,10 +403,13 @@ class ProjectCommandTests(Case):
         agent.sessions.save_session([{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}], name="one", quiet=True)
         state = new_state()
         self.run_command(state, "/project")
-        lines = [line.strip() for line in output().splitlines()]
-        self.assertIn("1. Alpha  1 earlier chat  (you are here)", lines)
-        self.assertIn("2. Bravo Site Move", lines)
-        self.assertIn("3. Charlie  not set up: no record yet", lines)
+        self.assertIn("Alpha  AMBER", output())                 # inside a project, /project is that project's page
+        self.assertIn("/resume 1", output())
+        self.run_command(state, "/projects")
+        rows = [" ".join(line.split()) for line in output().splitlines()]
+        self.assertTrue(any(r.startswith("1 Alpha (here) AMBER") and r.endswith(" 1") for r in rows), rows)
+        self.assertTrue(any(r.startswith("2 Bravo Site Move AMBER") for r in rows), rows)
+        self.assertTrue(any(r.startswith("3 Charlie not set up") for r in rows), rows)
 
     def test_a_number_or_words_of_the_name_move_eustace_into_the_project(self):
         alpha = make_project(self.kept, "Alpha")
@@ -417,7 +420,7 @@ class ProjectCommandTests(Case):
         self.assertIsNone(self.run_command(state, "/project 2"))
         self.assertEqual(os.getcwd(), bravo)
         self.assertIn("project `Bravo Site Move`", state["messages"][0]["content"])
-        self.assertIn("Status: AMBER", output())
+        self.assertIn("Bravo Site Move  AMBER  A-01 is 6 days past suspense", output())
         self.run_command(state, "/project alpha")
         self.assertEqual(os.getcwd(), alpha)
         self.run_command(state, "/project site move")
