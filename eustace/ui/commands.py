@@ -853,6 +853,7 @@ INBOX_USAGE = (
 )
 INBOX_SHOWN = 30
 _INBOX: list[dict] = []      # the emails /inbox last listed, by their numbers there
+_INBOX_READ = {"at": ""}     # when that was, as the time of day; "" until /inbox has listed once
 
 
 def _cmd_inbox(state: dict, arg: str) -> str | None:
@@ -867,6 +868,7 @@ def _cmd_inbox(state: dict, arg: str) -> str | None:
             core.term.console.print(f"  [yellow]The inbox could not be read: {_shown(e)}[/yellow]")
             return None
         _INBOX[:] = agent.filing.sort_mail(mail)
+        _INBOX_READ["at"] = datetime.now().strftime("%H:%M")
         if not _INBOX:
             core.term.console.print("  [dim]The inbox is empty.[/dim]")
             return None
