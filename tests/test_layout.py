@@ -100,14 +100,14 @@ class ViewInterfaceTests(unittest.TestCase):
         import importlib
         for screen in (eustace.ui.screen._Screen, importlib.import_module("eustace.ui.textual_view")._TextualView):
             self.assertTrue(issubclass(screen, eustace.ui.view.View))
-            for name in sorted(self.OFFERED - {"console", "error", "mouse", "help_keys"}):
+            for name in sorted(self.OFFERED - {"console", "error", "mouse", "help_keys", "preview"}):
                 with self.subTest(view=screen.__name__, method=name):
                     self.assertIn(name, vars(screen))
                     self.assertEqual(inspect.signature(getattr(screen, name)), inspect.signature(getattr(eustace.ui.view.View, name)))
 
     def test_every_method_of_the_interface_refuses_until_a_view_fills_it_in(self):
         bare = eustace.ui.view.View()
-        for name in sorted(self.OFFERED - {"console", "error", "mouse", "help_keys", "available"}):
+        for name in sorted(self.OFFERED - {"console", "error", "mouse", "help_keys", "preview", "available"}):
             params = inspect.signature(getattr(bare, name)).parameters.values()
             with self.subTest(method=name), self.assertRaises(NotImplementedError):
                 getattr(bare, name)(*[None for p in params if p.default is p.empty])

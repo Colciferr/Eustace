@@ -14,7 +14,7 @@ from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
-import eustace.ui.screen  # noqa: F401  (the module before this one: see eustace/__init__.py)
+import eustace.ui.preview  # noqa: F401  (the module before this one: see eustace/__init__.py)
 from eustace import agent, core, security, service, toolset, ui
 
 
@@ -472,6 +472,7 @@ def _open_conversation(state: dict, messages: list[dict]) -> None:
     toolset.todo._TODO["seen"] = None   # the user's list stays; what the model has read of it belonged to the other conversation
     security.checkpoints._TURN["request"] = ""
     security.checkpoints._ACTIVITY.update(using=[], changed=[])
+    ui.preview.reset()
 
 
 def _cmd_resume(state: dict, arg: str) -> None:
@@ -811,6 +812,94 @@ def _cmd_scratchpad(state: dict, arg: str) -> None:
     else:
         core.term.console.print("  [dim]No notes yet. During longer work Eustace writes what it is assuming, what it has found, "
                       "and what it still has to ask here.[/dim]")
+
+
+PREVIEW_USAGE = (
+    "  [dim]/preview <file> shows a workbook, CSV file, deck or Word document. /preview next, prev, or a number goes to "
+    "another sheet or slide (a sheet's name works too). /preview open opens a read-only copy in Excel, PowerPoint or "
+    "Word. /preview off puts the pane away, and Ctrl+P does the same.[/dim]")
+
+
+def _preview_file(typed: str) -> tuple[str | None, str]:
+    """(the full path of the file /preview was given, "") or (None, why it cannot be shown; "" when there is no
+    such file). ~ and %NAME% are taken as /cd takes them."""
+    try:
+        target = security.paths._canonical_path(_typed_folder(typed))
+    except (OSError, ValueError) as e:
+        return None, f"That path cannot be used ({e})."
+    if not os.path.isfile(target):
+        return None, ""
+    shown = security.paths._visible_controls(os.path.basename(target))
+    if security.paths._is_sensitive_canon(target, reading=True):
+        return None, f"{shown} is a protected file, which Eustace does not open."
+    if ui.preview.kind_of(target) is None:
+        return None, f"The preview draws Excel workbooks, CSV files, PowerPoint decks and Word documents; {shown} is none of those."
+    return target, ""
+
+
+def _cmd_preview(state: dict, arg: str) -> None:
+    """/preview: the pane beside the conversation that shows the workbook, deck or document Eustace is working
+    on. The user's own command: it shows a file they name, moves about in the one shown, or opens a read-only
+    copy in its own program. Nothing of it reaches the model, and the file is only ever read."""
+    word, pane = arg.strip(), ui.preview.PANE
+    low = word.lower()
+    can_show = ui.view.SCREEN is not None and ui.view.SCREEN.preview
+    say = core.term.console.print
+    redraw = lambda: ui.view.SCREEN.invalidate() if ui.view.SCREEN is not None else None
+    if low in ("", "on", "off", "hide", "show"):
+        on = low in ("on", "show") or (not low and not ui.preview.preview_wanted())
+        if not low and ui.preview.preview_wanted() and can_show and ui.preview._WATCH["path"] is None:
+            say("  [dim]The preview is on. It shows up when Eustace changes a workbook, deck or document.[/dim]\n" + PREVIEW_USAGE)
+            return
+        ui.preview.set_wanted(on)
+        if not on:
+            say("  [dim cyan]✓ The preview is put away.[/dim cyan] [dim]/preview on, or Ctrl+P, brings it back.[/dim]")
+        elif not can_show:
+            say("  [dim cyan]✓ The preview is on,[/dim cyan] [dim]but this screen cannot show it: it is part of Eustace's current "
+                "full-screen view. /preview open still opens a copy of the file.[/dim]")
+        else:
+            say("  [dim cyan]✓ The preview is on.[/dim cyan]\n" + PREVIEW_USAGE)
+        return
+    if low == "help":
+        say(PREVIEW_USAGE)
+        return
+    if low == "open":
+        path = ui.preview._WATCH["path"]
+        if not path:
+            say("  [dim yellow]There is no file in the preview yet. /preview <file> shows one.[/dim yellow]")
+            return
+        opened, said = ui.preview.open_copy(path)
+        say(f"  [green]✓ {escape(said)}[/green]" if opened else f"  [yellow]{escape(said)}[/yellow]")
+        return
+    shot = pane.state["shot"] if pane.state else None
+    moved = None
+    if low in ("next", "prev", "previous", "back") or low.isdigit():
+        if shot is None:
+            say("  [dim yellow]There is nothing in the preview to move about in yet.[/dim yellow]")
+            return
+        moved = pane.go(int(low) - 1) if low.isdigit() else pane.step(1 if low == "next" else -1)
+    else:
+        target, why = _preview_file(word)
+        if target is not None:
+            ui.preview.set_wanted(True)
+            ui.preview.watch(target)
+            say(f"  [dim cyan]✓ Showing {escape(security.paths._visible_controls(os.path.basename(target)))} in the preview.[/dim cyan]"
+                + ("" if can_show else " [dim]This screen cannot show the pane; /preview open opens a copy instead.[/dim]"))
+            return
+        if why:
+            say(f"  [yellow]{escape(why)}[/yellow]")
+            return
+        names = [sheet.name.lower() for sheet in shot.sheets] if shot is not None and shot.kind == "sheet" else []
+        matches = [i for i, name in enumerate(names) if name == low] or [i for i, name in enumerate(names) if low in name]
+        if len(matches) != 1:
+            say(f"  [dim yellow]There is no file {escape(security.paths._visible_controls(word))}"
+                + (", and no one sheet by that name" if names else "") + ".[/dim yellow]\n" + PREVIEW_USAGE)
+            return
+        moved = pane.go(matches[0])
+    redraw()
+    if not moved:
+        what = "sheet" if shot.kind == "sheet" else "slide" if shot.kind == "slides" else "part"
+        say(f"  [dim yellow]There is no such {what}: the file has {pane.count()}.[/dim yellow]")
 
 
 TODO_USAGE = (
