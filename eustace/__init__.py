@@ -9,7 +9,7 @@ and "python -m eustace" gets there through __main__.py). The code is in eight gr
     security   protected paths, the audit log, the approval prompt, permissions, checkpoints for /undo
     toolset    the tools the model can call, one module for each kind of work
     agent      the system prompt, tool groups, cost, skills, the agent loop, compaction, saved conversations
-    ui         the full-screen view, the star, the status line, slash commands, tips, the start screen
+    ui         the full-screen view, the preview pane, the star, the status line, slash commands, tips, the start screen
     program    the support file, the session loop, a run with -p, and main()
 
 Two rules keep this working as one program:
@@ -42,7 +42,7 @@ MODULES = (
     "toolset.emailpdf", "toolset.skilltool", "toolset.plan", "toolset.notes", "toolset.charts", "toolset.todo",
     "toolset.web", "toolset.report", "agent.prompt", "agent.groups", "agent.cost", "agent.trim", "agent.skills",
     "ui.esc", "agent.calls", "ui.star", "ui.title", "ui.status", "agent.loop", "agent.compact",
-    "agent.sessions", "ui.widgets", "ui.view", "ui.screen", "ui.commands", "ui.skillify", "ui.tips", "ui.startscreen", "program.support",
+    "agent.sessions", "ui.widgets", "ui.view", "ui.screen", "ui.preview", "ui.commands", "ui.skillify", "ui.tips", "ui.startscreen", "program.support",
     "program.main",
 )
 

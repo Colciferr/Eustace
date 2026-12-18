@@ -249,6 +249,10 @@ def _completions_for(text: str) -> list[tuple[str, int, str]]:
     cd = re.fullmatch(r"/cd[ \t]+(.*)", text, re.IGNORECASE)
     if cd:   # the whole rest of the line is the folder, spaces and all
         return [(path, -len(cd.group(1)), "") for path in _complete_folders(cd.group(1))]
+    preview = re.fullmatch(r"/preview[ \t]+(.*)", text, re.IGNORECASE)
+    if preview:   # a file the pane can draw, or a folder on the way to one
+        return [(path, -len(preview.group(1)), "") for path in _complete_paths(preview.group(1))
+                if path.endswith(os.sep) or ui.preview.kind_of(path)]
     at = re.search(r"(?:^|\s)@([^\s@]*)$", text)
     if at:
         return [(path, -len(at.group(1)), "") for path in _complete_paths(at.group(1))]

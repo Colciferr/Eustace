@@ -186,6 +186,7 @@ def sandbox(client=None, approval=None):
     security.checkpoints._TURN.pop("stop", None)
     toolset.todo._TODO.update(items=[], before=None, stamp=None, seen=None)   # the user's list is read from this test's home
     toolset.notes._PAD.clear()         # notes an earlier test left on the scratchpad
+    ui.preview.reset()                 # ... and the file an earlier test left in the preview pane
     # ... and the conversation file it was writing: its title would otherwise name this test's conversations
     agent.sessions._CARRIED.update(name=agent.sessions.AUTOSAVE_NAME, title="", continues="", written=None)
     ui.tips._TIPS.update(used=None, told=None, given=False)               # ... and so is what the user has been told
