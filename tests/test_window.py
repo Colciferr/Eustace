@@ -309,7 +309,7 @@ class HomeTests(WindowCase):
             kept = os.path.join(ws, "Projects")
             os.makedirs(kept)
             keep_in(kept)
-            folder = make_project(kept, "Wireless <img src=x onerror=alert(1)>")
+            folder = make_project(kept, "Wireless &lt;b&gt; & co")
             view, page = self.start(lambda view: view.read_input())
             page.until(lambda s: s["mode"] == "input")
             status, home = self.get(view, "home")
@@ -317,7 +317,7 @@ class HomeTests(WindowCase):
             self.assertEqual(home["today"]["day"], "2026-12-07")
             self.assertIsNone(home["today"]["meetings"])                 # Outlook is asked on the session's thread only
             rows = home["board"]["rows"]
-            self.assertEqual([(r["name"], r["set_up"]) for r in rows], [("Wireless <img src=x onerror=alert(1)>", True)])
+            self.assertEqual([(r["name"], r["set_up"]) for r in rows], [("Wireless &lt;b&gt; & co", True)])
             late = home["today"]["overdue"]
             self.assertTrue(late and all(item["number"] == 1 for item in late))
             self.assertTrue(home["greeting"])
