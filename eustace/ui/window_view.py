@@ -258,7 +258,8 @@ def inbox_data() -> dict:
     thread only, by the typed command /inbox; this reads what that left, and asks Outlook nothing."""
     clean = security.paths._visible_controls
     projects = [{"number": n, "name": clean(p["name"])} for n, p in enumerate(agent.projects.find_projects()[0], start=1) if p["record"]]
-    return {"read_at": ui.commands._INBOX_READ["at"], "projects": projects, "most": ui.commands.INBOX_SHOWN,
+    drafts = [{"n": n, "when": ui.commands._draft_when(m), "subject": clean(agent.projects._cell(m["subject"]))} for n, m in enumerate(list(ui.commands._DRAFTS), start=1)]
+    return {"read_at": ui.commands._INBOX_READ["at"], "projects": projects, "most": ui.commands.INBOX_SHOWN, "drafts": drafts, "drafts_at": ui.commands._DRAFTS_READ["at"],
             "emails": [{"n": n, "received": str(m["received"])[:16], "subject": clean(agent.projects._cell(m["subject"])), "unread": bool(m["unread"]),
                         "project": m["project"]["number"] if m["project"] else 0, "why": clean(m["why"]),
                         "usable": bool(re.fullmatch(r"[0-9A-Fa-f]{16,}", str(m["entry_id"])))} for n, m in enumerate(list(ui.commands._INBOX), start=1)]}
@@ -1539,12 +1540,22 @@ function drawInbox(d) {
   root.appendChild(el("div", "sub", (d.read_at ? "Your " + d.emails.length + " newest emails as of " + d.read_at + ", each beside the project its subject line points to. "
     : "Not read yet since Eustace opened. Reading lists your " + d.most + " newest emails, each beside the project its subject line points to. ")
     + "Eustace is given the subject lines and times only, never who wrote an email or what it says."));
-  if (!d.read_at) return;
-  const yes = d.emails.filter(m => m.project), no = d.emails.filter(m => !m.project);
-  if (!d.emails.length) root.appendChild(el("div", "empty", "The inbox is empty."));
-  if (yes.length) root.appendChild(group("Beside a project", yes.length, yes.map(m => mailRow(m, d))));
-  if (no.length) root.appendChild(group("No project found", no.length, no.map(m => mailRow(m, d))));
-  if (d.emails.length && !d.projects.length) root.appendChild(el("div", "empty", "No project has a record yet, so there is nothing to sort into."));
+  if (d.read_at) {
+    const yes = d.emails.filter(m => m.project), no = d.emails.filter(m => !m.project);
+    if (!d.emails.length) root.appendChild(el("div", "empty", "The inbox is empty."));
+    if (yes.length) root.appendChild(group("Beside a project", yes.length, yes.map(m => mailRow(m, d))));
+    if (no.length) root.appendChild(group("No project found", no.length, no.map(m => mailRow(m, d))));
+    if (d.emails.length && !d.projects.length) root.appendChild(el("div", "empty", "No project has a record yet, so there is nothing to sort into."));
+  }
+  const dhead = el("div", "head"); dhead.style.marginTop = "22px"; dhead.appendChild(el("h1", "", "Drafts"));
+  const dread = el("button", "", d.drafts_at ? "Read again" : "Read the drafts"); dread.id = "draftsread"; dhead.appendChild(dread);
+  root.appendChild(dhead);
+  root.appendChild(el("div", "sub", (d.drafts_at ? "The drafts waiting in Outlook as of " + d.drafts_at + ". " : "The drafts waiting in Outlook, not read yet since Eustace opened. ")
+    + "Eustace never sends an email: open a draft, then finish and send it yourself in Outlook."));
+  if (d.drafts_at) root.appendChild(group("Waiting in Outlook", d.drafts.length, d.drafts.map(m => {
+    const r = el("div", "row setrow"), text = el("div"); text.appendChild(el("div", "what", m.subject || "(no subject)")); if (m.when) text.appendChild(el("div", "more", m.when)); r.appendChild(text);
+    const b = el("button", "", "Open in Outlook"); b.dataset.draft = m.n; r.appendChild(b); return r;
+  }), "No drafts are waiting."));
 }
 function drawActivity(d) {
   const root = $("homein"); root.textContent = "";
@@ -1596,7 +1607,10 @@ $("homein").addEventListener("change", e => {   // a project chosen for an email
 });
 $("homein").addEventListener("click", e => {
   if (e.target.closest("#back")) { homeAt = null; return loadHome(); }
-  if (e.target.closest("#mailread")) { if (S.mode === "input") send("/inbox", true); return; }     // stays here: the list is drawn again when the command is done
+  if (e.target.closest("#mailread")) { if (S.mode === "input") send("/inbox", true); return; }
+  if (e.target.closest("#draftsread")) { if (S.mode === "input") send("/drafts", true); return; }
+  const draft = e.target.closest("[data-draft]");
+  if (draft) { if (S.mode === "input" && Number(draft.dataset.draft)) send("/drafts " + Number(draft.dataset.draft), true); return; }     // stays here: the list is drawn again when the command is done
   const mail = e.target.closest("[data-mail]");
   if (mail) {
     const to = mail.closest(".mailrow").querySelector("select").value;

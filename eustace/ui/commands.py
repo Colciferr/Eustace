@@ -912,6 +912,58 @@ def _cmd_inbox(state: dict, arg: str) -> str | None:
     return None
 
 
+DRAFTS_USAGE = (
+    "/drafts        the drafts waiting in Outlook, newest first\n"
+    "/drafts 2      open draft 2 in Outlook, to finish and send it yourself"
+)
+DRAFTS_SHOWN = 20
+_DRAFTS: list[dict] = []     # the drafts /drafts last listed, by their numbers there
+_DRAFTS_READ = {"at": ""}    # when that was, as the time of day; "" until /drafts has listed once
+
+
+def _draft_when(m: dict) -> str:
+    """When a draft was last saved, or "" (Outlook gives an unsent email a date far in the future)."""
+    when = str(m["received"])[:16]
+    return when if when[:1] in "12" and when[:4] < "2200" else ""
+
+
+def _cmd_drafts(state: dict, arg: str) -> None:
+    """/drafts: the drafts waiting in Outlook, and /drafts N to put one on the screen. Eustace never sends an email:
+    a draft is finished and sent by the user, in Outlook. It runs when typed, never by itself."""
+    words = arg.lower().split()
+    if not words:
+        try:
+            _, ns = toolset.outlook._get_outlook_ns()
+            mail, _ = toolset.outlook._recent_mail(toolset.mailsetup._mail_folder(ns, "Drafts"), DRAFTS_SHOWN)
+        except Exception as e:
+            core.term.console.print(f"  [yellow]The drafts could not be read: {_shown(e)}[/yellow]")
+            return None
+        _DRAFTS[:] = mail
+        _DRAFTS_READ["at"] = datetime.now().strftime("%H:%M")
+        if not _DRAFTS:
+            core.term.console.print("  [dim]No drafts are waiting in Outlook.[/dim]")
+            return None
+        core.term.console.print(f"[bold cyan]Drafts[/bold cyan] [dim]({len(_DRAFTS)} waiting in Outlook, newest first; /drafts and a number opens one there)[/dim]")
+        rows = [(f"[bold]{n}[/bold]", f"[dim]{_shown(_draft_when(m))}[/dim]", _shown(agent.projects._cell(m["subject"]))) for n, m in enumerate(_DRAFTS, start=1)]
+        core.term.console.print(_fitted(rows, 2, right=(0,), indent=2))
+        return None
+    if len(words) == 1 and words[0].isdigit():
+        if not 1 <= int(words[0]) <= len(_DRAFTS):
+            core.term.console.print(f"  [dim yellow]There is no draft {words[0]} in the list. /drafts lists them.[/dim yellow]")
+            return None
+        m = _DRAFTS[int(words[0]) - 1]
+        try:
+            _, ns = toolset.outlook._get_outlook_ns()
+            ns.GetItemFromID(m["entry_id"]).Display()
+        except Exception as e:
+            core.term.console.print(f"  [yellow]The draft could not be opened: {_shown(e)}[/yellow] [dim](/drafts lists them again)[/dim]")
+            return None
+        core.term.console.print(f"  [green]✓[/green] Opened in Outlook: {_shown(agent.projects._cell(m['subject']))} [dim](sending it is yours to do there)[/dim]")
+        return None
+    core.term.console.print(escape(DRAFTS_USAGE))
+    return None
+
+
 CONNECTIONS_USAGE = (
     "/connections           what the facts in your projects' documents add up to: clashes, tight dates, a tracker left behind\n"
     "/connections read      have this project's new documents read for their facts (one request each; the count is shown first)\n"
