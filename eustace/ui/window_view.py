@@ -342,6 +342,11 @@ class _Server(http.server.ThreadingHTTPServer):
         socketserver.TCPServer.server_bind(self)
         self.server_name, self.server_port = "127.0.0.1", self.server_address[1]
 
+    def handle_error(self, request, client_address) -> None:
+        # a page that went away in the middle of a request is no news; the standard server would print its traceback over the console
+        if not isinstance(sys.exc_info()[1], OSError):
+            super().handle_error(request, client_address)
+
     @property
     def origin(self) -> str:
         return f"http://127.0.0.1:{self.server_port}"
@@ -1022,7 +1027,7 @@ padding:5px 8px;text-align:left;overflow:hidden;font-size:12.5px;line-height:1.3
 .find .tag{color:var(--c);font-size:.8em;font-weight:700;letter-spacing:.04em;text-transform:uppercase;display:flex;justify-content:space-between;gap:2px 8px;flex-wrap:wrap}
 .find .tag span{color:var(--dim);font-weight:400;text-transform:none;letter-spacing:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .find button.title{display:block;border:0;padding:0;background:none;color:var(--strong);font-weight:600;text-align:left;margin:2px 0}
-.find p{margin:4px 0 6px;font-size:.92em;overflow-wrap:anywhere}
+.find p{margin:4px 0 6px;font-size:.92em;overflow-wrap:anywhere;max-height:12em;overflow:hidden}
 .chips{display:flex;flex-wrap:wrap;gap:5px}
 .chips button{font-size:.82em;padding:1px 8px;border-left:3px solid var(--c);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .find .task{margin-top:8px;padding-top:8px;border-top:1px solid var(--line);font-size:.92em}

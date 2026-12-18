@@ -457,6 +457,21 @@ class ConnectionsScreenTests(WholeSittingTests):
         self.assertEqual(sorted(i for link in got["links"] for i in link["items"]), [docs.index("007.txt"), docs.index("009.txt")])
         self.assertEqual(len(got["near"]), 5)
 
+    def test_facts_that_cannot_be_read_are_said_on_the_screen(self):
+        def broken():
+            raise ValueError("bad \x1b[31mfacts\u202e")
+        with sandbox(client=ScriptedClient(), approval=RecordingApproval()), mock.patch.object(wv.agent.connections, "items", broken):
+            view, page = self.start(lambda view: view.read_input())
+            page.until(lambda s: s["mode"] == "input")
+            status, got = self.get(view, "connections")
+            self.assertEqual(status, 200)
+            self.assertTrue(got["error"].startswith("ValueError: bad "), got)
+            self.assertNotIn("\x1b", got["error"])
+            self.assertNotIn("\u202e", got["error"])
+            page.post("send", {"text": "/exit"})
+            self.ended()
+        self.assertIn('"Connections could not be read: " + data.error', wv.PAGE)
+
     def test_the_screen_draws_with_text_only_and_changes_nothing_itself(self):
         script = wv.PAGE.split("// ---- connections:")[1].split("let told = 0;")[0]
         self.assertNotIn("innerHTML", script)
