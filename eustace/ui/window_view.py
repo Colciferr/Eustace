@@ -225,6 +225,18 @@ def settings_data() -> dict:
 ACTIVITY_SHOWN = 40             # requests on the Activity screen
 
 
+def skills_data() -> dict:
+    """The skills loaded for this folder, each with the details it asks for, and the ones that did not load and
+    why. Running one is the typed shortcut (/name and the details, one to a line), as if the user had typed it."""
+    clean = security.paths._visible_controls
+    skills = [{"name": clean(s["name"]), "description": clean(s["description"]), "where": clean(security.checkpoints._friendly_folder(s["dir"])),
+               "parameters": [{"label": clean(p["label"]), "ask": clean(p["ask"]), "options": [clean(o) for o in p["options"]], "default": clean(p["default"]),
+                               "required": bool(p["required"])} for p in s.get("parameters") or []]}
+              for s in list(agent.skills.SKILLS.values()) if agent.skills.SKILL_NAME_RE.fullmatch(s["name"])]
+    problems = [{"name": clean(str(name)), "why": clean(str(p.get("why", ""))), "fix": clean(str(p.get("fix", "")))} for name, p in list(agent.skills.SKILL_PROBLEMS.items())]
+    return {"skills": skills, "problems": problems}
+
+
 def activity_data() -> dict:
     """Every request that changed files in the last days (eustace/security/checkpoints.py keeps their earlier
     versions), newest first: when, what was asked, and each file with its folder, its project, and whether it was
@@ -454,6 +466,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 self.json(home_data)
             elif where == "settings":
                 self.json(settings_data)
+            elif where == "skills":
+                self.json(skills_data)
             elif where == "activity":
                 self.json(activity_data)
             elif where == "inbox":
@@ -1007,6 +1021,9 @@ button.row:hover{background:var(--raised);border-color:var(--line)}
 .setrow{display:flex;gap:12px;align-items:center;justify-content:space-between}
 .setrow>div{min-width:0;overflow-wrap:anywhere}
 .setrow button{flex:0 0 auto}
+.skillrow{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr);gap:12px;align-items:center;cursor:text}
+.skillrow input{font:inherit;color:var(--strong);background:var(--ground);border:1px solid var(--line);border-radius:8px;padding:5px 10px;width:100%}
+.skillrow .more{white-space:normal}
 .mailrow{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 12px;align-items:center}
 .mailrow .acts{display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end}
 .mailrow .acts button{padding:2px 9px;font-size:.9em}
@@ -1133,12 +1150,11 @@ max-height:260px;overflow-y:auto;box-shadow:0 6px 24px rgba(0,0,0,.35);z-index:5
 <body>
 <div id="top">
   <span class="name"><b>&#10022;</b>Eustace</span>
-  <span id="tabs"><button id="tab-home">Home</button><button id="tab-talk" class="on">Conversation</button><button id="tab-mail">Inbox</button><button id="tab-map">Connections</button><button id="tab-log">Activity</button><button id="tab-set">Settings</button></span>
+  <span id="tabs"><button id="tab-home">Home</button><button id="tab-talk" class="on">Conversation</button><button id="tab-mail">Inbox</button><button id="tab-map">Connections</button><button id="tab-log">Activity</button><button id="tab-skills">Skills</button><button id="tab-set">Settings</button></span>
   <button data-send="/new" title="Start a new conversation">New</button>
   <button data-send="/resume" title="Go back to an earlier conversation">Earlier</button>
   <button data-send="/help" title="What Eustace can do">Help</button>
   <button id="details" title="Show what each action did">Details</button>
-  <button id="theme" title="Light or dark colors">Light</button>
   <span id="where"></span>
   <span id="facts"></span>
 </div>
@@ -1379,10 +1395,9 @@ $("talk").addEventListener("click", e => {
 $("details").addEventListener("click", () => { $("details").classList.toggle("on", document.body.classList.toggle("details")); });
 function theme(light) {
   if (light) document.documentElement.dataset.theme = "light"; else delete document.documentElement.dataset.theme;
-  $("theme").textContent = light ? "Dark" : "Light";
+  for (const b of document.querySelectorAll("[data-theme-switch]")) b.textContent = light ? "Use dark colors" : "Use light colors";
   try { localStorage.setItem("eustace-theme", light ? "light" : "dark"); } catch (e) {}
 }
-$("theme").addEventListener("click", () => theme(document.documentElement.dataset.theme !== "light"));
 try { theme(localStorage.getItem("eustace-theme") === "light"); } catch (e) {}
 
 // ---- home: today, the projects, one project. Everything from a record is put in as text, never as HTML ----
@@ -1505,6 +1520,8 @@ function drawSettings(d) {
     line("What Eustace can do", "Examples of each kind of work", "Show", "/tips"),
     line("Commands and keys", "Everything that can be typed or pressed", "Show", "/help"),
     line("Version " + d.version, "To update, close Eustace and run: eustace --update"),
+    (() => { const r = line("Colors", "Light or dark, kept for this PC", "Use light colors"); const b = r.querySelector("button"); delete b.dataset.command; b.dataset.themeSwitch = "1";
+             b.textContent = document.documentElement.dataset.theme === "light" ? "Use dark colors" : "Use light colors"; return r; })(),
     line("Where Eustace opens", d.view === "window" ? "In this window. eustace --terminal opens it in the terminal for one run." : "In this window for this run. Your settings name another view for the next start.")]));
   const auto = d.elevated ? line("Auto mode", "Off, and not available while Eustace runs as Administrator")
     : line("Auto mode", d.auto ? "On: file reads and writes, and commands that only look things up, run without asking" : "Off: Eustace asks before it writes a file or runs a command",
@@ -1579,12 +1596,40 @@ function drawActivity(d) {
   }
   if (d.entries.length >= d.most) root.appendChild(el("div", "empty", "Only the newest " + d.most + " requests are shown."));
 }
+let lists = 0;
+function drawSkills(d) {
+  const root = $("homein"); root.textContent = "";
+  if (!d || d.error) { root.appendChild(el("div", "empty", "The skills could not be shown" + (d ? ": " + d.error : "."))); return; }
+  const head = el("div", "head"); head.appendChild(el("h1", "", "Skills"));
+  const again = el("button", "", "Look again"); again.id = "skillsread"; again.title = "Reads the skill folders again, so a skill added or corrected since Eustace opened shows"; head.appendChild(again);
+  root.appendChild(head);
+  root.appendChild(el("div", "sub", "A skill is a saved way of doing one kind of work. Fill in what it asks for and run it; it starts in the conversation as if you had typed its shortcut."));
+  if (!d.skills.length) root.appendChild(el("div", "empty", "No skills are loaded for this folder. After a piece of work you would do again, /skillify keeps how it was done as a skill."));
+  for (const s of d.skills) {
+    const rows = [];
+    const fields = s.parameters.length ? s.parameters : [{label: "", ask: "Anything to add (optional)", options: [], default: "", required: false}];
+    for (const p of fields) {
+      const r = el("label", "row skillrow"), input = el("input");
+      r.appendChild(el("span", "more", p.ask + (p.required ? " (needed)" : "")));
+      input.type = "text"; input.autocomplete = "off"; input.dataset.label = p.label; input.value = p.default; input.required = p.required; input.maxLength = 500;
+      if (p.options.length) { const list = el("datalist"); list.id = "opts" + (++lists); for (const o of p.options) list.appendChild(new Option(o, o)); input.setAttribute("list", list.id); r.appendChild(list); }
+      r.appendChild(input); rows.push(r);
+    }
+    const foot = el("div", "row setrow"), run = el("button", "main", "Run /" + s.name); run.dataset.skill = s.name;
+    run.disabled = fields.some(p => p.required && !p.default);
+    foot.appendChild(el("div", "more", s.where)); foot.appendChild(run); rows.push(foot);
+    const g = group("/" + s.name, null, rows); g.classList.add("skill");
+    g.insertBefore(el("div", "row", s.description), g.children[1]);
+    root.appendChild(g);
+  }
+  if (d.problems.length) root.appendChild(group("Not loaded", d.problems.length, d.problems.map(p => { const r = el("div", "row"); r.appendChild(el("div", "what", p.name)); r.appendChild(el("div", "more", p.why + ". " + p.fix)); return r; })));
+}
 let screen = "talk";
 function loadHome() {
   const at = homeAt, on = screen;
   if (on === "map") return loadMap();
-  const what = on === "set" ? "settings" : on === "mail" ? "inbox" : on === "log" ? "activity" : at == null ? "home" : "project/" + at;
-  fetch(base + what).then(r => r.json()).then(data => { if (at === homeAt && on === screen) (on === "set" ? drawSettings : on === "mail" ? drawInbox : on === "log" ? drawActivity : at == null ? drawHome : drawProject)(data); })
+  const what = on === "set" ? "settings" : on === "mail" ? "inbox" : on === "log" ? "activity" : on === "skills" ? "skills" : at == null ? "home" : "project/" + at;
+  fetch(base + what).then(r => r.json()).then(data => { if (at === homeAt && on === screen) (on === "set" ? drawSettings : on === "mail" ? drawInbox : on === "log" ? drawActivity : on === "skills" ? drawSkills : at == null ? drawHome : drawProject)(data); })
     .catch(() => {});
 }
 function show(tab) {
@@ -1592,7 +1637,7 @@ function show(tab) {
   if (side && screen !== tab && tab !== "map") $("homein").textContent = "";
   screen = tab;
   document.body.classList.toggle("home", side); document.body.classList.toggle("map", tab === "map");
-  for (const name of ["home", "talk", "mail", "map", "log", "set"]) $("tab-" + name).classList.toggle("on", tab === name);
+  for (const name of ["home", "talk", "mail", "map", "log", "skills", "set"]) $("tab-" + name).classList.toggle("on", tab === name);
   if (side) loadHome(); else { measure(); toEnd(); }
 }
 $("tab-home").addEventListener("click", () => { homeAt = null; show("home"); });
@@ -1601,11 +1646,28 @@ $("tab-set").addEventListener("click", () => show("set"));
 $("tab-map").addEventListener("click", () => show("map"));
 $("tab-mail").addEventListener("click", () => show("mail"));
 $("tab-log").addEventListener("click", () => show("log"));
+$("tab-skills").addEventListener("click", () => show("skills"));
+$("homein").addEventListener("input", e => {   // a skill runs once each detail it cannot start without has an answer
+  const g = e.target.closest(".skill"); if (!g) return;
+  g.querySelector("[data-skill]").disabled = [...g.querySelectorAll("input[required]")].some(i => !i.value.trim());
+});
+$("homein").addEventListener("keydown", e => {
+  if (e.key === "Enter" && e.target.closest(".skill input")) { e.preventDefault(); e.target.closest(".skill").querySelector("[data-skill]").click(); }
+});
 $("homein").addEventListener("change", e => {   // a project chosen for an email: its buttons work once there is one
   const row = e.target.closest(".mailrow"); if (!row) return;
   for (const b of row.querySelectorAll("button")) b.disabled = !e.target.value || b.dataset.needs === "id";
 });
 $("homein").addEventListener("click", e => {
+  if (e.target.closest("[data-theme-switch]")) return theme(document.documentElement.dataset.theme !== "light");
+  if (e.target.closest("#skillsread")) { if (S.mode === "input") send("/skills", true); return; }
+  const run = e.target.closest("[data-skill]");
+  if (run) {
+    // the shortcut as it would be typed: /name, then each detail that has an answer as "Label: answer", one to a line
+    const lines = [...run.closest(".group").querySelectorAll("input")].map(i => [i.dataset.label, i.value.replace(/\s+/g, " ").trim()]).filter(v => v[1]).map(v => v[0] ? v[0] + ": " + v[1] : v[1]);
+    if (S.mode === "input" && !run.disabled) send("/" + run.dataset.skill + (lines.length ? " " + lines.join("\n") : ""));
+    return;
+  }
   if (e.target.closest("#back")) { homeAt = null; return loadHome(); }
   if (e.target.closest("#mailread")) { if (S.mode === "input") send("/inbox", true); return; }
   if (e.target.closest("#draftsread")) { if (S.mode === "input") send("/drafts", true); return; }
