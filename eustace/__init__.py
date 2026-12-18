@@ -48,4 +48,4 @@ MODULES = (
 )
 
 # Modules loaded only when they are needed, outside the order above.
-LAZY_MODULES = ("ui.textual_view",)
+LAZY_MODULES = ("ui.textual_view", "ui.window_view")

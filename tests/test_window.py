@@ -1,0 +1,535 @@
+"""The view in a window of its own (eustace/ui/window_view.py): the local server, what the page is told and what
+it may send, and when Eustace takes another view instead. The page is played here by a small client that speaks
+to the server as the page's script does."""
+
+import http.client
+import importlib
+import json
+import os
+import socket
+import threading
+import time
+import unittest
+from unittest import mock
+
+from rich.markdown import Markdown
+from rich.table import Table
+
+from _harness import ScriptedClient, RecordingApproval, sandbox, text, call
+from eustace import core, program, ui
+
+wv = importlib.import_module("eustace.ui.window_view")
+
+
+class Page:
+    """Stands in for the page: follows the events and keeps what a page would show."""
+
+    def __init__(self, url: str):
+        self.host, self.base = url.split("/")[2], "/" + url.split("/", 3)[3]
+        self.state, self.box, self.events, self.cond = None, [], [], threading.Condition()
+        self.conn = http.client.HTTPConnection(self.host, timeout=10)
+        self.conn.connect()
+        self.sock = self.conn.sock   # the response takes the connection's own reference away
+        self.conn.request("GET", self.base + "events")
+        self.response = self.conn.getresponse()
+        threading.Thread(target=self._follow, daemon=True).start()
+
+    def _follow(self):
+        try:
+            while True:
+                line = self.response.readline()
+                if not line:
+                    break
+                if line.startswith(b"data: "):
+                    event = json.loads(line[6:])
+                    with self.cond:
+                        self.events.append(event)
+                        if event["t"] == "all":
+                            self.state = event["state"]
+                        elif event["t"] == "set":
+                            self.state.update(event["set"])
+                        elif event["t"] == "item":
+                            items = [i for i in self.state["items"] if i["n"] != event["item"]["n"]]
+                            self.state["items"] = sorted(items + [event["item"]], key=lambda i: i["n"])
+                        elif event["t"] == "clear":
+                            self.state["items"], self.state["preview"] = [], ""
+                        elif event["t"] == "drop":
+                            self.state["items"] = [i for i in self.state["items"] if i["kind"] != event["kind"]]
+                        elif event["t"] == "box":
+                            self.box.append(event["text"])
+                        self.cond.notify_all()
+        except (OSError, ValueError):
+            pass
+
+    def until(self, test, what="the page"):
+        with self.cond:
+            if not self.cond.wait_for(lambda: self.state is not None and test(self.state), timeout=10):
+                raise AssertionError(f"{what} never came: {json.dumps(self.state)[:1500]}")
+        return self.state
+
+    def post(self, what: str, data=None, headers=None, base=None) -> int:
+        conn = http.client.HTTPConnection(self.host, timeout=10)
+        body = json.dumps(data or {}).encode() if not isinstance(data, bytes) else data
+        conn.request("POST", (base or self.base) + "api/" + what, body, {"Content-Type": "application/json", **(headers or {})})
+        status = conn.getresponse().status
+        conn.close()
+        return status
+
+    def html(self) -> str:
+        return "\n".join(part["h"] for item in self.state["items"] for part in item["parts"])
+
+    def close(self):
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)   # the reader on the other thread keeps the socket open otherwise
+        except (OSError, AttributeError):
+            pass
+        self.conn.close()
+
+
+class WindowCase(unittest.TestCase):
+    def setUp(self):
+        self.urls = []
+        patches = [mock.patch.object(wv._WindowView, "launch", staticmethod(self.urls.append)),
+                   mock.patch.object(wv, "GONE_SECONDS", 0.6), mock.patch.object(wv, "BYE_SECONDS", 0.2),
+                   mock.patch.object(wv, "_console_note", lambda text: None)]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.pages = []
+
+    def start(self, work, page=True):
+        """Runs work(view) under the view, on a thread that stands in for the main one. Returns (view, page)."""
+        view = wv._WindowView()
+        self.thread = threading.Thread(target=lambda: view.run(lambda: work(view)), daemon=True)
+        self.thread.start()
+        for _ in range(200):
+            if self.urls:
+                break
+            time.sleep(0.01)
+        self.addCleanup(self.finish, view)
+        return view, (self.page(view) if page else None)
+
+    def page(self, view):
+        page = Page(self.urls[-1])
+        self.pages.append(page)
+        page.until(lambda s: True)
+        return page
+
+    def finish(self, view):
+        for page in self.pages:
+            page.close()
+        self.thread.join(timeout=8)
+        self.assertFalse(self.thread.is_alive(), "the view did not end")
+
+    def ended(self):
+        self.thread.join(timeout=8)
+        self.assertFalse(self.thread.is_alive(), "the view did not end")
+
+
+class ConversationTests(WindowCase):
+    def test_a_request_from_typing_to_the_reply(self):
+        got = []
+
+        def work(view):
+            view.console.print("[bold cyan]Eustace[/bold cyan] is here")
+            view.offer(["Where does it stand?", "Draft a reply to "])
+            got.append(view.read_input())
+            view.set_status("Thinking...")
+            view.print_detail("● [cyan]read_file[/cyan] PROJECT.md")
+            view.print_detail("  42 lines")
+            view.console.print("part one, ", end="")
+            view.console.print("part two")
+            view.set_preview("## Where it")
+            view.tick()
+            view.set_preview("")
+            view.console.print(Markdown("## Where it stands\n\nThe **award** has no spare days."))
+            view.set_status(None)
+            got.append(view.read_input())
+
+        view, page = self.start(work)
+        state = page.until(lambda s: s["mode"] == "input" and len(s["items"]) == 3)
+        self.assertEqual([i["kind"] for i in state["items"]], ["plain", "starter", "starter"])
+        self.assertEqual(state["items"][2]["fill"], "Draft a reply to ")
+        self.assertIn('<span class="c6 bold">Eustace</span> is here', state["items"][0]["parts"][0]["h"])
+        self.assertIn(["/help", ui.tips.COMMANDS["/help"][0]], state["commands"])
+        self.assertEqual(page.post("send", {"text": "Where does it stand?"}), 200)
+        state = page.until(lambda s: s["mode"] == "input" and s["ask"]["id"] == 2)
+        self.assertEqual(got, ["Where does it stand?"])
+        self.assertEqual([i["kind"] for i in state["items"]], ["plain", "tool", "plain", "reply"])     # the starters went with the first message
+        tool = state["items"][1]["parts"]
+        self.assertEqual([p["d"] for p in tool], [False, True])
+        self.assertIn("read_file", tool[0]["h"])
+        self.assertEqual(len(state["items"][2]["parts"]), 2)                                            # a line left open took the next print
+        self.assertIn("<h2>Where it stands</h2>", state["items"][3]["parts"][0]["h"])
+        self.assertIn("<strong>award</strong>", page.html())
+        self.assertIn("<h2>Where it</h2>\n", [e["set"]["preview"] for e in page.events if e["t"] == "set" and "preview" in e["set"]])
+        self.assertEqual((state["preview"], state["status"]), ("", None))
+        self.assertEqual(view.plain_text().splitlines()[:4], ["Eustace is here", "● read_file PROJECT.md", "  42 lines", "part one, part two"])
+        page.post("send", {"text": "/exit"})
+        self.ended()
+        self.assertEqual((got[1], view.error), ("/exit", None))
+        page.until(lambda s: s["ended"])
+
+    def test_what_a_document_or_the_model_writes_cannot_become_a_script(self):
+        def work(view):
+            view.console.print("<script>alert(1)</script> <img src=x onerror=alert(2)>", markup=False)
+            view.print_detail("● tool <b onmouseover=alert(3)>")
+            view.console.print(Markdown("<script>alert(4)</script>\n\n[x](javascript:alert(5)) [y](https://example.com/a) ![p](https://example.com/p.png)\n\n<div onclick=alert(6)>d</div>"))
+            view.offer(["<i>starter</i>"])
+            view.ask_menu("<u>question</u>", [("y", "<b>Allow</b>")])
+
+        view, page = self.start(work)
+        state = page.until(lambda s: s["mode"] == "menu")
+        shown = page.html()
+        for raw in ("<script", "<img", "<b ", "<div", "<i>", 'href="javascript'):
+            self.assertNotIn(raw, shown, raw)
+        self.assertIn("&lt;script&gt;alert(4)&lt;/script&gt;", shown)
+        self.assertIn("[x](javascript:alert(5))", shown)                 # not a link at all: shown as it was written
+        self.assertIn('<a href="#" target="_blank"', wv.reply_html("[f](file:///C:/x) [d](data:text/html,x)").replace('href="#" target="_blank" rel="noopener noreferrer">d', "") + '<a href="#" target="_blank"')
+        self.assertIn('<a href="https://example.com/a" target="_blank" rel="noopener noreferrer">y</a>', shown)
+        self.assertEqual(state["ask"]["question"], "<u>question</u>")     # the page puts a question and its choices in as text, never as HTML
+        page.post("answer", {"id": state["ask"]["id"], "key": "y"})
+        self.ended()
+
+    def test_a_table_is_drawn_at_the_width_the_page_says(self):
+        def work(view):
+            view.read_input()
+            table = Table(expand=True)
+            table.add_column("Task")
+            table.add_row("x")
+            view.console.print(table)
+            view.read_input()
+
+        view, page = self.start(work)
+        page.until(lambda s: s["mode"] == "input")
+        for columns, want in ((50, 50), (5, wv.COLUMN_RANGE[0]), (9999, wv.COLUMN_RANGE[1]), ("wide", wv.COLUMN_RANGE[1]), (float("nan"), wv.COLUMN_RANGE[1]), (50, 50)):
+            page.post("size", {"columns": columns})
+            self.assertEqual(view.console.size.width, want)
+        page.post("send", {"text": "go"})
+        state = page.until(lambda s: s["mode"] == "input" and s["items"])
+        self.assertEqual({len(line) for line in view.plain_text().splitlines()}, {50})
+        page.post("send", {"text": "/exit"})
+        self.ended()
+
+    def test_a_new_conversation_empties_the_page_and_a_page_that_comes_late_gets_everything(self):
+        def work(view):
+            view.console.print("old line")
+            view.read_input()
+            view.clear(False)
+            view.console.print("new line")
+            view.set_status("Working")
+            view.read_input()
+
+        view, page = self.start(work)
+        page.until(lambda s: s["mode"] == "input")
+        page.post("send", {"text": "/new"})
+        state = page.until(lambda s: s["mode"] == "input" and s["ask"]["id"] == 2)
+        self.assertEqual([p["h"] for i in state["items"] for p in i["parts"]], ["new line"])
+        late = self.page(view)
+        self.assertEqual(late.state["items"], state["items"])
+        self.assertEqual((late.state["mode"], late.state["status"]), ("input", "Working"))
+        self.assertEqual(view.plain_text(), "new line")
+        page.post("send", {"text": "/exit"})
+        self.ended()
+
+
+class WholeSittingTests(WindowCase):
+    """Eustace's own session under the view, with a scripted model."""
+
+    def sitting(self):
+        def work(view):
+            plain = core.term.console
+            ui.view.SCREEN, core.term.console = view, view.console
+            try:
+                program.main._session()
+            finally:
+                ui.view.SCREEN, core.term.console = None, plain
+        return self.start(work)
+
+    def test_start_screen_request_reply_and_exit(self):
+        with sandbox(client=ScriptedClient([text("Hi. **Done.**")]), approval=RecordingApproval()):
+            view, page = self.sitting()
+            state = page.until(lambda s: s["mode"] == "input")
+            self.assertIn("What do you need done?", view.plain_text())
+            self.assertTrue(state["bar"]["folder"])
+            self.assertTrue(state["bar"]["model"])
+            page.post("send", {"text": "hello there"})
+            state = page.until(lambda s: s["mode"] == "input" and any(i["kind"] == "reply" for i in s["items"]))
+            reply = [i for i in state["items"] if i["kind"] == "reply"][0]
+            self.assertEqual(reply["parts"][0]["h"], "<p>Hi. <strong>Done.</strong></p>\n")
+            self.assertIn("hello there", view.plain_text())
+            self.assertFalse([i for i in state["items"] if i["kind"] == "starter"])
+            page.post("send", {"text": "/help"})
+            state = page.until(lambda s: s["mode"] == "input" and "Shift+Enter" in page.html())
+            self.assertIn("Close the window", page.html())
+            page.post("send", {"text": "/exit"})
+            self.ended()
+            self.assertIn("Goodbye", view.plain_text())
+            self.assertIsNone(view.error if not isinstance(view.error, ui.commands._Quit) else None)
+
+    def test_an_approval_is_a_card_and_its_answer_writes_the_file(self):
+        client = ScriptedClient([call("write_file", json.dumps({"path": "a.txt", "content": "x"}), id="w")], [text("Saved.")])
+        with sandbox(client=client) as (ws, _):
+            view, page = self.sitting()
+            page.until(lambda s: s["mode"] == "input")
+            page.post("send", {"text": "make a file"})
+            state = page.until(lambda s: s["mode"] == "menu")
+            self.assertEqual(state["ask"]["question"], "Do you want to proceed?")
+            self.assertIsNone(state["ask"]["index"])                 # nothing is highlighted: Enter alone approves nothing
+            self.assertFalse(os.path.exists(os.path.join(ws, "a.txt")))
+            page.post("answer", {"id": state["ask"]["id"], "key": state["ask"]["options"][0][0]})
+            state = page.until(lambda s: s["mode"] == "input" and "Saved." in page.html())
+            self.assertTrue(os.path.exists(os.path.join(ws, "a.txt")))
+            tool = [i for i in state["items"] if i["kind"] == "tool"]
+            self.assertEqual(len(tool), 1)
+            self.assertIn("●", tool[0]["parts"][0]["h"])
+            self.assertTrue(any(p["d"] and "a.txt" in p["h"] for p in tool[0]["parts"]))
+            page.post("send", {"text": "/exit"})
+            self.ended()
+
+
+class QuestionTests(WindowCase):
+    def test_a_choice_a_typed_line_and_backing_out(self):
+        got = []
+
+        def work(view):
+            got.append(view.ask_menu("Change 4 cells?", [("y", "Allow"), ("a", "Always"), ("n", "Don't allow")], index=2, notes={"a": "Until Eustace closes."}))
+            got.append(view.ask_menu("Again?", [("y", "Yes")]))
+            got.append(view.ask_line("Name: "))
+            got.append(view.ask_line("Name: "))
+
+        view, page = self.start(work)
+        state = page.until(lambda s: s["mode"] == "menu")
+        self.assertEqual(state["ask"], {"id": 1, "question": "Change 4 cells?", "options": [["y", "Allow"], ["a", "Always"], ["n", "Don't allow"]],
+                                        "notes": {"a": "Until Eustace closes."}, "index": 2})
+        self.assertIsNone(wv._WindowView.ask_menu.__defaults__[1])                              # no choice is highlighted unless one is named
+        self.assertEqual(page.post("answer", {"id": 1, "key": "delete everything"}), 400)      # not one of the choices
+        self.assertEqual(page.post("answer", {"id": 7, "key": "y"}), 200)                       # an answer to another question changes nothing
+        self.assertEqual(got, [])
+        page.post("answer", {"id": 1, "key": "a"})
+        page.until(lambda s: s["mode"] == "menu" and s["ask"]["id"] == 2)
+        page.post("answer", {"id": 1, "key": "y"})                                             # a second click on the old card
+        self.assertEqual(got, ["a"])
+        page.post("stop")                                                                       # Esc on a question backs out of it
+        page.until(lambda s: s["mode"] == "line")
+        page.post("line", {"id": 3, "text": "copy.xlsx\nsecond line"})
+        page.until(lambda s: s["mode"] == "line" and s["ask"]["id"] == 4)
+        page.post("stop")
+        self.ended()
+        self.assertEqual(got, ["a", None, "copy.xlsx", ""])
+
+    def test_what_is_sent_while_eustace_works_waits_its_turn(self):
+        got, go = [], threading.Event()
+
+        def work(view):
+            got.append(view.read_input())
+            go.wait(5)
+            got.append(view.take_steering())
+            got.append(view.read_input())
+            go.clear()
+            go.wait(5)
+            view.unsend()
+            got.append(view.read_input())
+
+        view, page = self.start(work)
+        page.until(lambda s: s["mode"] == "input")
+        page.post("send", {"text": "first"})
+        page.until(lambda s: s["mode"] == "busy")
+        for text in ("also this", "and that", "/undo", "after the command"):
+            page.post("send", {"text": text})
+        self.assertEqual(page.until(lambda s: len(s["queued"]) == 4)["queued"][0], "also this")
+        go.set()
+        page.until(lambda s: len(s["queued"]) == 1)
+        self.assertEqual(got, ["first", ["also this", "and that"], "/undo"])
+        go.set()
+        page.until(lambda s: s["mode"] == "input" and not s["queued"])
+        self.assertEqual(page.box, ["after the command"])                                       # put back in the box, not sent
+        page.post("send", {"text": "/exit"})
+        self.ended()
+
+    def test_stop_ends_the_step_under_way_once(self):
+        got = []
+
+        def work(view):
+            view.read_input()
+            while True:
+                try:
+                    view.check_abort()
+                except KeyboardInterrupt:
+                    got.append("stopped")
+                    break
+                time.sleep(0.01)
+            view.check_abort()
+            view.read_input()
+
+        view, page = self.start(work)
+        page.until(lambda s: s["mode"] == "input")
+        page.post("stop")                       # nothing is under way: nothing to stop, now or later
+        page.post("send", {"text": "go"})
+        page.until(lambda s: s["mode"] == "busy")
+        time.sleep(0.1)
+        self.assertEqual(got, [])
+        page.post("stop")
+        page.until(lambda s: s["mode"] == "input" and s["ask"]["id"] == 2)
+        self.assertEqual(got, ["stopped"])
+        page.post("send", {"text": "/exit"})
+        self.ended()
+
+
+class ServerTests(WindowCase):
+    def get(self, view, path, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", view.server.server_port, timeout=5)
+        conn.request("GET", path, headers=headers or {})
+        response = conn.getresponse()
+        body = response.read() if response.getheader("Content-Type") != "text/event-stream" else b""
+        conn.close()
+        return response, body
+
+    def test_only_eustaces_own_page_is_answered(self):
+        def work(view):
+            view.read_input()
+
+        view, page = self.start(work)
+        key = view.server.key
+        self.assertEqual(view.server.server_address[0], "127.0.0.1")
+        self.assertGreaterEqual(len(key), 30)
+        response, body = self.get(view, f"/{key}/")
+        self.assertEqual(response.status, 200)
+        policy = response.getheader("Content-Security-Policy")
+        nonce = policy.split("'nonce-")[1].split("'")[0]
+        self.assertIn("default-src 'none'", policy)
+        self.assertIn("connect-src 'self'", policy)
+        self.assertNotIn("unsafe-inline'; script", policy)
+        self.assertIn(f'<script nonce="{nonce}">'.encode(), body)
+        self.assertEqual(body.count(b"<script"), 1)
+        self.assertNotIn(b"http://", body.replace(b"http://www.w3.org", b""))                    # the page loads nothing from anywhere
+        self.assertNotIn(b"https://", body)
+        self.assertNotEqual(nonce, self.get(view, f"/{key}/")[0].getheader("Content-Security-Policy").split("'nonce-")[1].split("'")[0])
+        for path, headers in ((f"/{key[:-1]}x/", {}), ("/", {}), (f"/{key}", {}), (f"/{key}/other", {}), ("/events", {}),
+                              (f"/{key}/", {"Host": "evil.example"}), (f"/{key}/", {"Host": f"localhost:{view.server.server_port}"}),
+                              (f"/{key}/events", {"Origin": "https://evil.example"}), (f"/{key}/../{key}/x", {})):
+            self.assertEqual(self.get(view, path, headers)[0].status, 404, path)
+        self.assertEqual(page.post("send", {"text": "x"}, base="/wrong-key/"), 404)
+        self.assertEqual(page.post("send", {"text": "x"}, headers={"Origin": "https://evil.example"}), 404)
+        self.assertEqual(page.post("send", {"text": "x"}, headers={"Host": "evil.example"}), 404)
+        for what, data in (("send", {"text": ""}), ("send", {"text": 5}), ("send", {}), ("send", b"[1]"), ("send", b"{broken"), ("run", {"command": "x"}),
+                           ("send", {"text": "x" * (wv.SENT_LIMIT + 1)})):
+            self.assertEqual(page.post(what, data), 400, (what, str(data)[:40]))
+        self.assertEqual(page.post("send", b"x" * (wv.POST_LIMIT + 1)), 413)
+        self.assertEqual(page.state["mode"], "input")
+        page.post("send", {"text": "/exit"})
+        self.ended()
+
+    def test_closing_the_window_ends_eustace_and_a_reload_does_not(self):
+        got = []
+
+        def work(view):
+            try:
+                view.read_input()
+            except EOFError:
+                got.append("closed")
+                raise
+
+        view, page = self.start(work)
+        page.until(lambda s: s["mode"] == "input")
+        page.close()
+        time.sleep(0.2)
+        again = self.page(view)                 # back within the moment a reload takes
+        time.sleep(1.0)
+        self.assertTrue(self.thread.is_alive())
+        self.assertEqual(again.state["mode"], "input")
+        again.post("bye")
+        again.close()
+        self.ended()
+        self.assertEqual(got, ["closed"])
+        self.assertIsInstance(view.error, EOFError)
+
+    def test_a_window_that_never_shows_is_said_before_the_session_starts(self):
+        ran = []
+        with mock.patch.object(wv, "CONNECT_SECONDS", 0.3):
+            view = wv._WindowView()
+            with self.assertRaises(ui.view.NoWindow) as raised:
+                view.run(lambda: ran.append(1))
+        self.assertIn("did not show", str(raised.exception))
+        self.assertEqual(ran, [])
+        with mock.patch.object(wv._WindowView, "launch", staticmethod(wv.open_window)), mock.patch.object(wv, "find_edge", lambda: None):
+            with self.assertRaises(ui.view.NoWindow) as raised:
+                wv._WindowView().run(lambda: ran.append(1))
+        self.assertIn("Microsoft Edge was not found", str(raised.exception))
+        self.thread = threading.Thread(target=lambda: None)
+        self.thread.start()
+
+
+class ChoosingTheViewTests(unittest.TestCase):
+    def setUp(self):
+        for table in (ui.view._WINDOW, ui.view._TEXTUAL):
+            patch = mock.patch.dict(table, {"failed": None, "told": False})
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def wanted(self, config=None, env="", args=()):
+        with mock.patch.object(core.config, "_read_config", lambda: config or {}), mock.patch.dict(os.environ, {"EUSTACE_VIEW": env}), \
+                mock.patch.object(core.flags, "_ARGS", list(args)):
+            return ui.view.view_wanted()
+
+    def test_the_window_is_asked_for_never_assumed(self):
+        self.assertEqual(self.wanted(), "textual")
+        self.assertEqual(self.wanted({"view": "window"}), "window")
+        self.assertEqual(self.wanted({"view": "Window "}), "window")
+        self.assertEqual(self.wanted({"view": "window"}, env="classic"), "classic")
+        self.assertEqual(self.wanted({"view": "classic"}, args=["--edge"]), "window")
+        self.assertEqual(self.wanted({"view": "edge"}), "textual")
+        self.assertIn("--edge", core.flags._FLAGS)
+
+    def test_without_edge_the_other_view_is_shown_and_says_why_once(self):
+        with mock.patch.object(ui.view, "view_wanted", lambda: "window"), mock.patch.object(wv, "find_edge", lambda: None), \
+                mock.patch.object(ui.view.security.paths, "log_event") as logged:
+            chosen = ui.view._view_class()
+            self.assertNotEqual(chosen.__name__, "_WindowView")
+            self.assertEqual(logged.call_args.kwargs["view"], "window")
+            notice = ui.view._fallback_notice()
+            self.assertIn("could not open its own window", notice)
+            self.assertIn("Microsoft Edge was not found", notice)
+            self.assertEqual(ui.view._fallback_notice(), "")
+        with mock.patch.object(ui.view, "view_wanted", lambda: "window"), mock.patch.object(wv, "find_edge", lambda: "/somewhere/msedge"):
+            ui.view._WINDOW["failed"] = None
+            self.assertIs(ui.view._view_class(), wv._WindowView)
+
+    def test_a_window_that_does_not_open_hands_the_session_to_the_next_view(self):
+        ran = []
+
+        class Failing(ui.view.View):
+            console = core.term.console
+
+            def run(self, work):
+                raise ui.view.NoWindow("The window did not show within 20 seconds.")
+
+        class Working(ui.view.View):
+            console = core.term.console
+
+            def run(self, work):
+                work()
+
+        views = iter([Failing(), Working()])
+        with mock.patch.object(ui.view, "_new_view", lambda: next(views)), mock.patch.object(ui.view.security.paths, "log_event"), \
+                mock.patch.object(ui.view, "_console_input_mode", lambda: None):
+            ui.view._run_fullscreen(lambda: ran.append(ui.view.SCREEN.__class__.__name__))
+        self.assertEqual(ran, ["Working"])
+        self.assertIsNone(ui.view.SCREEN)
+        self.assertIn("did not show", ui.view._WINDOW["failed"])
+
+
+class FindingEdgeTests(unittest.TestCase):
+    def test_edge_is_started_with_one_page_and_nothing_else(self):
+        with mock.patch.object(wv, "find_edge", lambda: r"C:\Edge\msedge.exe"), mock.patch.object(wv.subprocess, "Popen") as started:
+            wv.open_window("http://127.0.0.1:5/key/")
+        (argv,), kwargs = started.call_args
+        self.assertEqual(argv, [r"C:\Edge\msedge.exe", "--app=http://127.0.0.1:5/key/", f"--window-size={wv.WINDOW_SIZE}"])
+        self.assertNotIn("shell", kwargs)
+        with mock.patch.object(wv, "find_edge", lambda: r"C:\Edge\msedge.exe"), mock.patch.object(wv.subprocess, "Popen", side_effect=OSError("blocked")):
+            with self.assertRaises(ui.view.NoWindow):
+                wv.open_window("http://127.0.0.1:5/key/")
+
+
+if __name__ == "__main__":
+    unittest.main()

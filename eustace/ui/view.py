@@ -143,13 +143,22 @@ class View:
 SCREEN: View | None = None   # the running view, or None at the plain prompt
 
 
-VIEWS = ("textual", "classic")
+class NoWindow(Exception):
+    """The view in a window of its own could not be shown. Raised by its run() before any of the session has
+    run, so the session can be run in another view instead."""
+
+
+VIEWS = ("textual", "classic", "window")
 _TEXTUAL: dict = {"failed": None, "told": False}   # why Textual could not be loaded, once that has failed; whether the user was told
+_WINDOW: dict = {"failed": None, "told": False}    # the same for the view in an Edge window
 
 
 def view_wanted() -> str:
-    """Which view to show: "textual" (the default) or "classic", the prompt_toolkit one. config.json "view" says
-    which; EUSTACE_VIEW in the environment overrides it for one run."""
+    """Which view to show: "textual" (the default), "classic" (the prompt_toolkit one) or "window" (a window of
+    its own, in Microsoft Edge: eustace/ui/window_view.py). config.json "view" says which; EUSTACE_VIEW in the
+    environment overrides it for one run, and so does starting Eustace with --edge."""
+    if "--edge" in core.flags._ARGS:
+        return "window"
     value = os.environ.get("EUSTACE_VIEW", "").strip().lower() or str(core.config._read_config().get("view", "")).strip().lower()
     return value if value in VIEWS else VIEWS[0]
 
@@ -158,8 +167,18 @@ def _view_class() -> type[View]:
     """The class of the view Eustace shows. The one place that picks which. The Textual view's module is loaded
     here, the first time a view is wanted: a run with -p, a piped run and the plain prompt never load it. A PC
     where it does not load gets the classic view; the log says why, and so does the view's first line
-    (_fallback_notice), so nobody is left wondering which screen they are looking at."""
-    if view_wanted() == "textual" and _TEXTUAL["failed"] is None:
+    (_fallback_notice), so nobody is left wondering which screen they are looking at. The view in a window is
+    loaded the same way, and a PC without Microsoft Edge gets the Textual view with a line that says so."""
+    if view_wanted() == "window" and _WINDOW["failed"] is None:
+        try:
+            window = importlib.import_module("eustace.ui.window_view")._WindowView
+            if window.available():
+                return window
+            _WINDOW["failed"] = "Microsoft Edge was not found on this PC."
+        except Exception as e:
+            _WINDOW["failed"] = f"{type(e).__name__}: {e}"[:300]
+        security.paths.log_event("view_fallback", view="window", error=_WINDOW["failed"])
+    if view_wanted() in ("textual", "window") and _TEXTUAL["failed"] is None:
         try:
             return importlib.import_module("eustace.ui.textual_view")._TextualView
         except Exception as e:
@@ -169,7 +188,11 @@ def _view_class() -> type[View]:
 
 
 def _fallback_notice() -> str:
-    """What to tell the user, once, when the classic view is shown only because Textual did not load; else ""."""
+    """What to tell the user, once, when a view is shown only because the one asked for did not start; else ""."""
+    if _WINDOW["failed"] is not None and not _WINDOW["told"]:
+        _WINDOW["told"] = True
+        return ("[yellow]Eustace could not open its own window, so it is here instead.[/yellow]\n"
+                f"[dim]Why: {escape(_WINDOW['failed'])}\nEverything works here too.[/dim]")
     if _TEXTUAL["failed"] is None or _TEXTUAL["told"]:
         return ""
     _TEXTUAL["told"] = True
@@ -245,8 +268,11 @@ def _run_fullscreen(session) -> None:
     def told():
         core.term.console.print(notice)
         session()
+    no_window = None
     try:
         screen.run(told if notice else session)
+    except NoWindow as e:
+        no_window = str(e)
     finally:
         SCREEN, core.term.console = None, plain
         try:
@@ -255,5 +281,9 @@ def _run_fullscreen(session) -> None:
             sys.stderr = saved_stderr
         if saved_mode is not None:
             _set_console_input_mode(saved_mode)
+    if no_window is not None:   # nothing of the session has run: it runs in the next view down instead
+        _WINDOW["failed"] = no_window[:300]
+        security.paths.log_event("view_fallback", view="window", error=_WINDOW["failed"])
+        return _run_fullscreen(session)
     if screen.error is not None and not isinstance(screen.error, (SystemExit, ui.commands._Quit, EOFError)):
         raise screen.error
