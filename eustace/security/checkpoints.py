@@ -93,6 +93,7 @@ def _checkpoint(target: str) -> None:
             "request": _TURN.get("request", ""), "files": []}
         key = os.path.normcase(target)
         if any(os.path.normcase(f.get("path", "")) == key for f in manifest["files"]):
+            ui.preview.watch(target)
             return
         entry = {"path": target, "existed": os.path.isfile(target)}
         _ACTIVITY["changed"].append((target, entry["existed"]))
@@ -107,6 +108,9 @@ def _checkpoint(target: str) -> None:
             os.makedirs(turn_dir, exist_ok=True)
             with open(os.path.join(turn_dir, entry["blob"]), "wb") as f:
                 f.write(data)
+            ui.preview.watch(target, before=os.path.join(turn_dir, entry["blob"]))   # the pane marks what changes against these bytes
+        else:
+            ui.preview.watch(target, before="")
         manifest["files"].append(entry)
         core.config._write_json_atomic(os.path.join(turn_dir, "manifest.json"), manifest)
     except (OSError, ValueError) as e:
@@ -337,6 +341,10 @@ def _pick_result(arg: str) -> str | None:
             return named[0]
     elif len(files) == 1:
         return files[0]
+    elif ui.view.SCREEN is not None:   # a list to pick from: a click on Files in the menu row needs no typing
+        picked = ui.widgets._ask_menu("Which file?", [(str(n), security.paths._visible_controls(os.path.basename(f)))
+                                                      for n, f in enumerate(files, 1)])
+        return files[int(picked) - 1] if picked else None
     core.term.console.print("[dim yellow]Which one? Type the number:[/dim yellow]")
     for n, f in enumerate(files, 1):
         core.term.console.print(f"  [bold]{n}.[/bold] {escape(security.paths._visible_controls(os.path.basename(f)))}")

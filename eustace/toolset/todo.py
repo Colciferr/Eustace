@@ -8,7 +8,7 @@ from rich.panel import Panel
 from rich.text import Text
 
 import eustace.toolset.charts  # noqa: F401  (the module before this one: see eustace/__init__.py)
-from eustace import core, toolset, ui
+from eustace import core, security, toolset, ui
 
 # =====================================================================
 # YOUR LIST: the user's own to-dos. The checklist above is Eustace's progress on one plan and ends with the
@@ -16,7 +16,10 @@ from eustace import core, toolset, ui
 # or /resume. It is changed by one tool (when the user asks) and by /todo (with no request to the model).
 # =====================================================================
 
-TODO_FILE = "todo.json"            # in the settings folder: {"items": [{"text", "done"}], "before": the list before the last change}
+# in the settings folder: {"items": [{"text", "done"}], "before": the list before the last change}. An item the
+# model wrote while the conversation held text from outside (an email, a web page) also has "outside": true. The
+# list outlives the conversation, so such an item would otherwise carry that text into one that never read it.
+TODO_FILE = "todo.json"
 MAX_TODO_ITEMS = 100
 MAX_TODO_TEXT = 200
 TODO_PRINT_ROWS = 12               # items shown in the conversation after a change; /todo shows all of them
@@ -49,7 +52,8 @@ def _todo_stamp() -> tuple:
 def _clean_todos(raw) -> list[dict]:
     """What a list read from the file is trusted to hold: one line of text and whether it is done, with what
     is left to do first (the order every change keeps, so an item's number is its row on the screen)."""
-    items = [{"text": toolset.plan._clean_line(t["text"], MAX_TODO_TEXT), "done": t.get("done") is True}
+    items = [{"text": toolset.plan._clean_line(t["text"], MAX_TODO_TEXT), "done": t.get("done") is True,
+              **({"outside": True} if t.get("outside") is True else {})}
              for t in (raw if isinstance(raw, list) else []) if isinstance(t, dict) and str(t.get("text") or "").strip()]
     return sorted(items[:MAX_TODO_ITEMS], key=lambda t: t["done"])
 
@@ -128,9 +132,11 @@ def _named(items: list[dict], what: str) -> str:
     return items[0]["text"] if len(items) == 1 else f"{len(items)} {what}"
 
 
-def change_todos(action: str, texts=(), numbers=(), words=()) -> tuple[bool, str]:
+def change_todos(action: str, texts=(), numbers=(), words=(), outside: bool = False) -> tuple[bool, str]:
     """One change to the user's list, for the tool and for /todo alike: (whether it was made, what to say).
-    Nothing is half done: a change that names one wrong item changes none."""
+    Nothing is half done: a change that names one wrong item changes none. `outside` marks the wording of an
+    added or edited item as written while the conversation held text from outside; the user's own /todo never is."""
+    mark = {"outside": True} if outside else {}
     current = todo_items()
     items = [dict(t) for t in current]
     if action == "add":
@@ -140,7 +146,7 @@ def change_todos(action: str, texts=(), numbers=(), words=()) -> tuple[bool, str
             line = toolset.plan._clean_line(raw, MAX_TODO_TEXT)
             if line and line.casefold() not in have:   # asked twice, added once
                 have.add(line.casefold())
-                new.append({"text": line, "done": False})
+                new.append({"text": line, "done": False, **mark})
         if not new:
             return False, "that is already on the list" if any(str(t).strip() for t in texts) else "say what to add"
         if len(items) + len(new) > MAX_TODO_ITEMS:
@@ -163,7 +169,7 @@ def change_todos(action: str, texts=(), numbers=(), words=()) -> tuple[bool, str
         line = toolset.plan._clean_line(texts[0], MAX_TODO_TEXT) if len(texts) == 1 else ""
         if err or len(picked) != 1 or not line:
             return False, err or "an edit takes one item and its new wording"
-        items[picked[0]]["text"] = line
+        items[picked[0]] = {"text": line, "done": items[picked[0]]["done"], **mark}
         note = f"Item {picked[0] + 1} now reads: {line}"
     elif action == "remove":
         picked, err = _pick_todos(numbers, words)
@@ -279,7 +285,8 @@ def update_todo_list(action: str, items: list[str] | None = None, numbers: list[
         return ("Nothing was changed: the list is not as you last saw it, so those numbers may point at other "
                 f"items. Call again with the numbers below.\n{_todo_lines(current)}")
     as_words = action in ("done", "reopen", "remove")
-    made, note = change_todos(action, texts=[] if as_words else texts, numbers=picks, words=texts if as_words else [])
+    made, note = change_todos(action, texts=[] if as_words else texts, numbers=picks, words=texts if as_words else [],
+                              outside=bool(security.permissions._UNTRUSTED["sources"]))
     current = todo_items()
     _TODO["seen"] = [dict(t) for t in current]
     if not made:   # not worded as an error: the audit log keeps the start of those, and what is on the list stays out of it

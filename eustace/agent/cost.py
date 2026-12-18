@@ -16,6 +16,7 @@ from eustace import agent, core, service, ui
 _USAGE = {"requests": 0, "prompt": 0, "completion": 0,                   # this run of Eustace
           "turn_requests": 0, "turn_prompt": 0, "turn_completion": 0,    # the request being answered
           "real": False,                                                 # the service has sent its own counts
+          "cached": None,                                                # sent tokens the service read from its cache (None: it has not said)
           "anchor_tokens": 0, "anchor_chars": 0}                         # the last real size of the conversation
 
 _CONTEXT_ERROR = re.compile(
@@ -79,6 +80,8 @@ class _ChatRequest:
         self.status = status   # the line showing while the reply is awaited, put back after a wait took its place
         self.kwargs = dict(model=core.models.MODEL, messages=_wire(messages), tools=agent.groups.tools_for(messages) if tools is None else tools,
                            tool_choice=tool_choice, stream=True)
+        if not self.kwargs["tools"]:   # a request that is not part of a conversation: a service may refuse an empty tool list
+            del self.kwargs["tools"], self.kwargs["tool_choice"]
         self.worker = None
         self.reply_chars = 0
 
@@ -159,11 +162,22 @@ class _ChatRequest:
             completion = getattr(usage, "completion_tokens", None)
             completion = completion if isinstance(completion, int) else self.reply_chars // 4
             _USAGE.update(real=True, anchor_tokens=prompt, anchor_chars=chars)
+            cached = _cached_tokens(usage)
+            if cached is not None:
+                _USAGE["cached"] = (_USAGE["cached"] or 0) + min(cached, prompt)
         else:
             prompt, completion = chars // 4 + _tools_tokens(self.kwargs.get("tools") or []), self.reply_chars // 4
         for key, n in (("prompt", prompt), ("completion", completion)):
             _USAGE[key] += n
             _USAGE["turn_" + key] += n
+
+
+def _cached_tokens(usage) -> int | None:
+    """How many of a request's tokens the service says it read from its cache (usage.prompt_tokens_details
+    .cached_tokens, the OpenAI shape the gateway speaks); None when it does not say."""
+    details = getattr(usage, "prompt_tokens_details", None)
+    cached = details.get("cached_tokens") if isinstance(details, dict) else getattr(details, "cached_tokens", None)
+    return cached if isinstance(cached, int) and not isinstance(cached, bool) and cached >= 0 else None
 
 
 def _tools_tokens(tools: list[dict]) -> int:

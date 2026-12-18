@@ -134,6 +134,8 @@ def fill_docx_template(template_path: str, output_path: str, replacements: dict)
             return f"Error: Template file not found: {template_path}"
         if security.paths._is_sensitive_canon(src, reading=True):
             return f"Security Error: Template '{template_path}' is a protected file."
+        if not security.paths._confirm_outside_workspace(src, "Use Word template"):
+            return "Operation aborted: User did NOT approve using a template outside the working directory."
 
         summary_lines = [f"Template: {src}", f"Output:   {dst}", "Replacements:"]
         for k, v in replacements.items():
@@ -187,6 +189,9 @@ def fill_docx_template(template_path: str, output_path: str, replacements: dict)
     sheet_name="Optional target worksheet name (defaults to active sheet, or creates sheet if missing).",
     append_rows="Optional list of rows (each row is a list of cell values) to append to the bottom of the sheet.",
     cell_updates="Optional dictionary mapping cell coordinates (like 'A1', 'C5') to new values.",
+    formulas={"type": "array", "items": {"type": "string"},
+              "description": "Only when the user asks for a formula: the coordinates in cell_updates whose values are Excel "
+                             "formulas (each starts with '='). Text in every other cell stays text, also when it starts with '='."},
     chart={**toolset.files._CHART_PARAM, "description": "Optional chart to add: its numbers are written under the sheet's rows and one of "
                                           "Excel's own charts is placed beside them. " + toolset.files._CHART_PARAM["description"][9:]},
 )
@@ -196,6 +201,7 @@ def update_excel(
     append_rows: list[list[str]] | None = None,
     cell_updates: dict | None = None,
     chart: dict | None = None,
+    formulas: list[str] | None = None,
 ) -> str:
     """Create a new Excel (.xlsx) workbook or update an existing one by appending rows to a sheet, setting
     specific cell coordinates (e.g. {'B4': 'Complete', 'C4': 100}), and/or adding a chart. For a table with a
@@ -207,6 +213,14 @@ def update_excel(
         if err:
             return err
 
+        # Text is stored as text. A formula is one only where the call says so, cell by cell, and those cells lead
+        # the approval: a value that merely starts with "=" (copied from an email, say) never becomes a live one.
+        cell_updates = {str(ref).strip().upper(): val for ref, val in (cell_updates or {}).items()}
+        formula_cells = list(dict.fromkeys(str(ref).strip().upper() for ref in formulas or []))
+        wrong = [ref for ref in formula_cells if not str(cell_updates.get(ref, "")).startswith("=") or not isinstance(cell_updates[ref], str)]
+        if wrong:
+            return (f"Error: formulas names {', '.join(wrong)}, but cell_updates gives no value starting with '=' for "
+                    f"{'it' if len(wrong) == 1 else 'them'}. No changes were made.")
         exists = os.path.exists(target)
         is_macro = target.lower().endswith(".xlsm")
         if is_macro and not exists:
@@ -242,8 +256,13 @@ def update_excel(
                 preview.append("  + | " + " | ".join(str(c) for c in r) + " |")
             if len(append_rows) > 15:
                 preview.append(f"  ... (+{len(append_rows) - 15} more rows)")
-        if cell_updates:
-            cell_items = list(cell_updates.items())
+        if formula_cells:
+            preview.append(f"\nFormulas, which Excel works out when the workbook opens ({len(formula_cells)}):")
+            preview += [f"  {ref} := {cell_updates[ref]}" for ref in formula_cells[:25]]
+            if len(formula_cells) > 25:
+                preview.append(f"  ... (+{len(formula_cells) - 25} more formulas)")
+        cell_items = [(ref, val) for ref, val in cell_updates.items() if ref not in formula_cells]
+        if cell_items:
             preview.append(f"\nCell updates ({len(cell_items)}):")
             for cell_ref, val in cell_items[:25]:
                 preview.append(f"  {cell_ref} := {val}")
@@ -278,13 +297,20 @@ def update_excel(
         if append_rows:
             for row in append_rows:
                 ws.append(list(row))
+                for column, value in enumerate(row, start=1):
+                    if isinstance(value, str):
+                        toolset.tracker._xl_set(ws.cell(row=ws.max_row, column=column), value)
                 rows_added += 1
 
         cells_changed = 0
-        if cell_updates:
-            for cell_ref, val in cell_updates.items():
-                ws[cell_ref.upper()] = val
-                cells_changed += 1
+        for cell_ref, val in cell_updates.items():
+            if cell_ref in formula_cells:
+                ws[cell_ref] = val
+            else:
+                toolset.tracker._xl_set(ws[cell_ref], val)
+            cells_changed += 1
+        as_text = sum(isinstance(v, str) and v.startswith("=") for r in append_rows or [] for v in r) \
+            + sum(isinstance(v, str) and v.startswith("=") and ref not in formula_cells for ref, v in cell_updates.items())
 
         charted = toolset.files._xl_add_chart(openpyxl, ws, drawn) if drawn else ""
 
@@ -300,6 +326,9 @@ def update_excel(
         return (
             f"Success: Workbook '{target}' (sheet '{ws.title}') updated "
             f"({rows_added} rows appended, {cells_changed} cells updated{'; chart added: ' + charted if charted else ''})."
+            + (f" {as_text} value{'s' if as_text != 1 else ''} starting with '=' {'were' if as_text != 1 else 'was'} stored as text, "
+               "not as a formula. If the user asked for formulas, set those cells with cell_updates and name them in formulas."
+               if as_text else "")
         )
     except Exception as e:
         return f"Error updating Excel file '{path}': {e}"

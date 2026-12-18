@@ -7,7 +7,7 @@ import os
 import threading
 import time
 from rich.cells import cell_len, set_cell_size
-from rich.console import Console, ConsoleDimensions
+from rich.console import ConsoleDimensions
 from rich.text import Text
 
 import eustace.ui.view  # noqa: F401  (the module before this one: see eustace/__init__.py)
@@ -291,7 +291,7 @@ def _printed_at(source, width: int) -> str:
     """What Rich prints for one recorded print at a given width."""
     objects, kwargs = source
     sink = io.StringIO()
-    Console(file=sink, width=width, **_SCREEN_CONSOLE).print(*objects, **kwargs)
+    core.term.Console(file=sink, width=width, **_SCREEN_CONSOLE).print(*objects, **kwargs)
     return sink.getvalue()
 
 
@@ -312,7 +312,7 @@ class _Screen(ui.view.View):
         self.transcript.on_change = self.invalidate
         screen = self
 
-        class ScreenConsole(Console):
+        class ScreenConsole(core.term.Console):
             """Always as wide as the conversation area is right now, so a panel printed in the moment the side
             panel appears (or the window is resized) is drawn at the width it will be shown at."""
             @property
@@ -1067,11 +1067,10 @@ class _Screen(ui.view.View):
 
     def ask_menu(self, question: str, options: list[tuple[str, str]], allow_view: bool = False,
                  index: int | None = None, notes: dict[str, str] | None = None) -> str | None:
-        return self._ask("menu", self.body, question=question, options=options, index=index, allow_view=allow_view,
-                         notes=notes)
+        return self._ask("menu", self.body, index=index, allow_view=allow_view, **ui.view._asked(question, options, notes))
 
     def ask_line(self, prompt: str) -> str:
-        return self._ask("line", self.line, prompt=prompt)
+        return self._ask("line", self.line, prompt=core.term.visible_controls(prompt))
 
     def check_abort(self) -> None:
         if self._abort:
@@ -1079,7 +1078,7 @@ class _Screen(ui.view.View):
             raise KeyboardInterrupt("Aborted via ESC key")
 
     def set_status(self, text: str | None) -> None:
-        self.status, self.frame = text, 0
+        self.status, self.frame = text and core.term.visible_controls(text), 0
         self.invalidate()
         if text is not None and not self._animating:
             # The wait for the model draws the star's frames itself (tick); while a tool runs nothing does,
@@ -1117,6 +1116,9 @@ class _Screen(ui.view.View):
 
     def plain_text(self) -> str:
         return self.transcript.plain_text()
+
+    def offer(self, requests: list[str]) -> None:
+        pass   # this view shows no requests to start from: the start screen stays as short as it was
 
     def clear(self, started: bool) -> None:
         self.transcript.clear()

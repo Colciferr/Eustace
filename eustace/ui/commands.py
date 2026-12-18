@@ -14,7 +14,7 @@ from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
-import eustace.ui.screen  # noqa: F401  (the module before this one: see eustace/__init__.py)
+import eustace.ui.preview  # noqa: F401  (the module before this one: see eustace/__init__.py)
 from eustace import agent, core, security, service, toolset, ui
 
 
@@ -106,7 +106,9 @@ def _show_user_message(text: str, when: str = "") -> None:
         return
     core.term.console.print()
     core.term.console.print(Rule(Text(f" {when} ", style=ui.screen.THEME["dim"]) if when else "", align="right", style=ui.screen.THEME["line"]))
-    core.term.console.print(_UserMessage(security.paths._sanitize_for_display(text)))
+    typed, dropped = ui.widgets.split_dropped(text)   # files dragged in are shown by name, under what was typed
+    shown = "\n".join([typed] + [f"File: {ui.widgets.dropped_label(path)}" for path in dropped])
+    core.term.console.print(_UserMessage(security.paths._sanitize_for_display(shown)))
 
 
 class _Quit(Exception):
@@ -229,6 +231,16 @@ def _credit_lines() -> list[str]:
     return out
 
 
+def _cache_line() -> str:
+    """Whether the service reuses what it has already read. It matters for how much the tool list and the start
+    of a long conversation cost on every request, and only the service can say."""
+    cached, sent = agent.cost._USAGE["cached"], agent.cost._USAGE["prompt"]
+    if cached is None:
+        return "The service has not said whether it reads any of this from its cache."
+    return (f"The service read {_short_count(cached)} of the tokens sent since Eustace started from its cache "
+            f"({round(100 * cached / sent) if sent else 0}%).")
+
+
 def _cmd_cost(state: dict, arg: str) -> None:
     """/cost: what this session has used, and what is taking up room in the conversation."""
     def line(requests: int, prompt: int, completion: int) -> str:
@@ -245,6 +257,7 @@ def _cmd_cost(state: dict, arg: str) -> None:
         f"  [dim]Every request also carries a list of tools, about {_short_count(agent.cost._tools_tokens(sent))} tokens now"
         f"{' (with ' + ', '.join(groups) + ')' if groups else ''}; all {len(every)} tools would be {_short_count(agent.cost._tools_tokens(every))}.[/dim]\n"
         + "".join(f"  [dim]{escape(line)}[/dim]\n" for line in _credit_lines())
+        + (f"  [dim]{_cache_line()}[/dim]\n" if exact else "")
         + ("  [dim]Token counts are the service's own.[/dim]" if exact else
            "  [dim]Token counts are estimates (about four characters each): the service has not sent its own.[/dim]"))
     items = [(size, what) for size, what in _largest_items(state["messages"]) if size]
@@ -1155,6 +1168,7 @@ def _open_conversation(state: dict, messages: list[dict]) -> None:
     """Makes messages the conversation Eustace is in: what was approved, measured, listed and noted for the one
     before does not apply to it."""
     security.paths.APPROVAL_HANDLER.reset_session()
+    security.paths._DROPPED.clear()
     agent.cost._reset_usage_anchor()
     security.permissions._UNTRUSTED["sources"] = security.permissions.untrusted_from_messages(messages)
     toolset.outlook._DEV_FILES["ok"] = False
@@ -1165,6 +1179,7 @@ def _open_conversation(state: dict, messages: list[dict]) -> None:
     toolset.todo._TODO["seen"] = None   # the user's list stays; what the model has read of it belonged to the other conversation
     security.checkpoints._TURN["request"] = ""
     security.checkpoints._ACTIVITY.update(using=[], changed=[])
+    ui.preview.reset()
 
 
 def _cmd_resume(state: dict, arg: str) -> None:
@@ -1290,11 +1305,13 @@ def _cmd_exit(state: dict, arg: str) -> None:
 
 
 AUTO_MODE_SUMMARY = (
-    "Runs without asking: file reads anywhere, file writes, and shell commands.\n"
-    "  Commands ask again once the conversation contains an email, a web result, clipboard text or a file from\n"
-    "  another folder: other people wrote those, and they can carry instructions. /new starts without them.\n"
-    "  Still asks: shell commands on the deny-list (deleting, registry, downloads, and similar), writes to\n"
-    "  AGENT.md, AGENTS.md, system_prompt.md, .git, .github and .eustace, Outlook, clipboard, opening files, and dev-mode data.\n"
+    "Runs without asking: file reads anywhere, file writes, and shell commands that only look things up in\n"
+    "  the working folder (listing, reading, searching, sorting).\n"
+    "  Any other command asks, and \"always allow\" on its prompt saves it as a rule. Every command asks once the\n"
+    "  conversation contains an email, a web result, clipboard text or a file from another folder: other people\n"
+    "  wrote those, and they can carry instructions. /new starts without them.\n"
+    "  Still asks: writes to AGENT.md, AGENTS.md, system_prompt.md, .git, .github and .eustace, Outlook, clipboard,\n"
+    "  opening files, and dev-mode data.\n"
     "  Never allowed in any mode: protected folders, secrets files, PHI."
 )
 
@@ -1312,7 +1329,7 @@ def _cmd_auto(state: dict, arg: str) -> None:
     if security.permissions.PERMISSION_MODE != wanted:
         core.term.console.print("[bold red]Auto mode isn't available while Eustace runs as Administrator.[/bold red]\n"
                       "[dim]Restart Eustace from a normal (non-elevated) PowerShell window to use it.\n"
-                      "Approvals, \"approve all this session\", and allow rules still work as usual.[/dim]")
+                      "Approvals and \"approve all this session\" still work as usual; saved allow rules are off too.[/dim]")
         return
     if security.permissions.PERMISSION_MODE == "auto":
         core.term.console.print(f"[bold yellow]Auto mode on.[/bold yellow] [dim]{AUTO_MODE_SUMMARY}[/dim]")
@@ -1386,10 +1403,14 @@ def _cmd_undo(state: dict, arg: str) -> None:
     """/undo: takes back the latest request, or offers a list to go further back when there is more than one
     thing to take back. Taking back a request of the open conversation puts back the files it changed and
     rewinds the conversation to before it. File changes from other conversations (the last 7 days) are listed
-    after those; undoing one of them only puts files back. /undo N goes back to before the N-th on the list."""
+    after those; undoing one of them only puts files back. /undo N goes back to before the N-th on the list.
+    /undo list always shows the list first, even for one thing: it is what a click on Undo sends, so that a click
+    never takes anything back by itself."""
     a = arg.strip()
+    listed = a.lower() == "list"
+    a = "" if listed else a
     if a and not a.isdigit():
-        core.term.console.print("[dim yellow]Usage: /undo \\[number][/dim yellow]")
+        core.term.console.print("[dim yellow]Usage: /undo \\[number], or /undo list[/dim yellow]")
         return
     points = _undo_points(state.get("messages") or [])
     own = {os.path.normcase(p["turn_dir"]) for p in points if p["turn_dir"]}
@@ -1404,10 +1425,11 @@ def _cmd_undo(state: dict, arg: str) -> None:
                       f"no file changes on record from the last {security.checkpoints.CHECKPOINT_MAX_AGE_DAYS} days.[/dim yellow]")
         return
     count = int(a) if a else 1
-    if not a and len(options) > 1:
+    if not a and (len(options) > 1 or listed):
         numbered = [(str(i), label) for i, label in enumerate(options, 1)]
         if ui.view.SCREEN is not None:
-            picked = ui.widgets._ask_menu("Go back to before which request? Newer ones are undone with it.", numbered)
+            picked = ui.widgets._ask_menu("Go back to before which request? Newer ones are undone with it." if len(numbered) > 1
+                                          else "Take this back? Esc leaves everything as it is.", numbered)
         else:
             core.term.console.print("[bold cyan]What can be taken back, newest first:[/bold cyan]")
             for key, label in numbered:
@@ -1508,6 +1530,94 @@ def _cmd_scratchpad(state: dict, arg: str) -> None:
                       "and what it still has to ask here.[/dim]")
 
 
+PREVIEW_USAGE = (
+    "  [dim]/preview <file> shows a workbook, CSV file, deck or Word document. /preview next, prev, or a number goes to "
+    "another sheet or slide (a sheet's name works too). /preview open opens a read-only copy in Excel, PowerPoint or "
+    "Word. /preview off puts the pane away, and Ctrl+P does the same.[/dim]")
+
+
+def _preview_file(typed: str) -> tuple[str | None, str]:
+    """(the full path of the file /preview was given, "") or (None, why it cannot be shown; "" when there is no
+    such file). ~ and %NAME% are taken as /cd takes them."""
+    try:
+        target = security.paths._canonical_path(_typed_folder(typed))
+    except (OSError, ValueError) as e:
+        return None, f"That path cannot be used ({e})."
+    if not os.path.isfile(target):
+        return None, ""
+    shown = security.paths._visible_controls(os.path.basename(target))
+    if security.paths._is_sensitive_canon(target, reading=True):
+        return None, f"{shown} is a protected file, which Eustace does not open."
+    if ui.preview.kind_of(target) is None:
+        return None, f"The preview draws Excel workbooks, CSV files, PowerPoint decks and Word documents; {shown} is none of those."
+    return target, ""
+
+
+def _cmd_preview(state: dict, arg: str) -> None:
+    """/preview: the pane beside the conversation that shows the workbook, deck or document Eustace is working
+    on. The user's own command: it shows a file they name, moves about in the one shown, or opens a read-only
+    copy in its own program. Nothing of it reaches the model, and the file is only ever read."""
+    word, pane = arg.strip(), ui.preview.PANE
+    low = word.lower()
+    can_show = ui.view.SCREEN is not None and ui.view.SCREEN.preview
+    say = core.term.console.print
+    redraw = lambda: ui.view.SCREEN.invalidate() if ui.view.SCREEN is not None else None
+    if low in ("", "on", "off", "hide", "show"):
+        on = low in ("on", "show") or (not low and not ui.preview.preview_wanted())
+        if not low and ui.preview.preview_wanted() and can_show and ui.preview._WATCH["path"] is None:
+            say("  [dim]The preview is on. It shows up when Eustace changes a workbook, deck or document.[/dim]\n" + PREVIEW_USAGE)
+            return
+        ui.preview.set_wanted(on)
+        if not on:
+            say("  [dim cyan]✓ The preview is put away.[/dim cyan] [dim]/preview on, or Ctrl+P, brings it back.[/dim]")
+        elif not can_show:
+            say("  [dim cyan]✓ The preview is on,[/dim cyan] [dim]but this screen cannot show it: it is part of Eustace's current "
+                "full-screen view. /preview open still opens a copy of the file.[/dim]")
+        else:
+            say("  [dim cyan]✓ The preview is on.[/dim cyan]\n" + PREVIEW_USAGE)
+        return
+    if low == "help":
+        say(PREVIEW_USAGE)
+        return
+    if low == "open":
+        path = ui.preview._WATCH["path"]
+        if not path:
+            say("  [dim yellow]There is no file in the preview yet. /preview <file> shows one.[/dim yellow]")
+            return
+        opened, said = ui.preview.open_copy(path)
+        say(f"  [green]✓ {escape(said)}[/green]" if opened else f"  [yellow]{escape(said)}[/yellow]")
+        return
+    shot = pane.state["shot"] if pane.state else None
+    moved = None
+    if low in ("next", "prev", "previous", "back") or low.isdigit():
+        if shot is None:
+            say("  [dim yellow]There is nothing in the preview to move about in yet.[/dim yellow]")
+            return
+        moved = pane.go(int(low) - 1) if low.isdigit() else pane.step(1 if low == "next" else -1)
+    else:
+        target, why = _preview_file(word)
+        if target is not None:
+            ui.preview.set_wanted(True)
+            ui.preview.watch(target)
+            say(f"  [dim cyan]✓ Showing {escape(security.paths._visible_controls(os.path.basename(target)))} in the preview.[/dim cyan]"
+                + ("" if can_show else " [dim]This screen cannot show the pane; /preview open opens a copy instead.[/dim]"))
+            return
+        if why:
+            say(f"  [yellow]{escape(why)}[/yellow]")
+            return
+        names = [sheet.name.lower() for sheet in shot.sheets] if shot is not None and shot.kind == "sheet" else []
+        matches = [i for i, name in enumerate(names) if name == low] or [i for i, name in enumerate(names) if low in name]
+        if len(matches) != 1:
+            say(f"  [dim yellow]There is no file {escape(security.paths._visible_controls(word))}"
+                + (", and no one sheet by that name" if names else "") + ".[/dim yellow]\n" + PREVIEW_USAGE)
+            return
+        moved = pane.go(matches[0])
+    redraw()
+    if not moved:
+        what = "sheet" if shot.kind == "sheet" else "slide" if shot.kind == "slides" else "part"
+        say(f"  [dim yellow]There is no such {what}: the file has {pane.count()}.[/dim yellow]")
+
+
 TODO_USAGE = (
     "/todo                      show your list\n"
     "/todo call the clinic      add an item (/todo add ... does the same)\n"
@@ -1587,8 +1697,19 @@ def _cmd_permissions(state: dict, arg: str) -> None:
         else:
             core.term.console.print(f"[dim cyan]✓ Removed {escape(security.paths._visible_controls(removed))}[/dim cyan]")
         return
+    if word.lower() == "replay" and not rest.strip():
+        runs, asks, first_words = security.permissions.replay_auto_mode()
+        if not runs + asks:
+            core.term.console.print("  [dim]The audit log holds no command that auto mode ran by itself.[/dim]")
+            return
+        core.term.console.print(f"  Of {runs + asks} commands auto mode ran by itself, {runs} would still run and "
+                                f"[bold]{asks}[/bold] would ask first now.")
+        if first_words:
+            core.term.console.print("  [dim]They begin with:[/dim] " + ", ".join(
+                f"{escape(security.paths._visible_controls(w[:30]))} ({n})" for w, n in first_words[:12]))
+        return
     if word:
-        core.term.console.print("[dim yellow]Usage: /permissions, or /permissions remove <number>[/dim yellow]")
+        core.term.console.print("[dim yellow]Usage: /permissions, /permissions remove <number>, or /permissions replay[/dim yellow]")
         return
     switch = ("  [red](auto mode unavailable: running as Administrator)[/red]" if security.permissions.ELEVATED
               else "  [dim](Shift+Tab or /auto to switch)[/dim]")
