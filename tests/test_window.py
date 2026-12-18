@@ -468,7 +468,10 @@ class ServerTests(WindowCase):
         for what, data in (("send", {"text": ""}), ("send", {"text": 5}), ("send", {}), ("send", b"[1]"), ("send", b"{broken"), ("run", {"command": "x"}),
                            ("send", {"text": "x" * (wv.SENT_LIMIT + 1)})):
             self.assertEqual(page.post(what, data), 400, (what, str(data)[:40]))
-        self.assertEqual(page.post("send", b"x" * (wv.POST_LIMIT + 1)), 413)
+        try:   # refused unread: the answer is 413 where it arrives, and on Windows the connection may end first
+            self.assertEqual(page.post("send", b"x" * (wv.POST_LIMIT + 1)), 413)
+        except OSError:
+            pass
         self.assertEqual(page.state["mode"], "input")
         page.post("send", {"text": "/exit"})
         self.ended()

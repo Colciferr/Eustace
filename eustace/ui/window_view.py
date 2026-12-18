@@ -154,8 +154,8 @@ def text_html(text: Text) -> str:
         classes += [name for name, on in (("bold", style.bold), ("dim", style.dim), ("italic", style.italic),
                                           ("under", style.underline), ("strike", style.strike)) if on]
         if classes or rules:
-            chunk = (f"<span{' class=\"' + ' '.join(classes) + '\"' if classes else ''}"
-                     f"{' style=\"' + ';'.join(rules) + '\"' if rules else ''}>{chunk}</span>")
+            attributes = (' class="' + " ".join(classes) + '"' if classes else "") + (' style="' + ";".join(rules) + '"' if rules else "")
+            chunk = f"<span{attributes}>{chunk}</span>"
         link = style.link or ""
         if link.lower().startswith(("http://", "https://")):
             chunk = f'<a href="{html.escape(link)}" target="_blank" rel="noopener noreferrer">{chunk}</a>'
@@ -376,11 +376,15 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError:
                 length = -1
-            if where is None or not where.startswith("api/") or length < 0 or length > POST_LIMIT:
+            if length < 0 or length > POST_LIMIT:   # not read: the connection ends with the answer
                 self.close_connection = True
-                return self.reply(404 if length <= POST_LIMIT else 413, b"{}", "application/json")
+                return self.reply(413, b"{}", "application/json")
+            body = self.rfile.read(length)   # read whoever sent it: an answer over unread bytes can be lost on its way
+            if where is None or not where.startswith("api/"):
+                self.close_connection = True
+                return self.reply(404, b"{}", "application/json")
             try:
-                data = json.loads(self.rfile.read(length) or b"{}")
+                data = json.loads(body or b"{}")
             except ValueError:
                 data = None
             if not isinstance(data, dict) or not self.server.view._from_page(where[4:], data):
