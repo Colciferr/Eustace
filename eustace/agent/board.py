@@ -3,6 +3,7 @@
 from datetime import date, datetime, timedelta
 import json
 import os
+import threading
 
 import eustace.agent.projects  # noqa: F401  (the module before this one: see eustace/__init__.py)
 from eustace import agent, core, security, service, toolset
@@ -24,6 +25,7 @@ SEEN_FILE = "projects_seen.json"      # in Eustace's folder: {record path: {"sta
 STALE_WAIT_DAYS = 14                  # an action with someone else for this long is worth a nudge
 WEEK_DAYS = 7
 MAX_MEETINGS = 20
+_LOCK = threading.RLock()
 _SEEN: dict = {"loaded": False, "entries": {}}
 
 
@@ -83,6 +85,13 @@ def _make_digest(project: dict, day: date) -> dict:
 
 
 def digests(day: date | None = None) -> tuple[list[dict], list[str]]:
+    """_digests, one caller at a time: the view in a window asks from its own threads while the session may be
+    asking too, and both keep what they read in the same table."""
+    with _LOCK:
+        return _digests(day)
+
+
+def _digests(day: date | None = None) -> tuple[list[dict], list[str]]:
     """(every project the user keeps, the folders of projects that could not be looked in). The projects are
     agent.projects.find_projects's, in its order, each with its number in that order and its digest for `day`
     (None for one that is not set up). Only records that changed since the last time are read, and what was
