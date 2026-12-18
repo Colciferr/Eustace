@@ -6,6 +6,7 @@ import os
 import time
 from rich.live import Live
 from rich.markup import escape
+from rich.padding import Padding
 from rich.text import Text
 
 import eustace.ui.status  # noqa: F401  (the module before this one: see eustace/__init__.py)
@@ -51,6 +52,45 @@ def _unsend() -> None:
     box. Nothing is sent by itself once the user has said stop."""
     if ui.view.SCREEN is not None:
         ui.view.SCREEN.unsend()
+
+
+FAILED_HEADING = "Eustace could not finish this request."
+
+
+def _explain_failure(e: Exception) -> str:
+    """What went wrong with a request and what to do next, for someone who has never seen an HTTP status. The
+    service's own account (service.client._format_api_error) is kept beside it, for whoever supports Eustace."""
+    status, name = getattr(e, "status_code", None), core.backend.BACKEND_NAME
+    said = str(service.client._error_body(e).get("message") or "").strip()
+    if status == 429:
+        advice = service.limits._limit_advice(e)
+        return advice if service.limits._limit_hit(e)[0] else f"{name} is turning requests away for the moment. {advice}"
+    if service.keystatus._model_refused(e):
+        return service.keystatus.MODEL_REFUSED_HELP
+    if status in (401, 403):
+        return service.keystatus.locked_help()
+    if agent.cost._is_context_error(e):
+        return ("This conversation has grown too long for the model, even after Eustace shortened it. Type /new to start "
+                "a fresh one (this one stays saved), or /model to pick a model with more room.")
+    if status == 404:
+        return (f"{name} does not have the model Eustace asked for, or Eustace has the wrong address for it. Type /model "
+                "to pick a model. If that does not help, eustace --support writes a file to send to whoever helps you "
+                "with Eustace.")
+    if isinstance(status, int) and status >= 500:
+        return f"{name} is having trouble of its own right now. Wait a minute, then send your request again."
+    if isinstance(status, int):
+        return (f"{name} turned this request down. " + (f"It said: {said[:300].rstrip('.')}. " if said else "")
+                + "Wording it another way sometimes helps.")
+    kind = type(e).__name__
+    if isinstance(e, (service.client.APITimeoutError, TimeoutError)) or kind == "APITimeoutError":
+        return f"{name} took too long to answer. It may be busy: send your request again in a minute."
+    if isinstance(e, (service.client.APIConnectionError, ConnectionError)) or kind == "APIConnectionError":
+        return (f"Eustace could not reach {name}. Check that this PC is online, and on the network or VPN the service "
+                "needs, then send your request again.")
+    if isinstance(e, service.client.APIStatusError):   # a failure sent inside the reply, with no status of its own
+        return f"{name} broke off its reply" + (f": {said[:300]}" if said else ".") + " Send your request again."
+    return ("Something went wrong inside Eustace itself, not with what you asked. Send your request again. If it "
+            "happens twice, eustace --support writes a file to send to whoever helps you with Eustace.")
 
 
 def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
@@ -302,11 +342,14 @@ def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
     except Exception as e:
         err_line = service.client._format_api_error(e)
         service.keystatus.note_api_error(e)
-        core.term.console.print(f"\n[bold red]System Loop Error:[/bold red] {escape(err_line)}")
-        if service.keystatus._model_refused(e):
-            core.term.console.print(f"  [bold yellow]{escape(service.keystatus.MODEL_REFUSED_HELP)}[/bold yellow]")
-        elif service.keystatus.API_STATUS["state"] == "locked" and getattr(e, "status_code", None) in (401, 403):
-            core.term.console.print(f"  [bold yellow]{escape(service.keystatus.locked_help())}[/bold yellow]")
+        # What happened and what to do next, in plain words; the service's own account goes under Ctrl+O
+        core.term.console.print(f"\n  [bold red]■ {FAILED_HEADING}[/bold red]")
+        core.term.console.print(Padding(f"[yellow]{escape(_explain_failure(e))}[/yellow]", (0, 2)))
+        if ui.view.SCREEN is not None:
+            core.term.console.print("  [dim]The Up key brings your request back. Ctrl+O shows the technical details.[/dim]")
+            ui.view._detail(f"  [dim]{escape(err_line)}[/dim]")
+        else:
+            core.term.console.print(f"  [dim]{escape(err_line)}[/dim]")
         if partial_reply:
             core.term.console.print(agent.calls._render_markdown(partial_reply))
             core.term.console.print("[dim](partial reply)[/dim]")

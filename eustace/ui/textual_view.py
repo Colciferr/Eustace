@@ -21,6 +21,7 @@ from rich.cells import cell_len
 from rich.color import ColorType
 from rich.console import ConsoleDimensions
 from rich.markdown import Heading, Markdown
+from rich.markup import escape
 from rich.padding import Padding
 from rich.style import Style
 from rich.text import Text
@@ -59,6 +60,9 @@ PREVIEW_SECONDS = 0.1   # a reply being streamed is drawn again at most this oft
 CLICK_GRACE_SECONDS = 0.4   # a click on a choice in the first moments of a question only highlights it
 PASTE_GAP_SECONDS = 0.012   # an Enter this soon after the key before it was pasted, not pressed
 SIDE_WIDTH_RANGE = (ui.screen.SIDE_PANEL_WIDTH, 70)
+DROP_SETTLE_SECONDS = 0.15  # a run of keys that stopped this long ago is over: was it a file dropped on the window?
+DROP_RUN_KEYS = 3           # a run shorter than this is typing, whatever its speed
+MENU_MIN_SIZE = (40, 16)    # a window narrower or shorter than this has no room to give the menu row
 PREVIEW_SHARE = 0.45        # of the window's width the side column takes while the preview pane is in it
 PREVIEW_MAIN_COLUMNS = 58   # what the conversation keeps beside it, however wide the pane is dragged
 PREVIEW_POLL_SECONDS = 1.0  # how often the file in the pane is looked at for a change
@@ -202,11 +206,12 @@ def _names_action(objects) -> bool:
 
 class _Item:
     """One thing in the conversation: usually one print. kind is "plain", "detail" (shows only with the details
-    on), "tool" (an action's line, with its detail lines under it once it is clicked) or "page" (many older
-    prints as one). Each part is (objects, kwargs, whether it is a detail)."""
+    on), "tool" (an action's line, with its detail lines under it once it is clicked), "page" (many older
+    prints as one), or "starter" (a request to start from: a click puts fill in the box) under its "lead" line.
+    Each part is (objects, kwargs, whether it is a detail)."""
 
-    def __init__(self, kind: str, parts: list):
-        self.kind, self.parts = kind, parts
+    def __init__(self, kind: str, parts: list, fill: str = ""):
+        self.kind, self.parts, self.fill = kind, parts, fill
         self.unfinished = False    # the last print ended in the middle of a line: the next one carries it on
         self.open = False          # a tool line that was clicked
         self.version = 0
@@ -249,7 +254,9 @@ class _Entry(Widget):
         return self._text(self.size.width or self.view.body_size()[0] + 1)
 
     def on_click(self, event: events.Click) -> None:
-        if self.item.kind == "tool" and len(self.item.parts) > 1 and not self.screen.get_selected_text():
+        if self.item.kind == "starter":
+            self.view._ui_fill(self.item.fill)
+        elif self.item.kind == "tool" and len(self.item.parts) > 1 and not self.screen.get_selected_text():
             self.item.open = not self.item.open
             self.refresh(layout=True)
 
@@ -376,6 +383,56 @@ class _Divider(Static):
     def on_click(self, event: events.Click) -> None:
         if event.chain == 2:
             self.view._ui_reset_side_width()
+
+
+class _MenuItem(Static):
+    """One word of the menu row under the top row. A click runs its command, as if it had been typed and sent."""
+
+    def __init__(self, view, long: str, short: str, command: str):
+        super().__init__(long, classes="menu-item")
+        self.view, self.names, self.command = view, (long, short), command
+
+    def on_click(self, event: events.Click) -> None:
+        event.stop()
+        self.view._ui_menu(self.command)
+
+
+class _Attached(Static):
+    """The files dragged in for the next message, by name, above the box. A click on a name takes it out."""
+
+    def __init__(self, view):
+        super().__init__(id="attached")
+        self.view, self._spans, self._drawn = view, [], None
+
+    def draw(self) -> None:
+        paths, palette = self.view.attached, self.view.palette
+        if self._drawn == (tuple(paths), palette):
+            return
+        self._drawn, self._spans = (tuple(paths), palette), []
+        out = Text(no_wrap=True, overflow="ellipsis", end="")
+        out.append(" With ", palette.named("class:hint"))
+        for path in paths:
+            start = out.cell_len
+            out.append(_dropped_name(path), palette.named("class:key"))
+            out.append(ui.status._sym(" ×"), palette.named("class:hint"))
+            self._spans.append((start, out.cell_len))
+            out.append("   ")
+        out.append("click a name to take it out", palette.named("class:hint"))
+        self.update(out)
+
+    def on_click(self, event: events.Click) -> None:
+        event.stop()
+        for index, (start, end) in enumerate(self._spans):
+            if start <= event.x < end and index < len(self.view.attached):
+                del self.view.attached[index]
+                break
+        self.view._ui_refresh()
+
+
+def _dropped_name(path: str) -> str:
+    """A dropped file's name as the row above the box shows it (a folder's ends in a slash)."""
+    name = os.path.basename(path.rstrip("\\/")) or path
+    return security.paths._visible_controls(name) + (os.sep if os.path.isdir(path) else "")
 
 
 class _Choice(Static):
@@ -557,6 +614,8 @@ class _Composer(TextArea):
         self._at: int | None = None     # which earlier message is in the box (None: what is being typed)
         self._draft = ""
         self._last_key = (0.0, False)   # when the key before this one came, and whether it typed something
+        self._run: list | None = None   # [where a run of quick keys began, how many it has]: a dropped file is typed that way
+        self._run_timer = None
 
     def before_cursor(self) -> str:
         return self.get_text_range((0, 0), self.cursor_location)
@@ -593,13 +652,69 @@ class _Composer(TextArea):
         self.put(self._draft if self._at is None else entries[to])
         return True
 
+    def paste(self, text: str) -> None:
+        """Puts pasted text in the box, unless it is nothing but the path of a file: that is a file handed over."""
+        if not self._take_dropped(text):
+            self.insert(text)
+
+    def _take_dropped(self, text: str, start=None, end=None, whole: bool = True) -> bool:
+        """Whether text is a dropped file (or several). It then goes above the box by name, and what the console
+        typed of it into the box, from start to end, is taken out again. whole: text is known to be complete.
+        Text still being typed may be the start of a longer path, and the start of a path is a folder that exists
+        (C:\\Users\\), so there a folder counts only once the quote that closes its path has come."""
+        try:
+            paths = ui.widgets.dropped_paths(text)
+        except Exception:
+            paths = []
+        if not paths or (not whole and not text.rstrip().endswith('"') and any(os.path.isdir(path) for path in paths)):
+            return False
+        if start is not None:
+            self.replace("", start, end)
+        self.view._ui_attach(paths)
+        return True
+
+    def _note_key(self, event: events.Key, quick: bool) -> None:
+        """Follows runs of keys that come faster than anyone types. When one stops, what it typed is looked at."""
+        if not event.is_printable:
+            self._run = None
+            return
+        if self._run is None or not quick:
+            self._run = [self.cursor_location, 0]
+        self._run[1] += 1
+        if self._run[1] >= DROP_RUN_KEYS:
+            if self._run_timer is not None:
+                self._run_timer.stop()
+            self._run_timer = self.set_timer(DROP_SETTLE_SECONDS, self._run_over)
+
+    def _run_over(self) -> None:
+        """A run of quick keys has paused. If what it typed is a file's path, the file is taken. If not, the run
+        stays open: on a slow PC the pause can fall in the middle of a path, and the keys still to come join it.
+        (A folder dropped by itself, with no space in its path, therefore stays in the box as its path.)"""
+        self._run_timer = None
+        run, end = self._run, self.cursor_location
+        if run is None or not run[0] < end or run[0][0] != end[0]:
+            return
+        typed = self.get_text_range(run[0], end)
+        start = (run[0][0], run[0][1] + len(typed) - len(typed.lstrip()))   # a space typed just before is not part of it
+        if self._take_dropped(typed, start, end, whole=False):
+            self._run = None
+
     def _send(self) -> None:
         view, text = self.view, self.text
         if text.endswith("\\") and self.cursor_location == self.document.end:
             self.put(text[:-1] + "\n")
             return
         if not text.strip():
+            if view.attached:
+                view._flash = f"Say what to do with {_dropped_name(view.attached[-1])}, then press Enter."
             return
+        if view.attached:
+            # after a command the paths are its own words (/summarize "C:\a.pdf"); a request carries them in a line of their own
+            command = text.lstrip().startswith("/") and "\n" not in text.strip()
+            text = (text.rstrip() + "".join(f' "{path}"' for path in view.attached) if command
+                    else ui.widgets.with_dropped(text.rstrip(), view.attached))
+            security.paths.note_dropped(view.attached)
+            view.attached = []
         self.sent.add(text)
         self._at, self._draft = None, ""
         self.text = ""
@@ -609,11 +724,14 @@ class _Composer(TextArea):
             view._ui_refresh()
             return
         view.started = view.started or not text.lstrip().startswith("/")
+        if view.started:
+            view._ui_started()
         view._ui_finish(text)
 
     async def _on_key(self, event: events.Key) -> None:
         view, key, suggest = self.view, event.key, self.view.suggest
         pasted = event.time - self._last_key[0] < PASTE_GAP_SECONDS and self._last_key[1]
+        self._note_key(event, event.time - self._last_key[0] < PASTE_GAP_SECONDS)
         self._last_key = (event.time, bool(event.is_printable or key == "enter"))
         handled = True
         if view.mode not in ("input", "busy"):   # a question is open and the focus was left here: its keys are the question's
@@ -653,6 +771,8 @@ class _Composer(TextArea):
                 view._ui_finish(EOFError())
         elif key == "ctrl+v":
             view._flash = ui.screen._paste_clipboard(view.input_buf)
+        elif key == "backspace" and not self.text and view.attached:
+            view.attached.pop()
         elif key in ("up", "down") and view.mode == "busy" and not self.text:
             view.scroll_by(1 if key == "up" else -1)
         elif key in ("home", "end") and view.mode == "busy" and not self.text:
@@ -678,7 +798,7 @@ class _Composer(TextArea):
         if len(pasted) > ui.screen.MAX_PASTE_CHARS:
             pasted = pasted[:ui.screen.MAX_PASTE_CHARS]
             self.view._flash = f"Pasted the first {ui.screen.MAX_PASTE_CHARS:,} characters. For anything longer, save it as a file and name the file."
-        self.insert(pasted)
+        self.paste(pasted)
         self.view._ui_refresh()
 
 
@@ -724,13 +844,18 @@ class _ViewApp(App):
     #il5, #bar, #status, #hints, #suggest, .section { text-wrap: nowrap; text-overflow: clip; }
     #il5 { height: 1; display: none; }
     #bar { height: 1; background: $surface; }
+    #menu { height: 1; display: none; }
+    .menu-item { width: auto; padding: 0 1; margin: 0 1 0 0; color: $primary; text-wrap: nowrap; }
+    .menu-item:hover { background: $primary; color: $background; text-style: bold; }
     #body { height: 1fr; }
     #main { width: 1fr; }
     #transcript { height: 1fr; padding: 0 0 0 0; scrollbar-size-vertical: 1; }
     _Entry.tool:hover { background: $surface; }
+    _Entry.starter:hover { background: $surface; text-style: bold; }
     #status { height: 1; display: none; }
     #queued { height: auto; display: none; }
     #suggest { height: auto; margin: 0 1; background: $surface; display: none; }
+    #attached { height: 1; margin: 0 1; display: none; text-wrap: nowrap; text-overflow: ellipsis; }
     #compose { height: auto; margin: 0 0; background: $surface; border: round $eu-line; padding: 0 1; }
     #compose:focus-within { border: round $primary; }
     #prompt, #line-prompt { width: auto; color: $primary; text-style: bold; }
@@ -770,6 +895,9 @@ class _ViewApp(App):
         view = self.view
         yield Static(id="il5")
         yield Static(id="bar")
+        with Horizontal(id="menu"):
+            for long, short, command in ui.tips.MENU:
+                yield _MenuItem(view, long, short, command)
         with Horizontal(id="body"):
             with Vertical(id="main"):
                 with VerticalScroll(id="transcript", can_focus=False):
@@ -778,6 +906,7 @@ class _ViewApp(App):
                 yield Static(id="queued")
                 yield _Card(view)
                 yield _Suggest(view)
+                yield _Attached(view)
                 with Horizontal(id="compose"):
                     yield Static(ui.status._sym("❯ "), id="prompt")
                     yield _Composer(view)
@@ -910,6 +1039,11 @@ def view_theme() -> str:
     return "light" if isinstance(value, str) and value.strip().lower() == "light" else "dark"
 
 
+def menu_wanted() -> bool:
+    """config.json "menu": false takes away the row of words under the top row (New conversation, Undo, ...)."""
+    return core.config._read_config().get("menu", True) is not False
+
+
 class _TextualView(ui.view.View):
     """The full-screen view. Methods named ask_*/read_input/check_abort and the other methods of View are called
     from the worker thread; everything prefixed _ui_ runs on the view's own (main) thread."""
@@ -925,6 +1059,8 @@ class _TextualView(ui.view.View):
     help_keys = (("Ctrl+J, or \\ at the end", "Add a line"),
                  ("Drag across text, then Ctrl+C", "Copy it (the right button copies too, and pastes when nothing is selected)"),
                  ("Click", "An action's line shows its details, a side panel heading folds it, an item of your list ticks it"),
+                 ("Click a word under the top row", "New conversation, Earlier conversations, Undo and the rest, without typing"),
+                 ("Drag a file onto the window", "Its name goes above the box: say what to do with it (a click on the name takes it out)"),
                  ("Drag the side panel's edge", "Make it wider or narrower (a double click puts it back)"),
                  ("Ctrl+T", "Light or dark colors"),
                  ("Ctrl+P", "Show or hide the preview of the file Eustace is working on"),
@@ -962,6 +1098,9 @@ class _TextualView(ui.view.View):
         self._applied_width = None
         self._fed = self._watched = self._pane_drawn = None
         self.started = False        # set by the first message sent
+        self.menu = self.mouse and menu_wanted()   # the row of words to click, under the top row
+        self.attached: list[str] = []   # files dragged in for the next message (the view's thread only)
+        self._offered: list[str] = []   # the requests to start from that are on the screen
         self.scroll = 0             # rows scrolled back from the newest, as far as the key row needs to know
         self.status: str | None = None
         self.frame = 0
@@ -989,7 +1128,7 @@ class _TextualView(ui.view.View):
         self._running = False
         self._stray = core.log._LogStream()
         self.app = _ViewApp(self)
-        self.input_buf = _Box(lambda: self.composer.text if self._running else "", lambda text: self.composer.insert(text))
+        self.input_buf = _Box(lambda: self.composer.text if self._running else "", lambda text: self.composer.paste(text))
         self.line_buf = _Box(lambda: self.line.value if self._running else "", lambda text: self.line.insert_text_at_cursor(text))
 
     # ---- the window's parts ---------------------------------------------------------------------------
@@ -1003,11 +1142,15 @@ class _TextualView(ui.view.View):
     suggest = property(lambda self: self._part("#suggest", _Suggest))
     transcript = property(lambda self: self._part("#transcript", VerticalScroll))
 
+    def _menu_shown(self, columns: int, rows: int) -> bool:
+        return self.menu and columns >= MENU_MIN_SIZE[0] and rows >= MENU_MIN_SIZE[1]
+
     def _size(self):
+        """The window, less the menu row when it is there: everything that shares out the rows starts from this."""
         try:
             size = self.app.size
             if size.width and size.height:
-                return _Size(size.width, size.height)
+                return _Size(size.width, size.height - self._menu_shown(size.width, size.height))
         except Exception:
             pass
         return _Size(120, 30)
@@ -1217,7 +1360,10 @@ class _TextualView(ui.view.View):
         self._ui_put("#status", self._guard(self._status_text), mode == "busy" and self.status is not None)
         self._ui_put("#queued", self._guard(self._queued_text), bool(self.queued))
         self._ui_put("#hints", self._guard(self._hint_text))
+        self._ui_menu_row()
         typing = mode in ("input", "busy")
+        self._part("#attached", _Attached).draw()
+        self._part("#attached").display = typing and bool(self.attached)
         self._part("#compose").display = typing
         self._part("#line-ask").display = mode == "line"
         self._part("#card").display = mode == "menu"
@@ -1226,6 +1372,60 @@ class _TextualView(ui.view.View):
         self._ui_side()
         if self.preview == "" and self._part("#preview", _Preview).source:
             self._ui_preview()
+
+    def _ui_menu_row(self) -> None:
+        """The menu row: there or not, and in its long names or, in a narrow window, its short ones."""
+        size = self.app.size
+        shown = self._menu_shown(size.width, size.height)
+        long = sum(cell_len(item[0]) + 3 for item in ui.tips.MENU) <= size.width
+        if self._shown.get("#menu") == (shown, long):
+            return
+        self._shown["#menu"] = (shown, long)
+        self._part("#menu").display = shown
+        for item in self._part("#menu").query(_MenuItem):
+            item.update(item.names[0 if long else 1])
+
+    def _ui_menu(self, command: str) -> None:
+        """A click on a word of the menu row: its command is sent as if typed, and what is in the box stays there.
+        While Eustace works or asks something, nothing is sent: the key row says what to do first."""
+        if self.mode == "input":
+            self._ui_scroll_end()
+            self._ui_finish(command)
+            return
+        self._flash = ("Eustace is working. Press Esc to stop it, or wait until it is done, then click again." if self.mode == "busy"
+                       else "Answer the question first (Esc backs out of it), then click again.")
+        self._ui_refresh()
+
+    def _ui_fill(self, request: str) -> None:
+        """A click on a request to start from: it goes in the box, to change or send."""
+        if self.mode not in ("input", "busy"):
+            return
+        box = self.composer
+        if box.text.strip() and box.text not in self._offered:
+            self._flash = "The box already has text in it. Clear it (Ctrl+C), then click again."
+        else:
+            box.put(request)
+        box.focus()
+        self._ui_refresh()
+
+    def _ui_started(self) -> None:
+        """The conversation has its first message: the requests to start from have done their job."""
+        if not self._offered:
+            return
+        self._offered = []
+        with self._lock:
+            gone = [item for item in self.items if item.kind in ("lead", "starter")]
+            self.items = [item for item in self.items if item.kind not in ("lead", "starter")]
+        for item in gone:
+            if item.widget is not None:
+                item.widget.remove()
+
+    def _ui_attach(self, paths: list[str]) -> None:
+        """Files were dragged in: their names go above the box until the next message takes them along."""
+        self.attached += [path for path in paths if path not in self.attached]
+        del self.attached[ui.widgets.MAX_DROPPED:]
+        self._flash = f"{_dropped_name(self.attached[-1])} is ready. Say what to do with it, then press Enter."
+        self._ui_refresh()
 
     def _ui_entries(self) -> None:
         """Puts new items on the screen, draws changed ones again, and folds the oldest into a page."""
@@ -1244,6 +1444,10 @@ class _TextualView(ui.view.View):
             item.widget.display = bool(item.shown(self.details))
         if fresh:
             transcript.mount_all(fresh, before=preview)
+        if self._offered and len(items) > LIVE_ITEMS:   # scrolled far away by now, and a page could not keep them clickable
+            self._ui_started()
+            with self._lock:
+                items = list(self.items)
         live = [item for item in items if item.kind != "page"]
         while len(live) > LIVE_ITEMS + PAGE_ITEMS:
             self._ui_fold(live[:PAGE_ITEMS])
@@ -1440,8 +1644,8 @@ class _TextualView(ui.view.View):
 
     def _ui_ctrl_c(self) -> None:
         if self.mode == "input":
-            if self.composer.text:
-                self.composer.text = ""
+            if self.composer.text or self.attached:
+                self.composer.text, self.attached = "", []
             else:
                 self._ui_finish(KeyboardInterrupt())
         elif self.mode == "busy":
@@ -1501,7 +1705,7 @@ class _TextualView(ui.view.View):
         if self.queued and not self.closed:
             self.started = self.started or not self.queued[0].lstrip().startswith("/")
             text = self.queued.popleft()
-            self._do()
+            self._do(self._ui_started if self.started else None)
             return text
         return self._ask("input", prefill=prefill)
 
@@ -1554,7 +1758,7 @@ class _TextualView(ui.view.View):
     def clear(self, started: bool) -> None:
         with self._lock:
             old, self.items = self.items, []
-        self.started, self.preview = started, ""
+        self.started, self.preview, self._offered = started, "", []
 
         def emptied():
             for item in old:
@@ -1563,6 +1767,19 @@ class _TextualView(ui.view.View):
             self._ui_scroll_end()
 
         self._do(emptied)
+
+    def offer(self, requests: list[str]) -> None:
+        if not self.mouse or not requests:
+            return
+        items = [_Item("lead", [(("  [dim]Click one to put it in the box, or type your own:[/dim]",), {}, False)])]
+        for request in requests:
+            label = request.rstrip() + (" ..." if request != request.rstrip() else "")
+            items.append(_Item("starter", [((f"    [cyan]{escape(label)}[/cyan]",), {}, False)], fill=request))
+        items.append(_Item("lead", [(("",), {}, False)]))
+        with self._lock:
+            self.items += items
+        self._offered = list(requests)
+        self._do()
 
     def plain_text(self) -> str:
         with self._lock:

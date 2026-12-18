@@ -847,8 +847,15 @@ class PlainCardTests(unittest.TestCase):
             self.assertIn("Look outside your working folder?", plain)
             self.assertIn("Read file: AFI.pdf in /elsewhere/regs", plain)
             _, _, plain = self.card(ws, {"kind": "outlook", "target": None, "command": None}, "Create a draft email: Budget")
-            self.assertIn("Allow this?", plain)
+            self.assertIn("Do this in Outlook?", plain)
             self.assertIn("Create a draft email: Budget", plain)
+            self.assertIn("never sends mail itself", plain)
+            _, _, plain = self.card(ws, {"kind": "clipboard_read", "target": None, "command": None}, "Send clipboard text to the model")
+            self.assertIn("Read what you copied?", plain)
+            _, _, plain = self.card(ws, {"kind": "clipboard_write", "target": None, "command": None}, "Copy to clipboard")
+            self.assertIn("Put this on your clipboard?", plain)
+            _, _, plain = self.card(ws, {"kind": "dev_data", "target": None, "command": None}, "Something of a kind with no card of its own")
+            self.assertIn("Allow this?", plain)
             _, _, plain = self.card(ws, {"kind": "web_search", "target": None, "command": "per diem Tokyo\x1b[2J"}, "Search the web",
                                     detail="[yellow]Never CUI, PII or PHI[/yellow]")
             self.assertIn("Search the web?", plain)
@@ -881,8 +888,13 @@ class PlainCardTests(unittest.TestCase):
                     self.assertIn("Saved", shown)
                     self.assertIn("Summary.txt", shown)
                     self.assertIn("New · in", shown)
-                    security.checkpoints._cmd_open({}, "")                      # two files: asks which
+                    with mock.patch.object(ui.widgets, "_ask_menu", return_value=None) as asked:
+                        security.checkpoints._cmd_open({}, "")                  # two files: asks which, with a list to pick from
+                    self.assertEqual(asked.call_args[0][1], [("1", "Summary.txt"), ("2", "tool.ps1")])
                     self.assertEqual(opened, [])
+                    with mock.patch.object(ui.widgets, "_ask_menu", return_value="1"):
+                        security.checkpoints._cmd_open({}, "")
+                    self.assertEqual(opened.pop(), os.path.join(ws, "Summary.txt"))
                     security.checkpoints._cmd_open({}, "1")
                     self.assertEqual(opened, [os.path.join(ws, "Summary.txt")])
                     security.checkpoints._cmd_open({}, "tool")                  # a script is never launched

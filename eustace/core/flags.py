@@ -9,7 +9,7 @@ from eustace import core, install
 # --- Command-line flags (read before any path or client is derived from them) ---
 _ARGS = sys.argv[1:]
 _FLAGS = ("--auto", "--devmode", "--version", "--update", "--install-font", "--remove-font",
-          "--fix-start", "--handover", "--support", "--uninstall", "--yes", "--help", "-h", "-p", "--print", "--allow")
+          "--fix-start", "--shortcut", "--remove-shortcut", "--window", "--handover", "--support", "--uninstall", "--yes", "--help", "-h", "-p", "--print", "--allow")
 _PRINT_FLAGS = ("-p", "--print")
 # What "--allow" may name for a run with -p, and the kinds of request (see PERMISSIONS) each word lets through.
 # Changes to Outlook's own setup and to Eustace's instruction files are not on the list: those always ask a person.
@@ -56,7 +56,8 @@ if _unknown_argument(_ARGS):
 if "--help" in _ARGS or "-h" in _ARGS:
     print(
         "usage: eustace [--auto] [--devmode] [--version] [--update [latest|RELEASE|BRANCH|TAG|COMMIT]]\n"
-        "               [--install-font | --remove-font] [--fix-start] [--handover] [--support]\n"
+        "               [--install-font | --remove-font] [--fix-start] [--shortcut | --remove-shortcut]\n"
+        "               [--handover] [--support]\n"
         "               [--uninstall [--yes]]\n"
         "       eustace -p \"REQUEST\" [--auto] [--allow outlook,web,clipboard,open]\n"
         "       python -m eustace [the same flags]   starts Eustace on a PC that will not run eustace.exe\n\n"
@@ -95,11 +96,17 @@ if "--help" in _ARGS or "-h" in _ARGS:
         "              start this install (eustace.exe is blocked on this PC, its folder is not on the PATH, or\n"
         "              something older has the name), set up a way that does. No admin rights. A start through\n"
         "              \"python -m eustace\" runs this check once by itself.\n"
+        "  --shortcut      Put a shortcut to Eustace on your desktop and in the Start menu, so a double click\n"
+        "              starts it in your Documents folder. The first start of an install does this once by itself.\n"
+        "  --remove-shortcut   Take that shortcut away again. Eustace then never makes it by itself.\n"
+        "  --window        What the shortcut starts Eustace with: the window is Eustace's own, so when Eustace\n"
+        "              stops with an error it waits for Enter before the window closes.\n"
         "  --handover      Print the lines to send to someone who should get Eustace, and copy them to the\n"
         "              clipboard. They paste them into PowerShell: it installs Eustace or says what is missing.\n"
         "  --support       Write one file to send to whoever supports Eustace: version, settings and the ends of\n"
         "              the logs, with the API key, your name and what you typed left out. Nothing is sent.\n"
-        "  --uninstall     Remove Eustace and its font, in a new window, after asking (--yes skips the question).\n"
+        "  --uninstall     Remove Eustace, its font and its shortcut, in a new window, after asking (--yes skips\n"
+        "              the question).\n"
         "              Your .eustace folder (API key, config, saved sessions, audit log) is kept.\n"
     )
     raise SystemExit(0)
@@ -117,6 +124,10 @@ if "--remove-font" in _ARGS:
     raise SystemExit(install.font._remove_star_font())
 if "--fix-start" in _ARGS:
     raise SystemExit(install.startcmd._fix_start_command())
+if "--shortcut" in _ARGS:
+    raise SystemExit(install.shortcut._shortcut_command())
+if "--remove-shortcut" in _ARGS:
+    raise SystemExit(install.shortcut._remove_shortcut_command())
 if "--handover" in _ARGS:
     raise SystemExit(install.handover._handover_command())
 if "--uninstall" in _ARGS:
