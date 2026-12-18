@@ -142,7 +142,7 @@ def sandbox(client=None, approval=None):
              "_set_console_title", "_event_log_wanted", "POLICY", "_on_network_drive")
     saved = {n: getattr(owner(n), n) for n in names}
     cwd = os.getcwd()
-    core.term.console = Console(file=io.StringIO(), width=120)  # keep test logs readable; inspect via core.term.console.file
+    core.term.console = core.term.Console(file=io.StringIO(), width=120)  # keep test logs readable; inspect via core.term.console.file
     core.env.EUSTACE_HOME = home
     core.env.CONFIG_PATH = os.path.join(home, "config.json")
     security.guard.AUDIT_LOG_PATH = os.path.join(home, "audit.jsonl")

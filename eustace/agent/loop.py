@@ -32,6 +32,7 @@ def _turn_summary(actions: int, seconds: float) -> str:
     return "▸ " + " · ".join(parts + [took])
 
 
+UNKNOWN_TOOL = "a tool Eustace does not have"
 STEERING_NOTE = ("[Note from Eustace: the user sent this while you were working on their request. Take it into "
                  "account and carry on, unless it says to stop or to do something else.]\n\n")
 
@@ -163,6 +164,7 @@ def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
                 # The model sent nothing at all (Gemini does this for a blocked or malformed answer). Saying nothing
                 # back looks like Eustace ignored the user, so try once more and then say what happened.
                 reason = toolset.plan._clean_line(finish_reason or "none given", 60)
+                security.paths.log_event("empty_reply", reason=reason, model=core.models.MODEL)   # countable afterwards
                 if empty_replies == 0:
                     empty_replies += 1
                     ui.view._detail(f"  [dim]The model sent an empty reply (reason: {escape(reason)}); asking again.[/dim]")
@@ -207,6 +209,8 @@ def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
                     ui.esc.check_user_abort()
                     fn_name = tc["function"]["name"]
                     fn_args, arg_err = agent.calls._parse_tool_args(fn_name, tc["function"]["arguments"])
+                    if fn_name not in toolset.registry.AVAILABLE_FUNCTIONS:
+                        fn_name = UNKNOWN_TOOL   # a made-up name is not shown (the status row is not a print); the audit keeps it
 
                     if ui.view.SCREEN is None:
                         core.term.console.print(f"  [yellow]●[/yellow] {agent.calls._summarize_args(fn_name, fn_args or {})}")
@@ -222,7 +226,7 @@ def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
 
                     security.paths.APPROVAL_HANDLER.last_decision = "auto"
                     security.paths.APPROVAL_HANDLER.current_tool = fn_name
-                    security.permissions._OUTSIDE_TEXT["returned"] = False
+                    security.permissions._OUTSIDE_TEXT.update(returned=False, outside=False)
                     if arg_err:
                         # Never run a tool on arguments the model did not actually send
                         core.term.console.print(f"  [bold red]{escape(arg_err)}[/bold red]")
@@ -236,7 +240,7 @@ def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
 
                     security.checkpoints._note_reading(fn_name, fn_args or {}, result)
                     brought = "" if arg_err else security.permissions._untrusted_label(fn_name, fn_args or {}, str(result),
-                                                                  security.permissions._OUTSIDE_TEXT["returned"])
+                                                                  **security.permissions._OUTSIDE_TEXT)
                     security.permissions.note_untrusted(brought)
                     if security.paths.APPROVAL_HANDLER.last_decision == security.paths.HEADLESS_DENIED:
                         result = f"{result}\n{security.paths.HEADLESS_DENIAL_NOTE}"
@@ -246,7 +250,7 @@ def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
                         result = f"{result}\nThe user said: {feedback}"
                         security.paths.APPROVAL_HANDLER.last_feedback = ""
 
-                    security.paths.log_audit_event(fn_name, fn_args or {}, security.paths.APPROVAL_HANDLER.last_decision, result)
+                    security.paths.log_audit_event(tc["function"]["name"], fn_args or {}, security.paths.APPROVAL_HANDLER.last_decision, result)
 
                     content = str(result)
                     if len(content) > agent.calls.MAX_TOOL_RESULT_CHARS:

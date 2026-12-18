@@ -31,7 +31,8 @@ global_env_path = os.path.join(EUSTACE_HOME, ".env")
 if os.path.exists(global_env_path):
     load_dotenv(global_env_path)
 else:
-    # Fallback to the .env beside cli.py (find_dotenv anchors at this module, not the cwd)
-    load_dotenv()
+    # Fallback to the .env beside cli.py, and only that one: a search up through the folders above it would
+    # take the service's address and the key from a file anyone who can write there put in place
+    load_dotenv(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), ".env"))
 
 CONFIG_PATH = os.path.join(EUSTACE_HOME, "config.json")

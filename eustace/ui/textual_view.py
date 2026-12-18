@@ -19,7 +19,7 @@ import threading
 import time
 from rich.cells import cell_len
 from rich.color import ColorType
-from rich.console import Console, ConsoleDimensions
+from rich.console import ConsoleDimensions
 from rich.markdown import Heading, Markdown
 from rich.padding import Padding
 from rich.style import Style
@@ -173,7 +173,7 @@ def _reply_markdown(renderable):
 
 def _draw(parts, width: int, palette: _Palette) -> Text:
     """What Rich prints for parts, each (objects, kwargs), at width, as text in the theme's colors."""
-    sink = Console(file=io.StringIO(), width=max(width, 10), **ui.screen._SCREEN_CONSOLE)
+    sink = core.term.Console(file=io.StringIO(), width=max(width, 10), **ui.screen._SCREEN_CONSOLE)
     with sink.capture() as capture:
         for objects, kwargs in parts:
             sink.print(*objects, **kwargs)
@@ -937,7 +937,7 @@ class _TextualView(ui.view.View):
     def __init__(self):
         view = self
 
-        class ViewConsole(Console):
+        class ViewConsole(core.term.Console):
             """Prints into the conversation. It is always as wide as the conversation area is right now, so what
             measures itself against the console (a diff, a chart) fits the place it will be shown in."""
             @property
@@ -1507,10 +1507,10 @@ class _TextualView(ui.view.View):
 
     def ask_menu(self, question: str, options: list[tuple[str, str]], allow_view: bool = False,
                  index: int | None = None, notes: dict[str, str] | None = None) -> str | None:
-        return self._ask("menu", question=question, options=options, index=index, allow_view=allow_view, notes=notes)
+        return self._ask("menu", index=index, allow_view=allow_view, **ui.view._asked(question, options, notes))
 
     def ask_line(self, prompt: str) -> str:
-        return self._ask("line", prompt=prompt)
+        return self._ask("line", prompt=core.term.visible_controls(prompt))
 
     # ---- what was sent while Eustace worked -----------------------------------------------------------
 
@@ -1537,7 +1537,7 @@ class _TextualView(ui.view.View):
     # ---- what is shown --------------------------------------------------------------------------------
 
     def set_status(self, text: str | None) -> None:
-        self.status, self.frame = text, 0
+        self.status, self.frame = text and core.term.visible_controls(text), 0
         self._do()
 
     def tick(self) -> None:
@@ -1567,7 +1567,7 @@ class _TextualView(ui.view.View):
     def plain_text(self) -> str:
         with self._lock:
             parts = [(objects, kwargs) for item in self.items for objects, kwargs, _ in item.parts]
-        sink = Console(file=io.StringIO(), width=self.body_size()[0], force_terminal=False, color_system=None, legacy_windows=False, highlight=False)
+        sink = core.term.Console(file=io.StringIO(), width=self.body_size()[0], force_terminal=False, color_system=None, legacy_windows=False, highlight=False)
         with sink.capture() as capture:
             for objects, kwargs in parts:
                 try:

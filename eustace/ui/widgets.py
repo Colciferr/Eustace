@@ -179,6 +179,7 @@ def _ask_line(prompt_text: str) -> str:
     """One line of free text ("" if cancelled)."""
     if ui.view.SCREEN is not None:
         return ui.view.SCREEN.ask_line(prompt_text)
+    core.term.forget_typed_ahead()
     return input("  " + prompt_text).strip()
 
 

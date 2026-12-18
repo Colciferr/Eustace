@@ -298,6 +298,33 @@ class KeepRecentTests(unittest.TestCase):
         self.assertEqual(sum(1 for m in twice if str(m.get("content")).startswith(agent.sessions.COMPACTED_MARK)), 1)
         self.assertEqual(twice[3:], once[-4:])
 
+    def test_groups_loaded_before_a_summary_stay_loaded_after_it(self):
+        """The summary's words name no tool, and the calls that loaded the groups are gone. Without the mark the
+        tool list would shrink here and grow back at the next mention: a changed list for the service to read
+        again in full, and a turn in which a tool in use is missing."""
+        older = asked("check my inbox")[1:] + [{"role": "assistant", "content": "empty"}] \
+            + asked("add a row to the tracker.xlsx")[1:] + [{"role": "assistant", "content": "done"}]
+        messages = self.conversation(turns=1)[:1] + older + self.conversation(turns=4)[1:]
+        loaded = agent.groups.tool_groups_for(messages)
+        self.assertGreaterEqual(len(loaded), 2)
+        client = ScriptedClient([text("A SUMMARY THAT NAMES NOTHING")], [text("AND AGAIN")])
+        with sandbox(client=client):
+            once = agent.compact.compact_messages(messages, keep_tokens=100)
+            self.assertNotIn("inbox", json.dumps(once[3:]))                            # nothing kept word for word calls for them
+            self.assertEqual(agent.groups.tool_groups_for(once), loaded)
+            self.assertEqual(agent.groups.tools_for(once), agent.groups.tools_for(messages))   # the same list, in the same order
+            twice = agent.compact.compact_messages(once + self.conversation(turns=3)[1:], keep_tokens=0)
+        self.assertEqual(agent.groups.tool_groups_for(twice), loaded)                  # a summary of a summary carries them on
+        self.assertEqual(twice[1][agent.cost.MARK]["groups"], loaded)
+        self.assertFalse(any(agent.cost.MARK in m for m in agent.cost._wire(twice)))   # the service is not sent the mark
+
+    def test_a_mark_names_only_groups_there_are(self):
+        messages = [{"role": "system", "content": "s"},
+                    {"role": "user", "content": "hello", agent.cost.MARK: {"groups": ["no such group", 7]}}]
+        self.assertEqual(agent.groups.tool_groups_for(messages), [])
+        assistant = [{"role": "assistant", "content": "x", agent.cost.MARK: {"groups": list(agent.groups.TOOL_GROUPS)}}]
+        self.assertEqual(agent.groups.tool_groups_for(messages[:1] + assistant), [])   # only a user message's mark counts
+
     def test_the_tools_sent_with_the_summary_are_the_older_parts_own(self):
         client = ScriptedClient([text("S")])
         messages = self.conversation(turns=4) + asked("check my inbox")[1:] + [{"role": "assistant", "content": "empty"}]
