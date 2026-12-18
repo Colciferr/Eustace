@@ -1,7 +1,9 @@
 """Connections: what each project document says, read once, and the links between those facts."""
 
+import collections
 from datetime import date, timedelta
 import hashlib
+import math
 import json
 import os
 import re
@@ -316,7 +318,8 @@ def _named(item: dict) -> str:
 def links(found: list[dict] | None = None, today: date | None = None) -> list[dict]:
     """The links between the facts of `found` (default: items()), most pressing kind first. Each has "kind"
     (clash, tight, behind, due, unlogged), a title, why (a sentence from the facts), the items it joins, the
-    projects it touches, and a proposed task."""
+    projects it touches, a proposed task, and a key: eight letters that name this link for as long as its
+    kind, title and items stay the same, so a screen can ask for the link it showed and no other."""
     found = items() if found is None else found
     today = today or toolset.project._pf_today()
     every = lambda kind: [(c, it) for it in found for c in it["claims"] if c["k"] == kind]
@@ -324,7 +327,8 @@ def links(found: list[dict] | None = None, today: date | None = None) -> list[di
 
     def push(kind, title, why, its, task):
         its = [it for n, it in enumerate(its) if it not in its[:n]]
-        out.append({"kind": kind, "title": title, "why": why, "items": its, "projects": sorted({it["project"] for it in its}), "task": task})
+        key = hashlib.sha256("\n".join([kind, title, *(f"{it['folder']}|{it['doc']}" for it in its)]).encode("utf-8", "replace")).hexdigest()[:8]
+        out.append({"kind": kind, "key": key, "title": title, "why": why, "items": its, "projects": sorted({it["project"] for it in its}), "task": task})
 
     # Two amounts for one thing
     groups: dict[str, list] = {}
@@ -419,3 +423,71 @@ def waiting() -> list[tuple[dict, int]]:
             if count:
                 out.append(({**p, "number": number}, count))
     return out
+
+
+# ---- for a screen: an item's facts as lines, and how near two items are -----------------------------------
+
+MAP_ITEMS = 400              # items on one map; the linked ones first, then the newest
+_WORD_RE = re.compile(r"[a-z0-9][a-z0-9'-]{2,}")
+_COMMON = frozenset("the and for with from that this are was not has have its but you your will can per all any into than then them they their "
+                    "there about before after when what who which been being were would could should also more most other some such only over under".split())
+SAME_PROJECT = 0.2           # how much of two items' nearness is being in one project; the rest is the words they share
+
+
+def claim_lines(item: dict) -> list[tuple[str, str]]:
+    """An item's facts, each as a label and a line, for a person to read."""
+    span = lambda c: f"{_day_text(c['from'])} to {_day_text(c['to'])}"
+    out = []
+    for c in item["claims"]:
+        k = c["k"]
+        if k == "amount":
+            out.append(("Amount", f"{_money(c['v'])} for {c['of']}"))
+        elif k == "away":
+            out.append(("Not free", f"{c['who']}, {span(c)}: {c['why']}"))
+        elif k == "need":
+            out.append(("Needed", f"{c['who']}, {span(c)}: {c['why']}"))
+        elif k == "deadline":
+            out.append(("Latest", f"{c['of']} by {_day_text(c['by'])}: {c['why']}"))
+        elif k == "earliest":
+            out.append(("Earliest", f"{c['of']} on {_day_text(c['on'])}: {c['why']}"))
+        elif k == "due":
+            out.append(("Due", f"{c['of']}, {_day_text(c['by'])}"))
+        elif k == "news":
+            out.append(("News", f"{c['of']} on {_day_text(c['on'])}: {c['says']}"))
+        elif k == "state":
+            out.append(("Open action", f"{c['of']} {c['says']} (as of {_day_text(c['as_of'])})"))
+    return out
+
+
+def _words(item: dict) -> collections.Counter:
+    text = " ".join([item["title"], os.path.splitext(os.path.basename(item["doc"]))[0],
+                     *(str(c.get(field, "")) for c in item["claims"] for field in ("of", "who", "why", "says"))])
+    return collections.Counter(w for w in _WORD_RE.findall(text.lower()) if w not in _COMMON)
+
+
+def nearness(found: list[dict]) -> list[list[int]]:
+    """How near each pair of items is, 0 to 100, as the rows of the upper triangle (row i holds i with i+1, i+2,
+    and so on). Two items are near when they share words that few other items use (their titles, file names
+    and the words of their facts, weighed the usual way: a word counts for less the more items have it), and a
+    little nearer when they belong to one project. Worked out on this PC from facts already on record."""
+    n = len(found)
+    counts = [_words(it) for it in found]
+    seen = collections.Counter(w for c in counts for w in c)
+    vectors = []
+    for c in counts:
+        v = {w: (1 + math.log(k)) * math.log(n / seen[w]) for w, k in c.items() if seen[w] < n}
+        size = math.sqrt(sum(x * x for x in v.values())) or 1.0
+        vectors.append({w: x / size for w, x in v.items()})
+    rows = []
+    for i in range(n):
+        a, row = vectors[i], []
+        for j in range(i + 1, n):
+            b = vectors[j]
+            if len(b) < len(a):
+                shared = sum(x * a[w] for w, x in b.items() if w in a)
+            else:
+                shared = sum(x * b[w] for w, x in a.items() if w in b)
+            same = SAME_PROJECT if found[i]["folder"] == found[j]["folder"] else 0.0
+            row.append(round(100 * min(1.0, (1 - SAME_PROJECT) * shared + same)))
+        rows.append(row)
+    return rows

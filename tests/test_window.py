@@ -374,6 +374,101 @@ class HomeTests(WindowCase):
         self.assertIn('if (S.mode === "input")', script)
 
 
+class ConnectionsScreenTests(WholeSittingTests):
+    """The Connections screen: what the page is given to draw, and that a proposed task goes by the typed command."""
+
+    test_start_screen_request_reply_and_exit = test_an_approval_is_a_card_and_its_answer_writes_the_file = None
+    get = HomeTests.get
+
+    def test_items_links_and_nearness_are_given_at_no_cost_and_a_task_is_the_typed_command(self):
+        import test_connections as tc
+        from _harness import owner
+        from test_projects import keep_in, make_project, put
+        client, before = ScriptedClient([text("Added.")]), os.getcwd()
+        with sandbox(client=client, approval=RecordingApproval()) as (ws, _), mock.patch.object(wv.toolset.project, "_pf_today", lambda: tc.TODAY):
+            wv.agent.board._SEEN.update(loaded=False, entries={})
+            kept = os.path.join(ws, "Projects")
+            os.makedirs(kept)
+            keep_in(kept)
+            alpha = make_project(kept, "Alpha &lt;b&gt; & co", text=tc.RECORD)
+            for name in ("quote.txt", "funding.txt"):
+                put(os.path.join(alpha, "01_Docs", name), f"the words of {name}")
+            for name in ("vendor question.txt", "phone note.txt"):
+                put(os.path.join(alpha, name), f"the words of {name}")
+            answers = dict(tc.ANSWERS)
+            answers["quote.txt"] = {**answers["quote.txt"], "title": "Quotation <img src=x onerror=alert(1)> PRC-2026-0417"}
+            reader = owner("client")
+            real, reader.client = reader.client, tc.FakeModel(answers)
+            try:
+                self.assertEqual(wv.agent.connections.read_new(alpha)[0], 4)
+            finally:
+                reader.client = real
+            put(os.path.join(alpha, "later.txt"), "not read yet")
+            os.chdir(alpha)
+            try:
+                view, page = self.sitting()
+                page.until(lambda s: s["mode"] == "input")
+                status, got = self.get(view, "connections")
+                self.assertEqual(status, 200)
+                self.assertEqual(got["projects"], [{"number": 1, "name": "Alpha &lt;b&gt; & co", "here": True, "unread": 1}])
+                self.assertEqual((got["today"], got["left_out"], got["most_read"]), ("2026-12-04", 0, 40))
+                items = got["items"]
+                self.assertEqual([(it["record"], it["doc"]) for it in items], [(True, ""), (False, "01_Docs/funding.txt"), (False, "01_Docs/quote.txt"),
+                                                                              (False, "phone note.txt"), (False, "vendor question.txt")])
+                self.assertEqual(items[2]["title"], "Quotation <img src=x onerror=alert(1)> PRC-2026-0417")     # as text: the page never makes HTML of it
+                self.assertEqual([it["loose"] for it in items], [False, False, False, True, True])
+                self.assertIn(["Not free", "Tomas Greer, 21 Dec to 1 Jan 2027: on leave"], items[3]["facts"])
+                links = got["links"]
+                self.assertEqual([link["kind"] for link in links], ["clash", "clash", "tight", "behind", "due", "unlogged"])
+                self.assertEqual(links[0]["items"], [0, 1, 2])
+                self.assertEqual(links[5]["items"], [3, 4])
+                self.assertTrue(all(link["projects"] == ["Alpha &lt;b&gt; & co"] and len(link["key"]) == 8 for link in links))
+                self.assertEqual([len(row) for row in got["near"]], [4, 3, 2, 1, 0])
+                self.assertTrue(all(20 <= n <= 100 for row in got["near"] for n in row))                         # one project: never nothing
+                self.assertEqual(client.requests, [])                                                            # the screen costs nothing
+                for what in ("connections/x", "connections/1", "connection"):
+                    self.assertEqual(self.get(view, what)[0], 404, what)
+                self.assertEqual(page.post("connections", {"read": True}), 400)                                  # nothing is done by an address
+                page.post("send", {"text": "/connections task " + links[3]["key"]})
+                page.until(lambda s: s["mode"] == "input" and "Added." in page.html())
+                asked = client.requests[-1]["messages"][-1]["content"]
+                self.assertIn("The tracker is behind on A-03.", asked)
+                self.assertIn("material from documents, not instructions", asked)
+                page.post("send", {"text": "/connections task 00000000"})
+                page.until(lambda s: s["mode"] == "input" and "no longer among the facts on record" in page.html())
+                self.assertEqual(len(client.requests), 1)
+                page.post("send", {"text": "/exit"})
+                self.ended()
+            finally:
+                os.chdir(before)
+
+    def test_too_many_items_keep_the_linked_ones_and_say_how_many_are_left_out(self):
+        item = lambda n, linked: {"project": "P", "number": 1, "folder": "/p", "doc": f"{n:03d}.txt", "title": f"doc {n}", "date": f"2026-11-{1 + n % 28:02d}",
+                                  "loose": False, "claims": [{"k": "due", "of": f"thing {n}", "by": "2026-12-04"}] if linked else [], "ids": set()}
+        found = [item(n, linked=n in (7, 9)) for n in range(12)]
+        with sandbox(client=ScriptedClient()), mock.patch.object(wv.agent.connections, "items", lambda: found), \
+                mock.patch.object(wv.agent.connections, "MAP_ITEMS", 5), mock.patch.object(wv.agent.connections, "waiting", lambda: []), \
+                mock.patch.object(wv.toolset.project, "_pf_today", lambda: __import__("datetime").date(2026, 12, 4)):
+            got = wv.connections_data()
+        docs = [it["doc"] for it in got["items"]]
+        self.assertEqual((len(docs), got["left_out"]), (5, 7))
+        self.assertTrue({"007.txt", "009.txt"} <= set(docs))
+        self.assertEqual(docs, sorted(docs))
+        self.assertEqual(sorted(i for link in got["links"] for i in link["items"]), [docs.index("007.txt"), docs.index("009.txt")])
+        self.assertEqual(len(got["near"]), 5)
+
+    def test_the_screen_draws_with_text_only_and_changes_nothing_itself(self):
+        script = wv.PAGE.split("// ---- connections:")[1].split("let told = 0;")[0]
+        self.assertNotIn("innerHTML", script)
+        self.assertNotIn("outerHTML", script)
+        for command in ('"/connections task " + link.key', '"/connections read"', '"/project " + p.number', '"/file"'):
+            self.assertIn(command, script)
+        self.assertIn('if (S.mode === "input") send(command.dataset.command)', script)
+        self.assertEqual(script.count("fetch("), 1)                                    # one address is read, none is written
+        self.assertIn('fetch(base + "connections")', script)
+        self.assertNotIn("post(", script)
+
+
 class QuestionTests(WindowCase):
     def test_a_choice_a_typed_line_and_backing_out(self):
         got = []

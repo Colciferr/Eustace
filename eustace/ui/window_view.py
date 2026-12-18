@@ -221,6 +221,35 @@ def settings_data() -> dict:
             "config": core.env.CONFIG_PATH, "view": ui.view._view_asked() or "window"}
 
 
+def connections_data() -> dict:
+    """What the Connections screen draws (eustace/agent/connections.py): every item with facts on record, the
+    links between them, how near each pair of items is, and what is not read yet. Read on this PC at no cost;
+    reading new documents is the typed command /connections read, which says its count first."""
+    clean = security.paths._visible_controls
+    found = agent.connections.items()
+    links = agent.connections.links(found)
+    linked = {id(it) for link in links for it in link["items"]}
+    shown = sorted(found, key=lambda it: it["date"], reverse=True)          # when there are too many: the linked ones, the records, then the newest
+    shown = sorted(shown, key=lambda it: (id(it) not in linked, bool(it["doc"])))[:agent.connections.MAP_ITEMS]
+    shown.sort(key=lambda it: (it["number"], it["doc"]))
+    at = {id(it): n for n, it in enumerate(shown)}
+    try:
+        here = agent.projects.project_of(os.getcwd())
+    except OSError:
+        here = ""
+    unread = {project["number"]: count for project, count in agent.connections.waiting()}
+    projects = {}
+    for it in found:
+        projects.setdefault(it["number"], {"number": it["number"], "name": clean(it["project"]), "here": bool(here) and agent.projects._same(it["folder"], here),
+                                           "unread": unread.get(it["number"], 0)})
+    return {"today": toolset.project._pf_today(), "projects": list(projects.values()), "left_out": len(found) - len(shown),
+            "most_read": agent.connections.MAX_READ, "near": agent.connections.nearness(shown),
+            "items": [{"project": it["number"], "record": not it["doc"], "title": clean(it["title"]), "doc": clean(it["doc"]), "date": it["date"],
+                       "loose": it["loose"], "facts": [[label, clean(line)] for label, line in agent.connections.claim_lines(it)]} for it in shown],
+            "links": [{"key": link["key"], "kind": link["kind"], "title": clean(link["title"]), "why": clean(link["why"]), "task": clean(link["task"]),
+                       "projects": [clean(name) for name in link["projects"]], "items": [at[id(it)] for it in link["items"] if id(it) in at]} for link in links]}
+
+
 def _starts_on_home() -> bool:
     """Whether the window opens on Home: it does when the user has at least one project."""
     try:
@@ -354,11 +383,12 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def json(self, value) -> None:
+    def json(self, read, *args) -> None:
+        """Answers with what read(*args) gives, as JSON."""
         try:
-            body = json.dumps(value, default=_plain).encode("utf-8")
-        except Exception as e:   # a record anyone can edit: whatever is wrong with it is said, not a dropped connection
-            body = json.dumps({"error": f"{type(e).__name__}: {e}"[:300]}).encode("utf-8")
+            body = json.dumps(read(*args), default=_plain).encode("utf-8")
+        except Exception as e:   # records and facts anyone can edit: whatever is wrong with them is said, not a dropped connection
+            body = json.dumps({"error": security.paths._visible_controls(f"{type(e).__name__}: {e}")[:300]}).encode("utf-8")
         self.reply(200, body, "application/json")
 
     def do_GET(self) -> None:
@@ -372,11 +402,13 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             elif where == "events":
                 self.events()
             elif where == "home":
-                self.json(home_data())
+                self.json(home_data)
             elif where == "settings":
-                self.json(settings_data())
+                self.json(settings_data)
+            elif where == "connections":
+                self.json(connections_data)
             elif where is not None and where.startswith("project/") and where[8:].isascii() and where[8:].isdecimal() and len(where) < 20:
-                self.json(project_data(int(where[8:])))
+                self.json(project_data, int(where[8:]))
             else:
                 self.close_connection = True
                 self.reply(404, b"Not found", "text/plain")
@@ -938,6 +970,69 @@ table.plain{border-collapse:collapse;width:100%}
 table.plain th,table.plain td{text-align:left;padding:6px 14px;border-top:1px solid var(--line);vertical-align:top}
 table.plain th{color:var(--dim);font-weight:600;font-size:.88em;border-top:0}
 table.plain td.n{white-space:nowrap}
+#map{display:none;flex:1 1 auto;min-height:0;grid-template-columns:minmax(0,1fr) 380px;grid-template-rows:auto minmax(0,1fr)}
+body.map #map{display:grid}
+body.map #home{display:none}
+@media (max-width:860px){#map{grid-template-columns:minmax(0,1fr) 300px}}
+#mapbar{grid-column:1 / 3;display:flex;gap:8px;align-items:center;padding:8px 14px;border-bottom:1px solid var(--line);flex-wrap:wrap;font-size:13.5px}
+#mapbar button{padding:3px 10px;display:inline-flex;align-items:center;gap:6px}
+#mapprojects button[aria-pressed=false]{opacity:.5}
+#mapbar button.on{background:var(--raised);border-color:var(--blue);color:var(--strong)}
+#mapbar button i{width:9px;height:9px;border-radius:50%;background:var(--c)}
+#mapbar button small{color:var(--dim)}
+#mapbar input{font:inherit;color:inherit;background:var(--ground);border:1px solid var(--line);border-radius:8px;padding:3px 10px;width:170px}
+#mapcount{color:var(--dim);margin-left:auto}
+#mapview{position:relative;overflow:hidden;cursor:grab;touch-action:none;user-select:none;background:var(--ground)}
+#mapview.drag{cursor:grabbing}
+#stage{position:absolute;left:0;top:0;transform-origin:0 0}
+#stage.glide{transition:transform .45s ease}
+@media (prefers-reduced-motion:reduce){#stage.glide{transition:none}}
+#lines{position:absolute;left:0;top:0;pointer-events:none;overflow:visible}
+#lines path{fill:none;stroke:var(--c);stroke-width:1.6;opacity:.4;vector-effect:non-scaling-stroke}
+#lines circle{fill:var(--c);opacity:.6}
+#lines .on{opacity:1;stroke-width:2.8}
+#stage.focus #lines :not(.on){opacity:.08}
+.cell{position:absolute;width:164px;height:84px;border:1px solid var(--line);border-left:4px solid var(--c);border-radius:8px;background:var(--panel);
+padding:5px 8px;text-align:left;overflow:hidden;font-size:12.5px;line-height:1.3;display:block;transition:opacity .2s}
+.cell:hover{background:var(--raised);border-color:var(--dim);border-left-color:var(--c)}
+.cell .k{color:var(--dim);font-size:11px;display:flex;justify-content:space-between;gap:6px;white-space:nowrap}
+.cell b{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;color:var(--strong);font-weight:600;white-space:normal;overflow-wrap:anywhere}
+.cell .flag{background:var(--red);color:var(--ground);border-radius:8px;padding:0 6px;font-weight:700}
+.cell .flag.soft{background:var(--yellow)}
+.cell.dim{opacity:.2}
+.cell.sel{border-color:var(--blue);box-shadow:0 0 0 2px var(--blue)}
+.cell.ring{border-color:var(--strong)}
+#stage.far .cell{background:var(--c);border-color:var(--c);opacity:.5}
+#stage.far .cell.has{opacity:1;box-shadow:inset 0 0 0 11px var(--strong)}
+#stage.far .cell.dim{opacity:.1}
+#stage.far .cell>*{visibility:hidden}
+#mapnote{position:absolute;left:12px;bottom:10px;color:var(--dim);font-size:12.5px;pointer-events:none;max-width:70%;background:var(--panel);border-radius:8px;padding:2px 10px}
+#mapnote:empty{display:none}
+#mapempty{position:absolute;inset:0;display:none;align-items:center;justify-content:center;text-align:center;color:var(--dim);padding:30px}
+#mapempty.on{display:flex}
+#mapzoom{position:absolute;right:12px;bottom:10px;display:flex;gap:4px}
+#mapzoom button{background:var(--panel);padding:2px 10px}
+#mappanel{overflow-y:auto;border-left:1px solid var(--line);padding:14px;background:var(--ground)}
+#mappanel h4{margin:0 0 2px;color:var(--strong);font-size:1.05em}
+#mappanel h6{margin:14px 0 6px;color:var(--dim);font-size:.82em;letter-spacing:.06em;text-transform:uppercase;font-weight:600}
+#mappanel .sub{color:var(--dim);font-size:.9em;margin-bottom:12px}
+.find{border:1px solid var(--line);border-left:4px solid var(--c);border-radius:10px;background:var(--panel);padding:9px 12px;margin-bottom:10px;cursor:pointer}
+.find.on{border-color:var(--c);background:var(--raised)}
+.find.still{cursor:default}
+.find .tag{color:var(--c);font-size:.8em;font-weight:700;letter-spacing:.04em;text-transform:uppercase;display:flex;justify-content:space-between;gap:2px 8px;flex-wrap:wrap}
+.find .tag span{color:var(--dim);font-weight:400;text-transform:none;letter-spacing:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.find button.title{display:block;border:0;padding:0;background:none;color:var(--strong);font-weight:600;text-align:left;margin:2px 0}
+.find p{margin:4px 0 6px;font-size:.92em;overflow-wrap:anywhere}
+.chips{display:flex;flex-wrap:wrap;gap:5px}
+.chips button{font-size:.82em;padding:1px 8px;border-left:3px solid var(--c);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.find .task{margin-top:8px;padding-top:8px;border-top:1px solid var(--line);font-size:.92em}
+.find .task i{display:block;color:var(--dim);font-style:normal;font-size:.85em}
+.find .task button{margin-top:6px}
+.factrows{display:grid;grid-template-columns:auto minmax(0,1fr);gap:3px 10px;font-size:.92em;margin:8px 0}
+.factrows span{color:var(--dim);white-space:nowrap}
+.factrows div{overflow-wrap:anywhere}
+.unread{border:1px dashed var(--line);border-radius:10px;padding:8px 12px;margin-bottom:10px;font-size:.92em;color:var(--dim)}
+.unread button{margin-top:6px;display:block}
 #foot .hint{color:var(--dim);font-size:.9em;padding:0 2px 6px;display:none}
 body.home #foot .hint.on{display:block}
 #foot{padding:4px 0 12px;flex:0 0 auto}
@@ -980,7 +1075,7 @@ max-height:260px;overflow-y:auto;box-shadow:0 6px 24px rgba(0,0,0,.35);z-index:5
 <body>
 <div id="top">
   <span class="name"><b>&#10022;</b>Eustace</span>
-  <span id="tabs"><button id="tab-home">Home</button><button id="tab-talk" class="on">Conversation</button><button id="tab-set">Settings</button></span>
+  <span id="tabs"><button id="tab-home">Home</button><button id="tab-talk" class="on">Conversation</button><button id="tab-map">Connections</button><button id="tab-set">Settings</button></span>
   <button data-send="/new" title="Start a new conversation">New</button>
   <button data-send="/resume" title="Go back to an earlier conversation">Earlier</button>
   <button data-send="/undo" title="Take back the last request's file changes">Undo</button>
@@ -991,6 +1086,15 @@ max-height:260px;overflow-y:auto;box-shadow:0 6px 24px rgba(0,0,0,.35);z-index:5
   <span id="facts"></span>
 </div>
 <div id="home"><div id="homein"></div></div>
+<div id="map">
+  <div id="mapbar"><span id="mapprojects"></span><input id="mapsearch" type="search" placeholder="Find in the items" autocomplete="off" spellcheck="false">
+    <button id="maplinked" aria-pressed="false" title="Show only the items a connection touches">Linked only</button>
+    <button id="maprecent" aria-pressed="false" title="Show only documents dated in the last 30 days">Last 30 days</button>
+    <span id="mapcount"></span></div>
+  <div id="mapview"><div id="stage"></div><div id="mapempty"></div><div id="mapnote"></div>
+    <div id="mapzoom"><button id="zoomout" title="Zoom out">&minus;</button><button id="zoomin" title="Zoom in">+</button><button id="zoomfit" title="Show the whole map">Fit</button></div></div>
+  <div id="mappanel"></div>
+</div>
 <div id="scroll"><div id="talk" role="log" aria-live="polite"></div></div>
 <div id="foot">
   <div class="hint" id="homehint"></div>
@@ -1359,21 +1463,23 @@ function drawSettings(d) {
 let screen = "talk";
 function loadHome() {
   const at = homeAt, on = screen;
+  if (on === "map") return loadMap();
   const what = on === "set" ? "settings" : at == null ? "home" : "project/" + at;
   fetch(base + what).then(r => r.json()).then(data => { if (at === homeAt && on === screen) (on === "set" ? drawSettings : at == null ? drawHome : drawProject)(data); })
     .catch(() => {});
 }
 function show(tab) {
   const side = tab !== "talk";
-  if (side && screen !== tab) $("homein").textContent = "";
+  if (side && screen !== tab && tab !== "map") $("homein").textContent = "";
   screen = tab;
-  document.body.classList.toggle("home", side);
-  $("tab-home").classList.toggle("on", tab === "home"); $("tab-talk").classList.toggle("on", !side); $("tab-set").classList.toggle("on", tab === "set");
-  if (side) loadHome(); else toEnd();
+  document.body.classList.toggle("home", side); document.body.classList.toggle("map", tab === "map");
+  for (const name of ["home", "talk", "map", "set"]) $("tab-" + name).classList.toggle("on", tab === name);
+  if (side) loadHome(); else { measure(); toEnd(); }
 }
 $("tab-home").addEventListener("click", () => { homeAt = null; show("home"); });
 $("tab-talk").addEventListener("click", () => show("talk"));
 $("tab-set").addEventListener("click", () => show("set"));
+$("tab-map").addEventListener("click", () => show("map"));
 $("homein").addEventListener("click", e => {
   if (e.target.closest("#back")) { homeAt = null; return loadHome(); }
   const command = e.target.closest("[data-command]");
@@ -1382,13 +1488,282 @@ $("homein").addEventListener("click", e => {
   if (project && Number(project.dataset.project)) { homeAt = Number(project.dataset.project); loadHome(); $("home").scrollTop = 0; }
 });
 
+// ---- connections: the items, placed so that near ones sit together, and the links drawn between them ----
+const KIND = {clash: ["Clash", "var(--red)"], tight: ["No room", "var(--yellow)"], behind: ["Tracker behind", "var(--cyan)"],
+              due: ["Due", "var(--yellow)"], unlogged: ["Not logged", "var(--dim)"]};
+const HUES = ["var(--blue)", "var(--magenta)", "var(--green)", "var(--cyan)", "var(--yellow)"];
+const CW = 172, CH = 92, FAR = 0.5, NS = "http://www.w3.org/2000/svg";
+const M = {data: null, sig: "", Y: [], slot: [], cols: 0, rows: 0, k: 1, x: 0, y: 0, fit: 1, off: new Set(), query: "", linked: false, recent: false,
+           pick: null, item: null, cells: [], of: [], asked: 0};
+function seeded(a) { return () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+// Places n points in the plane so that near ones in the given distances stay near (t-SNE, the exact small-n form).
+function tsne(dist, n, perplexity, steps) {
+  const P = new Float64Array(n * n), target = Math.log(perplexity), row = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    let lo = -Infinity, hi = Infinity, beta = 1;
+    for (let t = 0; t < 60; t++) {
+      let sum = 0;
+      for (let j = 0; j < n; j++) { row[j] = j === i ? 0 : Math.exp(-dist[i * n + j] * dist[i * n + j] * beta); sum += row[j]; }
+      let H = 0;
+      for (let j = 0; j < n; j++) { row[j] /= sum || 1; if (row[j] > 1e-9) H -= row[j] * Math.log(row[j]); }
+      if (Math.abs(H - target) < 1e-4) break;
+      if (H > target) { lo = beta; beta = hi === Infinity ? beta * 2 : (beta + hi) / 2; } else { hi = beta; beta = lo === -Infinity ? beta / 2 : (beta + lo) / 2; }
+    }
+    for (let j = 0; j < n; j++) P[i * n + j] = row[j];
+  }
+  for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) { const v = Math.max((P[i * n + j] + P[j * n + i]) / (2 * n), 1e-12); P[i * n + j] = P[j * n + i] = v; }
+  const rand = seeded(1220), Y = new Float64Array(n * 2).map(() => (rand() - 0.5) * 1e-2), vel = new Float64Array(n * 2), num = new Float64Array(n * n);
+  for (let it = 0; it < steps; it++) {
+    let qsum = 0;
+    for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) { const dx = Y[2 * i] - Y[2 * j], dy = Y[2 * i + 1] - Y[2 * j + 1], v = 1 / (1 + dx * dx + dy * dy); num[i * n + j] = num[j * n + i] = v; qsum += 2 * v; }
+    const boost = it < 100 ? 4 : 1, momentum = it < 120 ? 0.5 : 0.8;
+    for (let i = 0; i < n; i++) {
+      let gx = 0, gy = 0;
+      for (let j = 0; j < n; j++) if (j !== i) { const m = (boost * P[i * n + j] - num[i * n + j] / qsum) * num[i * n + j]; gx += m * (Y[2 * i] - Y[2 * j]); gy += m * (Y[2 * i + 1] - Y[2 * j + 1]); }
+      vel[2 * i] = momentum * vel[2 * i] - 48 * gx; vel[2 * i + 1] = momentum * vel[2 * i + 1] - 48 * gy;
+    }
+    for (let k = 0; k < n * 2; k++) Y[k] += vel[k];
+  }
+  return Y;
+}
+// Gives each point its own cell so that the total distance moved is the least possible (the assignment problem).
+function assign(cost) {
+  const n = cost.length, m = cost[0].length, u = new Float64Array(n + 1), v = new Float64Array(m + 1), p = new Int32Array(m + 1), way = new Int32Array(m + 1);
+  for (let i = 1; i <= n; i++) {
+    p[0] = i; let j0 = 0; const minv = new Float64Array(m + 1).fill(Infinity), used = new Uint8Array(m + 1);
+    do {
+      used[j0] = 1; const i0 = p[j0]; let delta = Infinity, j1 = 0;
+      for (let j = 1; j <= m; j++) if (!used[j]) { const cur = cost[i0 - 1][j - 1] - u[i0] - v[j]; if (cur < minv[j]) { minv[j] = cur; way[j] = j0; } if (minv[j] < delta) { delta = minv[j]; j1 = j; } }
+      for (let j = 0; j <= m; j++) if (used[j]) { u[p[j]] += delta; v[j] -= delta; } else minv[j] -= delta;
+      j0 = j1;
+    } while (p[j0] !== 0);
+    do { const j1 = way[j0]; p[j0] = p[j1]; j0 = j1; } while (j0);
+  }
+  const out = new Int32Array(n); for (let j = 1; j <= m; j++) if (p[j]) out[p[j] - 1] = j - 1; return out;
+}
+function near(i, j) { return i === j ? 100 : i < j ? M.data.near[i][j - i - 1] : M.data.near[j][i - j - 1]; }
+function projectOf(number) { return M.data.projects.find(p => p.number === number) || {name: "", number}; }
+function hue(number) { return HUES[Math.max(0, M.data.projects.findIndex(p => p.number === number)) % HUES.length]; }
+function label(it) { return it.record ? projectOf(it.project).name + ": the tracker" : it.title; }
+function place() {   // each item's spot between 0 and 1 both ways, from how near the items are, then one cell each
+  const n = M.data.items.length, view = $("mapview"), W = view.clientWidth || 800, H = view.clientHeight || 500;
+  if (n < 4) M.Y = Array.from({length: n}, (_, i) => [n > 1 ? i / (n - 1) : 0.5, 0.5]);
+  else {
+    const dist = new Float64Array(n * n);
+    for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) dist[i * n + j] = 1 - near(i, j) / 100;
+    const Y = tsne(dist, n, Math.max(2, Math.min(8, (n - 1) / 3)), n > 150 ? 350 : 600);
+    let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+    for (let i = 0; i < n; i++) { x0 = Math.min(x0, Y[2 * i]); x1 = Math.max(x1, Y[2 * i]); y0 = Math.min(y0, Y[2 * i + 1]); y1 = Math.max(y1, Y[2 * i + 1]); }
+    M.Y = Array.from({length: n}, (_, i) => [(Y[2 * i] - x0) / (x1 - x0 || 1), (Y[2 * i + 1] - y0) / (y1 - y0 || 1)]);
+  }
+  M.cols = Math.max(1, Math.min(n, Math.round(Math.sqrt(n * (W / H) * (CH / CW))) || 1)); M.rows = Math.ceil(n / M.cols) || 1;
+  const cells = M.cols * M.rows;
+  M.slot = n ? assign(M.Y.map(([x, y]) => Array.from({length: cells}, (_, c) => { const dx = x * (M.cols - 1) - c % M.cols, dy = y * (M.rows - 1) - Math.floor(c / M.cols); return dx * dx + dy * dy; }))) : [];
+}
+function build() {   // the cells, where place() put them
+  const stage = $("stage"), d = M.data; stage.textContent = "";
+  const svg = document.createElementNS(NS, "svg"); svg.id = "lines"; stage.appendChild(svg);
+  stage.style.width = M.cols * CW + "px"; stage.style.height = M.rows * CH + "px";
+  M.of = d.items.map(() => []);
+  for (const link of d.links) for (const i of link.items) M.of[i].push(link);
+  M.cells = d.items.map((it, i) => {
+    const s = M.slot[i], c = el("button", "cell" + (M.of[i].length ? " has" : "")); c.dataset.item = i; c.style.setProperty("--c", hue(it.project));
+    it.cx = (s % M.cols) * CW + CW / 2; it.cy = Math.floor(s / M.cols) * CH + CH / 2;
+    c.style.left = (it.cx - CW / 2 + 4) + "px"; c.style.top = (it.cy - CH / 2 + 4) + "px";
+    const k = el("div", "k"); k.appendChild(el("span", "", it.record ? "Record" : day(it.date) || "Document"));
+    if (M.of[i].length) { const f = el("span", "flag" + (M.of[i].some(l => l.kind === "clash") ? "" : " soft"), String(M.of[i].length)); k.appendChild(f); }
+    c.appendChild(k); c.appendChild(el("b", "", label(it)));
+    c.title = label(it) + "\n" + projectOf(it.project).name + (M.of[i].length ? "\n" + M.of[i].length + (M.of[i].length === 1 ? " connection" : " connections") : "");
+    stage.appendChild(c); return c;
+  });
+  const bar = $("mapprojects"); bar.textContent = "";
+  for (const p of d.projects) {
+    const b = el("button"); b.dataset.toggle = p.number; b.style.setProperty("--c", hue(p.number)); b.setAttribute("aria-pressed", String(!M.off.has(p.number)));
+    b.appendChild(el("i")); b.appendChild(el("span", "", p.name)); b.appendChild(el("small", "", String(d.items.filter(it => it.project === p.number).length)));
+    bar.appendChild(b);
+  }
+}
+function move(glide) {
+  const stage = $("stage"); stage.classList.toggle("glide", !!glide);
+  stage.style.transform = "translate(" + M.x + "px," + M.y + "px) scale(" + M.k + ")"; stage.classList.toggle("far", M.k < FAR);
+  $("mapnote").textContent = M.data && M.data.items.length > 1 ? "Items that share words sit near each other" + (M.k < FAR ? ", and the ringed ones have connections" : "") + ". Drag to move, scroll to zoom." : "";
+}
+function frame(items, glide) {   // the view moved so that these items fill it; the whole map when none are named
+  const view = $("mapview"), W = view.clientWidth, H = view.clientHeight; if (!W || !H || !M.data) return;
+  let x0 = 0, y0 = 0, x1 = M.cols * CW, y1 = M.rows * CH, below = 44;      // room at the bottom for the note and the zoom buttons
+  if (items) {
+    below = 0;
+    const its = items.map(i => M.data.items[i]), pad = 36;
+    x0 = Math.min(...its.map(it => it.cx)) - CW / 2 - pad; x1 = Math.max(...its.map(it => it.cx)) + CW / 2 + pad;
+    y0 = Math.min(...its.map(it => it.cy)) - CH / 2 - pad; y1 = Math.max(...its.map(it => it.cy)) + CH / 2 + pad;
+  }
+  const k = Math.min((W - 24) / (x1 - x0), (H - 24 - below) / (y1 - y0), items ? Math.max(M.k, 1) : 1.3);
+  if (!items) M.fit = k;
+  M.k = k; M.x = (W - (x0 + x1) * k) / 2; M.y = (H - below - (y0 + y1) * k) / 2; move(glide);
+}
+function zoom(by, px, py) {
+  const k = Math.min(1.8, Math.max(M.fit * 0.8, M.k * by));
+  M.x = px - (px - M.x) * k / M.k; M.y = py - (py - M.y) * k / M.k; M.k = k; move(false);
+}
+function seen(i) {   // whether the filters leave this item in
+  const it = M.data.items[i];
+  if (M.off.has(it.project)) return false;
+  if (M.linked && !M.of[i].length) return false;
+  if (M.recent && !it.record && !(it.date && (new Date(M.data.today + "T12:00:00") - new Date(it.date + "T12:00:00")) / 864e5 <= 30)) return false;
+  const q = M.query.trim().toLowerCase();
+  return !q || [label(it), it.doc, ...it.facts.map(f => f[1])].join(" ").toLowerCase().includes(q);
+}
+function paint() {
+  const d = M.data; if (!d) return;
+  const picked = d.links.find(l => l.key === M.pick), active = picked ? [picked] : M.item != null ? M.of[M.item] : null;
+  const lit = active ? new Set(active.flatMap(l => l.items)) : null; if (lit && M.item != null) lit.add(M.item);
+  const ok = d.items.map((_, i) => seen(i));
+  M.cells.forEach((c, i) => {
+    c.classList.toggle("dim", !ok[i] || (lit ? !lit.has(i) : false));
+    c.classList.toggle("sel", M.item === i); c.classList.toggle("ring", !!lit && lit.has(i) && M.item !== i);
+  });
+  const svg = $("lines"); svg.textContent = "";
+  const mark = (tag, on, color, attrs) => { const e = document.createElementNS(NS, tag); if (on) e.setAttribute("class", "on"); e.style.setProperty("--c", color); for (const k in attrs) e.setAttribute(k, attrs[k]); svg.appendChild(e); };
+  for (const link of d.links) {
+    const its = link.items.filter(i => ok[i]).map(i => d.items[i]); if (!its.length) continue;
+    const on = !!active && active.includes(link), color = (KIND[link.kind] || ["", "var(--dim)"])[1], a = its[0];
+    for (const b of its.slice(1)) {
+      const dx = b.cx - a.cx, dy = b.cy - a.cy;
+      mark("path", on, color, {d: "M" + a.cx + " " + a.cy + " Q" + ((a.cx + b.cx) / 2 - dy * 0.14) + " " + ((a.cy + b.cy) / 2 + dx * 0.14) + " " + b.cx + " " + b.cy});
+      mark("circle", on, color, {cx: b.cx, cy: b.cy, r: 4.5});
+    }
+    mark("circle", on, color, {cx: a.cx, cy: a.cy, r: its.length > 1 ? 4.5 : 6});
+  }
+  $("stage").classList.toggle("focus", !!active);
+  const shown = ok.filter(Boolean).length;
+  $("mapcount").textContent = (shown === d.items.length ? shown + (shown === 1 ? " item" : " items") : shown + " of " + d.items.length + " items")
+    + (d.left_out ? "  \u00b7  " + d.left_out + " older ones are not on the map" : "");
+  panel(ok);
+}
+function card(link) {
+  const d = M.data, kind = KIND[link.kind] || [link.kind, "var(--dim)"], c = el("div", "find" + (M.pick === link.key ? " on" : "")); c.dataset.link = link.key; c.style.setProperty("--c", kind[1]);
+  const tag = el("div", "tag", kind[0]); tag.appendChild(el("span", "", link.projects.length > 1 ? "across " + link.projects.length + " projects" : link.projects[0] || "")); c.appendChild(tag);
+  c.appendChild(el("button", "title", link.title)); c.appendChild(el("p", "", link.why));
+  const chips = el("div", "chips");
+  for (const i of link.items.slice(0, 6)) { const b = el("button", "", label(d.items[i])); b.dataset.item = i; b.style.setProperty("--c", hue(d.items[i].project)); chips.appendChild(b); }
+  if (link.items.length > 6) chips.appendChild(el("span", "more", "and " + (link.items.length - 6) + " more"));
+  c.appendChild(chips);
+  if (link.task) {
+    const t = el("div", "task"); t.appendChild(el("i", "", "Proposed")); t.appendChild(el("div", "", link.task));
+    const here = link.items.length && projectOf(d.items[link.items[0]].project).here;
+    if (link.kind !== "unlogged") { const b = el("button", "main", "Add to tracker"); b.dataset.command = "/connections task " + link.key; t.appendChild(b); }
+    else if (here) { const b = el("button", "", "List them"); b.dataset.command = "/file"; t.appendChild(b); }
+    c.appendChild(t);
+  }
+  return c;
+}
+function panel(ok) {
+  const d = M.data, root = $("mappanel"), was = root.dataset.at, at = M.item == null ? "all" : "item" + M.item, keep = was === at ? root.scrollTop : 0;
+  root.textContent = ""; root.dataset.at = at;
+  if (M.item == null) {
+    const list = d.links.filter(l => !l.items.length || l.items.some(i => ok[i]));
+    root.appendChild(el("h4", "", "What connects"));
+    root.appendChild(el("div", "sub", (list.length === 1 ? "1 thing" : list.length + " things") + " to look at, from the facts on record. Today is " + day(d.today) + "."));
+    for (const p of d.projects) if (p.unread) {
+      const u = el("div", "unread", p.unread + (p.unread === 1 ? " document" : " documents") + " of " + p.name + (p.unread === 1 ? " is" : " are") + " not read yet, so "
+        + (p.unread === 1 ? "its" : "their") + " facts are not here.");
+      const some = Math.min(p.unread, d.most_read), b = el("button", "", p.here ? "Read " + (some === 1 ? "it" : (some < p.unread ? "the first " : "all ") + some) + " (one request each)" : "Open " + p.name + " to read " + (p.unread === 1 ? "it" : "them"));
+      b.dataset.command = p.here ? "/connections read" : "/project " + p.number; u.appendChild(b); root.appendChild(u);
+    }
+    if (!list.length) root.appendChild(el("div", "empty", d.links.length ? "Nothing among the items shown." : "No connections found in the facts on record."));
+    for (const link of list) root.appendChild(card(link));
+  } else {
+    const it = d.items[M.item], back = el("button", "", "\u2190 All connections"); back.id = "mapback"; root.appendChild(back);
+    const head = el("div", "find still"); head.style.setProperty("--c", hue(it.project)); head.style.marginTop = "10px";
+    const tag = el("div", "tag", projectOf(it.project).name); tag.appendChild(el("span", "", it.record ? "the project's record" : it.loose ? "not in the tracker" : day(it.date))); head.appendChild(tag);
+    head.appendChild(el("button", "title", label(it))); if (it.doc) head.appendChild(el("p", "", it.doc));
+    root.appendChild(head);
+    if (it.facts.length) {
+      root.appendChild(el("h6", "", "Its facts"));
+      const rows = el("div", "factrows"); for (const [k, v] of it.facts.slice(0, 40)) { rows.appendChild(el("span", "", k)); rows.appendChild(el("div", "", v)); } root.appendChild(rows);
+    }
+    root.appendChild(el("h6", "", M.of[M.item].length ? "Its connections" : "No connections found"));
+    for (const link of M.of[M.item]) root.appendChild(card(link));
+    const others = d.items.map((_, i) => i).filter(i => i !== M.item && near(M.item, i) > 0).sort((a, b) => near(M.item, b) - near(M.item, a)).slice(0, 4);
+    if (others.length) {
+      root.appendChild(el("h6", "", "Nearest by shared words"));
+      const chips = el("div", "chips"); for (const i of others) { const b = el("button", "", label(d.items[i])); b.dataset.item = i; b.style.setProperty("--c", hue(d.items[i].project)); chips.appendChild(b); } root.appendChild(chips);
+    }
+  }
+  root.scrollTop = keep;
+}
+function drawMap(data) {
+  const empty = $("mapempty");
+  if (!data || data.error || !data.items.length) {
+    M.data = null; M.sig = ""; $("stage").textContent = ""; $("mappanel").textContent = ""; $("mapprojects").textContent = ""; $("mapcount").textContent = ""; $("mapnote").textContent = "";
+    empty.textContent = data && data.error ? "Connections could not be read: " + data.error
+      : "No projects yet. Connections are found between the facts in your projects' records and documents. A project is a folder with a PROJECT.md record: type /project folder to say where yours are kept.";
+    empty.classList.add("on"); return;
+  }
+  empty.classList.remove("on");
+  const sig = JSON.stringify([data.items.map(it => [it.project, it.doc, it.title]), data.near]), fresh = sig !== M.sig;
+  M.data = data;
+  if (fresh) { M.sig = sig; M.pick = null; M.item = null; place(); }
+  else { if (!data.links.some(l => l.key === M.pick)) M.pick = null; if (M.item != null && M.item >= data.items.length) M.item = null; }
+  build();
+  if (fresh) frame(null, false); else move(false);
+  paint();
+}
+function loadMap() {
+  const asked = ++M.asked;
+  if (!M.data) { $("mapempty").textContent = "Reading the facts on record..."; $("mapempty").classList.add("on"); }
+  fetch(base + "connections").then(r => r.json()).then(data => { if (asked === M.asked && screen === "map") drawMap(data); }).catch(() => {});
+}
+$("mapbar").addEventListener("click", e => {
+  const b = e.target.closest("button"); if (!b || !M.data) return;
+  if (b.dataset.toggle) { const n = Number(b.dataset.toggle); if (M.off.has(n)) M.off.delete(n); else M.off.add(n); b.setAttribute("aria-pressed", String(!M.off.has(n))); }
+  else if (b.id === "maplinked") { M.linked = !M.linked; b.classList.toggle("on", M.linked); b.setAttribute("aria-pressed", String(M.linked)); }
+  else if (b.id === "maprecent") { M.recent = !M.recent; b.classList.toggle("on", M.recent); b.setAttribute("aria-pressed", String(M.recent)); }
+  paint();
+});
+$("mapsearch").addEventListener("input", e => { M.query = e.target.value; paint(); });
+$("mappanel").addEventListener("click", e => {
+  if (!M.data) return;
+  const command = e.target.closest("[data-command]");
+  if (command) { if (S.mode === "input") send(command.dataset.command); return; }
+  if (e.target.closest("#mapback")) { M.item = null; M.pick = null; return paint(); }
+  const item = e.target.closest("[data-item]");
+  if (item) { M.item = Number(item.dataset.item); M.pick = null; paint(); return frame([M.item], true); }
+  const found = e.target.closest("[data-link]"), link = found && M.data.links.find(l => l.key === found.dataset.link);
+  if (link) { M.pick = M.pick === link.key ? null : link.key; M.item = null; paint(); if (M.pick && link.items.length) frame(link.items, true); }
+});
+let grab = null, dragged = false;
+$("mapview").addEventListener("pointerdown", e => { dragged = false; if (e.button === 0 && !e.target.closest("#mapzoom")) grab = {x: e.clientX, y: e.clientY, mx: M.x, my: M.y, moved: false}; });
+$("mapview").addEventListener("pointermove", e => {
+  if (!grab) return;
+  if (!grab.moved && Math.hypot(e.clientX - grab.x, e.clientY - grab.y) < 5) return;
+  if (!grab.moved) { grab.moved = true; $("mapview").classList.add("drag"); try { $("mapview").setPointerCapture(e.pointerId); } catch (err) {} }
+  M.x = grab.mx + e.clientX - grab.x; M.y = grab.my + e.clientY - grab.y; move(false);
+});
+for (const end of ["pointerup", "pointercancel"]) $("mapview").addEventListener(end, () => { dragged = !!grab && grab.moved; grab = null; $("mapview").classList.remove("drag"); });
+$("mapview").addEventListener("click", e => {
+  if (dragged) { dragged = false; return; }
+  if (!M.data || e.target.closest("#mapzoom")) return;
+  const cell = e.target.closest(".cell");
+  M.item = cell && M.item !== Number(cell.dataset.item) ? Number(cell.dataset.item) : null; M.pick = null; paint();
+});
+$("mapview").addEventListener("wheel", e => {
+  e.preventDefault(); if (!M.data) return;
+  const r = $("mapview").getBoundingClientRect(); zoom(Math.exp(-e.deltaY * 0.0015), e.clientX - r.left, e.clientY - r.top);
+}, {passive: false});
+const middle = by => { const v = $("mapview"); if (M.data) zoom(by, v.clientWidth / 2, v.clientHeight / 2); };
+$("zoomin").addEventListener("click", () => middle(1.3));
+$("zoomout").addEventListener("click", () => middle(1 / 1.3));
+$("zoomfit").addEventListener("click", () => frame(null, true));
+
 let told = 0;
 function measure() {
+  if (!$("talk").clientWidth) return;      // another screen is shown: the conversation keeps the width it had
   const one = $("ruler").getBoundingClientRect().width / 10;
   const columns = Math.floor(($("talk").clientWidth - 2) / (one || 8));
   if (columns !== told) { told = columns; post("size", {columns}); }
 }
-addEventListener("resize", () => { measure(); grow(); });
+addEventListener("resize", () => { measure(); grow(); if (screen === "map" && M.data) frame(null, false); });
 addEventListener("pagehide", () => { navigator.sendBeacon(base + "api/bye", new Blob(["{}"], {type: "application/json"})); });
 
 function listen() {
