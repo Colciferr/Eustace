@@ -586,7 +586,8 @@ class ServerTests(WindowCase):
         self.assertNotIn(b"http://", body.replace(b"http://www.w3.org", b""))                    # the page loads nothing from anywhere
         self.assertNotIn(b"https://", body)
         self.assertNotEqual(nonce, self.get(view, f"/{key}/")[0].getheader("Content-Security-Policy").split("'nonce-")[1].split("'")[0])
-        for path, headers in ((f"/{key[:-1]}x/", {}), ("/", {}), (f"/{key}", {}), (f"/{key}/other", {}), ("/events", {}),
+        other = key[:-1] + ("x" if key[-1] != "x" else "y")          # one character off, whatever the key ends in
+        for path, headers in ((f"/{other}/", {}), ("/", {}), (f"/{key}", {}), (f"/{key}/other", {}), ("/events", {}),
                               (f"/{key}/", {"Host": "evil.example"}), (f"/{key}/", {"Host": f"localhost:{view.server.server_port}"}),
                               (f"/{key}/events", {"Origin": "https://evil.example"}), (f"/{key}/../{key}/x", {})):
             self.assertEqual(self.get(view, path, headers)[0].status, 404, path)
