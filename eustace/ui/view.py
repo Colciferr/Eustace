@@ -20,6 +20,14 @@ import eustace.ui.widgets  # noqa: F401  (the module before this one: see eustac
 from eustace import core, security, toolset, ui
 
 
+def _asked(question: str, options, notes) -> dict:
+    """A menu's words as a view may draw them. The status row, a question and its choices are drawn by the
+    view, not printed, so the console's own cleaning (core.term.Console) never sees them."""
+    clean = core.term.visible_controls
+    return dict(question=clean(question), options=[(key, clean(label)) for key, label in options],
+                notes=notes and {key: clean(note) for key, note in notes.items()})
+
+
 class View:
     """The full-screen view, as the rest of the program sees it. Unless a method says otherwise it is called from
     the worker thread, and may be called at any moment while the view runs."""
@@ -28,6 +36,7 @@ class View:
     error: BaseException | None = None    # what ended the session, once run() has returned
     mouse = False                         # whether the view takes the mouse (the wheel scrolls, a click picks)
     help_keys: tuple = ()                 # (key, what it does) rows for /help that only this view has
+    preview = False                       # whether the view has the preview pane (eustace/ui/preview.py)
 
     @classmethod
     def available(cls) -> bool:
@@ -177,11 +186,13 @@ def _new_view() -> View:
 def _typed() -> str:
     """One typed line for the plain yes/no questions: input() at the plain prompt, the docked line otherwise.
     A run with -p has nobody to type one, and what is piped in is the request, never an answer: every question
-    gets the empty line, which each of them takes as no."""
+    gets the empty line, which each of them takes as no. At the plain prompt, keys pressed before the question was
+    shown are dropped first: an answer is what is typed after reading it."""
     if core.env.HEADLESS:
         core.term.console.print()
         return ""
     if SCREEN is None:
+        core.term.forget_typed_ahead()
         return input()
     answer = SCREEN.ask_line("")
     core.term.console.print(escape(security.paths._sanitize_for_display(answer)))  # ends the question's line in the conversation

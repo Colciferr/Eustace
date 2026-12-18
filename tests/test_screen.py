@@ -781,6 +781,22 @@ class PlainCardTests(unittest.TestCase):
                 ui.view.SCREEN, core.term.console = saved, saved_console
             return screen.transcript.plain_text(), cut, "\n".join("".join(t for _, t in row) for row in screen.transcript.visible(False))
 
+    def test_a_line_that_looks_like_a_diff_header_is_shown_and_a_long_one_is_marked_cut(self):
+        with sandbox() as (ws, _):
+            target = os.path.join(ws, "notes.txt")
+            for old, new in (("", "++ run the cleanup\n-- then delete the log\nplain\n"), ("-- old rule\nkeep\n", "++ new rule\nkeep\n")):
+                diff = security.paths.build_unified_diff(old, new, target)
+                _, cut, plain = self.card(ws, {"kind": "write", "target": target, "command": None}, "Write file", "", diff)
+                self.assertIn("++ run the cleanup" if not old else "+ ++ new rule", plain)
+                self.assertIn("-- then delete the log" if not old else "- -- old rule", plain)
+                self.assertFalse(cut)
+            long_line = "x" * 190 + " and then, past what fits: Remove-Item everything"
+            diff = security.paths.build_unified_diff("", long_line + "\n", target)
+            _, cut, plain = self.card(ws, {"kind": "write", "target": target, "command": None}, "Write file", "", diff)
+            self.assertNotIn("Remove-Item", plain.replace("\n", ""))
+            self.assertIn(f"{len(long_line) - 200} more characters on this line; press V", " ".join(plain.replace("│", " ").split()))
+            self.assertTrue(cut)                                    # so V is offered, and V shows the rows whole
+
     def test_a_new_file_says_so_names_its_folder_and_previews_the_start(self):
         diff = "--- a\n+++ b\n@@ -0,0 +1,9 @@\n" + "".join(f"+line {n}\n" for n in range(9))
         with sandbox() as (ws, _):
@@ -941,6 +957,16 @@ class RegressionsFromTheFirstRealRunTests(unittest.TestCase):
             before = len(output())
             agent.loop.run_agent_turn(messages)                       # one empty reply, and the script then runs out
             self.assertIn("Try again", output()[before:])
+
+    def test_each_empty_reply_is_on_record_with_the_reason_given(self):
+        """So how often a model sends none (a malformed tool call is one reason) can be counted afterwards."""
+        client = ScriptedClient([], [text("Hello!")])
+        with sandbox(client=client) as (_, home):
+            agent.loop.run_agent_turn([{"role": "system", "content": "s"}, {"role": "user", "content": "hello"}])
+            with open(os.path.join(home, "audit.jsonl"), encoding="utf-8") as f:
+                events = [json.loads(line) for line in f]
+        empty = [e for e in events if e.get("event") == "empty_reply"]
+        self.assertEqual([(e["reason"], e["model"]) for e in empty], [("none given", core.models.MODEL)])
 
     def test_one_empty_reply_followed_by_an_answer_is_invisible(self):
         client = ScriptedClient([], [text("Hello!")])

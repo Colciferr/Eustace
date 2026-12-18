@@ -3,7 +3,6 @@
 from datetime import datetime
 import os
 import sys
-from rich.console import Console
 from rich.markup import escape
 
 import eustace.program.support  # noqa: F401  (the module before this one: see eustace/__init__.py)
@@ -51,7 +50,9 @@ def _session() -> None:
         try:
             user_input = ui.commands._read_user_input(state["messages"], state.pop("prefill", "")).strip()
             if user_input and ui.startscreen._submit(state, user_input):
-                ui.tips.offer_tip(state, user_input)
+                # one line under a reply at most: a tip the request earned, or else the offer to keep the work as a skill
+                if not ui.tips.offer_tip(state, user_input) and not user_input.startswith("/"):
+                    ui.skillify.offer_skill(state)
         except ui.commands._Quit:
             core.term.console.print("[dim]Goodbye![/dim]")
             break
@@ -145,12 +146,15 @@ def _headless_refusal() -> str:
     return ""
 
 
+PIPED_TEXT = "text piped in with the request"
+
+
 def _run_headless(asked: str | None) -> int:
     """Carries out one request and prints the answer. Returns the exit code: 0 answered, 1 stopped or failed,
     2 nothing to do, 3 answered with a problem reported along the way (report_problem)."""
     pass  # (its names live in other modules now)
     answer_to, sys.stdout = _answer_stream(sys.stdout), sys.stderr   # nothing but the answer may reach standard output
-    core.term.console = Console(file=sys.stderr)
+    core.term.console = core.term.Console(file=sys.stderr)
     try:
         piped = _piped_text()
         request, problem = _headless_request(asked, piped)
@@ -167,7 +171,8 @@ def _run_headless(asked: str | None) -> int:
         ui.startscreen._check_saved_model()
         _note_start()
         if (asked or "").strip() and piped.strip():   # what the request is about, written by whoever wrote it
-            security.permissions.note_untrusted("text piped in with the request")
+            security.permissions.note_untrusted(PIPED_TEXT)
+            state["pending_mark"] = {"untrusted": [PIPED_TEXT]}   # kept with the request, so a resumed run knows too
         finished = ui.startscreen._submit(state, request)
         if finished is None:   # a shortcut that could not be loaded, or a /word Eustace does not know
             return 2

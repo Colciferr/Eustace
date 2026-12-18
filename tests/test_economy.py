@@ -9,9 +9,11 @@ from _harness import ScriptedClient, RecordingApproval, sandbox, text, call, out
 from eustace import agent, core, security, toolset, ui
 
 
-def usage_chunk(prompt, completion):
-    """The last chunk of a stream that was asked for counts: no choices, only usage."""
-    return NS(choices=[], usage=NS(prompt_tokens=prompt, completion_tokens=completion))
+def usage_chunk(prompt, completion, cached=None):
+    """The last chunk of a stream that was asked for counts: no choices, only usage. cached: what a service that
+    reports its cache adds (usage.prompt_tokens_details.cached_tokens)."""
+    details = {} if cached is None else {"prompt_tokens_details": NS(cached_tokens=cached)}
+    return NS(choices=[], usage=NS(prompt_tokens=prompt, completion_tokens=completion, **details))
 
 
 class ApiRefusal(Exception):
@@ -55,7 +57,7 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.saved_usage = dict(agent.cost._USAGE)
         agent.cost._USAGE.update(requests=0, prompt=0, completion=0, turn_requests=0, turn_prompt=0, turn_completion=0,
-                          real=False, anchor_tokens=0, anchor_chars=0)
+                          real=False, cached=None, anchor_tokens=0, anchor_chars=0)
         self.saved_turn = dict(security.checkpoints._TURN)
 
     def tearDown(self):
@@ -406,6 +408,47 @@ class UsageTests(Base):
         self.assertIn("1.5k characters result of read_file(a.txt)", shown)
         self.assertIn("Token counts are the service's own", shown)
         self.assertIn("/cost", ui.tips.COMMANDS)
+
+
+    def cost_after(self, *usages):
+        client = ScriptedClient(*[[text("ok"), u] for u in usages])
+        with sandbox(client=client, approval=RecordingApproval()):
+            for _ in usages:
+                agent.loop.run_agent_turn([{"role": "system", "content": "s"}, {"role": "user", "content": "hi"}])
+            ui.commands._cmd_cost({"messages": [{"role": "system", "content": "s"}]}, "")
+            return " ".join(output().split())
+
+    def test_cost_shows_what_the_service_read_from_its_cache(self):
+        shown = self.cost_after(usage_chunk(1000, 5, cached=0), usage_chunk(3000, 5, cached=3000))
+        self.assertIn("The service read 3.0k of the tokens sent since Eustace started from its cache (75%).", shown)
+        self.assertEqual(agent.cost._USAGE["cached"], 3000)
+
+    def test_a_service_that_says_nothing_of_a_cache_is_named_as_such(self):
+        shown = self.cost_after(usage_chunk(1000, 5), usage_chunk(1000, 5))
+        self.assertIn("The service has not said whether it reads any of this from its cache.", shown)
+        self.assertIsNone(agent.cost._USAGE["cached"])
+
+    def test_a_cache_count_of_zero_is_an_answer_and_a_wrong_one_is_not(self):
+        self.assertIn("read 0 of the tokens sent", self.cost_after(usage_chunk(1000, 5, cached=0)))
+        for wrong in (-1, "900", True, 2.5):
+            with self.subTest(wrong=wrong):
+                agent.cost._USAGE.update(cached=None, prompt=0)
+                self.assertIn("has not said", self.cost_after(usage_chunk(1000, 5, cached=wrong)))
+        agent.cost._USAGE.update(cached=None, prompt=0)
+        self.cost_after(usage_chunk(1000, 5, cached=5000))
+        self.assertEqual(agent.cost._USAGE["cached"], 1000)                     # never more than was sent
+
+    def test_the_cache_count_is_read_from_a_plain_dict_too(self):
+        self.assertEqual(agent.cost._cached_tokens(NS(prompt_tokens_details={"cached_tokens": 7})), 7)
+        self.assertIsNone(agent.cost._cached_tokens(NS(prompt_tokens_details=None)))
+        self.assertIsNone(agent.cost._cached_tokens(None))
+
+    def test_estimated_counts_say_nothing_about_a_cache(self):
+        client = ScriptedClient([text("ok")])
+        with sandbox(client=client, approval=RecordingApproval()):
+            agent.loop.run_agent_turn([{"role": "system", "content": "s"}, {"role": "user", "content": "hi"}])
+            ui.commands._cmd_cost({"messages": []}, "")
+            self.assertNotIn("cache", output())
 
 
 class ClearingTests(Base):

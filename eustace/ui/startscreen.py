@@ -144,7 +144,8 @@ def _submit(state: dict, user_input: str) -> bool | None:
     budget = "" if agent.calls._ACKNOWLEDGMENT.fullmatch(user_input.strip()) else service.limits.budget_note()
     note = "\n".join(part for part in (state.pop("pending_note", ""), budget) if part)
     content = f"[Note from Eustace: {note}]\n\n{user_input}" if note else user_input
-    state["messages"].append({"role": "user", "content": content})
+    mark = state.pop("pending_mark", None)   # what is known about this request beyond its text (see agent.cost.MARK)
+    state["messages"].append({"role": "user", "content": content, **({agent.cost.MARK: mark} if mark else {})})
     finished = agent.loop.run_agent_turn(state["messages"], request=raw_input)
     agent.sessions.save_session(state["messages"], quiet=True)   # every request ends in this conversation's autosave file
     ui.tips._reload_instructions(state)

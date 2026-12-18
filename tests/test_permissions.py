@@ -40,7 +40,7 @@ class DecideTests(unittest.TestCase):
     def test_auto_mode_allows_reads_writes_and_shell_only(self):
         with sandbox(), mode("auto"):
             for kind in ("read_outside", "write", "shell"):
-                self.assertEqual(security.permissions.decide(kind, "t", target="x", command="git status"), ("allow", "auto_mode"), kind)
+                self.assertEqual(security.permissions.decide(kind, "t", target="x", command="Get-Date"), ("allow", "auto_mode"), kind)
             for kind in ("write_instructions", "outlook", "clipboard_read", "clipboard_write", "open_file", "dev_data",
                          "something_new"):
                 self.assertEqual(security.permissions.decide(kind, "t", target="x")[0], "ask", kind)
@@ -215,11 +215,14 @@ class AutoModeToolTests(unittest.TestCase):
         approval = RecordingApproval(default=False)
         with sandbox(approval=approval), mode("auto"):
             approval.current_tool = "run_powershell"
-            self.assertTrue(security.permissions._permission("shell", "Run PowerShell command", command="git status"))
+            self.assertTrue(security.permissions._permission("shell", "Run PowerShell command", command="Get-ChildItem"))
             self.assertEqual(approval.calls, [])
             self.assertFalse(security.permissions._permission("shell", "Run PowerShell command", command="git push"))
-        self.assertEqual(len(approval.calls), 1)
-        self.assertIn("deny-list", approval.calls[0][1])
+            self.assertIn("deny-list", approval.calls[0][1])
+            # not on the deny-list and not a look-up: asked like any command, and it can be saved as a rule
+            self.assertFalse(security.permissions._permission("shell", "Run PowerShell command", command="git status"))
+            self.assertNotIn("Always asks", approval.calls[1][1])
+        self.assertEqual(len(approval.calls), 2)
 
     def test_auto_decision_is_written_to_the_audit_log(self):
         client = ScriptedClient([call("write_file", '{"path": "a.txt", "content": "x"}', id="c1")], [text("done")])
@@ -402,11 +405,15 @@ class ElevatedTests(unittest.TestCase):
             approval.current_tool = "write_file"
             toolset.textio.write_file("a.txt", "x")
             self.assertIn("this action gets admin rights", approval.calls[-1][1])
+            # a saved rule was made in an ordinary window: like auto mode and a plan's grant, it does not carry
+            # over to one where the same command gets admin rights
             write_config(home, allow=["run_powershell(git status)"])
             approval.current_tool = "run_powershell"
             self.assertTrue(security.permissions._permission("shell", "Run PowerShell command", command="git status"))
-            self.assertIn("[admin]", output())
-        self.assertEqual(len(approval.calls), 2)
+            self.assertIn("this command gets admin rights", approval.calls[-1][1])
+            security.permissions.ELEVATED = False
+            self.assertTrue(security.permissions._permission("shell", "Run PowerShell command", command="git status"))
+        self.assertEqual(len(approval.calls), 3)
 
 
 class BatchEditTests(unittest.TestCase):
