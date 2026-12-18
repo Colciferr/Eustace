@@ -1,4 +1,4 @@
-"""The project record (_project.md): update_project and project_status."""
+"""The project record (PROJECT.md): update_project and project_status."""
 
 from datetime import datetime, timedelta
 import hashlib
@@ -17,7 +17,7 @@ import eustace.toolset.tracker  # noqa: F401  (the module before this one: see e
 from eustace import core, security, toolset, ui
 
 # =====================================================================
-# PROJECT RECORD (_project.md): update_project, project_status
+# PROJECT RECORD (PROJECT.md): update_project, project_status
 #
 # One plain-text file per project folder holds what the project tracker workbook holds: every table of the
 # workbook as a markdown table under "## <sheet>" (or "## <sheet> / <title above the table>" on a sheet with
@@ -32,9 +32,13 @@ from eustace import core, security, toolset, ui
 #   - both differ: each differing cell is taken from whichever was saved last, and the result names every one.
 # What a call itself changes always wins. The workbook is saved first and the file second, so a failure between
 # the two leaves the workbook ahead, which the next update reads as a hand edit and folds in.
+#
+# The file was named _project.md before 2.28. A folder's record is still read under that name; the first
+# update that writes it saves it as PROJECT.md and removes the old file, in the one approval (see _pf_record).
 # =====================================================================
 
-PF_NAME = "_project.md"
+PF_NAME = "PROJECT.md"
+PF_OLD_NAME = "_project.md"      # the record's name before 2.28: read for good, renamed by the first write
 PF_MAX_TABLE_ROWS = 2000      # a table longer than this is not a tracker table; it is left out of the file
 PF_RED_IDLE, PF_AMBER_IDLE, PF_RED_OVERDUE = 30, 14, 14     # days: see _pf_flag
 PF_VIEWS = ("summary", "actions", "schedule", "check")
@@ -171,11 +175,30 @@ def _pf_paths(path: str) -> tuple[str | None, str | None, str | None]:
         return None, None, err
     if security.paths._is_sensitive_canon(target) or security.paths._is_sensitive_canon(os.path.join(target, PF_NAME)):
         return None, None, f"Security Error: '{path}' matches a protected secrets or deny-list pattern and will not be read."
-    if os.path.basename(target).lower() == PF_NAME:
-        return os.path.dirname(target), target, None
+    if os.path.basename(target).lower() in (PF_NAME.lower(), PF_OLD_NAME):
+        return os.path.dirname(target), _pf_record(os.path.dirname(target)), None    # whichever name was given, the folder's record
     if os.path.isdir(target):
-        return target, os.path.join(target, PF_NAME), None
+        return target, _pf_record(target), None
     return None, None, f"Error: '{path}' is not a project folder or a {PF_NAME} file."
+
+
+def _pf_record(folder: str) -> str:
+    """The path of a project folder's record: PROJECT.md, or the file under the record's old name when the folder
+    has only that one, or PROJECT.md again for a folder that has no record yet."""
+    new, old = os.path.join(folder, PF_NAME), os.path.join(folder, PF_OLD_NAME)
+    return old if os.path.isfile(old) and not os.path.isfile(new) else new
+
+
+def _pf_old_name(target: str) -> bool:
+    return os.path.basename(target).lower() == PF_OLD_NAME
+
+
+def _pf_unused_old(folder: str, target: str) -> list[str]:
+    """What to say about a folder that has the record under both names: only PROJECT.md is read."""
+    if _pf_old_name(target) or not os.path.isfile(os.path.join(folder, PF_OLD_NAME)):
+        return []
+    return [f"This folder also has {PF_OLD_NAME}, the record's old name. It is not read or changed: {PF_NAME} is the record. "
+            "Tell the user, so they can delete the old file once they have checked it holds nothing they still need."]
 
 
 def _pf_find_tracker(folder: str, named: str) -> str:
@@ -530,7 +553,7 @@ _PF_CHANGES_SCHEMA = {
     create="Set true to let this call add a table or a column that does not exist yet. Such a table or column is kept in the record only, not in the tracker.",
 )
 def update_project(path: str, changes: list[dict] | None = None, tracker: str = "", create: bool = False) -> str:
-    """Write to a project's record, the _project.md file in its folder, and keep the project's tracker workbook in
+    """Write to a project's record, the PROJECT.md file in its folder, and keep the project's tracker workbook in
     step with it in the same call. The record holds every table of the tracker under the same column headers, so
     this one tool logs a timeline entry, opens, updates or closes an action, corrects a contact or changes an
     overview field: no row numbers, and no separate tracker call. It first takes in anything the user changed in
@@ -543,17 +566,23 @@ def update_project(path: str, changes: list[dict] | None = None, tracker: str = 
             return "Error: 'changes' must be a list of objects with a 'table' name and a 'values' object."
         if len(changes) > toolset.tracker.XL_MAX_CHANGES:
             return f"Error: more than {toolset.tracker.XL_MAX_CHANGES} changes in one call."
-        folder, target, err = _pf_paths(path)
+        folder, source, err = _pf_paths(path)
         if not err:
-            target, err = security.paths._guard_write(target)
+            source, err = security.paths._guard_write(source)
+        # A record still under its old name is read from there and saved under the new one: `source` is the file
+        # that is read, `target` the file that is written, and they are the same file in every other case.
+        target = source
+        if not err and _pf_old_name(source):
+            target, err = security.paths._guard_write(os.path.join(os.path.dirname(source), PF_NAME))
         if err:
             return err
+        moved = target != source
         if not os.path.isdir(folder):
             return f"Error: Folder not found: {folder}"
-        before = toolset.textio._read_bytes_or_none(target) if os.path.isfile(target) else None
+        before = toolset.textio._read_bytes_or_none(source) if os.path.isfile(source) else None
         decoded = toolset.textio._decode_exact(before) if before is not None else ("", "utf-8")
         if decoded is None:
-            return f"Error: '{target}' is not a text file."
+            return f"Error: '{source}' is not a text file."
         old_text, enc = decoded
         try:
             meta, preamble, tables = _pf_parse(old_text)
@@ -579,7 +608,7 @@ def update_project(path: str, changes: list[dict] | None = None, tracker: str = 
                 if elsewhere and not security.paths._confirm_outside_workspace(book_target, "Read project tracker"):
                     return "Operation aborted: User did NOT approve reading the tracker workbook outside the working directory."
                 old, grids = toolset.tracker._xl_snapshot(wb), {ws.title: toolset.tracker._xl_rows(ws) for ws in wb.worksheets}
-                newer = before is not None and os.path.getmtime(target) >= os.path.getmtime(book_target)
+                newer = before is not None and os.path.getmtime(source) >= os.path.getmtime(book_target)
                 file_changed, book_changed, fresh, added = _pf_take_in(wb, grids, tables, stamp, notes)
                 actions = _pf_role(tables, ("court",)) if before is None else None
                 if actions and actions.find(*_PF_OPENED) is None:      # kept in the record only; waiting time is counted from it
@@ -599,7 +628,7 @@ def update_project(path: str, changes: list[dict] | None = None, tracker: str = 
                     notes.append("The tracker workbook this record names is no longer in the folder, so only the record was changed.")
         except ValueError as e:
             return f"Error: {e}. No changes were made."
-        notes = list(dict.fromkeys(notes))
+        notes = list(dict.fromkeys(notes + _pf_unused_old(folder, source)))
 
         if stamp_now != stamp or not meta.get("synced"):
             meta.pop("synced", None)
@@ -608,7 +637,7 @@ def update_project(path: str, changes: list[dict] | None = None, tracker: str = 
         body = _pf_render(meta, preamble, tables)
         unstamped = lambda text: re.sub(r"(?m)^synced:.*\n", "", text, count=1)
         if before is not None and not book and stamp_now == stamp and unstamped(body) == unstamped(old_text.lstrip("\ufeff").replace("\r\n", "\n")):
-            return "\n".join([f"Nothing to change: the record and the tracker already agree ({target}).", *notes])
+            return "\n".join([f"Nothing to change: the record and the tracker already agree ({source}).", *notes])
         phi_err = security.paths._check_phi_guardrail(target, body)
         if phi_err:
             return phi_err
@@ -616,6 +645,8 @@ def update_project(path: str, changes: list[dict] | None = None, tracker: str = 
 
         name = os.path.basename(book_path) if book_path else ""
         detail = [f"Record:   {target}" + ("" if before is not None else "  (new)")]
+        if moved:
+            detail.append(f"Renamed:  from {PF_OLD_NAME}, the record's name until now. The old file is removed.")
         if book_path:
             detail.append(f"Tracker:  {book_target}" + ("" if book else "  (not changed)"))
         for label, lines in (("Asked for now", made), (f"Taken from {name}, changed there by hand", took),
@@ -643,12 +674,25 @@ def update_project(path: str, changes: list[dict] | None = None, tracker: str = 
             err = security.paths._recheck_after_approval(book_target, True)
         if err:
             return err
-        if (toolset.textio._read_bytes_or_none(target) if os.path.isfile(target) else None) != before or (book and toolset.textio._read_bytes_or_none(book_target) != book_before):
+        if (toolset.textio._read_bytes_or_none(source) if os.path.isfile(source) else None) != before or (moved and os.path.exists(target)) \
+                or (book and toolset.textio._read_bytes_or_none(book_target) != book_before):
             return "Security Error: a file changed between preview and write; nothing was saved. Re-run to see the new diff."
+        if moved:
+            err = security.paths._recheck_after_approval(source, True)
+            if err:
+                return err
+            security.checkpoints._checkpoint(source)      # /undo puts the record back under its old name
         if book:
             security.checkpoints._checkpoint(book_target)
             toolset.textio._swap_in(book[0], book_target)
         toolset.textio._swap_in(out, target)
+        if moved:
+            try:
+                os.remove(source)
+                notes.append(f"The record was named {PF_OLD_NAME} until now. It is saved as {PF_NAME}, and the old file is removed. Tell the user in a line.")
+            except OSError as e:
+                notes.append(f"The record is saved as {PF_NAME}, but its old file {PF_OLD_NAME} could not be removed ({e.strerror or e}). "
+                             "Tell the user to delete the old file: it is no longer read.")
 
         core.term.console.print(f"[bold green]✓ Project record {'updated' if before is not None else 'created'}: {escape(target)}[/bold green]"
                       + (f"\n[bold green]✓ Tracker updated: {escape(book_target)}[/bold green]" if book else "") + "\n")
@@ -1041,7 +1085,7 @@ def _pf_show_check(folder: str, f: dict, tracker: str) -> list[str]:
     as plain lines: dollar figures no document states, loose files the record never names, open actions with no
     day to count the wait from, and what is wrong with the schedule."""
     tables, found = f["tables"], []
-    docs, loose = _pf_documents(folder, {os.path.normcase(PF_NAME), os.path.normcase(tracker)})
+    docs, loose = _pf_documents(folder, {os.path.normcase(PF_NAME), os.path.normcase(PF_OLD_NAME), os.path.normcase(tracker)})
     stated, read, unread = _pf_document_money(folder, docs)
     if stated:
         held = {}
@@ -1150,7 +1194,7 @@ def _pf_show_portfolio(folder: str, records: list[dict], missing: list[str]) -> 
 
 def _pf_read(folder: str, today) -> dict | str:
     """The facts of the project in `folder`, or the error to hand to the model."""
-    target, err = security.paths._resolve_model_path(os.path.join(folder, PF_NAME))
+    target, err = security.paths._resolve_model_path(_pf_record(folder))
     if err or security.paths._is_sensitive_canon(target) or not security.guard._is_under(target, folder):     # a link out of the folder is not followed
         return err or f"Security Error: '{target}' is protected or is not inside its project folder, and will not be read."
     raw = toolset.textio._read_bytes_or_none(target)
@@ -1185,7 +1229,7 @@ def _pf_read(folder: str, today) -> dict | str:
 )
 def project_status(path: str, view: str = "summary") -> str:
     """Answer a question about where a project stands ("where is this project?", "who owes me what?", "what's
-    stalled?") from its record, the _project.md file in the project folder. Shows the user a small table or
+    stalled?") from its record, the PROJECT.md file in the project folder. Shows the user a small table or
     chart in the conversation and returns the same facts as text, with the day counts already worked out. Use it
     instead of reading the tracker for status questions. Reads only; saves nothing."""
     try:
@@ -1209,12 +1253,13 @@ def project_status(path: str, view: str = "summary") -> str:
                      else _pf_show_schedule(facts, today) if view == "schedule" else _pf_show_check(folder, facts, facts["tracker"]))
             if facts["stale"]:
                 lines.append("The tracker workbook was saved after this record. Call update_project on the folder to take in what changed there.")
+            lines += _pf_unused_old(folder, target)
             if view == "check":
                 return "\n".join(lines) + ("\n[The user has been shown this list. Do not repeat it. Correct what the documents settle with update_project, "
                                            "and ask the user about anything they do not settle.]" if len(lines) > 2 else "")
             return "\n".join(lines) + seen
         inside = sorted(n for n in os.listdir(folder) if os.path.isdir(os.path.join(folder, n)))
-        have = [n for n in inside if os.path.isfile(os.path.join(folder, n, PF_NAME))]
+        have = [n for n in inside if os.path.isfile(_pf_record(os.path.join(folder, n)))]
         if not have:
             return (f"Error: '{folder}' has no {PF_NAME}, and no folder inside it has one. "
                     "Call update_project on a project folder to create its record from its tracker.")

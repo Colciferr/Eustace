@@ -16,7 +16,9 @@ from eustace import agent, core, toolset, ui
 #   - a skill's instructions, however they were loaded, or the user name one of its tools;
 #   - the model asked for it with load_tools, or called one of its tools;
 #   - the model called a tool the group comes `after` (the scratchpad, once there is a plan or a checklist),
-#     or read a file of a kind it comes `after_reading` (charts, once a spreadsheet has been read).
+#     or read a file of a kind it comes `after_reading` (charts, once a spreadsheet has been read);
+#   - the conversation is held in a project folder (the projects group: the system prompt then has a section
+#     on the project, see agent.projects).
 # A conversation only grows, so the list only grows: it changes at most once per group, and the start of every
 # request is otherwise the same bytes (see PrefixTests).
 # ---------------------------------------------------------------------
@@ -114,7 +116,11 @@ def tool_groups_for(messages: list[dict]) -> list[str]:
         if len(found) == len(TOOL_GROUPS):
             break
         role = m.get("role")
-        if role == "user":
+        if role == "system":
+            # A conversation held in a project folder is about the project: its tools are there from the first request.
+            if agent.projects.PROJECT_HEAD + "\n" in str(m.get("content") or ""):
+                found.add("projects")
+        elif role == "user":
             found.update(g for g in (m.get(agent.cost.MARK) or {}).get("groups", ()) if g in TOOL_GROUPS)   # a summary's
             # Words count only in what the user typed. A skill's instructions and a summary count for the tools
             # they name: "attach nothing to the email" in a skill for summaries is no call for Outlook.

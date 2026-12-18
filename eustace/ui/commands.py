@@ -274,6 +274,8 @@ def _cmd_status(state: dict, arg: str) -> None:
         f"  [dim]Endpoint:[/dim] {escape(core.backend.BACKEND_BASE_URL)} [dim]· {escape(service.limits.api_label())}[/dim]\n"
         + (f"  [dim]Credits:[/dim]  {escape(service.limits.credits_label())}\n" if service.limits.credits_label() else "") +
         f"  [dim]Folder:[/dim]   {escape(os.getcwd())}\n"
+        + (f"  [dim]Project:[/dim]  {escape(agent.projects.project_name(agent.projects.project_of(os.getcwd())))} [dim](/project lists them all)[/dim]\n"
+           if agent.projects.project_of(os.getcwd()) else "") +
         f"  [dim]Session:[/dim]  {escape(agent.sessions._conversation_title(state['messages']) or 'new conversation')} [dim]({escape(agent.sessions.AUTOSAVE_NAME)} · {turns} turns, {_tokens_label(_estimate_tokens(state['messages']))}; /cost has more)[/dim]\n"
         f"  [dim]Mode:[/dim]     {'auto' if security.permissions.PERMISSION_MODE == 'auto' else 'default (asks before writes and commands)'} "
         f"[dim]· {len(security.permissions.get_allow_rules())} allow rule(s)[/dim]"
@@ -371,6 +373,236 @@ def _cmd_cd(state: dict, arg: str) -> None:
     core.term.console.print(f"  [dim cyan]✓ Now working in {escape(os.getcwd())}.[/dim cyan] [dim]/cd - goes back.[/dim]")
 
 
+PROJECT_USAGE = (
+    "/project                   your projects, and the one this folder is in\n"
+    "/project 2                 work in project 2 (a few words of its name do too): Eustace moves to its folder\n"
+    "/project folder            the folders your projects are kept in\n"
+    "/project folder <folder>   add one: each folder inside it that has a project record is a project\n"
+    "/project folder remove 1   stop looking in one\n"
+    "/project setup             have Eustace make this folder's record from its tracker workbook\n"
+    "/project rename            rename records still called _project.md to PROJECT.md"
+)
+OLD_NAMES_KEY = "old_record_names"   # config.json: "keep" once the user has said no to renaming old records
+
+
+def _project_chats(folder: str) -> list[tuple[int, dict]]:
+    """The saved conversations that belong to the project in `folder`, each with its /resume number."""
+    return [(n, item) for n, item in enumerate(agent.sessions.resumable_sessions(), start=1)
+            if item.get("project") and agent.projects._same(item["project"], folder)]
+
+
+def _project_folders(arg: str) -> None:
+    """/project folder: lists, adds to or takes from the folders the user's projects are kept in."""
+    kept = agent.projects.projects_folders()
+    word, _, rest = arg.strip().partition(" ")
+    if word.lower() == "remove":
+        if not rest.strip().isdigit() or not 1 <= int(rest) <= len(kept):
+            core.term.console.print("  [dim yellow]Usage: /project folder remove <number> (/project folder lists them)[/dim yellow]")
+            return
+        gone = kept.pop(int(rest) - 1)
+        core.config._update_config(**{agent.projects.PROJECTS_KEY: kept})
+        security.paths.log_event("projects_folder_removed", folder=gone)
+        core.term.console.print(f"  [dim cyan]✓ No longer looking for projects in {escape(security.paths._visible_controls(gone))}.[/dim cyan] "
+                                "[dim]Nothing in it was changed.[/dim]")
+        return
+    if arg.strip():
+        target = _typed_folder(arg)
+        shown = escape(security.paths._visible_controls(target))
+        why = security.paths.folder_refusal(target)
+        if why:
+            core.term.console.print(f"  [yellow]Not added.[/yellow] [dim]{shown} {why}.[/dim]")
+            return
+        if any(agent.projects._same(target, k) for k in kept):
+            core.term.console.print(f"  [dim]{shown} is already one of them.[/dim]")
+            return
+        core.config._update_config(**{agent.projects.PROJECTS_KEY: kept + [target]})
+        security.paths.log_event("projects_folder_added", folder=target)
+        found = [p for p in agent.projects.find_projects()[0] if agent.projects._same(p["kept_in"], target)]
+        core.term.console.print(f"  [dim cyan]✓ Projects are kept in {shown}.[/dim cyan] [dim]{len(found)} found there. /project lists them.[/dim]")
+        return
+    if not kept:
+        core.term.console.print("  [dim]No folder of projects is set yet. /project folder <folder> names the folder your project folders are in.[/dim]")
+    for n, folder in enumerate(kept, start=1):
+        core.term.console.print(f"  [bold]{n}.[/bold] {escape(security.paths._visible_controls(folder))}"
+                                + ("" if os.path.isdir(folder) else "  [yellow](not found on this PC right now)[/yellow]"))
+
+
+def _old_records(here: str) -> list[str]:
+    """The records still under their old name: in the projects the user keeps, and in the project this folder is in."""
+    old = [p["record"] for p in agent.projects.find_projects()[0] if p["old_name"]]
+    record = agent.projects.record_of(here) if here else ""
+    if record and toolset.project._pf_old_name(record) and not any(agent.projects._same(record, o) for o in old):
+        old.append(record)
+    return old
+
+
+def _project_rename(here: str) -> None:
+    """/project rename: renames every record still called _project.md to PROJECT.md, after listing them and one
+    yes. A no is remembered, so the list of projects stops offering it; the old name is read either way."""
+    old = _old_records(here)
+    if not old:
+        core.term.console.print(f"  [dim]No record is still called {toolset.project.PF_OLD_NAME}.[/dim]")
+        return
+    new_name = toolset.project.PF_NAME
+    core.term.console.print(f"  [bold]{len(old)} project record{'' if len(old) == 1 else 's'} still called {toolset.project.PF_OLD_NAME}:[/bold]")
+    for path in old:
+        core.term.console.print(f"    {escape(security.paths._visible_controls(path))}")
+    core.term.console.print(f"  [dim]Renaming changes the file's name only, to {new_name}. Nothing in it changes, and Eustace reads either name.[/dim]")
+    core.term.console.print(f"  [bold yellow]Rename {'it' if len(old) == 1 else 'them all'} to {new_name}? (y/N):[/bold yellow] ", end="")
+    if ui.view._typed().strip().lower() not in ("y", "yes"):
+        core.config._update_config(**{OLD_NAMES_KEY: "keep"})
+        core.term.console.print(f"  [dim]Left as they are. Each is renamed when Eustace next changes it; /project rename asks again.[/dim]")
+        return
+    done, failed = [], []
+    for path in old:
+        target = os.path.join(os.path.dirname(path), new_name)
+        try:
+            if security.paths._has_link_component(path) or security.paths._is_protected_path(path) or security.paths._is_sensitive_canon(path):
+                raise OSError("the location is protected or passes through a link")
+            if os.path.exists(target):
+                raise OSError(f"the folder already has a {new_name}")
+            os.rename(path, target)
+            done.append(target)
+        except OSError as e:
+            failed.append(f"{path}: {e.strerror or e}")
+    security.paths.log_event("records_renamed", renamed=done, failed=failed)
+    if done:
+        core.term.console.print(f"  [dim cyan]✓ Renamed {len(done)} record{'' if len(done) == 1 else 's'} to {new_name}.[/dim cyan]")
+    for line in failed:
+        core.term.console.print(f"  [yellow]Not renamed:[/yellow] [dim]{escape(security.paths._visible_controls(line))}[/dim]")
+
+
+def _project_setup(here: str) -> str | None:
+    """/project setup: the request that has the model make this folder's record from its tracker workbook. The
+    record is written by update_project, so the user sees it and approves it like any other change."""
+    if not here:
+        return None
+    if agent.projects.record_of(here):
+        core.term.console.print(f"  [dim]This folder has a project record already: {escape(agent.projects.record_of(here))}.[/dim]")
+        return None
+    if not agent.projects._has_tracker(here):
+        core.term.console.print("  [dim yellow]This folder has no tracker workbook to make a record from. /cd to the project's folder first, "
+                                "or ask Eustace to start a project record here.[/dim yellow]")
+        return None
+    return (f"Set up this folder as a project. Call update_project on `{here}` with no changes, which makes its record "
+            f"({toolset.project.PF_NAME}) from the tracker workbook. Then call project_status on it with view 'check', and tell me "
+            "in a few lines where the project stands and what needs correcting.")
+
+
+def _project_list(here: str) -> None:
+    """/project with nothing after it: the user's projects, numbered, with the one this folder is in marked."""
+    projects, unread = agent.projects.find_projects()
+    mine = agent.projects.project_of(here) if here else ""
+    if not agent.projects.projects_folders():
+        if mine:
+            core.term.console.print(f"  [dim]This folder is in the project[/dim] [bold]{escape(agent.projects.project_name(mine))}[/bold][dim].[/dim]")
+        core.term.console.print("  [dim]No folder of projects is set yet. /project folder <folder> names the folder your project folders are in; "
+                                "/project help has the rest.[/dim]")
+        return
+    if projects:
+        core.term.console.print("[bold cyan]Projects[/bold cyan] [dim](/project and a number works in one)[/dim]")
+    else:
+        core.term.console.print("  [dim]No project found in the folders your projects are kept in (/project folder lists them). A folder is a "
+                                f"project once it has a {toolset.project.PF_NAME}; /project setup makes one from a tracker workbook.[/dim]")
+    chats = {}
+    for item in agent.sessions.resumable_sessions():
+        if item.get("project"):
+            chats[os.path.normcase(os.path.abspath(item["project"]))] = chats.get(os.path.normcase(os.path.abspath(item["project"])), 0) + 1
+    for n, p in enumerate(projects, start=1):
+        count = chats.get(os.path.normcase(os.path.abspath(p["folder"])), 0)
+        note = (f"{count} earlier chat{'' if count == 1 else 's'}" if count else "") if p["record"] else "not set up: no record yet"
+        core.term.console.print(f"  [bold]{n}.[/bold] {escape(security.paths._visible_controls(p['name']))}"
+                                + (f"  [dim]{note}[/dim]" if note else "")
+                                + ("  [cyan](you are here)[/cyan]" if mine and agent.projects._same(mine, p["folder"]) else ""),
+                                no_wrap=True, overflow="ellipsis")
+    if mine and not any(agent.projects._same(mine, p["folder"]) for p in projects):
+        core.term.console.print(f"  [dim]This folder is in the project[/dim] [bold]{escape(agent.projects.project_name(mine))}[/bold][dim], "
+                                "which is not in a folder your projects are kept in.[/dim]")
+    for folder in unread:
+        core.term.console.print(f"  [yellow]Could not look in {escape(security.paths._visible_controls(folder))}.[/yellow] [dim]It may be a drive that is not connected.[/dim]")
+    old = _old_records(here)
+    if old and core.config._read_config().get(OLD_NAMES_KEY) != "keep":
+        core.term.console.print(f"  [dim]{len(old)} record{'' if len(old) == 1 else 's'} still called {toolset.project.PF_OLD_NAME}. "
+                                f"/project rename renames {'it' if len(old) == 1 else 'them'} to {toolset.project.PF_NAME}, after showing you the list.[/dim]")
+
+
+def _pick_project(typed: str) -> dict | str:
+    """The project /project was asked for, by its number in the list or by words of its name; or what to say."""
+    projects = agent.projects.find_projects()[0]
+    typed = typed.strip().strip("\"'").strip()
+    if typed.isdigit():
+        if 1 <= int(typed) <= len(projects):
+            return projects[int(typed) - 1]
+        return f"There is no project {typed}. /project lists them."
+    words = typed.lower().split()
+    exact = [p for p in projects if p["name"].lower() == typed.lower()]
+    close = exact or [p for p in projects if all(w in p["name"].lower() for w in words)]
+    if len(close) == 1:
+        return close[0]
+    if not close:
+        return f"No project's name has '{typed}' in it. /project lists them."
+    return f"{len(close)} projects match '{typed}': {', '.join(p['name'] for p in close[:6])}. Type more of the name, or its number."
+
+
+def _cmd_project(state: dict, arg: str) -> str | None:
+    """/project: lists the user's projects, moves Eustace into one, and looks after where they are kept. Moving
+    is /cd to the project's folder, so everything /cd does applies: the folder's instruction files and skills are
+    asked about, and the conversation is told. The conversation is then held in the project, and belongs to it."""
+    try:
+        here = os.getcwd()
+    except OSError:
+        here = ""
+    word, _, rest = arg.strip().partition(" ")
+    if not arg.strip():
+        return _project_list(here)
+    if word.lower() in ("help", "?"):
+        core.term.console.print(escape(PROJECT_USAGE))
+        return None
+    if word.lower() in ("folder", "folders"):
+        return _project_folders(rest)
+    if word.lower() == "rename" and not rest.strip():
+        return _project_rename(here)
+    if word.lower() == "setup" and not rest.strip():
+        return _project_setup(here)
+    picked = _pick_project(arg)
+    if isinstance(picked, str):
+        core.term.console.print(f"  [dim yellow]{escape(security.paths._visible_controls(picked))}[/dim yellow]")
+        return None
+    folder = picked["folder"]
+    if not (here and agent.projects._same(here, folder)):
+        _cmd_cd(state, f'"{folder}"')
+        try:
+            if not agent.projects._same(os.getcwd(), folder):
+                return None      # /cd said why it stayed
+        except OSError:
+            return None
+    name = escape(security.paths._visible_controls(picked["name"]))
+    if not picked["record"]:
+        core.term.console.print(f"  [bold]{name}[/bold] [dim]has a tracker workbook and no project record yet. /project setup makes one.[/dim]")
+        return None
+    status = agent.projects.status_lines(folder)
+    core.term.console.print(f"  [bold]{name}[/bold]  [dim]{escape(status[0])}[/dim]")
+    chats = _project_chats(folder)
+    for n, item in chats[:3]:
+        core.term.console.print(f"    [dim]/resume {n}[/dim]  {escape(_session_line(item))}", no_wrap=True, overflow="ellipsis")
+    if len(chats) > 3:
+        core.term.console.print(f"    [dim]and {len(chats) - 3} more earlier chats: /resume lists them all[/dim]")
+    return None
+
+
+def _follow_to_project(state: dict, item: dict) -> None:
+    """Before a conversation that belongs to a project is picked up from somewhere else: Eustace moves to the
+    folder it was held in, as /cd would. A conversation that belongs to no project is picked up where Eustace
+    is (see _elsewhere_note)."""
+    was = item.get("cwd") or ""
+    try:
+        same = not was or agent.projects._same(os.path.realpath(was), os.path.realpath(os.getcwd()))
+    except OSError:
+        same = False
+    if item.get("project") and not same and os.path.isdir(was):
+        _cmd_cd(state, f'"{was}"')
+
+
 def _elsewhere_note(item: dict) -> str:
     """For a conversation picked up in another folder than the one it was held in: where that was, and how to
     go there. Eustace stays where it is until the user says otherwise."""
@@ -400,7 +632,9 @@ def _session_note(item: dict) -> str:
         rows.append(f"Last asked:   {item['last_request']}")
     if item.get("last_reply"):
         rows.append(f"Eustace said: {item['last_reply']}")
-    if item.get("cwd"):
+    if item.get("project"):
+        rows.append(f"Project:      {security.paths._visible_controls(agent.projects.project_name(item['project']))}  ({security.paths._visible_controls(item.get('cwd') or item['project'])})")
+    elif item.get("cwd"):
         rows.append(f"Folder:       {security.paths._visible_controls(item['cwd'])}")
     return "\n".join(rows)
 
@@ -491,6 +725,8 @@ def _open_conversation(state: dict, messages: list[dict]) -> None:
 
 def _cmd_resume(state: dict, arg: str) -> None:
     item = _pick_session() if not arg.strip() and _can_pick() else agent.sessions.find_session(arg)
+    if item:
+        _follow_to_project(state, item)   # a project's conversation is picked up in the project's folder
     restored = agent.sessions.load_session(item) if item else None
     if restored is None:
         return

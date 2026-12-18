@@ -329,6 +329,7 @@ COMMANDS: dict[str, tuple[str, typing.Callable[[dict, str], str | None]]] = {
     "/tips": ("What Eustace can do, with an example of each: /tips [off|on]", _cmd_tips),
     "/status": ("Model, folder, session and token estimate", ui.commands._cmd_status),
     "/cd": ("Work in another folder: /cd [folder], ~ for your own, - for the one before", ui.commands._cmd_cd),
+    "/project": ("Your projects: /project [number or name] works in one, /project help has the rest", ui.commands._cmd_project),
     "/new": ("Start a new conversation on a clean screen (this one stays saved)", ui.commands._cmd_new),
     "/save": ("Save this conversation under a name: /save [name]", ui.commands._cmd_save),
     "/resume": ("Go back to an earlier conversation: pick from the list, or /resume [name or number]", ui.commands._cmd_resume),

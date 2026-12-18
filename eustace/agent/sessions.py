@@ -134,6 +134,7 @@ def save_session(messages: list[dict], name: str = "", quiet: bool = False) -> s
         "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "backend": core.backend.BACKEND_NAME,
         "cwd": os.getcwd(),
+        "project": agent.projects.project_of(os.getcwd()),   # the project folder it is held in ("" for none)
         "turn_count": sum(1 for m in non_sys if m.get("role") == "user" and _typed_request(m)),
         "messages": non_sys,
     }
@@ -202,12 +203,24 @@ def _session_messages(data) -> list[dict]:
     return messages
 
 
+def _session_project(data: dict, placed: dict) -> str:
+    """The folder of the project a saved conversation belongs to, or "": the one it was saved with, and for a
+    conversation saved before projects were recorded, the project its folder is in today. `placed` remembers
+    the answer for a folder while one list is made."""
+    if isinstance(data.get("project"), str):
+        return data["project"]
+    cwd = data.get("cwd") if isinstance(data.get("cwd"), str) else ""
+    if cwd not in placed:
+        placed[cwd] = agent.projects.project_of(cwd) if cwd and os.path.isdir(cwd) else ""
+    return placed[cwd]
+
+
 def list_saved_sessions() -> list[dict]:
     """Returns metadata for all saved sessions in ~/.eustace/sessions/, most recently used first. A file that
     cannot be read, or holds no conversation, is left out."""
     if not os.path.exists(SESSIONS_DIR):
         return []
-    items = []
+    items, placed = [], {}
     for fname in os.listdir(SESSIONS_DIR):
         if not fname.endswith(".json"):
             continue
@@ -227,6 +240,7 @@ def list_saved_sessions() -> list[dict]:
                 "updated_at": str(data.get("updated_at", "")),
                 "turn_count": len(asked),
                 "cwd": data.get("cwd") if isinstance(data.get("cwd"), str) else "",
+                "project": _session_project(data, placed),
                 "continues": data.get("continues") if isinstance(data.get("continues"), str) else "",
                 "last_request": toolset.plan._clean_line(asked[-1], 300) if asked else "",
                 "last_reply": toolset.plan._clean_line(said[:2000], 300),
