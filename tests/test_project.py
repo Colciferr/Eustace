@@ -167,6 +167,39 @@ class CreateTests(ProjectCase):
             self.assertIn("tracker: B_Tracker.xlsx", f.read())
         self.assertIn("Nothing to change", toolset.project.update_project("two"))      # the record now says which
 
+    def test_a_tracker_in_another_folder_is_asked_about_by_its_own_path(self):
+        change = [{"table": "Action Tracker", "values": {"Action ID": "A-02", "Status": "Closed"}}]
+        elsewhere = os.path.join(os.path.dirname(os.getcwd()), "shared", "Other_Tracker.xlsx")
+        os.makedirs(os.path.dirname(elsewhere))
+        make_tracker(elsewhere)
+        os.makedirs("lone")
+        before = open(elsewhere, "rb").read()
+        # refused at the read: the workbook is another folder's, so the outside-read question comes first
+        self.approval.default = False
+        self.assertIn("did NOT approve reading the tracker", toolset.project.update_project("lone", change, tracker=elsewhere))
+        self.assertEqual([c[0] for c in self.approval.calls], ["Read project tracker outside the working directory"])
+        # the record's own question, then one for the workbook by its own path; refusing that one saves nothing
+        del self.approval.calls[:]
+        self.approval.answers = [True, True, False]
+        self.assertIn("did NOT approve changing the tracker workbook", toolset.project.update_project("lone", change, tracker=elsewhere))
+        self.assertEqual([c[0].split(":")[0] for c in self.approval.calls],
+                         ["Read project tracker outside the working directory", "Create project record and tracker", "Update tracker workbook"])
+        self.assertEqual((open(elsewhere, "rb").read(), os.listdir("lone")), (before, []))
+        # a rule (or auto mode, or a plan) that covers the record's folder does not cover the workbook
+        from test_permissions import write_config
+        write_config(core.env.EUSTACE_HOME, allow=[f"update_project({os.path.realpath('lone').replace(os.sep, '/')}/**)"])
+        del self.approval.calls[:]
+        self.approval.default, self.approval.current_tool = True, "update_project"
+        self.assertIn("Success", toolset.project.update_project("lone", change, tracker=elsewhere))
+        self.assertEqual([c[0].split(":")[0] for c in self.approval.calls],
+                         ["Read project tracker outside the working directory", "Update tracker workbook"])
+        self.assertNotEqual(open(elsewhere, "rb").read(), before)
+        # a tracker in the project's own folder is covered by the record's question, as before
+        del self.approval.calls[:]
+        self.approval.current_tool = ""
+        self.start()
+        self.assertEqual([c[0].split(":")[0] for c in self.approval.calls], ["Create project record"])
+
     def test_a_renamed_tracker_is_found_again(self):
         self.start()
         os.rename(BOOK, os.path.join("proj", "MSL-100 Tracker v2.xlsx"))

@@ -670,13 +670,17 @@ def update_project(path: str, changes: list[dict] | None = None, tracker: str = 
         meta.setdefault("project", os.path.basename(folder.rstrip("\\/")) or folder)
         stamp = meta.get("synced", "").split()[-1] if meta.get("synced") else ""
 
-        book, book_changes, marks, notes, added = None, {}, {}, [], []
+        book, book_changes, marks, notes, added, elsewhere = None, {}, {}, [], [], False
         try:
             if book_path:
                 opened = toolset.tracker._xl_open(book_path, None)
                 if isinstance(opened, str):
                     return opened
                 book_target, book_before, wb, _, lost = opened
+                # a tracker the record or the call names by a path of its own is another folder's file
+                elsewhere = not security.guard._is_under(book_target, os.path.realpath(folder))
+                if elsewhere and not security.paths._confirm_outside_workspace(book_target, "Read project tracker"):
+                    return "Operation aborted: User did NOT approve reading the tracker workbook outside the working directory."
                 old, grids = toolset.tracker._xl_snapshot(wb), {ws.title: toolset.tracker._xl_rows(ws) for ws in wb.worksheets}
                 newer = before is not None and os.path.getmtime(source) >= os.path.getmtime(book_target)
                 file_changed, book_changed, fresh, added = _pf_take_in(wb, grids, tables, stamp, notes)
@@ -733,6 +737,13 @@ def update_project(path: str, changes: list[dict] | None = None, tracker: str = 
             diffs += [security.paths.build_unified_diff(toolset.tracker._xl_sheet_text(old[title][0]), toolset.tracker._xl_sheet_text(book[1][title][0]), f"{name} [{title}]") for title in book_changes]
         action = f"{'Update' if before is not None else 'Create'} project record{' and tracker' if book else ''}: {target}"
         err = security.paths._approve_and_recheck(target, action, "[cyan]" + escape(security.paths._visible_controls("\n".join(detail))) + "[/cyan]", "\n".join(d for d in diffs if d))
+        if not err and book and elsewhere and not security.permissions._permission(
+                "write", f"Update tracker workbook: {book_target}",
+                "[cyan]" + escape(security.paths._visible_controls(f"The record is in {folder}; its tracker is in another folder.")) + "[/cyan]",
+                target=book_target):
+            # the first question was decided for the record's path: a rule, auto mode or a plan that covers that
+            # folder says nothing about a workbook somewhere else
+            err = "Operation aborted: User did NOT approve changing the tracker workbook."
         if not err and book:
             err = security.paths._recheck_after_approval(book_target, True)
         if err:

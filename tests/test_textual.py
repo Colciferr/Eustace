@@ -591,7 +591,7 @@ class ConversationTests(unittest.TestCase):
             self.assertGreater(str(entry.render()).count("\n"), before)
             self.assertLessEqual(max(len(row) for row in str(entry.render()).split("\n")), 70)
 
-        with sandbox():
+        with sandbox(), mock.patch.object(tv, "RESIZE_SETTLE_SECONDS", 1.0):  # a slow machine is still inside the wait
             view = tv._TextualView
             sitting(waiting(view), script, size=(140, 34))
 

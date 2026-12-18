@@ -312,6 +312,8 @@ def run_powershell(command: str) -> str:
             return "Operation aborted: User did NOT approve running the command."
 
         child_env = _shell_env()
+        # said before it runs: a command that damages the log, or never returns, is in it all the same
+        security.paths.log_event("command_started", command=command)
         try:
             proc = subprocess.run(
                 [shell, "-NoProfile", "-NonInteractive", "-Command", command],

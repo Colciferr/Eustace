@@ -302,6 +302,16 @@ class PageTests(unittest.TestCase):
         base = {"subject": "S", "from": "A <a@example.mil>", "to": "B", "cc": "", "sent": None, "html": html, "text": ""}
         return toolset.emailpdf._email_page({**base, **msg}, images or {}, [])
 
+    def test_words_own_field_properties_are_taken_out_and_the_rest_of_the_style_is_kept(self):
+        html = ('<p style="mso-element:field-begin;color:red">a</p><span style="MSO-FIELD-CODE: INCLUDEPICTURE x ;margin-left:1in">b</span>'
+                '<p style="mso-margin-top-alt:auto;mso-field-lock:yes;mso-list:l0 level1;font-size:11pt">c</p>')
+        page, _ = self.page(html)
+        low = page.lower()
+        for gone in ("mso-element", "mso-field", "includepicture", "mso-list"):
+            self.assertNotIn(gone, low, gone)
+        for kept in ("color:red", "margin-left:1in", "mso-margin-top-alt:auto", "font-size:11pt"):
+            self.assertIn(kept, low, kept)
+
     def test_nothing_that_fetches_or_runs_reaches_word(self):
         page, left_out = self.page(self.EVIL, {"img1@x": "image1.png"})
         low = page.lower()
@@ -353,7 +363,7 @@ class NameTests(unittest.TestCase):
 
     def test_attachments_that_can_run_are_refused_even_behind_a_second_extension(self):
         for name in ("setup.exe", "invoice.pdf.exe", "photo.jpg.lnk", "run.PS1", "a.js ", "macro.vbs.", "x.iso", "notes.exe.txt",
-                     "README"):
+                     "README", "tool.appinstaller", "desk.RDP", "query.iqy", "sheet.slk", "addin.vsto"):
             self.assertIsNotNone(toolset.emailpdf._attachment_refusal(name), name)
         for name in ("report.pdf", "data.v2.xlsx", "slides.pptx", "scan.jpeg", "old.msg"):
             self.assertIsNone(toolset.emailpdf._attachment_refusal(name), name)

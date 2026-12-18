@@ -195,7 +195,7 @@ class OwnNotesTests(MemoryCase):
     def test_a_broken_file_is_no_notes(self):
         for junk in ("{", '{"note": "x"}', '[1, {"note": 5}, {"note": " "}, {"note": "ok\\u202e", "added": 7}]'):
             put(agent.memory._personal_path(), junk)
-            self.assertIn(agent.memory.personal(), ([], [("ok\u202e", "7")]))
+            self.assertIn(agent.memory.personal(), ([], [("ok\\u202e", "7")]))   # the reordering character, written out
         self.assertNotIn("\u202e", agent.memory.personal_section())
 
     def test_there_is_a_most(self):

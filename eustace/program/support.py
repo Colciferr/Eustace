@@ -17,7 +17,7 @@ from eustace import agent, core, install, security, ui
 # folder's path, email addresses, and everything typed or read (the audit log's arguments are not copied at all).
 SUPPORT_LOG_LINES = 80
 _SUPPORT_SHOWN = {"star", "tips", "event_log", "protect_key", "keep_days", "update_min_days", "headless_auto",
-                  "allow_network_instructions", "auto_compact_tokens", "compact_keep_tokens", "last_version"}
+                  "allow_network_instructions", "auto_compact_tokens", "compact_keep_tokens", "last_version", "skill_offers"}
 _SUPPORT_SECRET = re.compile(r"(?<![A-Za-z0-9+/_-])(?=[A-Za-z0-9+/_-]*\d)(?=[A-Za-z0-9+/_-]*[A-Za-z])[A-Za-z0-9+/_-]{28,}={0,2}")
 _SUPPORT_EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 
