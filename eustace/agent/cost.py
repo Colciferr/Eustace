@@ -166,7 +166,7 @@ class _ChatRequest:
             if cached is not None:
                 _USAGE["cached"] = (_USAGE["cached"] or 0) + min(cached, prompt)
         else:
-            prompt, completion = chars // 4 + _tools_tokens(self.kwargs.get("tools", [])), self.reply_chars // 4
+            prompt, completion = chars // 4 + _tools_tokens(self.kwargs.get("tools") or []), self.reply_chars // 4
         for key, n in (("prompt", prompt), ("completion", completion)):
             _USAGE[key] += n
             _USAGE["turn_" + key] += n

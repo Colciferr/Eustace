@@ -6,7 +6,7 @@ import sys
 from rich.cells import cell_len, set_cell_size
 from rich.text import Text
 
-import eustace.agent.filing  # noqa: F401  (the module before this one: see eustace/__init__.py)
+import eustace.agent.connections  # noqa: F401  (the module before this one: see eustace/__init__.py)
 from eustace import agent, core, security, toolset, ui
 
 # =====================================================================
