@@ -332,6 +332,39 @@ class HomeTests(WindowCase):
             page.post("send", {"text": "/exit"})
             self.ended()
 
+    def test_settings_are_read_here_and_changed_only_by_typed_commands(self):
+        with sandbox(client=ScriptedClient(), approval=RecordingApproval()):
+            core.config._update_config(allow=["shell(git status)", "not a rule <b>"])
+            view, page = self.start(lambda view: view.read_input())
+            page.until(lambda s: s["mode"] == "input")
+            self.assertEqual(page.state["start"], "talk")                # no projects: Eustace opens on the conversation
+            status, got = self.get(view, "settings")
+            self.assertEqual((status, got["version"], got["model"]), (200, core.base.VERSION, core.models.MODEL))
+            self.assertEqual(got["rules"], [{"n": 1, "rule": "shell(git status)", "valid": True}, {"n": 2, "rule": "not a rule <b>", "valid": False}])
+            self.assertEqual((got["auto"], got["view"]), (False, "classic"))    # the tests name the classic view (tests/_harness.py)
+            self.assertEqual(self.get(view, "settings/x")[0], 404)
+            self.assertEqual(page.post("settings", {"model": "x"}), 400)       # nothing is changed by an address
+            page.post("send", {"text": "/exit"})
+            self.ended()
+        script = wv.PAGE.split("function drawSettings")[1].split("let screen =")[0]
+        for command in ("/model", "/auto off", "/auto on", '"/permissions remove " + rule.n', "/key", "/cost"):
+            self.assertIn(command, script)
+        self.assertNotIn("innerHTML", script)
+
+    def test_eustace_opens_on_home_when_there_are_projects(self):
+        from test_projects import keep_in, make_project
+        with sandbox(client=ScriptedClient(), approval=RecordingApproval()) as (ws, _):
+            wv.agent.board._SEEN.update(loaded=False, entries={})
+            kept = os.path.join(ws, "Projects")
+            os.makedirs(kept)
+            keep_in(kept)
+            make_project(kept, "Wireless")
+            view, page = self.start(lambda view: view.read_input())
+            self.assertEqual(page.until(lambda s: s["mode"] == "input")["start"], "home")
+            page.post("send", {"text": "/exit"})
+            self.ended()
+        self.assertIn('if (S.start === "home" && S.mode !== "menu" && S.mode !== "line" && !S.ended) show("home")', wv.PAGE)
+
     def test_the_page_puts_nothing_from_a_record_in_as_html(self):
         script = wv.PAGE.split("// ---- home:")[1].split("let told = 0;")[0]
         self.assertNotIn("innerHTML", script)
@@ -528,17 +561,30 @@ class ChoosingTheViewTests(unittest.TestCase):
                 mock.patch.object(core.flags, "_ARGS", list(args)):
             return ui.view.view_wanted()
 
-    def test_the_window_is_asked_for_never_assumed(self):
-        self.assertEqual(self.wanted(), "textual")
-        self.assertEqual(self.wanted({"view": "window"}), "window")
-        self.assertEqual(self.wanted({"view": "Window "}), "window")
-        self.assertEqual(self.wanted({"view": "window"}, env="classic"), "classic")
+    def test_the_window_is_the_view_unless_another_is_named(self):
+        self.assertEqual(self.wanted(), "window")
+        self.assertEqual(self.wanted({"view": "textual"}), "textual")
+        self.assertEqual(self.wanted({"view": "Classic "}), "classic")
+        self.assertEqual(self.wanted({"view": "textual"}, env="classic"), "classic")
         self.assertEqual(self.wanted({"view": "classic"}, args=["--edge"]), "window")
-        self.assertEqual(self.wanted({"view": "edge"}), "textual")
-        self.assertIn("--edge", core.flags._FLAGS)
+        self.assertEqual(self.wanted({"view": "window"}, args=["--terminal"]), "textual")
+        self.assertEqual(self.wanted({"view": "edge"}), "window")
+        for flag in ("--edge", "--terminal"):
+            self.assertIn(flag, core.flags._FLAGS)
+
+    def test_a_pc_without_edge_just_gets_the_terminal_view_unless_the_window_was_asked_for(self):
+        for asked, said in (("", False), ("window", True)):
+            ui.view._WINDOW.update(failed=None, told=False)
+            with mock.patch.object(ui.view, "_view_asked", lambda: asked), mock.patch.object(wv, "find_edge", lambda: None), \
+                    mock.patch.object(ui.view.security.paths, "log_event"):
+                self.assertNotEqual(ui.view._view_class().__name__, "_WindowView")
+                self.assertEqual("could not open its own window" in ui.view._fallback_notice(), said, asked)
+        ui.view._WINDOW.update(failed="The window did not show within 20 seconds.", told=False)
+        with mock.patch.object(ui.view, "_view_asked", lambda: ""):
+            self.assertIn("did not show", ui.view._fallback_notice())       # a window that should have opened and did not is always said
 
     def test_without_edge_the_other_view_is_shown_and_says_why_once(self):
-        with mock.patch.object(ui.view, "view_wanted", lambda: "window"), mock.patch.object(wv, "find_edge", lambda: None), \
+        with mock.patch.object(ui.view, "_view_asked", lambda: "window"), mock.patch.object(wv, "find_edge", lambda: None), \
                 mock.patch.object(ui.view.security.paths, "log_event") as logged:
             chosen = ui.view._view_class()
             self.assertNotEqual(chosen.__name__, "_WindowView")
