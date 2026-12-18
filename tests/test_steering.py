@@ -206,7 +206,7 @@ class SteeringTests(Base):
             pipe.send_text("later" + ENTER)
             wait_for(lambda: list(screen.queued) == ["later"])
             client.gates[1].set()
-            wait_for(lambda: "System Loop Error" in screen.transcript.plain_text())
+            wait_for(lambda: agent.loop.FAILED_HEADING in screen.transcript.plain_text())
             mode(screen, "input")
             wait_for(lambda: screen.input_buf.text == "later")          # not sent by itself after a failure
             self.seen = [m for m in cli_state["messages"]]

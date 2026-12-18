@@ -37,12 +37,12 @@ _MSO_SECURITY_FORCE_DISABLE = 3  # MsoAutomationSecurity.msoAutomationSecurityFo
 # Attachment types that run code, or mount or install something, when opened. save_attachments never writes them.
 # (Macro-enabled Office files are written: the mark-of-the-web makes Office open them with macros blocked.)
 BLOCKED_ATTACHMENT_EXTS = {"." + e for e in (
-    "ade adp app appcontent-ms application appref-ms appx appxbundle asp aspx bas bat cab chm cmd cnt com cpl csh "
-    "diagcab dll drv exe fxp gadget grp hlp hpj hta htc img inf ins iso isp its jar jnlp js jse ksh library-ms lnk mad "
+    "ade adp app appcontent-ms appinstaller application appref-ms appx appxbundle asp aspx bas bat cab chm cmd cnt com cpl csh "
+    "diagcab dll drv exe fxp gadget grp hlp hpj hta htc img inf ins iqy iso isp its jar jnlp js jse ksh library-ms lnk mad "
     "maf mag mam maq mar mas mat mau mav maw mcf mda mde mdt mdw mdz msc msh msh1 msh2 mshxml msh1xml msh2xml msi "
     "msix msixbundle msp mst msu ocx ops osd pcd pif pl plg prf prg printerexport ps1 ps1xml ps2 ps2xml psc1 psc2 psd1 "
-    "psm1 py pyc pyo pyw pyz pyzw reg scf scr sct search-ms settingcontent-ms shb shs sys theme url vb vbe vbp vbs vhd "
-    "vhdx vsmacros vsw webpnp website wll ws wsc wsf wsh xbap xll xnk").split()}
+    "psm1 py pyc pyo pyw pyz pyzw rdp reg scf scr sct search-ms settingcontent-ms shb shs slk sys theme url vb vbe vbp vbs vhd "
+    "vhdx vsmacros vsto vsw webpnp website wll ws wsc wsf wsh xbap xll xnk").split()}
 
 # --- 1. Reading a .msg file (MS-OXMSG): an OLE file whose streams are named after MAPI property numbers ---
 
@@ -378,8 +378,10 @@ class _EmailHtml(HTMLParser):
         for key, value in attrs:
             value = (value or "").strip()
             if key == "style" and value and len(value) < 4000 and not _CSS_UNSAFE.search(value):
-                # Word's own list marker is already in the text as plain characters; with mso-list it would show twice
-                value = re.sub(r"mso-list\s*:[^;]*;?", "", value, flags=re.IGNORECASE)
+                # Word's own list marker is already in the text as plain characters; with mso-list it would show twice,
+                # ... and mso-element and mso-field-* turn the element into one of Word's fields, which Word fills in
+                # by itself when it opens the page (a picture from an address, for one)
+                value = re.sub(r"mso-(?:list|element|field-[\w-]+)\s*:[^;]*;?", "", value, flags=re.IGNORECASE)
                 kept.append(f' style="{_ascii_html(value, quote=True)}"')
             elif key == "href" and tag == "a" and _SAFE_LINK.match(value):
                 kept.append(f' href="{_ascii_html(value, quote=True)}"')

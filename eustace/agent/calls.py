@@ -139,7 +139,7 @@ def _parse_tool_args(fn_name: str, raw_args: str | None) -> tuple[dict | None, s
     the tool's schema does not declare, and missing required parameters."""
     schema = toolset.registry._TOOL_SCHEMAS.get(fn_name)
     if schema is None:
-        return None, f"Error: Unknown tool '{fn_name}'"
+        return None, f"Error: Unknown tool '{core.term.visible_controls(fn_name)[:80]}'"
     try:
         args = json.loads(raw_args or "{}")
     except json.JSONDecodeError as je:
