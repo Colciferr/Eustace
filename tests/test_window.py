@@ -579,6 +579,73 @@ class InboxScreenTests(WholeSittingTests):
         self.assertIn("b.disabled = !pick.value", script)
 
 
+class ActivityScreenTests(WholeSittingTests):
+    """The Activity screen: every request that changed files, and that taking one back is the typed command that asks first."""
+
+    test_start_screen_request_reply_and_exit = test_an_approval_is_a_card_and_its_answer_writes_the_file = None
+    get = HomeTests.get
+
+    def test_each_request_that_changed_files_is_listed_and_nothing_is_undone_from_the_screen(self):
+        client = ScriptedClient([call("write_file", json.dumps({"path": "notes <b>.txt".replace("<", "(").replace(">", ")"), "content": "x"}), id="w")], [text("Saved.")],
+                                [call("write_file", json.dumps({"path": "old.txt", "content": "new words"}), id="v")], [text("Changed.")])
+        with sandbox(client=client, approval=RecordingApproval(default=True)) as (ws, _):
+            with open(os.path.join(ws, "old.txt"), "w") as f:
+                f.write("old words")
+            view, page = self.sitting()
+            page.until(lambda s: s["mode"] == "input")
+            self.assertEqual(self.get(view, "activity")[1]["entries"], [])
+            page.post("send", {"text": "make my <i>notes</i>"})
+            page.until(lambda s: s["mode"] == "input" and "Saved." in page.html())
+            page.post("send", {"text": "update the old file"})
+            page.until(lambda s: s["mode"] == "input" and "Changed." in page.html())
+            status, got = self.get(view, "activity")
+            self.assertEqual((status, got["days"], got["most"]), (200, 7, 40))
+            newest, first = got["entries"]
+            self.assertEqual((newest["request"], newest["this_run"]), ("update the old file", True))
+            self.assertEqual([(f["name"], f["new"], f["gone"], f["project"]) for f in newest["files"]], [("old.txt", False, False, "")])
+            self.assertEqual(first["request"], "make my <i>notes</i>")                           # as text: the page never makes HTML of it
+            self.assertEqual([(f["name"], f["new"], f["gone"]) for f in first["files"]], [("notes (b).txt", True, False)])
+            self.assertTrue(newest["when"] >= first["when"] and newest["when"][:2] == "20")
+            os.remove(os.path.join(ws, "notes (b).txt"))
+            self.assertTrue(self.get(view, "activity")[1]["entries"][1]["files"][0]["gone"])
+            with open(os.path.join(ws, "old.txt")) as f:
+                self.assertEqual(f.read(), "new words")                                        # reading the screen took nothing back
+            for what in ("activity/1", "activity/undo"):
+                self.assertEqual(self.get(view, what)[0], 404, what)
+            self.assertEqual(page.post("activity", {"undo": 1}), 400)
+            page.post("send", {"text": "/undo list"})                                           # what the screen's button types: a question first
+            state = page.until(lambda s: s["mode"] == "menu")
+            self.assertIn("Go back to before which request?", state["ask"]["question"])
+            page.post("stop")
+            page.until(lambda s: s["mode"] == "input")
+            with open(os.path.join(ws, "old.txt")) as f:
+                self.assertEqual(f.read(), "new words")
+            page.post("send", {"text": "/exit"})
+            self.ended()
+
+    def test_a_file_inside_a_project_names_it(self):
+        from test_projects import keep_in, make_project
+        with sandbox(client=ScriptedClient()) as (ws, _):
+            kept = os.path.join(ws, "Projects")
+            os.makedirs(kept)
+            keep_in(kept)
+            folder = make_project(kept, "Wireless")
+            manifest = {"created": "2026-12-04T10:00:00+00:00", "request": "x" * 400, "files": [{"path": os.path.join(folder, "01", "a.txt"), "existed": True}, {"path": "", "existed": False}]}
+            with mock.patch.object(wv.security.checkpoints, "checkpoint_history", lambda limit: [(os.path.join(ws, "elsewhere", "turn_00001"), manifest)]):
+                got = wv.activity_data()
+        entry = got["entries"][0]
+        self.assertEqual((entry["files"][0]["project"], entry["files"][0]["name"], entry["files"][0]["gone"], entry["this_run"]), ("Wireless", "a.txt", True, False))
+        self.assertLessEqual(len(entry["request"]), 161)
+        self.assertEqual(entry["files"][1]["name"], "")
+
+    def test_the_page_takes_nothing_back_by_a_click(self):
+        script = wv.PAGE.split("function drawActivity")[1].split("let screen =")[0]
+        self.assertNotIn("innerHTML", script)
+        self.assertEqual(script.count("dataset.command"), 1)
+        self.assertIn('undo.dataset.command = "/undo list"', script)
+        self.assertNotIn('data-send="/undo"', wv.PAGE)                                          # the top row's Undo is this screen now
+
+
 class QuestionTests(WindowCase):
     def test_a_choice_a_typed_line_and_backing_out(self):
         got = []
