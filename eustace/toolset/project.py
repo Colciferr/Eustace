@@ -42,6 +42,7 @@ PF_OLD_NAME = "_project.md"      # the record's name before 2.28: read for good,
 # Two tables of the record are Eustace's memory of the project, kept in the file only (agent.memory writes them):
 PF_NOTES, PF_NOTES_HEADERS = "Notes for Eustace", ["Note", "Added"]      # short lines worth knowing next time
 PF_CHATS, PF_CHATS_HEADERS = "Eustace Log", ["Date", "Asked", "Changed", "Chat"]      # a line per conversation that changed something
+PF_IGNORED, PF_IGNORED_HEADERS = "Ignored Files", ["File", "Ignored"]      # loose files the user said not to list as unfiled (agent.filing)
 PF_MAX_NOTES, PF_NOTE_CHARS = 40, 160      # notes are never dropped unseen: past the most, the user says which go
 _PF_DONE: list[str] = []      # the changes update_project has saved since agent.memory last took them for its line
 PF_MAX_TABLE_ROWS = 2000      # a table longer than this is not a tracker table; it is left out of the file

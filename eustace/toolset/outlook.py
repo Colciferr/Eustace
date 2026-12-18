@@ -57,6 +57,27 @@ def _safe_prop(item, prop: str, default=""):
         return default
 
 
+def _recent_mail(folder, limit: int, unread_only: bool = False, subject_filter: str = "", scan: int = 400) -> tuple[list[dict], int]:
+    """(the newest emails of a mail folder that fit, how many were looked at): each with its subject, when it
+    was received, whether it is unread, its categories, class and EntryID. Only what Outlook gives a program
+    without asking the user: never the sender or the body."""
+    items = folder.Items
+    items.Sort("[ReceivedTime]", True)
+    subj_q = subject_filter.strip().lower()
+    found, scanned = [], 0
+    item = items.GetFirst()
+    while item is not None and len(found) < limit and scanned < scan:
+        scanned += 1
+        is_unread = bool(_safe_prop(item, "UnRead", False))
+        subj = str(_safe_prop(item, "Subject", "(No Subject)")).strip()
+        if not (unread_only and not is_unread) and not (subj_q and subj_q not in subj.lower()):
+            found.append({"subject": subj, "received": str(_safe_prop(item, "ReceivedTime", ""))[:19], "unread": is_unread,
+                          "class": str(_safe_prop(item, "MessageClass", "IPM.Note")), "categories": str(_safe_prop(item, "Categories", "")).strip(),
+                          "entry_id": str(_safe_prop(item, "EntryID", ""))})
+        item = items.GetNext()
+    return found, scanned
+
+
 @toolset.registry.tool(
     "Checking Outlook Inbox",
     max_items="Maximum number of emails to return (default 25, max 100).",
@@ -85,39 +106,16 @@ def list_inbox(
             return f"Error listing Outlook mail: {e}"
         if str(folder or "").strip():
             where = toolset.mailsetup._folder_label(inbox)
-        items = inbox.Items
-        items.Sort("[ReceivedTime]", True)
-
-        subj_q = subject_filter.strip().lower()
         max_items = max(1, min(max_items, 100))
+        mail, scanned = _recent_mail(inbox, max_items, unread_only, subject_filter)
         rows = []
-        scanned = 0
-
-        item = items.GetFirst()
-        while item is not None and len(rows) < max_items and scanned < 400:
-            scanned += 1
-            is_unread = bool(_safe_prop(item, "UnRead", False))
-            if unread_only and not is_unread:
-                item = items.GetNext()
-                continue
-
-            subj = str(_safe_prop(item, "Subject", "(No Subject)")).strip()
-            if subj_q and subj_q not in subj.lower():
-                item = items.GetNext()
-                continue
-
-            received = str(_safe_prop(item, "ReceivedTime", ""))[:19]
-            msg_class = str(_safe_prop(item, "MessageClass", "IPM.Note"))
-            categories = str(_safe_prop(item, "Categories", "")).strip()
-            entry_id = str(_safe_prop(item, "EntryID", ""))
-
-            status_tag = "[UNREAD]" if is_unread else "[READ]  "
-            cat_tag = f" [Cat: {categories}]" if categories else ""
+        for m in mail:
+            status_tag = "[UNREAD]" if m["unread"] else "[READ]  "
+            cat_tag = f" [Cat: {m['categories']}]" if m["categories"] else ""
             rows.append(
-                f"{len(rows) + 1}. {status_tag} {received} | {subj}{cat_tag}\n"
-                f"   Class: {msg_class} | EntryID: {entry_id}"
+                f"{len(rows) + 1}. {status_tag} {m['received']} | {m['subject']}{cat_tag}\n"
+                f"   Class: {m['class']} | EntryID: {m['entry_id']}"
             )
-            item = items.GetNext()
 
         if not rows:
             return f"No matching emails found in Outlook {where}."
