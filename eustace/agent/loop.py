@@ -379,6 +379,7 @@ def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
             _unsend()
         if security.checkpoints._TURN["actions"]:   # counted in the full-screen view only
             core.term.console.print(f"  [dim]{escape(_turn_summary(security.checkpoints._TURN['actions'], time.monotonic() - started))}[/dim]")
+        agent.memory.log_turn(turn, messages)      # the line this conversation leaves in its project's record
         security.checkpoints._finalize_checkpoints(turn)
         changed = security.checkpoints.changed_files_note(turn)
         if changed:

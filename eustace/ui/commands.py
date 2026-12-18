@@ -677,6 +677,10 @@ def _project_page(folder: str) -> bool:
         if d["unfiled"]:
             core.term.console.print(f"    [bold]Unfiled[/bold] [dim]({len(d['unfiled'])}) " + escape(", ".join(d["unfiled"][:5]))
                                     + (f", and {len(d['unfiled']) - 5} more" if len(d["unfiled"]) > 5 else "") + "[/dim]", no_wrap=True, overflow="ellipsis")
+        if d["notes"]:
+            core.term.console.print(f"    [bold]Notes[/bold] [dim]({len(d['notes'])}; /notes lists them, /notes remove <number> drops one)[/dim]")
+            for n, (note, _) in enumerate(d["notes"][:3], start=1):
+                core.term.console.print(f"      [dim]{n}.[/dim] {escape(note)}", no_wrap=True, overflow="ellipsis")
         if d["stale"]:
             core.term.console.print("    [dim]The tracker workbook was saved after the record: ask Eustace to update the project to take in what changed.[/dim]")
     for n, item in found["chats"][:3]:
@@ -684,6 +688,96 @@ def _project_page(folder: str) -> bool:
     if len(found["chats"]) > 3:
         core.term.console.print(f"    [dim]and {len(found['chats']) - 3} more earlier chats: /resume lists them all[/dim]")
     return True
+
+
+NOTES_USAGE = (
+    "/remember <a short line>      keep a note: in this folder's project when there is one, else among your own\n"
+    "/remember me: <a short line>  keep it among your own notes, which stay on this PC and hold everywhere\n"
+    "/notes                        what Eustace remembers: this project's notes, then your own\n"
+    "/notes remove 2               drop the project's note 2\n"
+    "/notes remove me 2            drop note 2 of your own"
+)
+_MINE_RE = re.compile(r"\Ame\s*:\s*", re.I)
+
+
+def _here_project() -> str:
+    try:
+        return agent.projects.project_of(os.getcwd())
+    except OSError:
+        return ""
+
+
+def _refresh_prompt(state: dict, told: str) -> None:
+    """What is remembered changed: the conversation's instructions are built again, and the model hears of it
+    with the next request."""
+    if state.get("messages") and state["messages"][0].get("role") == "system":
+        state["messages"][0]["content"] = agent.trim.build_system_prompt()
+    state["pending_note"] = (state.get("pending_note", "") + "\n" + told).strip()
+
+
+def _cmd_remember(state: dict, arg: str) -> None:
+    """/remember: keeps a line the user typed, in the project's record or among their own notes. Nothing is
+    sent to the model for it."""
+    text = arg.strip()
+    mine = bool(_MINE_RE.match(text))
+    text = _MINE_RE.sub("", text).strip()
+    if not text or text.lower() in ("help", "?"):
+        core.term.console.print(escape(NOTES_USAGE))
+        return None
+    folder = "" if mine else _here_project()
+    said = agent.memory.remember(folder, text) if folder else agent.memory.remember_personal(text)
+    if said:
+        core.term.console.print(f"  [yellow]Not kept: {_shown(said)}.[/yellow]" + (" [dim]/notes lists what is kept.[/dim]" if "most" in said else ""))
+        return None
+    where = f"in the notes of [bold]{_shown(agent.projects.project_name(folder))}[/bold] ({toolset.project.PF_NAME})" if folder else "among your own notes, on this PC"
+    core.term.console.print(f"  [green]✓[/green] Kept {where}. [dim]/notes lists them.[/dim]")
+    _refresh_prompt(state, "the user had a note kept " + ("for this project" if folder else "among their own") + f": {agent.memory._clean(text)}")
+    return None
+
+
+def _cmd_notes(state: dict, arg: str) -> None:
+    """/notes: lists what Eustace remembers (the project's notes and its last log lines, then the user's own
+    notes), and removes a note by its number."""
+    folder = _here_project()
+    words = arg.lower().split()
+    if words[:1] == ["remove"] and words[-1:] and words[-1].isdigit() and len(words) in (2, 3) and (len(words) == 2 or words[1] == "me"):
+        number, own = int(words[-1]), len(words) == 3
+        if not own and not folder:
+            core.term.console.print("  [dim yellow]This folder is in no project. /notes remove me <number> drops one of your own notes.[/dim yellow]")
+            return None
+        note, said = agent.memory.forget_personal(number) if own else agent.memory.forget(folder, number)
+        if said:
+            core.term.console.print(f"  [yellow]Nothing removed: {_shown(said)}.[/yellow]")
+            return None
+        core.term.console.print(f"  [green]✓[/green] Removed: [dim]{_shown(note)}[/dim]")
+        _refresh_prompt(state, "the user removed a note " + ("of their own" if own else "of this project") + f": {note}")
+        return None
+    if words:
+        core.term.console.print(escape(NOTES_USAGE))
+        return None
+    if folder:
+        name = _shown(agent.projects.project_name(folder))
+        tables = agent.memory._read(folder)
+        if isinstance(tables, str):
+            core.term.console.print(f"  [bold]{name}[/bold]  [yellow]{_shown(tables)}[/yellow]")
+        else:
+            kept, log = agent.memory.notes_in(tables), agent.memory.log_in(tables)
+            core.term.console.print(f"[bold cyan]Notes of {name}[/bold cyan] [dim]({len(kept)} of at most {toolset.project.PF_MAX_NOTES}, kept in {toolset.project.PF_NAME})[/dim]")
+            for n, (note, added) in enumerate(kept, start=1):
+                core.term.console.print(f"  [bold]{n}.[/bold] {_shown(note)}" + (f"  [dim]{_shown(added)}[/dim]" if added else ""))
+            if not kept:
+                core.term.console.print("  [dim]None yet. /remember and a short line keeps one; Eustace also proposes them, for you to approve.[/dim]")
+            if log:
+                core.term.console.print(f"  [bold]Last changes made here with Eustace[/bold] [dim]({len(log)} conversation{'' if len(log) == 1 else 's'} on record)[/dim]")
+                core.term.console.print(_fitted([(_shown(day), _shown(asked), f"[dim]{_shown(changed)}[/dim]") for day, asked, changed, _ in log[-5:][::-1]],
+                                                2, caps={1: max(16, core.term.console.width // 3)}, indent=4))
+    own = agent.memory.personal()
+    core.term.console.print(f"[bold cyan]Your own notes[/bold cyan] [dim]({len(own)}, on this PC only)[/dim]")
+    for n, (note, added) in enumerate(own, start=1):
+        core.term.console.print(f"  [bold]{n}.[/bold] {_shown(note)}" + (f"  [dim]{_shown(added)}[/dim]" if added else ""))
+    if not own:
+        core.term.console.print("  [dim]None yet. /remember me: and a short line keeps one.[/dim]" if folder else "  [dim]None yet. /remember and a short line keeps one.[/dim]")
+    return None
 
 
 def _pick_project(typed: str) -> dict | str:

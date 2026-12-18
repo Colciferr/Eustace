@@ -78,7 +78,7 @@ def _make_digest(project: dict, day: date) -> dict:
     return {"flag": facts["flag"], "why": clean(facts["why"]), "idle": facts["idle"],
             "last": [_iso(facts["last"][0]), clean(facts["last"][1])] if facts["last"] else [],
             "actions": actions, "steps": steps, "overview": [[clean(f), clean(v)] for f, v in facts["overview"][:12]],
-            "stale": bool(facts["stale"]), "tracker": facts["tracker"],
+            "stale": bool(facts["stale"]), "tracker": facts["tracker"], "notes": [[clean(n), clean(a)] for n, a in agent.memory.notes_in(facts["tables"])],
             "unfiled": [security.paths._visible_controls(n) for n in toolset.project._pf_unlogged(facts["tables"], loose)]}
 
 
