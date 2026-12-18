@@ -8,7 +8,7 @@ from rich.markup import escape
 from rich.padding import Padding
 from rich.table import Table
 
-import eustace.ui.commands  # noqa: F401  (the module before this one: see eustace/__init__.py)
+import eustace.ui.skillify  # noqa: F401  (the module before this one: see eustace/__init__.py)
 from eustace import agent, core, security, toolset, ui
 
 # =====================================================================
@@ -73,12 +73,16 @@ FEATURES = (
             "Type and press Enter while it works"),
     Feature("scratchpad", "Working with Eustace", "keep notes you can read along in the side panel",
             "/scratchpad", uses=("/scratchpad", "scratchpad")),
+    Feature("preview", "Working with Eustace", "preview the workbook or deck it is working on",
+            "/preview tracker.xlsx", uses=("/preview",)),
     Feature("chart", "Working with Eustace", "draw a chart of your numbers",
             "Chart the quote by line item", r"budgets?|costs?|totals?|percent(ages?)?|trends?|break ?downs?", ("chart",)),
     Feature("init", "Working with Eustace", "write down how this folder works, for every start",
             "/init", r"from now on|every time|always (use|do|write|name|put)|remember (that|this)", ("/init",)),
+    Feature("skillify", "Working with Eustace", "keep how a task was done as a skill, for next time", "/skillify", uses=("/skillify",)),
     Feature("auto", "Working with Eustace", "stop asking before each change (auto mode)", "Shift+Tab, or /auto", uses=("/auto",)),
     Feature("at_file", "Working with Eustace", "find a file for you as you type its name", "@ and the first letters"),
+    Feature("drop", "Working with Eustace", "work with a file you drag onto its window", "Drag a file here from File Explorer"),
     Feature("copy", "Working with Eustace", "copy its last reply to the clipboard", "/copy", uses=("/copy",)),
 )
 _FEATURE_WORDS = {f.key: re.compile(rf"(?<![A-Za-z0-9])(?:{f.words})(?![A-Za-z0-9])", re.IGNORECASE) for f in FEATURES if f.words}
@@ -109,7 +113,8 @@ def _known_features() -> set:
 def _learn_features(keys, kind: str = "used") -> None:
     """Remembers that the user knows these features, so no tip is spent on them. A failed write only means a
     tip may be shown twice."""
-    new = set(keys) - _known_features()
+    _known_features()
+    new = set(keys) - _TIPS[kind]   # a feature that was mentioned and is used later still becomes a used one
     if not new:
         return
     _TIPS["used"] = None   # read the file again: another Eustace window may have added to it
@@ -155,11 +160,12 @@ def _tip_line(feature: Feature) -> str:
     return f"Eustace can also {feature.what}. Try: {feature.example}"
 
 
-def offer_tip(state: dict, request: str) -> None:
-    """After a finished reply: one dim line naming a feature the request touched, once per feature, ever."""
+def offer_tip(state: dict, request: str) -> bool:
+    """After a finished reply: one dim line naming a feature the request touched, once per feature, ever.
+    Returns whether one was shown."""
     feature = tip_for(request)
     if feature is None:
-        return
+        return False
     first = not _TIPS["told"]
     _TIPS["given"] = True
     _learn_features([feature.key], "told")
@@ -168,6 +174,7 @@ def offer_tip(state: dict, request: str) -> None:
     # The model did not write the tip, and "yes, do that" must still mean something to it
     told = f'Under your last reply the user was shown this tip: "{_tip_line(feature)}"'
     state["pending_note"] = (state.get("pending_note", "") + "\n" + told).strip()
+    return True
 
 
 def _cmd_tips(state: dict, arg: str) -> None:
@@ -336,22 +343,52 @@ COMMANDS: dict[str, tuple[str, typing.Callable[[dict, str], str | None]]] = {
     "/cost": ("What this session has used, the credits left today, and what takes up room", ui.commands._cmd_cost),
     "/model": ("Choose the model: /model [id]", ui.commands._cmd_model),
     "/auto": ("Switch auto mode (also Shift+Tab): /auto [on|off]", ui.commands._cmd_auto),
-    "/undo": ("Take back your last request, and the files it changed: /undo [number]", ui.commands._cmd_undo),
+    "/undo": ("Take back your last request, and the files it changed: /undo [number | list]", ui.commands._cmd_undo),
     "/fork": ("Carry on in a copy of this conversation; /resume goes back to this point", ui.commands._cmd_fork),
     "/tasks": ("Show the current plan's checklist", ui.commands._cmd_tasks),
     "/todo": ("Your own to-do list: /todo [what to do], /todo done 2, /todo remove 2, /todo help", ui.commands._cmd_todo),
     "/scratchpad": ("Eustace's notes on the work in hand: /scratchpad [hide|show|clear]", ui.commands._cmd_scratchpad),
+    "/preview": ("The file Eustace is working on, beside the chat: /preview [file|next|N|open|off]", ui.commands._cmd_preview),
     "/key": ("Check whether the API key works right now", ui.commands._cmd_key),
     "/open": ("Open a file Eustace just saved: /open [number]", security.checkpoints._cmd_open),
     "/show": ("Show a file Eustace just saved in its folder: /show [number]", security.checkpoints._cmd_show),
     "/copy": ("Copy the last reply to the clipboard: /copy [all]", ui.commands._cmd_copy),
-    "/permissions": ("List allow rules: /permissions [remove N]", ui.commands._cmd_permissions),
+    "/permissions": ("List allow rules: /permissions [remove N | replay]", ui.commands._cmd_permissions),
     "/skills": ("List the skills loaded for this folder", _cmd_skills),
+    "/skillify": ("Keep how this conversation's work was done as a skill: /skillify [what it is for]", ui.skillify._cmd_skillify),
     "/init": ("Have Eustace look over this folder and write its instruction file (AGENT.md)", _cmd_init),
     "/exit": ("Quit Eustace", ui.commands._cmd_exit),
 }
 # Every command starts with a slash. A bare word ("exit", "clear") is always a message for Eustace.
 _COMMAND_ALIASES = {"/quit": "/exit", "/clear": "/new", "/cls": "/new"}
+
+
+# The row of words under the top row of the full-screen view: each is a command, run by a click, so nobody has to
+# know that the commands exist. (long name, short name for a narrow window, what a click sends)
+MENU = (("New conversation", "New", "/new"), ("Earlier conversations", "Earlier", "/resume"), ("Undo", "Undo", "/undo list"),
+        ("Files", "Files", "/open"), ("What Eustace can do", "Tips", "/tips"), ("Help", "Help", "/help"))
+
+# Requests to start from, shown under an empty conversation for a click to put in the box: (the feature it shows,
+# what goes in the box). One that ends in a space is finished by the user. A request whose feature the user has
+# used is not offered again, so the list empties as Eustace becomes familiar.
+STARTERS = (("summarize", "Summarize the documents in this folder"),
+            ("calendars", "What's on my calendar this week?"),
+            ("draft_email", "Draft an email to "),
+            ("excel", "Update the tracker in this folder: "),
+            ("clipboard", "Tighten up the text I just copied"),
+            ("briefing", "Make a five-slide briefing from "),
+            ("project_status", "Where does this project stand, and who owes what?"),
+            ("web", "Look up "))
+MAX_STARTERS = 4
+
+
+def starters() -> list[str]:
+    """The requests to offer under an empty conversation: the first few whose feature the user has not used yet.
+    None with the tips switched off (/tips off)."""
+    if not tips_enabled():
+        return []
+    _known_features()
+    return [request for key, request in STARTERS if key not in _TIPS["used"]][:MAX_STARTERS]
 
 
 AI_NOTICE = "Eustace is an AI. AI can make mistakes. Double check any important information."

@@ -4,12 +4,12 @@ The program is started through cli.py, which lies beside this package ("eustace"
 and "python -m eustace" gets there through __main__.py). The code is in eight groups:
 
     core       the version, command-line flags, this PC's policy, settings, the log, the model, the API key
-    install    self-update, the star font, uninstall, the typed command, the install block
+    install    self-update, the star font, uninstall, the typed command, the shortcut, the install block
     service    the HTTPS client, the key's status, what the service says about its limits
     security   protected paths, the audit log, the approval prompt, permissions, checkpoints for /undo
     toolset    the tools the model can call, one module for each kind of work
     agent      the system prompt, tool groups, cost, skills, the agent loop, compaction, saved conversations
-    ui         the full-screen view, the star, the status line, slash commands, tips, the start screen
+    ui         the full-screen view, the preview pane, the star, the status line, slash commands, tips, the start screen
     program    the support file, the session loop, a run with -p, and main()
 
 Two rules keep this working as one program:
@@ -34,7 +34,7 @@ Python's module path.
 # Every module, in the order they load (rule 1). tests/test_layout.py checks the modules against this list.
 MODULES = (
     "core.base", "install.update", "install.font", "install.wtfont", "install.uninstall", "install.startcmd",
-    "install.handover", "core.flags", "core.policy", "core.env", "core.log", "core.backend", "core.config",
+    "install.shortcut", "install.handover", "core.flags", "core.policy", "core.env", "core.log", "core.backend", "core.config",
     "core.models", "core.term", "core.key", "service.client", "service.keystatus", "service.limits",
     "security.guard", "security.paths", "security.permissions", "security.checkpoints", "toolset.registry",
     "toolset.files", "toolset.textio", "toolset.desktop", "toolset.office", "toolset.tracker",
@@ -42,7 +42,8 @@ MODULES = (
     "toolset.emailpdf", "toolset.skilltool", "toolset.plan", "toolset.notes", "toolset.charts", "toolset.todo",
     "toolset.web", "toolset.report", "agent.prompt", "agent.groups", "agent.cost", "agent.trim", "agent.skills",
     "ui.esc", "agent.calls", "ui.star", "ui.title", "ui.status", "agent.loop", "agent.compact",
-    "agent.sessions", "agent.projects", "agent.board", "agent.memory", "ui.widgets", "ui.view", "ui.screen", "ui.commands", "ui.tips", "ui.startscreen", "program.support",
+    "agent.sessions", "agent.projects", "agent.board", "agent.memory", "ui.widgets", "ui.view", "ui.screen", "ui.preview",
+    "ui.commands", "ui.skillify", "ui.tips", "ui.startscreen", "program.support",
     "program.main",
 )
 

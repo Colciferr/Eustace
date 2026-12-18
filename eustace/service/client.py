@@ -290,6 +290,7 @@ class ServiceClient:
 def _init_client() -> None:
     pass  # (its names live in other modules now)
     base_url = core.key.ensure_api_url()   # before the key, so the key prompt can name the service
+    core.key.confirm_service_host(base_url)
     api_key = core.key.ensure_api_key()
     core.key.client = ServiceClient(
         base_url=base_url,

@@ -286,7 +286,13 @@ _NOT_READ = ("Error", "Security", "Operation aborted", "(Clipboard is empty", "N
 # email that begins "Security notice" must not pass for a refusal. Those two say, by setting this before they
 # read, that text did come in; the result's first word is only trusted for tools that put their own header first.
 _RAW_TEXT_TOOLS = ("read_file", "read_clipboard")
-_OUTSIDE_TEXT = {"returned": False}
+# "outside": the call was let through to read outside the working folder (_confirm_outside_workspace)
+_OUTSIDE_TEXT = {"returned": False, "outside": False}
+OUTSIDE_FILE = "a file from outside the working folder"
+TODO_FROM_OUTSIDE = "a to-do item written while text from outside was in the conversation"
+# A path in a command that leaves the working folder however the folder is spelled: a drive, a share, the home
+# folder, a variable, or a step up. A drive path is then resolved, and one inside the working folder is no such path.
+_COMMAND_PATH = re.compile(r"""(?:[A-Za-z]:[\\/]|\\\\|//|~[\\/]|\$(?:home|env:)|\.\.[\\/])[^\s"'|;<>]*""", re.IGNORECASE)
 
 # Files Eustace made from emails (emails_to_pdf's PDFs and the attachments it saved). They are emails, wherever
 # they sit, and they stay on disk after the conversation that made them, so the list is kept in EUSTACE_HOME.
@@ -319,11 +325,28 @@ def remember_from_email(paths: list[str]) -> None:
         install.font._LOG.warning("the list of files made from emails could not be saved: %s", e)
 
 
-def _untrusted_label(name: str, args: dict, result: str, returned: bool | None = None) -> str:
+def _command_reads_outside(command: str) -> str:
+    """What a command that ran may have printed that someone else wrote: it names an email, a file made from
+    one, or a path outside the working folder. "" when it names none of those."""
+    low = command.lower()
+    if re.search(r"\.(msg|eml)(?![\w-])", low) or any(os.path.basename(p).lower() in low for p in _from_email_files()):
+        return "an email"
+    for found in _COMMAND_PATH.findall(command):
+        try:
+            inside = re.match(r"[A-Za-z]:", found) and security.guard._is_under(security.paths._canonical_path(found),
+                                                                              security.paths._workspace_root())
+        except (ValueError, OSError):
+            inside = False
+        if not inside:
+            return OUTSIDE_FILE
+    return ""
+
+
+def _untrusted_label(name: str, args: dict, result: str, returned: bool | None = None, outside: bool = False) -> str:
     """What a finished tool call brought into the conversation that someone else wrote, or "". `returned` is
     whether read_file or read_clipboard got as far as reading (_OUTSIDE_TEXT); None when that is not known, as
     for a result saved before results carried their own label, and then a read is taken to have happened
-    whatever its result says."""
+    whatever its result says. `outside` is whether the call was let through to read outside the working folder."""
     if not isinstance(args, dict):
         return ""
     if name in _RAW_TEXT_TOOLS:
@@ -349,8 +372,12 @@ def _untrusted_label(name: str, args: dict, result: str, returned: bool | None =
             if (key in made if name == "read_file" else any(security.guard._is_under(p, key) for p in made)):
                 return "an email"
             if not security.guard._is_under(canon, security.paths._workspace_root()):
-                return "a file from outside the working folder"
-    return ""
+                return OUTSIDE_FILE
+    if name == "run_powershell" and str(result).startswith("Exit code"):
+        return _command_reads_outside(str(args.get("command") or ""))
+    if name == "update_todo_list" and any(t.get("outside") for t in toolset.todo.todo_items()):
+        return TODO_FROM_OUTSIDE   # every answer of that tool holds the whole list
+    return OUTSIDE_FILE if outside else ""
 
 
 def note_untrusted(label: str) -> None:
@@ -392,8 +419,8 @@ def untrusted_from_messages(messages: list[dict]) -> list[str]:
 
 
 # What a command does, in words for someone who does not read PowerShell. The deny-list already knows the
-# dangerous kinds; a command made only of cmdlets that look things up is said to only read; anything else is
-# said to be unknown, which is the truth. The line informs the person approving; it decides nothing.
+# dangerous kinds; a command that shell_not_read_only passes is said to only read; anything else is said to be
+# unknown, which is the truth. The line informs the person approving; it decides nothing.
 _RISK_WORDS = {"deletes files": "Deletes files. A command's changes can't be undone with /undo.",
                "downloads or uploads": "Sends data out of this PC, or brings something in.",
                "uses the network": "Reaches out over the network.",
@@ -401,12 +428,185 @@ _RISK_WORDS = {"deletes files": "Deletes files. A command's changes can't be und
                "reaches a network share": "Reads from or writes to another computer.",
                "reads saved credentials": "Reads saved passwords, keys or certificates.",
                "hides what runs": "Runs something that is not spelled out in the command itself."}
-_READS_ONLY = re.compile(
-    r"\s*(?:get-(?:childitem|content|item|itemproperty|date|location|process|service|command|help|member|filehash|"
-    r"acl|volume|psdrive|computerinfo|culture|host|variable|alias|module)|select-string|select-object|where-object|"
-    r"sort-object|group-object|measure-object|format-table|format-list|out-string|test-path|resolve-path|split-path|"
-    r"join-path|compare-object|dir|ls|gci|gc|cat|type|pwd|select|where|sort|measure|ft|fl|findstr|hostname|whoami|"
-    r"git\s+(?:status|log|diff|show|branch|rev-parse|ls-files|blame))(?![\w-])[^|;&<>`$(){}]*", re.IGNORECASE)
+# --- What auto mode runs without asking: only a command that plainly looks things up. The deny-list above names
+# what is dangerous, and a list of dangers is never complete: a name can be built from pieces, a path spelled a
+# dozen ways, and `'' > tracker.xlsx` empties a workbook without one word the list knows. So auto mode asks the
+# question the other way round. A command runs unprompted only when every part of it is one of the cmdlets below,
+# with only the parameters listed for it, written out in full, and every path it names is a file or folder inside
+# the working folder that the file tools would read too. Everything else asks, however harmless it is.
+#
+# Per cmdlet: "pos" says what an argument without a parameter name is ("p" a path, "v" a value, "" none taken);
+# each parameter is "s" (a switch), "v" (takes a value nobody resolves), "n" (a name pattern: no folders in it)
+# or "p" (a path). "wild" allows * and ? in the last part of a path. "first" cmdlets take file names from the
+# pipeline, so they may only start one: `Get-Content list.txt | Get-Content` reads whatever the list names.
+# "objects" cmdlets hand on things with properties (files, or rows whose columns a file's author named), and
+# Select-String opens what a Path property names, so it may not follow one until a "text" cmdlet has made plain
+# text of them: a planted list.csv with a Path column must not get a file outside the folder read.
+_COMPARISONS = {c + op: "v" for op in ("eq", "ne", "gt", "ge", "lt", "le", "like", "notlike", "match", "notmatch",
+                                       "contains", "notcontains", "in", "notin") for c in ("", "c", "i")}
+_PATH_PARAMS = {"path": "p", "literalpath": "p"}
+_READ_CMDLETS: dict[str, dict] = {
+    "get-childitem": {"pos": "p", "wild": True, "first": True, "objects": True, "params": {
+        **_PATH_PARAMS, "filter": "n", "include": "n", "exclude": "n", "recurse": "s", "depth": "v", "force": "s", "name": "s",
+        "file": "s", "directory": "s", "hidden": "s"}},
+    "get-item": {"pos": "p", "wild": True, "first": True, "objects": True, "params": {**_PATH_PARAMS, "force": "s"}},
+    "resolve-path": {"pos": "p", "wild": True, "first": True, "objects": True, "params": {**_PATH_PARAMS, "relative": "s"}},
+    "test-path": {"pos": "p", "wild": True, "first": True, "params": {**_PATH_PARAMS, "pathtype": "v", "isvalid": "s"}},
+    "get-content": {"pos": "p", "first": True, "params": {
+        **_PATH_PARAMS, "totalcount": "v", "head": "v", "first": "v", "tail": "v", "last": "v", "raw": "s", "encoding": "v",
+        "readcount": "v", "delimiter": "v"}},
+    "import-csv": {"pos": "p", "first": True, "objects": True, "params": {**_PATH_PARAMS, "delimiter": "v", "header": "v", "encoding": "v"}},
+    "get-filehash": {"pos": "p", "first": True, "params": {**_PATH_PARAMS, "algorithm": "v"}},
+    # first in a pipeline it reads files (pattern, then paths); later it searches the text it is handed
+    "select-string": {"pos": "v", "params": {
+        **_PATH_PARAMS, "pattern": "v", "simplematch": "s", "casesensitive": "s", "notmatch": "s", "allmatches": "s",
+        "context": "v", "quiet": "s", "list": "s", "encoding": "v", "raw": "s"}},
+    "get-location": {"pos": "", "params": {}},
+    "get-date": {"pos": "v", "params": {"format": "v", "uformat": "v", "date": "v", "displayhint": "v"}},
+    "select-object": {"pos": "v", "params": {"property": "v", "first": "v", "last": "v", "skip": "v", "skiplast": "v", "unique": "s",
+                                             "expandproperty": "v", "excludeproperty": "v", "index": "v"}},
+    "sort-object": {"pos": "v", "params": {"property": "v", "descending": "s", "unique": "s", "casesensitive": "s", "top": "v",
+                                           "bottom": "v", "stable": "s"}},
+    "where-object": {"pos": "v", "params": {"property": "v", "value": "v", "not": "s", **_COMPARISONS}},
+    "group-object": {"pos": "v", "params": {"property": "v", "noelement": "s", "casesensitive": "s"}},
+    "measure-object": {"pos": "v", "params": {"property": "v", "sum": "s", "average": "s", "maximum": "s", "minimum": "s",
+                                              "line": "s", "word": "s", "character": "s", "ignorewhitespace": "s"}},
+    "format-table": {"pos": "v", "params": {"property": "v", "autosize": "s", "wrap": "s", "hidetableheaders": "s"}},
+    "format-list": {"pos": "v", "params": {"property": "v"}},
+    "out-string": {"pos": "", "text": True, "params": {"width": "v", "stream": "s"}},
+    "get-unique": {"pos": "", "params": {"asstring": "s"}},
+    "convertto-json": {"pos": "", "text": True, "params": {"depth": "v", "compress": "s"}},
+    "convertfrom-json": {"pos": "", "objects": True, "params": {}},
+    "convertto-csv": {"pos": "", "text": True, "params": {"notypeinformation": "s", "delimiter": "v"}},
+    "convertfrom-csv": {"pos": "", "objects": True, "params": {"delimiter": "v", "header": "v"}},
+}
+_READ_ALIASES = {"dir": "get-childitem", "ls": "get-childitem", "gci": "get-childitem", "gi": "get-item", "gc": "get-content",
+                 "cat": "get-content", "type": "get-content", "sls": "select-string", "pwd": "get-location", "gl": "get-location",
+                 "select": "select-object", "sort": "sort-object", "where": "where-object", "group": "group-object",
+                 "measure": "measure-object", "ft": "format-table", "fl": "format-list"}
+_ANY_CMDLET_PARAMS = {"erroraction": "v"}   # -ErrorAction SilentlyContinue is on half the commands a model writes
+# Anything that makes PowerShell compute what it runs or reads, or send output somewhere: a variable, a
+# subexpression, a call operator, a script block, a redirection, a type or method, an array or splat, a comment.
+# PowerShell also reads typographic quotes as quotes and typographic dashes as the dash of a parameter.
+_NOT_PLAIN = re.compile(r"[`$&(){}<>\[\]@%#!^\u2018-\u201f\u2010-\u2015\u00a0]|::")
+_PLAIN_PIECE = re.compile(r"""(?P<word>(?:"[^"]*"|'[^']*'|[^\s"'|;])+)|(?P<pipe>\|)|(?P<end>[;\n])|[ \t]+""")
+_QUOTED_TWICE = re.compile(r"""["']["']\S|\S["']["']""")   # "a""b": PowerShell reads a quote there, this reader would not
+_PARAMETER = re.compile(r"-[A-Za-z]+")
+_NUMBER = re.compile(r"-\d+(\.\d+)?")
+
+
+def _plain_statements(command: str) -> list[list[list[tuple[str, bool]]]] | None:
+    """The command as statements of pipeline stages of (word, was it quoted), or None when it holds anything but
+    plain words, quotes, pipes and statement ends."""
+    command = str(command)
+    if _NOT_PLAIN.search(command) or _QUOTED_TWICE.search(command):
+        return None
+    statements, at = [[[]]], 0
+    while at < len(command):
+        piece = _PLAIN_PIECE.match(command, at)
+        if not piece:
+            return None   # a quote that is never closed
+        at = piece.end()
+        if piece.group("word"):
+            word = piece.group("word")
+            # each quoted stretch without its own quotes: "it's" keeps its apostrophe
+            said = "".join(a or b or c for a, b, c in re.findall(r""""([^"]*)"|'([^']*)'|([^"']+)""", word))
+            quotes = '"' in word or "'" in word
+            if quotes and word[0] == "-":
+                return None   # -Rec"urse": a parameter to this reader, and maybe not to PowerShell
+            # a command's name counts as quoted with a quote anywhere in it, a value only when it starts with one
+            statements[-1][-1].append((said, quotes if not statements[-1][-1] else word[0] in "\"'"))
+        elif piece.group("pipe"):
+            statements[-1].append([])
+        elif piece.group("end"):
+            statements.append([[]])
+    statements = [s for s in statements if s != [[]]]
+    return statements if statements and all(stage for s in statements for stage in s) else None
+
+
+def _path_not_plain(written: str, wild: bool, folder: str) -> str:
+    """Why a path a command names is not plainly a file or folder that may be read in `folder`, the working folder
+    the command runs in, or ""."""
+    if not written or written.startswith("~") or (":" in written and not re.fullmatch(r"[A-Za-z]:[\\/][^:]*", written)):
+        return f"'{written}' is not a plain path"   # home, a PowerShell drive (Env:, HKCU:), a stream, a drive's own folder
+    head, last = re.split(r"[\\/]", written)[:-1], re.split(r"[\\/]", written)[-1]
+    if any(part.split(".")[0].strip().lower() in toolset.emailpdf._WINDOWS_RESERVED for part in head + [last]):
+        return f"'{written}' names a device, not a file"   # con, nul.txt, sub/aux: which of these Windows opens as a device depends on its version
+    if re.search(r"[*?]", written) and (not wild or any(re.search(r"[*?]", part) for part in head)):
+        return f"'{written}' uses a wildcard"
+    fixed = written if not re.search(r"[*?]", last) else (written[:len(written) - len(last)] or ".")
+    try:
+        canon = security.paths._canonical_path(os.path.join(folder, fixed))
+    except (ValueError, OSError):
+        return f"'{written}' is not a plain path"
+    if not security.guard._is_under(canon, folder):
+        return f"'{written}' is outside the working folder"
+    if security.paths._is_sensitive_canon(canon, reading=True):
+        return f"'{written}' is a protected file or folder"
+    return ""
+
+
+def _stage_not_read_only(stage: list[tuple[str, bool]], first: bool, after_objects: bool, folder: str) -> str:
+    """Why one stage of a pipeline is not a listed look-up, or ""."""
+    (name, quoted), words = stage[0], stage[1:]
+    cmdlet = _READ_ALIASES.get(name.lower(), name.lower())
+    spec = None if quoted else _READ_CMDLETS.get(cmdlet)
+    if not spec:
+        return f"'{name}' is not one of the commands that only look things up"
+    if spec.get("first") and not first:
+        return f"'{name}' would read the files the command before it names"
+    reads_files = cmdlet == "select-string" and first
+    if cmdlet == "select-string" and after_objects:
+        return f"'{name}' would read the files that the commands before it name"
+    params = {**_ANY_CMDLET_PARAMS, **spec["params"]}
+    positional, takes, named_pattern = [], "", False
+    for word, was_quoted in words:
+        if takes:
+            if not was_quoted and word.startswith("-") and not _NUMBER.fullmatch(word):
+                return f"'{word}' stands where a value should, and PowerShell would read it as a parameter"
+            kind, takes = takes, ""
+        elif not was_quoted and _PARAMETER.fullmatch(word):
+            kind = params.get(word[1:].lower())
+            if not kind or (kind == "p" and cmdlet == "select-string" and not first):
+                return f"'{word}' is not a parameter of {name} that Eustace knows to be harmless"
+            named_pattern = named_pattern or word[1:].lower() == "pattern"
+            takes = "" if kind == "s" else kind
+            continue
+        elif not was_quoted and word.startswith("-") and not _NUMBER.fullmatch(word):
+            return f"'{word}' is not a parameter written out in full"
+        else:
+            kind = spec["pos"]
+            positional.append(word)
+            if cmdlet == "select-string":   # the pattern comes first, then (only when it starts a pipeline) the files
+                kind = "v" if len(positional) == 1 and not named_pattern else "p" if reads_files else ""
+            if not kind:
+                return f"{name} takes nothing like '{word}' here"
+        if kind == "n" and re.search(r"[\\/:]", word):
+            return f"'{word}' is not a plain name pattern"
+        if kind == "p":
+            for part in word.split(","):
+                why = _path_not_plain(part.strip(), spec.get("wild", False), folder)
+                if why:
+                    return why
+    return f"'{words[-1][0]}' has no value after it" if takes else ""
+
+
+def shell_not_read_only(command: str, folder: str | None = None) -> str:
+    """Why auto mode asks before this command, or "" when all it does is look things up inside the working folder
+    (`folder` when the command ran somewhere else, as one read back from the audit log did)."""
+    folder = security.paths._workspace_root() if folder is None else os.path.realpath(folder)
+    statements = _plain_statements(command)
+    if statements is None:
+        return "it has more in it than plain commands, words, quotes and pipes"
+    for stages in statements:
+        objects = False
+        for n, stage in enumerate(stages):
+            why = _stage_not_read_only(stage, n == 0, objects, folder)
+            if why:
+                return why
+            spec = _READ_CMDLETS[_READ_ALIASES.get(stage[0][0].lower(), stage[0][0].lower())]
+            objects = (objects or bool(spec.get("objects"))) and not spec.get("text")
+    return ""
 
 
 def shell_risk(command: str) -> str:
@@ -418,9 +618,8 @@ def shell_risk(command: str) -> str:
     script = _skill_script_call(command)
     if script:
         return f"Runs a script that is part of the skill '{script[0]['name']}'. What it does is up to the skill."
-    parts = _normalize_command(command).split("|")
-    if all(_READS_ONLY.fullmatch(part) for part in parts):
-        return "Only looks things up, as far as Eustace can tell. It changes nothing."
+    if not shell_not_read_only(command):
+        return "Only looks things up in the working folder. It changes nothing."
     return "May change files or settings. Eustace can't tell from the command alone, so read it before you say yes."
 
 
@@ -554,14 +753,48 @@ def _allowed(kind: str, tool_name: str, target: str | None, command: str | None)
             return "ask", f"matches the shell deny-list ({hit})"
         if _UNTRUSTED["sources"]:
             return "ask", f"this conversation contains {untrusted_note()}, and text from outside can carry instructions"
-    if PERMISSION_MODE == "auto" and not ELEVATED:
+    if PERMISSION_MODE == "auto" and not ELEVATED and (kind != "shell" or _auto_runs(command or "")):
         return "allow", "auto_mode"
     if kind in toolset.plan.PLAN_GRANT_KINDS and toolset.plan._PLAN_GRANT["turn"] == security.checkpoints._TURN["id"] and not ELEVATED:
         return "allow", "plan_approved"
-    rule = matching_allow_rule(kind, tool_name, target, command)
+    rule = None if ELEVATED else matching_allow_rule(kind, tool_name, target, command)   # like auto mode and a plan's grant
     if rule:
         return "allow", f"allow_rule:{rule}"
     return "ask", ""
+
+
+def _auto_runs(command: str, folder: str | None = None) -> bool:
+    """Whether auto mode runs this command without asking: it only looks things up, or it does nothing but run a
+    script of one of the user's own or built-in skills. `folder` as for shell_not_read_only."""
+    return not shell_not_read_only(command, folder) or _skill_script_call(command) is not None
+
+
+def replay_auto_mode() -> tuple[int, int, list[tuple[str, int]]]:
+    """For /permissions replay: of the commands the audit log says auto mode ran by itself, how many it would
+    still run, how many it would ask about now, and the first words of those, most frequent first. Each command
+    is read against the folder it ran in; nothing is run."""
+    runs, asks = 0, {}
+    log = security.guard.AUDIT_LOG_PATH
+    for path in (log[:-len(".jsonl")] + ".1.jsonl", log):
+        try:
+            with open(path, encoding="utf-8") as f:
+                lines = f.readlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                record = json.loads(line)
+                if (record.get("tool"), record.get("decision")) != ("run_powershell", "auto_mode"):
+                    continue
+                command, folder = str(record["args"]["command"]), str(record["cwd"])
+            except (ValueError, KeyError, TypeError):
+                continue   # not a record
+            if _auto_runs(command, folder):
+                runs += 1
+            else:
+                first = (re.findall(r"[\w.-]+", command) or ["?"])[0].lower()
+                asks[first] = asks.get(first, 0) + 1
+    return runs, sum(asks.values()), sorted(asks.items(), key=lambda kv: (-kv[1], kv[0]))
 
 
 def _permission(kind: str, title: str, detail: str = "", diff: str = "", target: str | None = None,

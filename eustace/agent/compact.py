@@ -80,6 +80,10 @@ def compact_messages(messages: list[dict], keep_tokens: int | None = None) -> li
     mark = toolset.notes.pad_marks(pad) if pad else {}
     if security.permissions._UNTRUSTED["sources"]:
         mark["untrusted"] = list(security.permissions._UNTRUSTED["sources"])
+    if loaded := agent.groups.tool_groups_for(older):
+        # The calls that loaded these are summarized away. The summary keeps them loaded, so the tool list the
+        # service has seen (and may have cached) does not shrink and grow back, and no tool in use goes missing.
+        mark["groups"] = loaded
     return [
         {"role": "system", "content": agent.trim.build_system_prompt()},
         {"role": "user", "content": f"{agent.sessions.COMPACTED_MARK} {covers}:\n\n{summary}"

@@ -230,12 +230,25 @@ class WriteProtectionTests(unittest.TestCase):
             os.path.join(startup_all, "run.lnk"),
             os.path.join(HOME, "Documents", "WindowsPowerShell", "Microsoft.PowerShell_profile.ps1"),
             os.path.join(HOME, "OneDrive", "Documents", "PowerShell", "profile.ps1"),
+            # a module there is loaded by name, ahead of PowerShell's own cmdlets, by every later command
+            os.path.join(HOME, "Documents", "WindowsPowerShell", "Modules", "tool.ps1"),
+            os.path.join(HOME, "OneDrive", "Documents", "PowerShell", "Modules", "Microsoft.PowerShell.Management", "x.psm1"),
+            os.path.join(HOME, "Documents", "PowerShell", "Modules", "a", "PowerShell", "b.psd1"),
+            # Windows Terminal runs a profile's command line when its tab opens
+            os.path.join(HOME, "AppData", "Local", "Packages", "Microsoft.WindowsTerminal_8wekyb3d8bbwe", "LocalState", "settings.json"),
+            os.path.join(HOME, "AppData", "Local", "Packages", "Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe", "LocalState", "state.json"),
+            os.path.join(HOME, "AppData", "Local", "Microsoft", "Windows Terminal", "settings.json"),
+            os.path.join(HOME, "AppData", "Local", "Microsoft", "Windows Terminal", "Fragments", "App", "profile.json"),
+            os.path.join(os.sep, "ProgramData", "Microsoft", "Windows Terminal", "Fragments", "App", "x.json"),
         ):
             with self.subTest(path=p):
                 self.assertTrue(security.paths._is_protected_path(p))
         for p in (
             os.path.join(HOME, "Documents", "proj", "profile.ps1"),
-            os.path.join(HOME, "Documents", "WindowsPowerShell", "Modules", "tool.ps1"),
+            os.path.join(HOME, "Documents", "PowerShell notes", "Modules", "tool.ps1"),
+            os.path.join(HOME, "Documents", "Modules", "PowerShell", "tool.ps1"),
+            os.path.join(HOME, "Documents", "Windows Terminal", "settings.json"),
+            os.path.join(HOME, "Documents", "Microsoft.WindowsTerminal notes", "settings.json"),
         ):
             with self.subTest(path=p):
                 self.assertFalse(security.paths._is_protected_path(p))

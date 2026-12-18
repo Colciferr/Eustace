@@ -142,7 +142,7 @@ def sandbox(client=None, approval=None):
              "_set_console_title", "_event_log_wanted", "POLICY", "_on_network_drive")
     saved = {n: getattr(owner(n), n) for n in names}
     cwd = os.getcwd()
-    core.term.console = Console(file=io.StringIO(), width=120)  # keep test logs readable; inspect via core.term.console.file
+    core.term.console = core.term.Console(file=io.StringIO(), width=120)  # keep test logs readable; inspect via core.term.console.file
     core.env.EUSTACE_HOME = home
     core.env.CONFIG_PATH = os.path.join(home, "config.json")
     security.guard.AUDIT_LOG_PATH = os.path.join(home, "audit.jsonl")
@@ -186,6 +186,7 @@ def sandbox(client=None, approval=None):
     security.checkpoints._TURN.pop("stop", None)
     toolset.todo._TODO.update(items=[], before=None, stamp=None, seen=None)   # the user's list is read from this test's home
     toolset.notes._PAD.clear()         # notes an earlier test left on the scratchpad
+    ui.preview.reset()                 # ... and the file an earlier test left in the preview pane
     # ... and the conversation file it was writing: its title would otherwise name this test's conversations
     agent.sessions._CARRIED.update(name=agent.sessions.AUTOSAVE_NAME, title="", continues="", written=None)
     ui.tips._TIPS.update(used=None, told=None, given=False)               # ... and so is what the user has been told
