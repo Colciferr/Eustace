@@ -355,6 +355,8 @@ def _confirm_outside_workspace(canon: str, action: str) -> bool:
     if security.guard._is_under(canon, ws) or _in_loaded_skill(canon):   # a loaded skill's own files are part of its instructions
         return True
     if os.path.normcase(canon) in _DROPPED and os.path.isfile(canon):   # the user handed Eustace this file (note_dropped)
+        # No question, but its words are still another folder's: marked as below, so auto mode asks before a command.
+        security.permissions._OUTSIDE_TEXT["outside"] = True
         return True
     allowed = security.permissions._permission(
         "read_outside",

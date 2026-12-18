@@ -7,7 +7,10 @@ import os
 import tempfile
 import unittest
 
-from _harness import ScriptedClient, RecordingApproval, sandbox, text, output
+import docx
+
+from _harness import ScriptedClient, RecordingApproval, sandbox, call, text, output
+from test_permissions import mode
 from test_textual import sitting, until, waiting, shown, tv
 from eustace import agent, core, install, program, security, service, toolset, ui
 
@@ -262,6 +265,31 @@ class DroppedFileReadTests(unittest.TestCase):
             self.assertIn("did NOT approve", toolset.textio.write_file(dropped, "changed"))   # changing it asks as always
             with open(dropped, encoding="utf-8") as f:
                 self.assertEqual(f.read(), "what the notes say")
+
+    def test_a_dropped_file_from_another_folder_still_counts_as_text_from_outside(self):
+        # Dropping a file answers "may Eustace read it?", not "can its words be trusted?": whichever tool reads it,
+        # the conversation is marked as holding text from outside, and auto mode asks before commands from then on.
+        elsewhere = outside()
+        dropped = put(elsewhere, "notes.txt", "what the notes say")
+        template = os.path.join(elsewhere, "memo.docx")
+        doc = docx.Document()
+        doc.add_paragraph("Dear [NAME]")
+        doc.save(template)
+        with sandbox(approval=RecordingApproval(default=True)):
+            security.paths.note_dropped([dropped, template])
+            security.permissions._OUTSIDE_TEXT.update(returned=False, outside=False)   # as before each tool call
+            self.assertTrue(security.paths._confirm_outside_workspace(dropped, "Read file"))
+            self.assertTrue(security.permissions._OUTSIDE_TEXT["outside"])
+            self.assertEqual(security.paths.APPROVAL_HANDLER.calls, [])
+            # a tool that names no path of its own to go by (unlike read_file) brings the mark through the turn
+            args = {"template_path": template, "output_path": "out.docx", "replacements": {"[NAME]": "Pat"}}
+            core.key.client = ScriptedClient([call("fill_docx_template", json.dumps(args), id="c0")], [text("Done.")])
+            agent.loop.run_agent_turn([{"role": "system", "content": "s"}, {"role": "user", "content": "go"}])
+            self.assertTrue(os.path.exists("out.docx"))
+            self.assertEqual(len(security.paths.APPROVAL_HANDLER.calls), 1)       # the write alone was asked about
+            self.assertEqual(security.permissions._UNTRUSTED["sources"], [security.permissions.OUTSIDE_FILE])
+            with mode("auto"):
+                self.assertEqual(security.permissions.decide("shell", "run_powershell", command="Get-Date")[0], "ask")
 
     def test_a_protected_file_is_not_let_through_by_dropping_it(self):
         with sandbox(approval=RecordingApproval()) as (ws, home):
