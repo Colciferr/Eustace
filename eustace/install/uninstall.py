@@ -100,6 +100,12 @@ def _uninstall(args: list[str]) -> int:
                 print(line)
     except Exception as e:
         print(f"[!!] Could not remove the start command ({e}); carrying on with the program.")
+    try:
+        if install.startcmd._on_windows():
+            for line in install.shortcut._remove_shortcuts():
+                print(line)
+    except Exception as e:
+        print(f"[!!] Could not remove the shortcut ({e}); carrying on with the program.")
     command, hint = _uninstall_command()
     os.makedirs(install.update._UPDATE_HOME, exist_ok=True)
     try:

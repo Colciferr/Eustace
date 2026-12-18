@@ -4,7 +4,7 @@ import os
 import subprocess
 import sys
 
-import eustace.install.startcmd  # noqa: F401  (the module before this one: see eustace/__init__.py)
+import eustace.install.shortcut  # noqa: F401  (the module before this one: see eustace/__init__.py)
 from eustace import core, install
 
 # --- The install block (eustace --handover) ---

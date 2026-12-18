@@ -287,6 +287,13 @@
             "type": "object",
             "description": "Optional dictionary mapping cell coordinates (like 'A1', 'C5') to new values."
           },
+          "formulas": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Only when the user asks for a formula: the coordinates in cell_updates whose values are Excel formulas (each starts with '='). Text in every other cell stays text, also when it starts with '='."
+          },
           "chart": {
             "type": "object",
             "description": "Optional chart to add: its numbers are written under the sheet's rows and one of Excel's own charts is placed beside them. type (bar, stacked, pie, column, line or scatter), title, labels, and values for one series or series ([{name, values}]) for several.",

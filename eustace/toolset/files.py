@@ -112,7 +112,8 @@ def _xl_add_chart(openpyxl, ws, spec: dict) -> str:
             top = max(top, start + 1 + _XL_CHART_ROWS + 1)
     for r, row in enumerate(table):
         for c, value in enumerate(row):
-            cell = ws.cell(row=top + r, column=c + 1, value=value)
+            cell = ws.cell(row=top + r, column=c + 1)
+            toolset.tracker._xl_set(cell, value)   # a label is text, also when it starts with "="
             if r and c:
                 cell.number_format = _chart_number_format(spec["unit"])
     last, columns, kind = top + len(table) - 1, len(table[0]), spec["type"]

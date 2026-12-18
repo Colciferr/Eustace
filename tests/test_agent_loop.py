@@ -14,6 +14,34 @@ class ToolSchemaTests(unittest.TestCase):
         with open(golden, "r", encoding="utf-8") as f:
             self.assertEqual(json.loads(f.read()), toolset.registry.TOOLS)
 
+    # Parameters whose keys are the user's own words (column headers, cell coordinates, placeholders), so no list
+    # of properties can be written for them. They are the whole of the list: a new one needs a reason to join it.
+    OPEN_MAPS = {"fill_docx_template.replacements", "update_excel.cell_updates", "insert_tracker_row.rows[]",
+                 "update_tracker_row.updates[].find", "update_tracker_row.updates[].set",
+                 "update_project.changes[].find", "update_project.changes[].values"}
+
+    def _untyped(self, schema, path, found):
+        kind = schema.get("type")
+        self.assertIn(kind, ("object", "array", "string", "integer", "number", "boolean"), path)
+        self.assertNotIn("maxItems", schema, f"{path}: Gemini 3.8 Flash sent malformed calls for a capped array of open objects")
+        if kind == "object" and not schema.get("properties"):
+            found.add(path)
+        elif kind == "array":
+            self.assertIn("items", schema, f"{path}: an array says what it holds")
+            self._untyped(schema["items"], path + "[]", found)
+        for name, inner in (schema.get("properties") or {}).items():
+            self._untyped(inner, f"{path}.{name}", found)
+
+    def test_every_parameter_says_what_it_holds(self):
+        """A model fills in a parameter it has a shape for more reliably than one it has to guess. Every object
+        lists its properties and every array its items, except the open maps above and a tool with no parameters."""
+        found = set()
+        for entry in toolset.registry.TOOLS:
+            fn = entry["function"]
+            for name, schema in fn["parameters"]["properties"].items():
+                self._untyped(schema, f"{fn['name']}.{name}", found)
+        self.assertEqual(found, self.OPEN_MAPS)
+
     def test_every_tool_is_callable_and_labelled(self):
         names = [t["function"]["name"] for t in toolset.registry.TOOLS]
         self.assertEqual(sorted(names), sorted(toolset.registry.AVAILABLE_FUNCTIONS))

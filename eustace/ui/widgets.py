@@ -179,7 +179,60 @@ def _ask_line(prompt_text: str) -> str:
     """One line of free text ("" if cancelled)."""
     if ui.view.SCREEN is not None:
         return ui.view.SCREEN.ask_line(prompt_text)
+    core.term.forget_typed_ahead()
     return input("  " + prompt_text).strip()
+
+
+# --- Files dragged in. The console types a file's full path when the file is dropped on its window, in double
+# quotes when the path has a space in it. The view takes such a path out of the box and shows the file's name
+# above it; the paths travel at the end of the message, in one line the model reads and the screen shows as names.
+DROPPED_MARK = "[Files the user dropped into Eustace for this request: "
+MAX_DROPPED = 10
+_DROPPED_TOKENS = re.compile(r'"([^"\r\n]+)"|([^\s"]+)')
+_DROPPED_LINE = re.compile(r"\n\n" + re.escape(DROPPED_MARK) + r'("[^"\n]+"(?:, "[^"\n]+")*)\]\s*\Z')
+
+
+def dropped_paths(text: str) -> list[str]:
+    """The files and folders text names, when it is nothing but full paths of things that exist (one, or several
+    with spaces between them); [] for anything else, so a sentence with a path in it stays a sentence."""
+    text = text.strip()
+    if not text or len(text) > 4000 or not re.fullmatch(r'(?:(?:"[^"\r\n]+"|[^\s"]+)\s*)+', text):
+        return []
+    found = []
+    for quoted, bare in _DROPPED_TOKENS.findall(text):
+        path = quoted or bare
+        drive = os.path.splitdrive(path)[0]
+        if not os.path.isabs(path) or (os.name == "nt" and (not drive or path.startswith(("\\\\?\\", "\\\\.\\")))):
+            return []
+        try:
+            if not os.path.exists(path):
+                return []
+        except (OSError, ValueError):
+            return []
+        path = os.path.normpath(path)
+        if path not in found:
+            found.append(path)
+    return found if len(found) <= MAX_DROPPED else []
+
+
+def with_dropped(typed: str, paths: list[str]) -> str:
+    """The message to send: what was typed, then the line that names the dropped files."""
+    return typed + ("\n\n" + DROPPED_MARK + ", ".join(f'"{path}"' for path in paths) + "]" if paths else "")
+
+
+def split_dropped(text: str) -> tuple[str, list[str]]:
+    """(what was typed, the dropped files) of a message made by with_dropped; (text, []) for any other."""
+    found = _DROPPED_LINE.search(text)
+    if not found:
+        return text, []
+    return text[:found.start()], re.findall(r'"([^"\n]+)"', found.group(1))
+
+
+def dropped_label(path: str) -> str:
+    """A dropped file as the screen names it: its name, and the folder it is in the way a person would say it."""
+    path = path.rstrip("\\/") or path
+    name, folder = os.path.basename(path) or path, os.path.dirname(path)
+    return name + (f" (in {security.checkpoints._friendly_folder(folder)})" if folder and folder != path else "")
 
 
 def _complete_paths(fragment: str, limit: int = 50) -> list[str]:
@@ -248,6 +301,10 @@ def _completions_for(text: str) -> list[tuple[str, int, str]]:
     cd = re.fullmatch(r"/cd[ \t]+(.*)", text, re.IGNORECASE)
     if cd:   # the whole rest of the line is the folder, spaces and all
         return [(path, -len(cd.group(1)), "") for path in _complete_folders(cd.group(1))]
+    preview = re.fullmatch(r"/preview[ \t]+(.*)", text, re.IGNORECASE)
+    if preview:   # a file the pane can draw, or a folder on the way to one
+        return [(path, -len(preview.group(1)), "") for path in _complete_paths(preview.group(1))
+                if path.endswith(os.sep) or ui.preview.kind_of(path)]
     at = re.search(r"(?:^|\s)@([^\s@]*)$", text)
     if at:
         return [(path, -len(at.group(1)), "") for path in _complete_paths(at.group(1))]
