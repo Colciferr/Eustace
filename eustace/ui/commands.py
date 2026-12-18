@@ -374,7 +374,9 @@ def _cmd_cd(state: dict, arg: str) -> None:
 
 
 PROJECT_USAGE = (
-    "/project                   your projects, and the one this folder is in\n"
+    "/project                   this folder's project: where it stands, what is open, its earlier chats\n"
+    "/projects                  all your projects, one row each (/project shows this too outside a project)\n"
+    "/today                     what is overdue, due or waiting across all of them\n"
     "/project 2                 work in project 2 (a few words of its name do too): Eustace moves to its folder\n"
     "/project folder            the folders your projects are kept in\n"
     "/project folder <folder>   add one: each folder inside it that has a project record is a project\n"
@@ -383,12 +385,6 @@ PROJECT_USAGE = (
     "/project rename            rename records still called _project.md to PROJECT.md"
 )
 OLD_NAMES_KEY = "old_record_names"   # config.json: "keep" once the user has said no to renaming old records
-
-
-def _project_chats(folder: str) -> list[tuple[int, dict]]:
-    """The saved conversations that belong to the project in `folder`, each with its /resume number."""
-    return [(n, item) for n, item in enumerate(agent.sessions.resumable_sessions(), start=1)
-            if item.get("project") and agent.projects._same(item["project"], folder)]
 
 
 def _project_folders(arg: str) -> None:
@@ -489,41 +485,205 @@ def _project_setup(here: str) -> str | None:
             "in a few lines where the project stands and what needs correcting.")
 
 
-def _project_list(here: str) -> None:
-    """/project with nothing after it: the user's projects, numbered, with the one this folder is in marked."""
-    projects, unread = agent.projects.find_projects()
+def _short_day(when, today) -> str:
+    """A day as the lists show it: 'today', 'Mon 21 Dec', with the year when it is not this one."""
+    if not when:
+        return ""
+    if when == today:
+        return "today"
+    return f"{when:%a} {when.day} {when:%b}" + (f" {when.year}" if when.year != today.year else "")
+
+
+def _plural(n: int, word: str) -> str:
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+def _shown(text) -> str:
+    return escape(security.paths._visible_controls(str(text)))
+
+
+def _flag_text(flag: str) -> str:
+    return f"[{toolset.project._PF_COLOR.get(flag, 'bold')}]{escape(flag)}[/]"
+
+
+def _fitted(rows: list[tuple], flex: int, titles: tuple = (), right: tuple = (), caps: dict | None = None, indent: int = 0, title: str = "") -> Table:
+    """Rows of marked-up cells as a table that fits the window: each column as wide as what is in it (`caps`
+    holds some to a most), and column `flex` given what is left, cut short with an ellipsis when that is too
+    little. Rich left to itself shrinks every column of a table that is too wide, the dates and numbers too."""
+    count = len(rows[0])
+    widths = [max([cell_len(t) for t in titles[i:i + 1]] + [Text.from_markup(row[i]).cell_len for row in rows]) for i in range(count)]
+    for i, most in (caps or {}).items():
+        widths[i] = min(widths[i], most)
+    room = core.term.console.width - indent - 2 * (count - 1) - sum(widths) + widths[flex]
+    widths[flex] = max(10, min(widths[flex], room))
+    table = Table(box=None, padding=(0, 2, 0, 0), header_style="dim", title_justify="left", pad_edge=False, show_header=bool(titles), title=title or None)
+    for i in range(count):
+        table.add_column(titles[i] if titles else "", width=widths[i], no_wrap=True, overflow="ellipsis", justify="right" if i in right else "left")
+    for row in rows:
+        table.add_row(*row)
+    return Padding(table, (0, 0, 0, indent)) if indent else table
+
+
+def _no_projects_note(here: str) -> bool:
+    """Says what to do when no folder of projects is named yet. True when it said so."""
+    if agent.projects.projects_folders():
+        return False
+    core.term.console.print("  [dim]No folder of projects is set yet. /project folder <folder> names the folder your project folders are in; "
+                            "/project help has the rest.[/dim]")
+    return True
+
+
+def _cmd_projects(state: dict, arg: str) -> None:
+    """/projects: the board. One row per project, worked out from the records on this PC (no request is made)."""
+    try:
+        here = os.getcwd()
+    except OSError:
+        here = ""
     mine = agent.projects.project_of(here) if here else ""
-    if not agent.projects.projects_folders():
-        if mine:
-            core.term.console.print(f"  [dim]This folder is in the project[/dim] [bold]{escape(agent.projects.project_name(mine))}[/bold][dim].[/dim]")
-        core.term.console.print("  [dim]No folder of projects is set yet. /project folder <folder> names the folder your project folders are in; "
-                                "/project help has the rest.[/dim]")
-        return
-    if projects:
-        core.term.console.print("[bold cyan]Projects[/bold cyan] [dim](/project and a number works in one)[/dim]")
+    found = agent.board.board(here=here)
+    rows, day = found["rows"], found["day"]
+    if mine and not any(r["here"] for r in rows):
+        core.term.console.print(f"  [dim]This folder is in the project[/dim] [bold]{_shown(agent.projects.project_name(mine))}[/bold][dim], "
+                                "which is not in a folder your projects are kept in. /project shows it.[/dim]")
+    if _no_projects_note(here):
+        return None
+    if rows:
+        wide = core.term.console.width >= BOARD_WIDE      # a narrow window keeps the columns that say what to do
+        titles = (" #", "Project", "Status", *("Open",) * wide, "Look at", "Next date", *("Unfiled", "Chats") * wide)
+        cells = []
+        for r in rows:
+            name = _shown(r["name"]) + (" [cyan](here)[/cyan]" if r["here"] else "")
+            number = f"[bold]{r['number']}[/bold]" if r["number"] else "-"
+            status, count, look, when, unfiled = "[dim]not set up[/dim]", "", "[dim]no record yet: /project setup makes one[/dim]", "", ""
+            if r["error"]:
+                status, look = "[yellow]unread[/yellow]", f"[yellow]{escape(r['error'])}[/yellow]"
+            elif r["set_up"]:
+                act, look = r["next"], ""
+                if act:
+                    late = f"{toolset.project._pf_days(act['overdue'])} late" if act["overdue"] else ""
+                    whose = ", ".join(x for x in ("you" if act["mine"] else act["who"], late) if x)
+                    look = escape(f"{act['id']} {act['task']}".strip()) + (f" [dim]({escape(whose)})[/dim]" if whose else "")
+                elif r["idle"] is not None:
+                    look = f"[dim]nothing open; last logged {toolset.project._pf_days(r['idle'])} ago[/dim]"
+                if r["stale"]:
+                    look += " [dim](tracker saved since: not taken in)[/dim]"
+                count = str(r["open"]) + (f", [red]{r['overdue']} late[/red]" if r["overdue"] else "") if r["open"] else ""
+                status = _flag_text(r["flag"]) + (f" [dim]as of {_short_day(r['as_of'], day)}[/dim]" if r["as_of"] else "")
+                when, unfiled = _short_day(r["date"][0], day) if r["date"] else "", str(r["unfiled"] or "")
+            cells.append((number, name, status, *(count,) * wide, look, when, *(unfiled, str(r["chats"] or "")) * wide))
+        core.term.console.print(_fitted(cells, titles.index("Look at"), titles, right=(0, len(titles) - 2, len(titles) - 1) if wide else (0,),
+                                        caps={1: max(12, core.term.console.width // 4)},
+                                        title=f"[bold cyan]Projects[/bold cyan] [dim]{day.day} {day:%b}  (/project and a number works in one)[/dim]"))
     else:
         core.term.console.print("  [dim]No project found in the folders your projects are kept in (/project folder lists them). A folder is a "
                                 f"project once it has a {toolset.project.PF_NAME}; /project setup makes one from a tracker workbook.[/dim]")
-    chats = {}
-    for item in agent.sessions.resumable_sessions():
-        if item.get("project"):
-            chats[os.path.normcase(os.path.abspath(item["project"]))] = chats.get(os.path.normcase(os.path.abspath(item["project"])), 0) + 1
-    for n, p in enumerate(projects, start=1):
-        count = chats.get(os.path.normcase(os.path.abspath(p["folder"])), 0)
-        note = (f"{count} earlier chat{'' if count == 1 else 's'}" if count else "") if p["record"] else "not set up: no record yet"
-        core.term.console.print(f"  [bold]{n}.[/bold] {escape(security.paths._visible_controls(p['name']))}"
-                                + (f"  [dim]{note}[/dim]" if note else "")
-                                + ("  [cyan](you are here)[/cyan]" if mine and agent.projects._same(mine, p["folder"]) else ""),
-                                no_wrap=True, overflow="ellipsis")
-    if mine and not any(agent.projects._same(mine, p["folder"]) for p in projects):
-        core.term.console.print(f"  [dim]This folder is in the project[/dim] [bold]{escape(agent.projects.project_name(mine))}[/bold][dim], "
-                                "which is not in a folder your projects are kept in.[/dim]")
-    for folder in unread:
-        core.term.console.print(f"  [yellow]Could not look in {escape(security.paths._visible_controls(folder))}.[/yellow] [dim]It may be a drive that is not connected.[/dim]")
+    if found["no_project"]:
+        core.term.console.print(f"  [dim]No project: {_plural(found['no_project'], 'earlier chat')} (/resume lists them)[/dim]")
+    for folder in found["unread"]:
+        core.term.console.print(f"  [yellow]Could not look in {_shown(folder)}.[/yellow] [dim]It may be a drive that is not connected.[/dim]")
     old = _old_records(here)
     if old and core.config._read_config().get(OLD_NAMES_KEY) != "keep":
-        core.term.console.print(f"  [dim]{len(old)} record{'' if len(old) == 1 else 's'} still called {toolset.project.PF_OLD_NAME}. "
+        core.term.console.print(f"  [dim]{_plural(len(old), 'record')} still called {toolset.project.PF_OLD_NAME}. "
                                 f"/project rename renames {'it' if len(old) == 1 else 'them'} to {toolset.project.PF_NAME}, after showing you the list.[/dim]")
+    return None
+
+
+BOARD_WIDE = 100        # columns: under this the board leaves out its counts
+TODAY_PARTS = (("overdue", "Overdue", "red"), ("due_today", "Due today", "yellow"), ("waiting", "Waiting on others", "cyan"), ("week", "Next 7 days", "cyan"))
+TODAY_MAX_ROWS = 12      # of one part; the rest are counted
+
+
+def _cmd_today(state: dict, arg: str) -> None:
+    """/today: what needs the user across all their projects, worked out from the records on this PC (no request
+    is made). The calendar is read only when Outlook is already open."""
+    found = agent.board.today()
+    day = found["day"]
+    core.term.console.print(f"[bold cyan]Today[/bold cyan] [dim]{day:%A} {day.day} {day:%B}[/dim]")
+    quarter = max(10, core.term.console.width // 4)
+    if _no_projects_note(""):
+        return None
+    for key, title, color in TODAY_PARTS:
+        items = found[key]
+        if not items:
+            continue
+        core.term.console.print(f"  [bold {color}]{title}[/bold {color}] [dim]({len(items)})[/dim]")
+        rows = []
+        for i in items[:TODAY_MAX_ROWS]:
+            when = (f"{toolset.project._pf_days(i['days'])} late" if key == "overdue" else f"{toolset.project._pf_days(i['days'])}" if key == "waiting"
+                    else _short_day(i["date"], day))
+            rows.append((when, escape(i["what"]), "[bold]you[/bold]" if i["mine"] else f"[dim]{escape(i['who'])}[/dim]",
+                         f"[dim]{i['number'] or '-'}. {_shown(i['project'])}[/dim]"))
+        core.term.console.print(_fitted(rows, 1, right=(0,), caps={2: quarter, 3: quarter}, indent=4))
+        if len(items) > TODAY_MAX_ROWS:
+            core.term.console.print(f"    [dim]and {len(items) - TODAY_MAX_ROWS} more[/dim]")
+    if not any(found[key] for key, _, _ in TODAY_PARTS):
+        core.term.console.print("  [dim]Nothing is overdue, due this week, or long with someone else.[/dim]")
+    if found["meetings"] is not None:
+        core.term.console.print(f"  [bold]Meetings today[/bold] [dim]({len(found['meetings'])})[/dim]")
+        for line in found["meetings"]:
+            core.term.console.print(f"    {escape(line)}", no_wrap=True, overflow="ellipsis")
+    if found["unfiled"]:
+        core.term.console.print("  [bold]Unfiled[/bold] [dim]" + ", ".join(f"{_plural(n, 'file')} in {_shown(name)}" for name, n in found["unfiled"]) + "[/dim]",
+                                no_wrap=True, overflow="ellipsis")
+    for name, why in found["problems"]:
+        core.term.console.print(f"  [yellow]{_shown(name)}:[/yellow] [dim]{escape(why)}[/dim]", no_wrap=True, overflow="ellipsis")
+    if found["not_set_up"]:
+        core.term.console.print(f"  [dim]Not set up (no record yet): {', '.join(_shown(n) for n in found['not_set_up'])}[/dim]", no_wrap=True, overflow="ellipsis")
+    if found["credits"]:
+        core.term.console.print(f"  [dim]{escape(found['credits'])}[/dim]")
+    return None
+
+
+PAGE_MAX_ROWS = 8      # of one part of a project's page; the rest are counted
+
+
+def _project_page(folder: str) -> bool:
+    """A project's page: where it stands, what is open and whose move it is, the schedule's steps in hand, the
+    files not yet filed, and its earlier chats. False when the folder has no record."""
+    found = agent.board.page(folder)
+    if found is None:
+        return False
+    day, d = found["day"], found["digest"]
+    name, quarter = _shown(found["name"]), max(10, core.term.console.width // 4)
+    if d.get("error"):
+        core.term.console.print(f"  [bold]{name}[/bold]  [yellow]{escape(d['error'])}[/yellow]")
+    else:
+        core.term.console.print(f"  [bold]{name}[/bold]  {_flag_text(d['flag'])}" + (f"  [dim]{escape(d['why'])}[/dim]" if d["why"] else ""))
+        if d["last"]:
+            core.term.console.print(f"    [dim]Last logged {_short_day(agent.board._day(d['last'][0]), day)}: {escape(d['last'][1])}[/dim]", no_wrap=True, overflow="ellipsis")
+        for title, mine in (("Yours", True), ("With others", False)):
+            acts = [a for a in d["actions"] if a["mine"] == mine]
+            if not acts:
+                continue
+            core.term.console.print(f"    [bold]{title}[/bold] [dim]({len(acts)})[/dim]")
+            rows = []
+            for a in acts[:PAGE_MAX_ROWS]:
+                due = agent.board._day(a["due"])
+                when = f"[red]{toolset.project._pf_days(a['overdue'])} late[/red]" if a["overdue"] else _short_day(due, day) if due else "[dim]no date[/dim]"
+                who = "" if mine or not a["who"] else f"[dim]{escape(a['who'])}" + (f", {toolset.project._pf_days(a['waiting'])}" if a["waiting"] else "") + "[/dim]"
+                rows.append((when, escape((a["id"] + " " + a["task"]).strip()), who))
+            core.term.console.print(_fitted(rows, 1, right=(0,), caps={2: quarter}, indent=6))
+            if len(acts) > PAGE_MAX_ROWS:
+                core.term.console.print(f"      [dim]and {len(acts) - PAGE_MAX_ROWS} more[/dim]")
+        steps = [s for s in d["steps"] if s["state"] == "now" or s["late"]]
+        if steps:
+            core.term.console.print(f"    [bold]Schedule[/bold] [dim]({sum(s['done'] for s in d['steps'])} of {len(d['steps'])} steps done)[/dim]")
+            rows = []
+            for s in steps[:PAGE_MAX_ROWS]:
+                end = agent.board._day(s["end"])
+                when = f"[red]{toolset.project._pf_days(s['late'])} late[/red]" if s["late"] else f"ends {_short_day(end, day)}" if end else "[dim]no end date[/dim]"
+                rows.append((when, escape(f"Step {s['n']}, {s['name']}"), f"[dim]{escape(s['owner'])}[/dim]"))
+            core.term.console.print(_fitted(rows, 1, right=(0,), caps={2: quarter}, indent=6))
+        if d["unfiled"]:
+            core.term.console.print(f"    [bold]Unfiled[/bold] [dim]({len(d['unfiled'])}) " + escape(", ".join(d["unfiled"][:5]))
+                                    + (f", and {len(d['unfiled']) - 5} more" if len(d["unfiled"]) > 5 else "") + "[/dim]", no_wrap=True, overflow="ellipsis")
+        if d["stale"]:
+            core.term.console.print("    [dim]The tracker workbook was saved after the record: ask Eustace to update the project to take in what changed.[/dim]")
+    for n, item in found["chats"][:3]:
+        core.term.console.print(f"    [dim]/resume {n}[/dim]  {escape(_session_line(item))}", no_wrap=True, overflow="ellipsis")
+    if len(found["chats"]) > 3:
+        core.term.console.print(f"    [dim]and {len(found['chats']) - 3} more earlier chats: /resume lists them all[/dim]")
+    return True
 
 
 def _pick_project(typed: str) -> dict | str:
@@ -554,7 +714,11 @@ def _cmd_project(state: dict, arg: str) -> str | None:
         here = ""
     word, _, rest = arg.strip().partition(" ")
     if not arg.strip():
-        return _project_list(here)
+        mine = agent.projects.project_of(here) if here else ""
+        if mine and _project_page(mine):
+            core.term.console.print("    [dim]/projects shows all your projects, /today what is due across them.[/dim]")
+            return None
+        return _cmd_projects(state, "")
     if word.lower() in ("help", "?"):
         core.term.console.print(escape(PROJECT_USAGE))
         return None
@@ -580,13 +744,7 @@ def _cmd_project(state: dict, arg: str) -> str | None:
     if not picked["record"]:
         core.term.console.print(f"  [bold]{name}[/bold] [dim]has a tracker workbook and no project record yet. /project setup makes one.[/dim]")
         return None
-    status = agent.projects.status_lines(folder)
-    core.term.console.print(f"  [bold]{name}[/bold]  [dim]{escape(status[0])}[/dim]")
-    chats = _project_chats(folder)
-    for n, item in chats[:3]:
-        core.term.console.print(f"    [dim]/resume {n}[/dim]  {escape(_session_line(item))}", no_wrap=True, overflow="ellipsis")
-    if len(chats) > 3:
-        core.term.console.print(f"    [dim]and {len(chats) - 3} more earlier chats: /resume lists them all[/dim]")
+    _project_page(folder)
     return None
 
 

@@ -1,0 +1,385 @@
+"""Today, the projects board and a project's page (agent.board), and the commands that print them."""
+
+import datetime as dt
+import json
+import os
+import unittest
+
+from _harness import output, typed
+from eustace import agent, core, toolset, ui
+from test_projects import Case, keep_in, make_project, new_state, put
+
+DAY = dt.date(2026, 12, 7)
+
+BUSY = """---
+project: {name}
+tracker: {name} Tracker.xlsx
+---
+
+## Overview
+| Field | Value |
+| --- | --- |
+| Sponsor | Facilities |
+
+## Action Tracker
+| ID | Task | Ball In Whose Court? | POC | Suspense | Status | Opened |
+| --- | --- | --- | --- | --- | --- | --- |
+| A-01 | Get the quote | Vendor | J. Doe | 2026-11-16 | Open | 2026-11-02 |
+| A-02 | Sign the scope | Me | | 2026-12-07 | Open | 2026-12-01 |
+| A-03 | Book the room | Me | | 2026-12-10 | Open | 2026-12-01 |
+| A-04 | Approve the drawings | Customer | R. Roe | 2026-12-30 | Open | 2026-11-10 |
+| A-05 | Order cable | Me | | 2026-11-20 | Closed | 2026-11-01 |
+| A-06 | Far off thing | Me | | 2027-03-01 | Open | 2026-12-05 |
+
+## Schedule
+| Step | Name | Owner | Start | End | Done |
+| --- | --- | --- | --- | --- | --- |
+| 1 | Survey | Me | 2026-11-01 | 2026-11-10 | Yes |
+| 2 | Design | R. Roe | 2026-11-11 | 2026-12-04 | No |
+| 3 | Install | Vendor | 2026-12-05 | 2026-12-12 | No |
+| 4 | Test | Me | 2027-01-05 | 2027-01-09 | No |
+
+## Timeline & History
+| Date | Milestone |
+| --- | --- |
+| 2026-12-02 | Kickoff held, minutes in kickoff-minutes.docx |
+"""
+
+
+def what(items):
+    return [i["what"] for i in items]
+
+
+class BoardCase(Case):
+    def setUp(self):
+        super().setUp()
+        agent.board._SEEN.update(loaded=False, entries={})
+        keep_in(self.kept)
+
+    def busy(self, name="Alpha"):
+        folder = make_project(self.kept, name, text=BUSY)
+        put(os.path.join(folder, f"{name} Tracker.xlsx"), "")
+        return folder
+
+
+class DigestTests(BoardCase):
+    def test_a_digest_says_what_the_record_says_today(self):
+        folder = self.busy()
+        put(os.path.join(folder, "kickoff-minutes.docx"), "")        # named in the log: filed
+        put(os.path.join(folder, "vendor quote rev2.pdf"), "")       # named nowhere
+        put(os.path.join(folder, "~$Alpha Tracker.xlsx"), "")
+        put(os.path.join(folder, "desktop.ini"), "")
+        put(os.path.join(folder, "02_Docs", "inside.pdf"), "")       # not loose: it is in a folder
+        (project,), unread = agent.board.digests(DAY)
+        d = project["digest"]
+        self.assertEqual((unread, project["number"], project["name"]), ([], 1, "Alpha"))
+        self.assertEqual((d["flag"], d["tracker"], d["unfiled"]), ("RED", "Alpha Tracker.xlsx", ["vendor quote rev2.pdf"]))
+        self.assertEqual([a["id"] for a in d["actions"]], ["A-01", "A-02", "A-03", "A-04", "A-06"])
+        self.assertEqual(d["actions"][0], {"id": "A-01", "task": "Get the quote", "mine": False, "who": "J. Doe", "due": "2026-11-16",
+                                           "waiting": 35, "overdue": 21})
+        self.assertEqual([(s["n"], s["state"], s["late"]) for s in d["steps"]], [("1", "done", 0), ("2", "now", 3), ("3", "now", 0), ("4", "planned", 0)])
+        self.assertEqual(d["last"], ["2026-12-02", "Kickoff held, minutes in kickoff-minutes.docx"])
+        self.assertEqual(d["overview"], [["Sponsor", "Facilities"]])
+        self.assertEqual(json.loads(json.dumps(d)), d)               # plain data: a window can be handed it as it is
+
+    def test_a_record_is_read_again_only_when_something_changed(self):
+        folder = self.busy()
+        reads = []
+        real = toolset.project._pf_read
+        toolset.project._pf_read = lambda *a: reads.append(a) or real(*a)
+        self.addCleanup(setattr, toolset.project, "_pf_read", real)
+        first = agent.board.digests(DAY)[0][0]["digest"]
+        self.assertEqual(agent.board.digests(DAY)[0][0]["digest"], first)
+        self.assertEqual(len(reads), 1)
+        agent.board._SEEN.update(loaded=False, entries={})           # another start of Eustace: the kept file answers
+        self.assertEqual(agent.board.digests(DAY)[0][0]["digest"], first)
+        self.assertEqual(len(reads), 1)
+        self.assertEqual(agent.board.digests(DAY + dt.timedelta(days=1))[0][0]["digest"]["actions"][0]["overdue"], 22)     # a new day
+        self.assertEqual(len(reads), 2)
+        record = os.path.join(folder, "PROJECT.md")
+        with open(record, encoding="utf-8") as f:
+            text = f.read()
+        put(record, text.replace("| A-03 | Book the room | Me | | 2026-12-10 | Open |", "| A-03 | Book the room | Me | | 2026-12-10 | Closed |"))
+        day2 = DAY + dt.timedelta(days=1)
+        self.assertNotIn("A-03", [a["id"] for a in agent.board.digests(day2)[0][0]["digest"]["actions"]])                # the record was saved
+        self.assertEqual(len(reads), 3)
+        put(os.path.join(folder, "a brand new memo.docx"), "")
+        self.assertEqual(agent.board.digests(day2)[0][0]["digest"]["unfiled"], ["a brand new memo.docx"])                # a file arrived
+        self.assertEqual(len(reads), 4)
+
+    def test_a_broken_kept_file_is_no_trouble(self):
+        self.busy()
+        for junk in ("{not json", "[1, 2]", '{"x": 3, "y": {"digest": 4}, "z": {"digest": {}, "stamp": []}}'):
+            put(agent.board._seen_path(), junk)
+            agent.board._SEEN.update(loaded=False, entries={})
+            self.assertEqual(agent.board.digests(DAY)[0][0]["digest"]["flag"], "RED")
+            with open(agent.board._seen_path(), encoding="utf-8") as f:
+                self.assertEqual(len(json.load(f)), 1)
+
+    def test_a_record_that_cannot_be_read_is_one_projects_line(self):
+        make_project(self.kept, "Alpha", text="---\nproject: {name}\n---\n\n## Notes\n| A | B |\n| --- |\n| 1 | 2 | 3 |\n")
+        put(os.path.join(self.kept, "Bravo", "PROJECT.md"), "---\nproject: Bravo\n")       # the block at the top never closes
+        self.busy("Charlie")
+        make_project(self.kept, "Delta")
+        self.busy("Echo")
+        real = toolset.project._pf_facts
+        toolset.project._pf_facts = lambda meta, *a: 1 / 0 if meta.get("project") == "Delta" else real(meta, *a)
+        self.addCleanup(setattr, toolset.project, "_pf_facts", real)
+        projects = agent.board.digests(DAY)[0]
+        self.assertIn("3 cells under the 2 column headers", projects[0]["digest"]["error"])
+        self.assertIn("division by zero", projects[3]["digest"]["error"])
+        self.assertEqual([p["digest"].get("flag") for p in projects if p["name"] in ("Charlie", "Echo")], ["RED", "RED"])
+        found = agent.board.today(DAY, meetings=False)
+        self.assertEqual([name for name, _ in found["problems"]], [p["name"] for p in projects if p["digest"] and p["digest"].get("error")])
+        self.assertEqual(found["problems"][1], ("Bravo", "The record cannot be read: the block at the top that starts with --- has no closing --- line."))
+        self.assertEqual([name for name, _ in found["problems"]], ["Alpha", "Bravo", "Delta"])
+        self.assertTrue(found["overdue"])
+
+    def test_text_from_a_record_is_shown_with_nothing_hidden_in_it(self):
+        make_project(self.kept, "Alpha", text=BUSY.replace("Get the quote", "Get\x1b[2J the \u202equote").replace("J. Doe", "J.\u200bDoe"))
+        a = agent.board.digests(DAY)[0][0]["digest"]["actions"][0]
+        self.assertNotIn("\x1b", a["task"])
+        self.assertNotIn("\u202e", a["task"])
+        self.assertNotIn("\u200b", a["who"])
+
+    def test_a_drive_that_is_gone_keeps_what_was_last_seen(self):
+        self.busy()
+        other = os.path.join(self.ws, "Shared")
+        make_project(other, "Zulu")
+        keep_in(self.kept, other)
+        self.assertEqual([p["name"] for p in agent.board.digests(DAY)[0]], ["Alpha", "Zulu"])
+        real = os.listdir
+
+        def listdir(path="."):
+            if os.path.normcase(str(path)) == os.path.normcase(other):
+                raise OSError("the drive is not connected")
+            return real(path)
+        os.listdir = listdir
+        self.addCleanup(setattr, os, "listdir", real)
+        later = DAY + dt.timedelta(days=2)
+        projects, unread = agent.board.digests(later)
+        self.assertEqual(unread, [other])
+        self.assertEqual([(p["name"], p["number"], p["as_of"]) for p in projects], [("Alpha", 1, ""), ("Zulu", 0, "2026-12-07")])
+        self.assertEqual(agent.board.digests(later)[0][1]["as_of"], "2026-12-07")       # and again: it was not forgotten by being shown
+        self.assertIn(("Zulu", "its folder cannot be reached now (last seen 2026-12-07)"), agent.board.today(later, meetings=False)["problems"])
+        self.assertEqual(agent.board.board(later)["rows"][1]["as_of"], DAY)
+        os.listdir = real
+        self.assertEqual([(p["name"], p["as_of"]) for p in agent.board.digests(later)[0]], [("Alpha", ""), ("Zulu", "")])
+
+    def test_a_project_that_is_deleted_or_no_longer_kept_is_forgotten(self):
+        self.busy()
+        self.busy("Bravo")
+        agent.board.digests(DAY)
+        keep_in()
+        self.assertEqual(agent.board.digests(DAY), ([], []))
+        with open(agent.board._seen_path(), encoding="utf-8") as f:
+            self.assertEqual(json.load(f), {})
+
+
+class TodayTests(BoardCase):
+    def test_each_thing_is_in_the_list_it_belongs_to(self):
+        self.busy()
+        make_project(self.kept, "Bravo")       # A-01 six days late with the vendor, A-02 mine on the 20th
+        put(os.path.join(self.kept, "Charlie", "Charlie Tracker.xlsx"), "")
+        put(os.path.join(self.kept, "Alpha", "loose one.txt"), "")
+        found = agent.board.today(DAY, meetings=False)
+        self.assertEqual(what(found["overdue"]), ["A-01 Get the quote", "A-01 Get the quote", "Step 2, Design"])
+        self.assertEqual([(i["project"], i["days"], i["mine"], i["who"]) for i in found["overdue"]],
+                         [("Alpha", 21, False, "J. Doe"), ("Bravo", 6, False, "J. Doe"), ("Alpha", 3, False, "R. Roe")])
+        self.assertEqual(what(found["due_today"]), ["A-02 Sign the scope"])
+        self.assertEqual(what(found["week"]), ["A-03 Book the room", "Step 3, Install"])
+        self.assertEqual([i["days"] for i in found["week"]], [3, 5])
+        self.assertEqual([(i["what"], i["days"]) for i in found["waiting"]], [("A-04 Approve the drawings", 27)])     # A-01 is overdue: said once
+        self.assertEqual(found["unfiled"], [("Alpha", 1)])
+        self.assertEqual(found["not_set_up"], ["Charlie"])
+        self.assertEqual((found["problems"], found["meetings"], found["day"]), ([], None, DAY))
+        self.assertEqual(found["overdue"][0]["number"], 1)
+        self.assertEqual(found["overdue"][1]["folder"], os.path.join(self.kept, "Bravo"))
+
+    def test_the_edges_of_the_week(self):
+        rows = "".join(f"| B-{n:02d} | Day {n} | Me | | {DAY + dt.timedelta(days=n)} | Open | 2026-12-01 |\n" for n in (-1, 0, 1, 7, 8))
+        make_project(self.kept, "Alpha", text="---\nproject: {name}\n---\n\n## Action Tracker\n| ID | Task | Ball In Whose Court? | POC | Suspense | Status | Opened |\n"
+                                              "| --- | --- | --- | --- | --- | --- | --- |\n" + rows)
+        found = agent.board.today(DAY, meetings=False)
+        self.assertEqual(what(found["overdue"]), ["B--1 Day -1"])
+        self.assertEqual(what(found["due_today"]), ["B-00 Day 0"])
+        self.assertEqual(what(found["week"]), ["B-01 Day 1", "B-07 Day 7"])
+
+    def test_with_no_projects_every_list_is_empty(self):
+        keep_in()
+        found = agent.board.today(DAY, meetings=False)
+        self.assertFalse(any(found[k] for k in ("overdue", "due_today", "waiting", "week", "unfiled", "problems", "not_set_up")))
+
+    def test_the_calendar_is_left_alone_unless_outlook_is_already_open(self):
+        calls = []
+
+        class Client:
+            @staticmethod
+            def GetActiveObject(name):
+                calls.append(name)
+                raise OSError("Operation unavailable")
+
+            @staticmethod
+            def Dispatch(name):
+                raise AssertionError("Outlook must never be started for this")
+        real = toolset.files._need
+        toolset.files._need = lambda module, feature: Client
+        self.addCleanup(setattr, toolset.files, "_need", real)
+        self.assertIsNone(agent.board.meetings_today())
+        self.assertEqual(calls, ["Outlook.Application"])
+
+        class Folder:
+            pass
+
+        class App:
+            def GetNamespace(self, kind):
+                return self
+
+            def GetDefaultFolder(self, number):
+                calls.append(number)
+                return Folder()
+        Client.GetActiveObject = staticmethod(lambda name: App())
+        events, real_events = [("2026-12-07 13:00", "- 2026-12-07 13:00 to 2026-12-07 14:00 (Busy): **Design\x1b review** @ Room 2"),
+                               ("2026-12-07 09:00", "- 2026-12-07 09:00 to 2026-12-07 09:30 (Busy): **Stand-up**")], toolset.outlook._calendar_events
+        toolset.outlook._calendar_events = lambda folder, start, end, limit: (events, 0)
+        self.addCleanup(setattr, toolset.outlook, "_calendar_events", real_events)
+        found = agent.board.meetings_today()
+        self.assertEqual(calls[-1], 9)
+        self.assertEqual(found[0], "2026-12-07 09:00 to 2026-12-07 09:30 (Busy): Stand-up")
+        self.assertNotIn("\x1b", found[1])
+        saved = core.env.DEV_MODE
+        core.env.DEV_MODE = True
+        self.addCleanup(setattr, core.env, "DEV_MODE", saved)
+        self.assertIsNone(agent.board.meetings_today())
+
+
+class BoardTests(BoardCase):
+    def test_a_row_per_project_in_the_order_project_numbers_them(self):
+        alpha = self.busy()
+        make_project(self.kept, "Bravo")
+        put(os.path.join(self.kept, "Charlie", "Charlie Tracker.xlsx"), "")
+        make_project(self.kept, "Delta", text="---\nproject: {name}\n---\n\n## Timeline & History\n| Date | Milestone |\n| --- | --- |\n| 2026-12-05 | Started |\n")
+        os.chdir(alpha)
+        agent.sessions.save_session([{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}], name="one", quiet=True)
+        os.chdir(self.ws)
+        agent.sessions.save_session([{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}], name="two", quiet=True)
+        found = agent.board.board(DAY, here=os.path.join(alpha))
+        rows = found["rows"]
+        self.assertEqual([(r["number"], r["name"], r["set_up"], r["here"], r["chats"]) for r in rows],
+                         [(1, "Alpha", True, True, 1), (2, "Bravo", True, False, 0), (3, "Charlie", False, False, 0), (4, "Delta", True, False, 0)])
+        self.assertEqual([p["name"] for p in agent.projects.find_projects()[0]], [r["name"] for r in rows])
+        self.assertEqual((rows[0]["flag"], rows[0]["open"], rows[0]["overdue"], rows[0]["next"]["id"], rows[0]["date"]),
+                         ("RED", 5, 1, "A-01", (DAY, "A-02 Sign the scope")))
+        self.assertEqual((rows[1]["next"]["id"], rows[1]["date"][0]), ("A-01", dt.date(2026, 12, 20)))
+        self.assertNotIn("flag", rows[2])
+        self.assertEqual((rows[3]["flag"], rows[3]["open"], rows[3]["next"], rows[3]["date"], rows[3]["idle"]), ("GREEN", 0, None, None, 2))
+        self.assertEqual(found["no_project"], 1)
+
+    def test_the_action_to_look_at(self):
+        pick = lambda *acts: agent.board._next_action({"actions": [dict(zip(("id", "due", "overdue"), a)) for a in acts]})
+        self.assertIsNone(pick())
+        self.assertEqual(pick(("a", "", 0), ("b", "2026-12-20", 0), ("c", "2026-12-10", 0))["id"], "c")
+        self.assertEqual(pick(("a", "2026-12-01", 6), ("b", "2026-11-01", 36), ("c", "2026-12-10", 0))["id"], "b")
+        self.assertEqual(pick(("a", "", 0), ("b", "when able", 0))["id"], "a")
+
+
+class PageTests(BoardCase):
+    def test_a_projects_page(self):
+        alpha = self.busy()
+        os.chdir(alpha)
+        agent.sessions.save_session([{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}], name="one", quiet=True)
+        found = agent.board.page(alpha, DAY)
+        self.assertEqual((found["name"], found["record"], found["old_name"]), ("Alpha", os.path.join(alpha, "PROJECT.md"), False))
+        self.assertEqual(found["digest"]["flag"], "RED")
+        self.assertEqual([n for n, _ in found["chats"]], [1])
+        self.assertEqual(found["next_date"], (DAY, "A-02 Sign the scope"))
+
+    def test_a_project_kept_nowhere_has_a_page_too_and_is_not_remembered(self):
+        away = make_project(os.path.join(self.ws, "Elsewhere"), "Solo", record_name="_project.md")
+        found = agent.board.page(away, DAY)
+        self.assertEqual((found["name"], found["old_name"], found["digest"]["flag"]), ("Solo", True, "AMBER"))
+        self.assertIsNone(agent.board.page(self.ws, DAY))
+        self.assertFalse(os.path.exists(agent.board._seen_path()) and "Solo" in open(agent.board._seen_path(), encoding="utf-8").read())
+
+
+class CommandTests(BoardCase):
+    def run_command(self, line):
+        with typed():
+            return ui.startscreen._submit(new_state(), line)
+
+    def lines(self):
+        return [" ".join(line.split()) for line in output().splitlines()]
+
+    def test_today(self):
+        self.busy()
+        make_project(self.kept, "Bravo")
+        self.assertIsNone(self.run_command("/today"))
+        lines = self.lines()
+        self.assertIn("Today Monday 7 December", lines)
+        self.assertEqual(lines[lines.index("Overdue (3)") + 1], "21 days late A-01 Get the quote J. Doe 1. Alpha")
+        self.assertEqual(lines[lines.index("Due today (1)") + 1], "today A-02 Sign the scope you 1. Alpha")
+        self.assertEqual(lines[lines.index("Waiting on others (1)") + 1], "27 days A-04 Approve the drawings R. Roe 1. Alpha")
+        self.assertEqual(lines[lines.index("Next 7 days (2)") + 1], "Thu 10 Dec A-03 Book the room you 1. Alpha")
+        self.assertNotIn("Meetings today", " ".join(lines))
+
+    def test_today_with_nothing_due_and_with_no_folder(self):
+        make_project(self.kept, "Delta", text="---\nproject: {name}\n---\n\n## Timeline & History\n| Date | Milestone |\n| --- | --- |\n| 2026-12-05 | Started |\n")
+        self.run_command("/today")
+        self.assertIn("Nothing is overdue", output())
+        keep_in()
+        self.run_command("/today")
+        self.assertIn("/project folder <folder>", output())
+
+    def test_the_board(self):
+        alpha = self.busy()
+        put(os.path.join(alpha, "loose one.txt"), "")
+        make_project(self.kept, "Bravo", record_name="_project.md")
+        self.run_command("/projects")
+        lines = self.lines()
+        self.assertIn("# Project Status Open Look at Next date Unfiled Chats", lines)
+        self.assertIn("1 Alpha RED 5, 1 late A-01 Get the quote (J. Doe, 21 days late) today 1", lines)
+        self.assertIn("2 Bravo AMBER 2, 1 late A-01 Get the quote (J. Doe, 6 days late) Sun 20 Dec", lines)
+        self.assertIn("1 record still called _project.md.", " ".join(lines))
+
+    def test_a_long_board_fits_a_narrow_window(self):
+        for n in range(30):
+            make_project(self.kept, f"Project with a very long name number {n:02d} that goes on")
+        saved = core.term.console.width
+        core.term.console.width = 60
+        self.addCleanup(setattr, core.term.console, "width", saved)
+        self.run_command("/projects")
+        rows = [line for line in output().splitlines() if "AMBER" in line]
+        self.assertEqual(len(rows), 30)
+        self.assertTrue(all(len(line.rstrip()) <= 60 for line in output().splitlines()))
+        self.assertTrue(all(line.split()[0].isdigit() and line.rstrip().endswith("Sun 20 Dec") for line in rows), rows[:2])     # the ends are kept
+        self.run_command("/today")
+        late = [line for line in output().splitlines() if "days late" in line]
+        self.assertEqual(len(late), ui.commands.TODAY_MAX_ROWS)
+        self.assertTrue(all(len(line.rstrip()) <= 60 and line.strip().startswith("6 days late  A-01") for line in late), late[:2])
+        self.assertIn("and 18 more", output())
+
+    def test_the_page_of_the_project_eustace_is_in(self):
+        alpha = self.busy()
+        put(os.path.join(alpha, "loose one.txt"), "")
+        os.chdir(os.path.join(alpha))
+        self.run_command("/project")
+        lines = self.lines()
+        self.assertIn("Alpha RED A-01 is 21 days past suspense", lines)
+        self.assertIn("Last logged Wed 2 Dec: Kickoff held, minutes in kickoff-minutes.docx", lines)
+        self.assertEqual(lines[lines.index("Yours (3)") + 1:lines.index("Yours (3)") + 4],
+                         ["today A-02 Sign the scope", "Thu 10 Dec A-03 Book the room", "Mon 1 Mar 2027 A-06 Far off thing"])
+        self.assertEqual(lines[lines.index("With others (2)") + 1], "21 days late A-01 Get the quote J. Doe, 35 days")
+        self.assertEqual(lines[lines.index("Schedule (1 of 4 steps done)") + 1:lines.index("Schedule (1 of 4 steps done)") + 3],
+                         ["3 days late Step 2, Design R. Roe", "ends Sat 12 Dec Step 3, Install Vendor"])
+        self.assertIn("Unfiled (1) loose one.txt", lines)
+
+    def test_markup_in_a_record_is_printed_not_obeyed(self):
+        make_project(self.kept, "Alpha", text=BUSY.replace("Get the quote", "Get [bold red]the[/] [link=http://x]quote").replace("J. Doe", "[/dim]"))
+        os.chdir(os.path.join(self.kept, "Alpha"))
+        for line in ("/project", "/projects", "/today"):
+            self.run_command(line)
+            self.assertIn("Get [bold red]the[/] [link=http://x]quote", " ".join(self.lines()), line)
+
+
+if __name__ == "__main__":
+    unittest.main()

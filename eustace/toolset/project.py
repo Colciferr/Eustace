@@ -1022,6 +1022,28 @@ def _pf_money_close(a: int, b: int) -> bool:
     return (len(x) == len(y) and sum(i != j for i, j in zip(x, y)) <= 2) or abs(a - b) * 10 <= max(a, b)
 
 
+def _pf_not_a_document(name: str) -> bool:
+    """True for a file that is nobody's document: hidden, an Office lock file, or one Windows keeps for itself."""
+    return name.startswith((".", "~$")) or ":" in name or name.lower() in ("desktop.ini", "thumbs.db")
+
+
+def _pf_loose(folder: str, tracker: str) -> list[str]:
+    """The loose files in a project's root, by name: what _pf_documents gives as its second list, from one look
+    at the root alone."""
+    skip = {os.path.normcase(PF_NAME), os.path.normcase(PF_OLD_NAME), os.path.normcase(tracker)}
+    try:
+        return sorted(n for n in os.listdir(folder) if os.path.isfile(os.path.join(folder, n)) and not _pf_not_a_document(n) and os.path.normcase(n) not in skip)
+    except OSError:
+        return []
+
+
+def _pf_unlogged(tables: list[_PfTable], loose: list[str]) -> list[str]:
+    """The loose files that the record names nowhere, by whole name or by a name long enough to mean something."""
+    text = toolset.tracker._xl_norm(_pf_render({}, [], tables))
+    stem = lambda n: toolset.tracker._xl_norm(os.path.splitext(n)[0])
+    return [n for n in loose if toolset.tracker._xl_norm(n) not in text and (len(stem(n)) < 6 or stem(n) not in text)]      # a short name is in any text
+
+
 def _pf_documents(folder: str, skip: set[str]) -> tuple[list[str], list[str]]:
     """(the documents under a project folder that the check reads, the loose files in its root), as paths from
     the folder. Hidden files, Office lock files, the record and the tracker are neither."""
@@ -1032,7 +1054,7 @@ def _pf_documents(folder: str, skip: set[str]) -> tuple[list[str], list[str]]:
         dirs[:] = sorted(d for d in dirs if not d.startswith((".", "~"))) if depth < PF_CHECK_DEPTH else []
         for name in sorted(names):
             path = name if rel == "." else os.path.join(rel, name)
-            if name.startswith((".", "~$")) or ":" in name or name.lower() in ("desktop.ini", "thumbs.db") or os.path.normcase(path) in skip:
+            if _pf_not_a_document(name) or os.path.normcase(path) in skip:
                 continue
             if depth == 0:
                 loose.append(path)
@@ -1101,9 +1123,7 @@ def _pf_show_check(folder: str, f: dict, tracker: str) -> list[str]:
             found.append(f"Figure: the record has ${cents / 100:,.2f} ({where}). No document in the folder states that figure."
                          + (" Close to it: " + "; ".join(f"${c / 100:,.2f} in {names(c)}" for c in close) + "." if close else "")
                          + " Read the source, correct the record if it is wrong, and tell the user either way.")
-    text = toolset.tracker._xl_norm(_pf_render({}, [], tables))
-    stem = lambda n: toolset.tracker._xl_norm(os.path.splitext(n)[0])
-    unlogged = [n for n in loose if toolset.tracker._xl_norm(n) not in text and (len(stem(n)) < 6 or stem(n) not in text)]      # a short name is in any text
+    unlogged = _pf_unlogged(tables, loose)
     if unlogged:
         found.append(f"Not logged: {len(unlogged)} file(s) in the project root are not named anywhere in the record: {'; '.join(unlogged[:20])}"
                      + (" ..." if len(unlogged) > 20 else "") + ". Read each, log what it changes with update_project (name the file in the "

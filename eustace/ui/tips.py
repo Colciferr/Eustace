@@ -330,6 +330,8 @@ COMMANDS: dict[str, tuple[str, typing.Callable[[dict, str], str | None]]] = {
     "/status": ("Model, folder, session and token estimate", ui.commands._cmd_status),
     "/cd": ("Work in another folder: /cd [folder], ~ for your own, - for the one before", ui.commands._cmd_cd),
     "/project": ("Your projects: /project [number or name] works in one, /project help has the rest", ui.commands._cmd_project),
+    "/projects": ("All your projects, one row each: status, what to look at, next date", ui.commands._cmd_projects),
+    "/today": ("What is overdue, due or waiting across your projects", ui.commands._cmd_today),
     "/new": ("Start a new conversation on a clean screen (this one stays saved)", ui.commands._cmd_new),
     "/save": ("Save this conversation under a name: /save [name]", ui.commands._cmd_save),
     "/resume": ("Go back to an earlier conversation: pick from the list, or /resume [name or number]", ui.commands._cmd_resume),
