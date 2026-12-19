@@ -694,6 +694,57 @@ class ActivityScreenTests(WholeSittingTests):
         self.assertNotIn('data-send="/undo"', wv.PAGE)                                          # the top row's Undo is this screen now
 
 
+class SkillsScreenTests(WholeSittingTests):
+    """The Skills screen: each loaded skill with what it asks for, run by its typed shortcut."""
+
+    test_start_screen_request_reply_and_exit = test_an_approval_is_a_card_and_its_answer_writes_the_file = None
+    get = HomeTests.get
+
+    def test_a_skill_shows_what_it_asks_for_and_runs_as_its_typed_shortcut(self):
+        from test_skills import make_skill, user_root, with_parameters
+        client = ScriptedClient([text("Memo written.")])
+        with sandbox(client=client, approval=RecordingApproval()) as (ws, home):
+            with_parameters(make_skill(user_root(home), "memo", description="Writes a memo <b>fast</b>.", body="Write the memo."))
+            make_skill(user_root(home), "plain")
+            os.makedirs(os.path.join(user_root(home), "broken"))
+            with open(os.path.join(user_root(home), "broken", "SKILL.md"), "w", encoding="utf-8") as f:
+                f.write("no frontmatter here")
+            view, page = self.sitting()
+            page.until(lambda s: s["mode"] == "input")
+            status, got = self.get(view, "skills")
+            self.assertEqual(status, 200)
+            memo, plain = sorted(got["skills"], key=lambda s: s["name"])
+            self.assertEqual((memo["name"], memo["description"], plain["parameters"]), ("memo", "Writes a memo <b>fast</b>.", []))
+            self.assertEqual(memo["parameters"], [
+                {"label": "Kind", "ask": "Which kind of document?", "options": ["Official memorandum", "Talking paper", "Read-ahead, no talking"], "default": "", "required": True},
+                {"label": "For", "ask": "Who is it for?", "options": [], "default": "the commander", "required": False},
+                {"label": "Source notes", "ask": "Source notes", "options": [], "default": "", "required": False}])
+            self.assertEqual([p["name"] for p in got["problems"]], ["broken"])
+            self.assertTrue(got["problems"][0]["why"])
+            for what in ("skills/memo", "skills/x"):
+                self.assertEqual(self.get(view, what)[0], 404, what)
+            self.assertEqual(page.post("skills", {"run": "memo"}), 400)
+            self.assertEqual(client.requests, [])
+            page.post("send", {"text": "/memo Kind: Talking paper\nFor: the commander"})     # what the form's Run button types
+            page.until(lambda s: s["mode"] == "input" and "Memo written." in page.html())
+            asked = client.requests[-1]["messages"][-1]["content"]
+            self.assertTrue(asked.startswith("[Skill "), asked[:80])
+            self.assertTrue(asked.endswith("Kind: Talking paper\nFor: the commander"), asked[-120:])
+            self.assertEqual(page.state["mode"], "input")                                     # no question was asked: the details were given
+            page.post("send", {"text": "/exit"})
+            self.ended()
+
+    def test_the_form_types_the_shortcut_and_nothing_else(self):
+        script = wv.PAGE.split("function drawSkills")[1].split("let screen =")[0]
+        self.assertNotIn("innerHTML", script)
+        self.assertIn('send("/" + run.dataset.skill + (lines.length ? " " + lines.join("\\n") : ""))', wv.PAGE)
+        self.assertIn('i.value.replace(/\\s+/g, " ").trim()', wv.PAGE)                         # an answer stays on its one line
+        self.assertIn("input.maxLength = 500", script)
+        self.assertIn('run.disabled = fields.some(p => p.required && !p.default)', script)
+        self.assertNotIn('id="theme"', wv.PAGE)                                                # light or dark is chosen on Settings now
+        self.assertIn("data-theme-switch", wv.PAGE.replace("dataset.themeSwitch", "data-theme-switch"))
+
+
 class QuestionTests(WindowCase):
     def test_a_choice_a_typed_line_and_backing_out(self):
         got = []
