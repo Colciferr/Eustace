@@ -148,19 +148,27 @@ class NoWindow(Exception):
     run, so the session can be run in another view instead."""
 
 
-VIEWS = ("textual", "classic", "window")
+VIEWS = ("window", "textual", "classic")   # the first is the one shown when nothing says otherwise
 _TEXTUAL: dict = {"failed": None, "told": False}   # why Textual could not be loaded, once that has failed; whether the user was told
 _WINDOW: dict = {"failed": None, "told": False}    # the same for the view in an Edge window
 
 
-def view_wanted() -> str:
-    """Which view to show: "textual" (the default), "classic" (the prompt_toolkit one) or "window" (a window of
-    its own, in Microsoft Edge: eustace/ui/window_view.py). config.json "view" says which; EUSTACE_VIEW in the
-    environment overrides it for one run, and so does starting Eustace with --edge."""
+def _view_asked() -> str:
+    """The view the user named, or "" when nothing names one: --edge or --terminal on the command line, else
+    EUSTACE_VIEW in the environment, else "view" in config.json."""
     if "--edge" in core.flags._ARGS:
         return "window"
+    if "--terminal" in core.flags._ARGS:
+        return "textual"
     value = os.environ.get("EUSTACE_VIEW", "").strip().lower() or str(core.config._read_config().get("view", "")).strip().lower()
-    return value if value in VIEWS else VIEWS[0]
+    return value if value in VIEWS else ""
+
+
+def view_wanted() -> str:
+    """Which view to show: "window" (a window of its own, in Microsoft Edge: eustace/ui/window_view.py), which is
+    the one shown when nothing says otherwise; "textual", the view in the terminal; or "classic", the older
+    prompt_toolkit one. See _view_asked for who says."""
+    return _view_asked() or VIEWS[0]
 
 
 def _view_class() -> type[View]:
@@ -191,6 +199,8 @@ def _fallback_notice() -> str:
     """What to tell the user, once, when a view is shown only because the one asked for did not start; else ""."""
     if _WINDOW["failed"] is not None and not _WINDOW["told"]:
         _WINDOW["told"] = True
+        if not _view_asked() and "not found" in _WINDOW["failed"]:
+            return ""   # nobody asked for the window and this PC has no Edge: the terminal view is simply the view here
         return ("[yellow]Eustace could not open its own window, so it is here instead.[/yellow]\n"
                 f"[dim]Why: {escape(_WINDOW['failed'])}\nEverything works here too.[/dim]")
     if _TEXTUAL["failed"] is None or _TEXTUAL["told"]:

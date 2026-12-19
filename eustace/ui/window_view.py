@@ -208,6 +208,45 @@ def project_data(number: int) -> dict | None:
             "digest": page["digest"], "chats": chats, "next_date": page["next_date"]}
 
 
+def settings_data() -> dict:
+    """What the Settings screen shows: all of it is read, none of it is changed here. Each change is a typed
+    command the page sends (/model, /auto, /permissions remove N), so it runs by that command's own rules."""
+    clean = security.paths._visible_controls
+    rules = security.permissions._config_list("allow")
+    return {"version": core.base.VERSION, "model": core.models.MODEL, "service": core.backend.BACKEND_NAME,
+            "credits": service.limits.credits_label() or "", "api": service.limits.api_label(),
+            "auto": security.permissions.PERMISSION_MODE == "auto", "elevated": bool(security.permissions.ELEVATED),
+            "session": sorted(clean(str(t)) for t in getattr(security.paths.APPROVAL_HANDLER, "approved_tools", ())),
+            "rules": [{"n": n, "rule": clean(rule), "valid": bool(security.permissions._RULE_RE.match(rule))} for n, rule in enumerate(rules, start=1)],
+            "config": core.env.CONFIG_PATH, "view": ui.view._view_asked() or "window"}
+
+
+def _starts_on_home() -> bool:
+    """Whether the window opens on Home: it does when the user has at least one project."""
+    try:
+        return bool(agent.board.board()["rows"])
+    except Exception:
+        return False
+
+
+_SW_MINIMIZE, _SW_RESTORE = 6, 9
+
+
+def _console_window(show: int) -> None:
+    """Minimizes or restores the console window Eustace was started in, when that window is Eustace's own (the
+    desktop shortcut's, started with --window): the window in Edge is then the only one to look at. A console
+    the user typed "eustace" in is theirs and is left alone."""
+    if sys.platform != "win32" or "--window" not in core.flags._ARGS:
+        return
+    try:
+        import ctypes
+        handle = ctypes.windll.kernel32.GetConsoleWindow()
+        if handle:
+            ctypes.windll.user32.ShowWindow(handle, show)
+    except Exception:
+        pass
+
+
 # ---- what the page is told --------------------------------------------------------------------------
 
 class _Hub:
@@ -216,7 +255,7 @@ class _Hub:
     def __init__(self):
         self.lock = threading.RLock()
         self.state: dict = {"items": [], "status": None, "preview": "", "mode": "busy", "ask": None, "queued": [],
-                            "bar": {}, "ended": False, "commands": []}
+                            "bar": {}, "ended": False, "commands": [], "start": "talk"}
         self.pages: list[queue.Queue] = []
         self.ever = False            # a page has connected at some point
         self.empty_since = 0.0       # when the last page went
@@ -334,6 +373,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 self.events()
             elif where == "home":
                 self.json(home_data())
+            elif where == "settings":
+                self.json(settings_data())
             elif where is not None and where.startswith("project/") and where[8:].isascii() and where[8:].isdecimal() and len(where) < 20:
                 self.json(project_data(int(where[8:])))
             else:
@@ -737,11 +778,13 @@ class _WindowView(ui.view.View):
         serving = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True)
         serving.start()
         try:
-            self.hub.set(commands=[[name, entry[0]] for name, entry in ui.tips.COMMANDS.items()], bar=self._bar())
+            self.hub.set(commands=[[name, entry[0]] for name, entry in ui.tips.COMMANDS.items()], bar=self._bar(),
+                         start="home" if _starts_on_home() else "talk")
             self.launch(self.server.url)
             if not self.hub.connected.wait(CONNECT_SECONDS):
                 raise NoWindow(f"The window did not show within {CONNECT_SECONDS:.0f} seconds.")
             _console_note("Eustace is open in its own window. Close that window to end it.")
+            _console_window(_SW_MINIMIZE)
             self._thread = threading.Thread(target=self._worker, args=(work,), daemon=True)
             self._thread.start()
             while self._thread.is_alive():
@@ -761,6 +804,7 @@ class _WindowView(ui.view.View):
                 time.sleep(0.3)   # the page's last lines are on their way
         finally:
             self.closed = True
+            _console_window(_SW_RESTORE)
             self.server.shutdown()
             self.server.server_close()
 
@@ -875,6 +919,9 @@ body.home #scroll{display:none}
 button.row:hover{background:var(--raised);border-color:var(--line)}
 .row .what{color:var(--strong);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .row .more{color:var(--dim);font-size:.9em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.setrow{display:flex;gap:12px;align-items:center;justify-content:space-between}
+.setrow>div{min-width:0;overflow-wrap:anywhere}
+.setrow button{flex:0 0 auto}
 .late{color:var(--red)}.soon{color:var(--yellow)}.fine{color:var(--green)}
 .empty{color:var(--dim);padding:10px 14px}
 .dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:8px;background:var(--dim);flex:0 0 auto}
@@ -933,7 +980,7 @@ max-height:260px;overflow-y:auto;box-shadow:0 6px 24px rgba(0,0,0,.35);z-index:5
 <body>
 <div id="top">
   <span class="name"><b>&#10022;</b>Eustace</span>
-  <span id="tabs"><button id="tab-home">Home</button><button id="tab-talk" class="on">Conversation</button></span>
+  <span id="tabs"><button id="tab-home">Home</button><button id="tab-talk" class="on">Conversation</button><button id="tab-set">Settings</button></span>
   <button data-send="/new" title="Start a new conversation">New</button>
   <button data-send="/resume" title="Go back to an earlier conversation">Earlier</button>
   <button data-send="/undo" title="Take back the last request's file changes">Undo</button>
@@ -967,7 +1014,8 @@ max-height:260px;overflow-y:auto;box-shadow:0 6px 24px rgba(0,0,0,.35);z-index:5
 "use strict";
 const $ = id => document.getElementById(id);
 const base = location.pathname;
-let S = {items: [], status: null, preview: "", mode: "busy", ask: null, queued: [], bar: {}, ended: false, commands: []};
+let S = {items: [], status: null, preview: "", mode: "busy", ask: null, queued: [], bar: {}, ended: false, commands: [], start: "talk"};
+let opened = false;   // the first screen has been chosen
 let shownAsk = 0, sent = [], sentAt = -1, draft = "", pick = -1, lost = false;
 const GRACE = 400;   // milliseconds
 let lastMode = "";
@@ -1061,7 +1109,7 @@ function drawState() {
     : mode === "busy" ? "Eustace is working. What you send now joins at its next step" : "Ask Eustace, or type / for commands";
   for (const b of document.querySelectorAll("#top [data-send]")) b.disabled = mode !== "input";
   if ((menu || line) && document.body.classList.contains("home")) show("talk");
-  $("homehint").textContent = mode === "input" ? "" : "Eustace is working: opening a project waits until it is done.";
+  $("homehint").textContent = mode === "input" ? "" : "Eustace is working: the buttons here wait until it is done.";
   $("homehint").classList.toggle("on", mode !== "input");
   if (mode === "input" && lastMode !== "input" && document.body.classList.contains("home")) loadHome();
   lastMode = mode;
@@ -1071,7 +1119,12 @@ function drawState() {
 
 function apply(event) {
   const stick = nearEnd();
-  if (event.t === "all") { S = event.state; lost = false; drawAll(); drawBar(); drawState(); toEnd(); return; }
+  if (event.t === "all") {
+    S = event.state; lost = false; drawAll(); drawBar(); drawState(); toEnd();
+    // Eustace opens on Home when there are projects, unless a question is already waiting in the conversation
+    if (!opened) { opened = true; if (S.start === "home" && S.mode !== "menu" && S.mode !== "line" && !S.ended) show("home"); }
+    return;
+  }
   if (event.t === "item") {
     const at = S.items.findIndex(i => i.n === event.item.n);
     if (at < 0) S.items.push(event.item); else S.items[at] = event.item;
@@ -1272,19 +1325,55 @@ function drawProject(p) {
   }), "No saved conversations in this project yet."));
   cols.appendChild(left); cols.appendChild(right); root.appendChild(cols);
 }
+function line(label, value, button, command) {
+  const r = el("div", "row setrow"); const text = el("div"); text.appendChild(el("div", "more", label)); text.appendChild(el("div", "", value)); r.appendChild(text);
+  if (button) { const b = el("button", "", button); b.dataset.command = command; r.appendChild(b); }
+  return r;
+}
+function drawSettings(d) {
+  const root = $("homein"); root.textContent = "";
+  if (!d || d.error) { root.appendChild(el("div", "empty", "Settings could not be read" + (d ? ": " + d.error : "."))); return; }
+  root.appendChild(el("h1", "", "Settings"));
+  root.appendChild(el("div", "sub", "Eustace " + d.version + "  \u00b7  each button here types the command for you, so you see what it did in the conversation"));
+  const cols = el("div", "cols"), left = el("div", "pane"), right = el("div", "pane");
+  left.appendChild(group("Model and credits", null, [
+    line("Model (" + d.service + ")", d.model, "Choose", "/model"),
+    line("Credits", d.credits || "The service has not said yet", "What this session used", "/cost"),
+    line("API key", d.api, "Check it now", "/key")]));
+  left.appendChild(group("Eustace", null, [
+    line("What Eustace can do", "Examples of each kind of work", "Show", "/tips"),
+    line("Commands and keys", "Everything that can be typed or pressed", "Show", "/help"),
+    line("Version " + d.version, "To update, close Eustace and run: eustace --update"),
+    line("Where Eustace opens", d.view === "window" ? "In this window. eustace --terminal opens it in the terminal for one run." : "In this window for this run. Your settings name another view for the next start.")]));
+  const auto = d.elevated ? line("Auto mode", "Off, and not available while Eustace runs as Administrator")
+    : line("Auto mode", d.auto ? "On: file reads and writes, and commands that only look things up, run without asking" : "Off: Eustace asks before it writes a file or runs a command",
+           d.auto ? "Turn off" : "Turn on", d.auto ? "/auto off" : "/auto on");
+  const rows = [auto];
+  if (d.session.length) rows.push(line("Allowed until Eustace closes", d.session.join(", ")));
+  for (const rule of d.rules) rows.push(line(rule.valid ? "Never asks for" : "Not a valid rule, ignored", rule.rule, "Remove", "/permissions remove " + rule.n));
+  if (!d.rules.length) rows.push(line("Rules", "None. \u201cAlways allow\u201d on an approval adds one, and it shows here."));
+  right.appendChild(group("What Eustace may do without asking", d.rules.length || null, rows));
+  right.appendChild(el("div", "empty", "Rules are kept in " + d.config));
+  cols.appendChild(left); cols.appendChild(right); root.appendChild(cols);
+}
+let screen = "talk";
 function loadHome() {
-  const at = homeAt;
-  fetch(base + (at == null ? "home" : "project/" + at)).then(r => r.json()).then(data => { if (at === homeAt) (at == null ? drawHome : drawProject)(data); })
+  const at = homeAt, on = screen;
+  const what = on === "set" ? "settings" : at == null ? "home" : "project/" + at;
+  fetch(base + what).then(r => r.json()).then(data => { if (at === homeAt && on === screen) (on === "set" ? drawSettings : at == null ? drawHome : drawProject)(data); })
     .catch(() => {});
 }
 function show(tab) {
-  const home = tab === "home";
-  document.body.classList.toggle("home", home);
-  $("tab-home").classList.toggle("on", home); $("tab-talk").classList.toggle("on", !home);
-  if (home) loadHome(); else toEnd();
+  const side = tab !== "talk";
+  if (side && screen !== tab) $("homein").textContent = "";
+  screen = tab;
+  document.body.classList.toggle("home", side);
+  $("tab-home").classList.toggle("on", tab === "home"); $("tab-talk").classList.toggle("on", !side); $("tab-set").classList.toggle("on", tab === "set");
+  if (side) loadHome(); else toEnd();
 }
 $("tab-home").addEventListener("click", () => { homeAt = null; show("home"); });
 $("tab-talk").addEventListener("click", () => show("talk"));
+$("tab-set").addEventListener("click", () => show("set"));
 $("homein").addEventListener("click", e => {
   if (e.target.closest("#back")) { homeAt = null; return loadHome(); }
   const command = e.target.closest("[data-command]");

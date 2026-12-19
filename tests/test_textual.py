@@ -1010,7 +1010,9 @@ class ThemeAndChoiceTests(unittest.TestCase):
             sitting(waiting(None), script)
 
     def test_the_textual_view_is_the_one_shown_unless_the_other_is_asked_for_or_it_cannot_load(self):
-        with sandbox(), mock.patch.dict(os.environ, {"EUSTACE_VIEW": ""}), mock.patch.dict(ui.view._TEXTUAL, {"failed": None}):
+        # on a PC where the window in Edge cannot be shown (it is the first choice since 3.0.0: tests/test_window.py)
+        with sandbox(), mock.patch.dict(os.environ, {"EUSTACE_VIEW": ""}), mock.patch.dict(ui.view._TEXTUAL, {"failed": None}), \
+                mock.patch.dict(ui.view._WINDOW, {"failed": "Microsoft Edge was not found on this PC.", "told": True}):
             self.assertIs(ui.view._view_class(), tv._TextualView)
             core.config._update_config(view="classic")
             self.assertIs(ui.view._view_class(), ui.screen._Screen)
