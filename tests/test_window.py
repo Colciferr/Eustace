@@ -520,8 +520,56 @@ class InboxScreenTests(WholeSittingTests):
 
         def folder(ns, wanted):
             asked.append(threading.current_thread())
-            return types.SimpleNamespace(Items=Items([Item(n, *m) for n, m in enumerate(self.MAIL)]))
-        return [mock.patch.object(wv.toolset.outlook, "_get_outlook_ns", lambda: (object(), object())), mock.patch.object(wv.toolset.mailsetup, "_mail_folder", folder)]
+            return types.SimpleNamespace(Items=Items([Item(n, *m) for n, m in enumerate(self.DRAFTS if wanted == "Drafts" else self.MAIL)]))
+
+        def item(entry_id):
+            if not entry_id.startswith("00"):
+                raise RuntimeError("The item has been moved or deleted.")
+            return types.SimpleNamespace(Display=lambda: asked.append(("shown", entry_id)), Send=lambda: asked.append(("SENT", entry_id)))
+        ns = types.SimpleNamespace(GetItemFromID=item)
+        return [mock.patch.object(wv.toolset.outlook, "_get_outlook_ns", lambda: (object(), ns)), mock.patch.object(wv.toolset.mailsetup, "_mail_folder", folder)]
+
+    DRAFTS = [("2026-12-07 10:00:00", "RE: Outage window <script>x</script>", False), ("4501-01-01 00:00:00", "Never saved\x1b[2J", False)]
+
+    def test_drafts_are_listed_by_the_typed_command_and_opened_in_outlook_never_sent(self):
+        asked = []
+        with sandbox(client=ScriptedClient(), approval=RecordingApproval()), mock.patch.dict(ui.commands._DRAFTS_READ, {"at": ""}), \
+                mock.patch.object(ui.commands, "_DRAFTS", []), mock.patch.dict(ui.commands._INBOX_READ, {"at": ""}), mock.patch.object(ui.commands, "_INBOX", []):
+            for patch in self.outlook(asked):
+                patch.start()
+                self.addCleanup(patch.stop)
+            view, page = self.sitting()
+            page.until(lambda s: s["mode"] == "input")
+            got = self.get(view, "inbox")[1]
+            self.assertEqual((got["drafts"], got["drafts_at"], asked), ([], "", []))
+            page.post("send", {"text": "/drafts 1"})
+            page.until(lambda s: s["mode"] == "input" and "There is no draft 1 in the list" in page.html())
+            page.post("send", {"text": "/drafts"})
+            page.until(lambda s: s["mode"] == "input" and "2 waiting in Outlook" in page.html())
+            got = self.get(view, "inbox")[1]
+            self.assertRegex(got["drafts_at"], r"^\d\d:\d\d$")
+            self.assertEqual(got["read_at"], "")                                               # the inbox itself was not read
+            self.assertEqual(got["drafts"][0], {"n": 1, "when": "2026-12-07 10:00", "subject": "RE: Outage window <script>x</script>"})
+            self.assertEqual(got["drafts"][1]["when"], "")                                     # Outlook's date for "never": not shown
+            self.assertNotIn("\x1b", got["drafts"][1]["subject"])
+            self.assertNotIn("<script>x</script>", page.html())                                 # escaped in the conversation too
+            page.post("send", {"text": "/drafts 1"})
+            page.until(lambda s: s["mode"] == "input" and "Opened in Outlook" in page.html())
+            self.assertEqual([a for a in asked if isinstance(a, tuple)], [("shown", "00" + "AB" * 20)])
+            page.post("send", {"text": "/drafts 2"})
+            page.until(lambda s: s["mode"] == "input" and "The draft could not be opened" in page.html())
+            for slip in ("/drafts 3", "/drafts send 1", "/drafts 1 send"):
+                page.post("send", {"text": slip})
+            page.until(lambda s: s["mode"] == "input" and "to finish and send it yourself" in page.html())
+            self.assertEqual([a for a in asked if isinstance(a, tuple)], [("shown", "00" + "AB" * 20)])      # nothing else opened, nothing sent
+            self.assertTrue(all("_worker" in a.name for a in asked if isinstance(a, threading.Thread)))
+            self.assertEqual([a for a in asked if isinstance(a, str)], [])                      # neither sender nor body was touched
+            page.post("send", {"text": "/exit"})
+            self.ended()
+        self.assertIn('send("/drafts", true)', wv.PAGE)
+        self.assertIn('send("/drafts " + Number(draft.dataset.draft), true)', wv.PAGE)
+        with open(ui.commands.__file__, encoding="utf-8") as f:
+            self.assertNotIn(".Send(", f.read())
 
     def test_the_screen_shows_what_the_typed_command_listed_and_asks_outlook_nothing_itself(self):
         import test_connections as tc
