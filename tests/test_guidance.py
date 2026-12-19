@@ -104,6 +104,16 @@ class StarterSkillTests(unittest.TestCase):
         self.assertGreaterEqual(typed_commands, {"/today", "/projects", "/project", "/file", "/inbox", "/connections", "/remember", "/notes"})
         self.assertEqual(sorted(typed_commands - set(ui.tips.COMMANDS)), [])
 
+    def test_nothing_tells_eustace_to_mark_what_it_writes(self):
+        """2.32.1: no skill and no part of the instructions asks for a handling mark on what Eustace writes."""
+        for name in self.names():
+            with open(os.path.join(SKILLS_DIR, name, "SKILL.md"), encoding="utf-8") as f:
+                self.assertNotRegex(f.read(), r"(?i)\bCUI\b|portion.mark|handling (mark|label)", name)
+        with sandbox():
+            prompt = agent.trim.build_system_prompt()
+        self.assertNotIn("portion-mark", prompt)
+        self.assertIn("Do not add `(CUI)` or any other handling mark to what you write unless the user asks for one.", prompt)
+
     def test_skills_use_only_real_tools(self):
         for name in self.names():
             with open(os.path.join(SKILLS_DIR, name, "SKILL.md"), encoding="utf-8") as f:
