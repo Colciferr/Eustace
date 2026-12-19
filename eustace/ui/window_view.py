@@ -222,6 +222,37 @@ def settings_data() -> dict:
             "config": core.env.CONFIG_PATH, "view": ui.view._view_asked() or "window"}
 
 
+ACTIVITY_SHOWN = 40             # requests on the Activity screen
+
+
+def activity_data() -> dict:
+    """Every request that changed files in the last days (eustace/security/checkpoints.py keeps their earlier
+    versions), newest first: when, what was asked, and each file with its folder, its project, and whether it was
+    new. Nothing is undone from here: the screen's button types /undo list, which asks first."""
+    clean, projects = security.paths._visible_controls, {}
+
+    def project(folder: str) -> str:
+        if folder not in projects:
+            try:
+                found = agent.projects.project_of(folder)
+            except OSError:
+                found = ""
+            projects[folder] = clean(agent.projects.project_name(found)) if found else ""
+        return projects[folder]
+
+    this_run, entries = os.path.normcase(security.checkpoints._checkpoints_root()), []
+    for turn_dir, manifest in security.checkpoints.checkpoint_history(ACTIVITY_SHOWN):
+        files = []
+        for entry in manifest["files"]:
+            path = str(entry.get("path", ""))
+            folder = os.path.dirname(path)
+            files.append({"name": clean(os.path.basename(path)), "folder": clean(security.checkpoints._friendly_folder(folder)), "project": project(folder),
+                          "new": not entry.get("existed"), "gone": not os.path.exists(path)})
+        entries.append({"when": str(manifest.get("created", "")), "request": clean(toolset.plan._clean_line(str(manifest.get("request") or ""), 160)),
+                        "files": files, "this_run": os.path.normcase(turn_dir).startswith(this_run)})
+    return {"entries": entries, "days": security.checkpoints.CHECKPOINT_MAX_AGE_DAYS, "most": ACTIVITY_SHOWN}
+
+
 def inbox_data() -> dict:
     """The emails /inbox last listed in this sitting, each beside its project. Outlook is asked on the session's
     thread only, by the typed command /inbox; this reads what that left, and asks Outlook nothing."""
@@ -422,6 +453,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 self.json(home_data)
             elif where == "settings":
                 self.json(settings_data)
+            elif where == "activity":
+                self.json(activity_data)
             elif where == "inbox":
                 self.json(inbox_data)
             elif where == "connections":
@@ -1099,10 +1132,9 @@ max-height:260px;overflow-y:auto;box-shadow:0 6px 24px rgba(0,0,0,.35);z-index:5
 <body>
 <div id="top">
   <span class="name"><b>&#10022;</b>Eustace</span>
-  <span id="tabs"><button id="tab-home">Home</button><button id="tab-talk" class="on">Conversation</button><button id="tab-mail">Inbox</button><button id="tab-map">Connections</button><button id="tab-set">Settings</button></span>
+  <span id="tabs"><button id="tab-home">Home</button><button id="tab-talk" class="on">Conversation</button><button id="tab-mail">Inbox</button><button id="tab-map">Connections</button><button id="tab-log">Activity</button><button id="tab-set">Settings</button></span>
   <button data-send="/new" title="Start a new conversation">New</button>
   <button data-send="/resume" title="Go back to an earlier conversation">Earlier</button>
-  <button data-send="/undo" title="Take back the last request's file changes">Undo</button>
   <button data-send="/help" title="What Eustace can do">Help</button>
   <button id="details" title="Show what each action did">Details</button>
   <button id="theme" title="Light or dark colors">Light</button>
@@ -1514,12 +1546,34 @@ function drawInbox(d) {
   if (no.length) root.appendChild(group("No project found", no.length, no.map(m => mailRow(m, d))));
   if (d.emails.length && !d.projects.length) root.appendChild(el("div", "empty", "No project has a record yet, so there is nothing to sort into."));
 }
+function drawActivity(d) {
+  const root = $("homein"); root.textContent = "";
+  if (!d || d.error) { root.appendChild(el("div", "empty", "The activity could not be shown" + (d ? ": " + d.error : "."))); return; }
+  const head = el("div", "head"); head.appendChild(el("h1", "", "Activity"));
+  if (d.entries.length) { const undo = el("button", "", "Undo"); undo.dataset.command = "/undo list"; undo.title = "Lists what can be undone and asks which. Nothing is undone by this click."; head.appendChild(undo); }
+  root.appendChild(head);
+  root.appendChild(el("div", "sub", "Every request that changed a file in the last " + d.days + " days, newest first. Eustace keeps each file as it was before, so a request can be undone."));
+  if (!d.entries.length) { root.appendChild(el("div", "empty", "No file changes on record.")); return; }
+  for (const e of d.entries) {
+    const t = new Date(e.when), when = isNaN(t) ? "" : t.toLocaleString(undefined, {weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit"});
+    const rows = e.files.slice(0, 12).map(f => {
+      const r = el("div", "row setrow"), text = el("div");
+      text.appendChild(el("div", "what", f.name)); text.appendChild(el("div", "more", (f.project ? f.project + "  \u00b7  " : "") + f.folder)); r.appendChild(text);
+      r.appendChild(el("span", "more " + (f.gone ? "late" : f.new ? "fine" : ""), f.gone ? "no longer there" : f.new ? "new file" : "changed"));
+      return r;
+    });
+    if (e.files.length > 12) rows.push(el("div", "empty", "and " + (e.files.length - 12) + " more"));
+    const g = group(e.request ? "\u201c" + e.request + "\u201d" : "An earlier request", when + (e.this_run ? "" : "  \u00b7  an earlier run of Eustace"), rows);
+    root.appendChild(g);
+  }
+  if (d.entries.length >= d.most) root.appendChild(el("div", "empty", "Only the newest " + d.most + " requests are shown."));
+}
 let screen = "talk";
 function loadHome() {
   const at = homeAt, on = screen;
   if (on === "map") return loadMap();
-  const what = on === "set" ? "settings" : on === "mail" ? "inbox" : at == null ? "home" : "project/" + at;
-  fetch(base + what).then(r => r.json()).then(data => { if (at === homeAt && on === screen) (on === "set" ? drawSettings : on === "mail" ? drawInbox : at == null ? drawHome : drawProject)(data); })
+  const what = on === "set" ? "settings" : on === "mail" ? "inbox" : on === "log" ? "activity" : at == null ? "home" : "project/" + at;
+  fetch(base + what).then(r => r.json()).then(data => { if (at === homeAt && on === screen) (on === "set" ? drawSettings : on === "mail" ? drawInbox : on === "log" ? drawActivity : at == null ? drawHome : drawProject)(data); })
     .catch(() => {});
 }
 function show(tab) {
@@ -1527,7 +1581,7 @@ function show(tab) {
   if (side && screen !== tab && tab !== "map") $("homein").textContent = "";
   screen = tab;
   document.body.classList.toggle("home", side); document.body.classList.toggle("map", tab === "map");
-  for (const name of ["home", "talk", "mail", "map", "set"]) $("tab-" + name).classList.toggle("on", tab === name);
+  for (const name of ["home", "talk", "mail", "map", "log", "set"]) $("tab-" + name).classList.toggle("on", tab === name);
   if (side) loadHome(); else { measure(); toEnd(); }
 }
 $("tab-home").addEventListener("click", () => { homeAt = null; show("home"); });
@@ -1535,6 +1589,7 @@ $("tab-talk").addEventListener("click", () => show("talk"));
 $("tab-set").addEventListener("click", () => show("set"));
 $("tab-map").addEventListener("click", () => show("map"));
 $("tab-mail").addEventListener("click", () => show("mail"));
+$("tab-log").addEventListener("click", () => show("log"));
 $("homein").addEventListener("change", e => {   // a project chosen for an email: its buttons work once there is one
   const row = e.target.closest(".mailrow"); if (!row) return;
   for (const b of row.querySelectorAll("button")) b.disabled = !e.target.value || b.dataset.needs === "id";
