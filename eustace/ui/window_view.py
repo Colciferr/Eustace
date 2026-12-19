@@ -1,0 +1,1105 @@
+"""The view in a window of its own: a page in Microsoft Edge, served from this PC to this PC. Shown when
+config.json says "view": "window" or Eustace is started with --edge. This module is loaded only then
+(eustace/ui/view.py, _view_class); the rest of Eustace reaches the view through eustace/ui/view.py.
+
+How it is put together:
+  - a small web server from the standard library listens on 127.0.0.1 only, on a port the system picks. Every
+    address it answers starts with a key made for this run, and it answers only requests whose Host (and Origin,
+    when one is sent) is its own, so another page open in a browser cannot read or steer it;
+  - Edge is started with --app=<that address>: one window with no tabs and no address bar. Nothing is installed
+    and nothing leaves the PC: the page loads no file from anywhere else, and its content policy forbids it to;
+  - the page is a drawing of what this module holds (_Hub.state). Whatever changes is sent to the page as it
+    happens, over one long answer (server-sent events); a page that connects, or connects again, first gets the
+    whole of it. What the person does comes back as short POSTs.
+
+The session runs on one worker thread, exactly as under the other views. The server's threads never run any of
+it: they change the hub's state, or hand an answer to the worker that is waiting for one.
+
+Text from the conversation reaches the page as HTML made here: everything is escaped, and a reply's Markdown is
+turned into HTML with raw HTML switched off, so nothing a document or the model writes can become a script."""
+
+import collections
+import html
+import http.server
+import io
+import json
+import os
+import queue
+import secrets
+import shutil
+import socketserver
+import subprocess
+import sys
+import threading
+import time
+from markdown_it import MarkdownIt
+from rich.color import ColorType
+from rich.console import ConsoleDimensions
+from rich.markdown import Markdown
+from rich.padding import Padding
+from rich.text import Text
+
+from eustace import agent, core, security, service, toolset, ui
+
+WINDOW_SIZE = "1180,860"
+POST_LIMIT = 256 * 1024          # bytes of one message from the page
+SENT_LIMIT = 100_000             # characters of one typed message
+CONNECT_SECONDS = 20.0           # how long the window may take to show before Eustace gives up on it
+GONE_SECONDS = 6.0               # a page gone this long was closed, not reloaded
+BYE_SECONDS = 1.5                # the same, once the page has said it is going
+PREVIEW_SECONDS = 0.1            # a reply being streamed is sent again at most this often
+DEFAULT_COLUMNS = 96             # how wide prints are made until the page has said how wide it is
+COLUMN_RANGE = (40, 160)
+TOOL_MARK = "●"                  # a detail line that starts with this names an action (eustace/agent/loop.py prints it)
+_SINK = dict(force_terminal=True, color_system="truecolor", legacy_windows=False, highlight=False)
+
+
+NoWindow = ui.view.NoWindow
+
+
+# ---- finding and starting Edge ----------------------------------------------------------------------
+
+def find_edge() -> str | None:
+    """The path of msedge.exe (on a PC that is not Windows, of a Chromium browser, for working on Eustace)."""
+    if sys.platform == "win32":
+        import winreg
+        for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+            try:
+                with winreg.OpenKey(hive, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\msedge.exe") as key:
+                    path = winreg.QueryValueEx(key, None)[0]
+                if path and os.path.isfile(path):
+                    return path
+            except OSError:
+                pass
+        for root in ("ProgramFiles(x86)", "ProgramFiles", "LocalAppData"):
+            path = os.path.join(os.environ.get(root, ""), "Microsoft", "Edge", "Application", "msedge.exe")
+            if os.environ.get(root) and os.path.isfile(path):
+                return path
+        return None
+    for name in ("microsoft-edge", "microsoft-edge-stable", "google-chrome", "chromium", "chromium-browser"):
+        path = shutil.which(name)
+        if path:
+            return path
+    return None
+
+
+def open_window(url: str) -> None:
+    """Edge with one page and no tabs or address bar. When Edge is already running this hands the page to it
+    and returns at once, so the process started here is not something to wait on."""
+    edge = find_edge()
+    if edge is None:
+        raise NoWindow("Microsoft Edge was not found on this PC.")
+    try:
+        subprocess.Popen([edge, f"--app={url}", f"--window-size={WINDOW_SIZE}"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as e:
+        raise NoWindow(f"Microsoft Edge could not be started: {e}") from e
+
+
+# ---- what is printed, as HTML -----------------------------------------------------------------------
+
+def _markdown() -> MarkdownIt:
+    """Markdown to HTML with raw HTML off (whatever "<...>" a reply holds is shown as text) and no pictures
+    (the page may load nothing). A link opens outside the window."""
+    md = MarkdownIt("commonmark", {"html": False}).enable(["table", "strikethrough"]).disable("image")
+    plain = md.renderer.rules.get("link_open") or (lambda tokens, idx, options, env: md.renderer.renderToken(tokens, idx, options, env))
+
+    def link_open(tokens, idx, options, env):
+        href = str(tokens[idx].attrGet("href") or "")
+        if not href.lower().startswith(("http://", "https://", "mailto:")):
+            tokens[idx].attrSet("href", "#")
+        tokens[idx].attrSet("target", "_blank")
+        tokens[idx].attrSet("rel", "noopener noreferrer")
+        return plain(tokens, idx, options, env)
+
+    md.renderer.rules["link_open"] = link_open
+    return md
+
+
+_MD = _markdown()
+
+
+def reply_html(markdown: str) -> str:
+    try:
+        return _MD.render(ui.status._sym(markdown))
+    except Exception:
+        return f"<pre>{html.escape(markdown)}</pre>"
+
+
+def _color(color, prefix: str) -> tuple[str, str]:
+    """(class, style) for one of Rich's colors: the sixteen named ones take the theme's, any other is itself."""
+    if color is None or color.type == ColorType.DEFAULT:
+        return "", ""
+    if color.type in (ColorType.STANDARD, ColorType.EIGHT_BIT) and color.number is not None and color.number < 16:
+        return f"{prefix}{color.number}", ""
+    r, g, b = color.get_truecolor()
+    return "", f"{'color' if prefix == 'c' else 'background'}:#{r:02x}{g:02x}{b:02x}"
+
+
+def text_html(text: Text) -> str:
+    """Rich text as HTML: its characters escaped, its styles as spans."""
+    sink = core.term.Console(file=io.StringIO(), width=10_000, **_SINK)
+    out = []
+    for segment in text.render(sink):
+        chunk, style = html.escape(segment.text, quote=False), segment.style
+        if not chunk or style is None:
+            out.append(chunk)
+            continue
+        front, back = (style.bgcolor, style.color) if style.reverse else (style.color, style.bgcolor)
+        classes, rules = [], []
+        for color, prefix in ((front, "c"), (back, "b")):
+            name, rule = _color(color, prefix)
+            classes += [name] if name else []
+            rules += [rule] if rule else []
+        classes += [name for name, on in (("bold", style.bold), ("dim", style.dim), ("italic", style.italic),
+                                          ("under", style.underline), ("strike", style.strike)) if on]
+        if classes or rules:
+            attributes = (' class="' + " ".join(classes) + '"' if classes else "") + (' style="' + ";".join(rules) + '"' if rules else "")
+            chunk = f"<span{attributes}>{chunk}</span>"
+        link = style.link or ""
+        if link.lower().startswith(("http://", "https://")):
+            chunk = f'<a href="{html.escape(link)}" target="_blank" rel="noopener noreferrer">{chunk}</a>'
+        out.append(chunk)
+    return "".join(out)
+
+
+def _reply_of(objects):
+    """The Markdown text of a print that is one reply, else None."""
+    if len(objects) != 1:
+        return None
+    inner = objects[0].renderable if isinstance(objects[0], Padding) else objects[0]
+    return inner.markup if isinstance(inner, Markdown) else None
+
+
+def _names_action(objects) -> bool:
+    if not objects or not isinstance(objects[0], str):
+        return False
+    try:
+        return Text.from_markup(objects[0]).plain.lstrip().startswith(TOOL_MARK)
+    except Exception:
+        return False
+
+
+# ---- what the page is told --------------------------------------------------------------------------
+
+class _Hub:
+    """What the page shows (state) and the pages that are told when it changes."""
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.state: dict = {"items": [], "status": None, "preview": "", "mode": "busy", "ask": None, "queued": [],
+                            "bar": {}, "ended": False, "commands": []}
+        self.pages: list[queue.Queue] = []
+        self.ever = False            # a page has connected at some point
+        self.empty_since = 0.0       # when the last page went
+        self.said_bye = False
+        self.connected = threading.Event()
+
+    def set(self, **changes) -> None:
+        """Changes top-level parts of the state. Parts that already say so are not sent again."""
+        with self.lock:
+            changes = {key: value for key, value in changes.items() if self.state.get(key) != value}
+            if changes:
+                self.state.update(changes)
+                self.tell({"t": "set", "set": changes})
+
+    def tell(self, event: dict) -> None:
+        with self.lock:
+            for page in self.pages:
+                page.put(event)
+
+    def join(self) -> queue.Queue:
+        """A page's own line of events, starting with everything there is."""
+        page: queue.Queue = queue.Queue()
+        with self.lock:
+            page.put({"t": "all", "state": self.state})
+            self.pages.append(page)
+            self.ever, self.said_bye = True, False
+        self.connected.set()
+        return page
+
+    def leave(self, page: queue.Queue) -> None:
+        with self.lock:
+            if page in self.pages:
+                self.pages.remove(page)
+            self.empty_since = time.monotonic()
+
+    def window_closed(self) -> bool:
+        """True once the page has been gone long enough that it is not a reload."""
+        with self.lock:
+            if not self.ever or self.pages:
+                return False
+            return time.monotonic() - self.empty_since > (BYE_SECONDS if self.said_bye else GONE_SECONDS)
+
+
+class _Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = False   # on Windows this option would let another program take the port over
+
+    def __init__(self, view):
+        super().__init__(("127.0.0.1", 0), _Handler)
+        self.view = view
+        self.key = secrets.token_urlsafe(24)
+
+    def server_bind(self) -> None:
+        # HTTPServer.server_bind looks the PC's full name up, which can take seconds on some networks
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = "127.0.0.1", self.server_address[1]
+
+    @property
+    def origin(self) -> str:
+        return f"http://127.0.0.1:{self.server_port}"
+
+    @property
+    def url(self) -> str:
+        return f"{self.origin}/{self.key}/"
+
+
+class _Handler(http.server.BaseHTTPRequestHandler):
+    server: _Server
+    server_version, sys_version = "Eustace", ""
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args) -> None:
+        pass
+
+    def route(self) -> str | None:
+        """The part of the path after the key, or None when the request is not from Eustace's own page."""
+        if self.headers.get("Host") != f"127.0.0.1:{self.server.server_port}":
+            return None
+        origin = self.headers.get("Origin")
+        if origin is not None and origin != self.server.origin:
+            return None
+        parts = self.path.split("?", 1)[0].split("/", 2)
+        if len(parts) < 3 or not secrets.compare_digest(parts[1].encode("utf-8", "replace"), self.server.key.encode()):
+            return None
+        return parts[2]
+
+    def reply(self, status: int, body: bytes, kind: str, extra: dict | None = None) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        for name, value in (extra or {}).items():
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:
+        try:
+            where = self.route()
+            if where == "":
+                nonce = secrets.token_urlsafe(12)
+                self.reply(200, PAGE.replace("__NONCE__", nonce).encode("utf-8"), "text/html; charset=utf-8", {
+                    "Content-Security-Policy": f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; "
+                                               "img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"})
+            elif where == "events":
+                self.events()
+            else:
+                self.close_connection = True
+                self.reply(404, b"Not found", "text/plain")
+        except OSError:
+            pass
+
+    def events(self) -> None:
+        hub = self.server.view.hub
+        self.close_connection = True
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        page = hub.join()
+        try:
+            self.wfile.write(b"retry: 400\n\n")
+            while True:
+                try:
+                    batch = [page.get(timeout=1.0)]
+                    while not page.empty():
+                        batch.append(page.get_nowait())
+                    with hub.lock:   # the state in an "all" event is the hub's own: written out before it changes
+                        data = "".join(f"data: {json.dumps(event)}\n\n" for event in batch)
+                    self.wfile.write(data.encode("utf-8"))
+                except queue.Empty:
+                    self.wfile.write(b": still here\n\n")   # a write is the only way to learn the page has gone
+                self.wfile.flush()
+        except OSError:
+            pass
+        finally:
+            hub.leave(page)
+
+    def do_POST(self) -> None:
+        try:
+            where = self.route()
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if length < 0 or length > POST_LIMIT:   # not read: the connection ends with the answer
+                self.close_connection = True
+                return self.reply(413, b"{}", "application/json")
+            body = self.rfile.read(length)   # read whoever sent it: an answer over unread bytes can be lost on its way
+            if where is None or not where.startswith("api/"):
+                self.close_connection = True
+                return self.reply(404, b"{}", "application/json")
+            try:
+                data = json.loads(body or b"{}")
+            except ValueError:
+                data = None
+            if not isinstance(data, dict) or not self.server.view._from_page(where[4:], data):
+                return self.reply(400, b"{}", "application/json")
+            self.reply(200, b'{"ok":true}', "application/json")
+        except OSError:
+            pass
+
+
+# ---- the view ---------------------------------------------------------------------------------------
+
+class _WindowView(ui.view.View):
+    """The view in an Edge window. The methods of View are called from the worker thread; _from_page runs on the
+    server's threads; run() keeps the main thread until the session or the window ends."""
+
+    mouse = False        # the console's mouse is not this view's to take
+    preview = False
+    help_keys = (("Shift+Enter", "Add a line"),
+                 ("Click an action's line", "Show or hide its details (Details, at the top, shows them all)"),
+                 ("Click a word at the top", "New conversation, Earlier conversations, Undo and Help, without typing"),
+                 ("Close the window", "Ends Eustace; the conversation is saved as always"))
+
+    launch = staticmethod(open_window)   # what shows the page at an address (tests put their own here)
+
+    @classmethod
+    def available(cls) -> bool:
+        return find_edge() is not None
+
+    def __init__(self):
+        view = self
+
+        class ViewConsole(core.term.Console):
+            """Prints into the conversation, as wide as the page has said it is."""
+            @property
+            def size(self):
+                return ConsoleDimensions(*view.body_size())
+
+            @size.setter
+            def size(self, value):
+                pass
+
+            def print(self, *objects, **kwargs):
+                view._printed(objects, kwargs, False)
+
+        self.console = ViewConsole(file=io.StringIO(), **_SINK)
+        self.hub = _Hub()
+        self.server: _Server | None = None
+        self.columns = DEFAULT_COLUMNS
+        self.closed = False
+        self.error: BaseException | None = None
+        self.queued: collections.deque[str] = collections.deque()
+        self._lock = threading.RLock()
+        self._items: list[dict] = []          # as the page has them; each also keeps its plain text and whether it is finished
+        self._count = 0
+        self._abort = False
+        self._asked = 0                       # the number of the question that is open
+        self._mode = "busy"
+        self._result = None
+        self._answered = threading.Event()
+        self._preview, self._preview_sent, self._previewed = "", "", 0.0
+        self._thread: threading.Thread | None = None
+
+    # ---- sizes and the side panel: this view has no side panel yet ------------------------------------
+
+    def body_size(self) -> tuple[int, int]:
+        return self.columns, 40
+
+    def side_fits(self) -> bool:
+        return False
+
+    def side_shown(self) -> bool:
+        return False
+
+    def side_note_rows(self) -> int:
+        return 0
+
+    # ---- printing -------------------------------------------------------------------------------------
+
+    def _drawn(self, objects, kwargs) -> tuple[str, str]:
+        """(HTML, plain text) of one print at the conversation's width."""
+        sink = core.term.Console(file=io.StringIO(), width=self.columns, **_SINK)
+        with sink.capture() as capture:
+            sink.print(*objects, **kwargs)
+        printed = ui.status._sym(capture.get().replace("\r", ""))
+        whole = printed.endswith("\n") and str(kwargs.get("end", "\n")).endswith("\n")
+        text = Text.from_ansi(printed[:-1] if whole else printed)
+        return text_html(text), text.plain + ("\n" if whole else "")
+
+    def _printed(self, objects, kwargs, detail: bool) -> None:
+        """Takes one print into the conversation. Called on any thread. Prints are grouped as the Textual view
+        groups them: a line left unfinished takes what is printed next, and the detail lines after the line
+        that names an action belong to it."""
+        whole = str(kwargs.get("end", "\n")).endswith("\n")
+        reply = None if detail else _reply_of(objects)
+        try:
+            drawn, plain = (reply_html(reply), reply.rstrip("\n") + "\n") if reply is not None else self._drawn(objects, kwargs)
+        except Exception as e:   # a print that cannot be drawn must not end the session
+            drawn, plain = html.escape(f"(a line could not be shown: {type(e).__name__})"), ""
+        with self._lock:
+            last = self._items[-1] if self._items else None
+            if reply is not None:
+                item = self._new_item("reply")
+            elif last is not None and last["open"] and last["kind"] != "reply":
+                item, detail = last, detail and last["kind"] != "plain"
+            elif detail and _names_action(objects):
+                item, detail = self._new_item("tool"), False
+            elif detail and last is not None and last["kind"] in ("tool", "detail"):
+                item = last
+            else:
+                item = self._new_item("detail" if detail else "plain")
+            item["parts"].append({"h": drawn, "d": bool(detail)})
+            item["plain"].append(plain)
+            item["open"] = not whole and reply is None
+            self._tell_item(item)
+
+    def _new_item(self, kind: str, fill: str = "") -> dict:
+        self._count += 1
+        item = {"n": self._count, "kind": kind, "parts": [], "plain": [], "open": False, "fill": fill}
+        self._items.append(item)
+        return item
+
+    def _tell_item(self, item: dict) -> None:
+        shown = {"n": item["n"], "kind": item["kind"], "parts": list(item["parts"]), "fill": item["fill"]}
+        with self.hub.lock:
+            items = self.hub.state["items"]
+            if items and items[-1]["n"] == shown["n"]:
+                items[-1] = shown
+            else:
+                items.append(shown)
+            self.hub.tell({"t": "item", "item": shown})
+
+    def print_detail(self, markup: str) -> None:
+        self._printed((markup,), {}, True)
+
+    def clear(self, started: bool) -> None:
+        with self._lock:
+            self._items = []
+            self._preview = self._preview_sent = ""
+            with self.hub.lock:
+                self.hub.state["items"] = []
+                self.hub.state["preview"] = ""
+                self.hub.tell({"t": "clear"})
+
+    def offer(self, requests: list[str]) -> None:
+        if not requests:
+            return
+        with self._lock:
+            for request in requests:
+                label = request.rstrip() + (" ..." if request != request.rstrip() else "")
+                item = self._new_item("starter", fill=request)
+                item["parts"].append({"h": html.escape(label), "d": False})
+                self._tell_item(item)
+
+    def _drop_starters(self) -> None:
+        """The requests to start from go when the first message is sent. Called with the view's lock held."""
+        if any(item["kind"] == "starter" for item in self._items):
+            self._items = [item for item in self._items if item["kind"] != "starter"]
+            with self.hub.lock:
+                self.hub.state["items"] = [item for item in self.hub.state["items"] if item["kind"] != "starter"]
+                self.hub.tell({"t": "drop", "kind": "starter"})
+
+    def plain_text(self) -> str:
+        with self._lock:
+            return "".join("".join(item["plain"]) for item in self._items if item["kind"] != "starter").rstrip("\n")
+
+    # ---- the status, the reply as it arrives, the top row ---------------------------------------------
+
+    def _bar(self) -> dict:
+        try:
+            state = service.keystatus.API_STATUS["state"]
+            left = service.limits.credits_left()
+            percent = left[2] if left else None
+            low, lower = max(service.limits.CREDIT_WARNING_LEVELS), min(service.limits.CREDIT_WARNING_LEVELS)
+            tokens = security.checkpoints._TURN["tokens"]
+            return {"folder": ui.commands._short_folder(), "project": _project_name(),
+                    "model": core.models.short_model_label(core.models.MODEL),
+                    "tokens": ui.commands._tokens_label(tokens) if tokens else "",
+                    "credits": service.limits.credits_label(short=True) if service.limits.credits_label() else "",
+                    "credits_state": "ok" if percent is None or percent > low else "warn" if percent > lower else "bad",
+                    "api": service.limits.api_label(),
+                    "api_state": {"ok": "warn" if service.limits.key_expiry() else "ok", "locked": "bad", "unreachable": "warn"}.get(state, ""),
+                    "badges": [badge for badge, on in (("DEV", core.env.DEV_MODE), (ui.widgets.ADMIN_BADGE.strip(), security.permissions.ELEVATED),
+                                                       (ui.widgets.AUTO_BADGE.strip(), security.permissions.PERMISSION_MODE == "auto")) if on]}
+        except Exception:   # the top row is never worth a failed request
+            return self.hub.state["bar"]
+
+    def invalidate(self) -> None:
+        self.hub.set(bar=self._bar())
+
+    def set_status(self, text: str | None) -> None:
+        self.hub.set(status=text and core.term.visible_controls(text), bar=self._bar())
+
+    def tick(self) -> None:
+        if self._preview != self._preview_sent and time.monotonic() - self._previewed >= PREVIEW_SECONDS:
+            self._send_preview()
+
+    def _send_preview(self) -> None:
+        self._previewed, self._preview_sent = time.monotonic(), self._preview
+        self.hub.set(preview=reply_html(self._preview) if self._preview else "")
+
+    def set_preview(self, text: str) -> None:
+        self._preview = text
+        if not text:
+            self._send_preview()   # taken away at once, with the print that replaces it
+        else:
+            self.tick()
+
+    # ---- questions ------------------------------------------------------------------------------------
+
+    def _ask(self, mode: str, **request):
+        if self.closed:
+            raise EOFError()
+        with self._lock:
+            self._answered.clear()
+            self._result, self._abort = None, False
+            self._asked += 1
+            self._mode = mode
+            self.hub.set(mode=mode, ask={"id": self._asked, **request}, bar=self._bar())
+        while not self._answered.wait(0.25):
+            if self.closed:
+                raise EOFError()
+        if isinstance(self._result, BaseException):
+            raise self._result
+        return self._result
+
+    def _finish(self, result) -> None:
+        """Called with the view's lock held, by whichever thread has the answer."""
+        self._mode, self._result = "busy", result
+        self.hub.set(mode="busy", ask=None)
+        self._answered.set()
+
+    def read_input(self, prefill: str = "") -> str:
+        with self._lock:
+            if self.queued and not self.closed:
+                text = self.queued.popleft()
+                self.hub.set(queued=list(self.queued))
+                return text
+        return self._ask("input", prefill=prefill)
+
+    def ask_menu(self, question: str, options: list[tuple[str, str]], allow_view: bool = False,
+                 index: int | None = None, notes: dict[str, str] | None = None) -> str | None:
+        asked = ui.view._asked(question, options, notes)
+        return self._ask("menu", question=asked["question"], options=[list(option) for option in asked["options"]],
+                         notes=asked["notes"] or {}, index=index)
+
+    def ask_line(self, prompt: str) -> str:
+        return self._ask("line", prompt=core.term.visible_controls(prompt))
+
+    def take_steering(self) -> list[str]:
+        taken = []
+        with self._lock:
+            while self.queued and not self.queued[0].lstrip().startswith("/"):
+                taken.append(self.queued.popleft())
+            if taken:
+                self.hub.set(queued=list(self.queued))
+        return taken
+
+    def unsend(self) -> None:
+        with self._lock:
+            back = list(self.queued)
+            self.queued.clear()
+            if back:
+                self.hub.set(queued=[])
+                self.hub.tell({"t": "box", "text": "\n".join(back)})
+
+    def check_abort(self) -> None:
+        if self._abort:
+            self._abort = False
+            raise KeyboardInterrupt("Aborted via ESC key")
+
+    # ---- what the page sends: on the server's threads -------------------------------------------------
+
+    def _from_page(self, what: str, data: dict) -> bool:
+        """Takes one message from the page. False when it is not one of the page's."""
+        if what == "send":
+            text = data.get("text")
+            if not isinstance(text, str) or not text.strip() or len(text) > SENT_LIMIT:
+                return False
+            text = text.replace("\r\n", "\n").replace("\r", "\n")
+            with self._lock:
+                if not text.lstrip().startswith("/"):
+                    self._drop_starters()
+                if self._mode == "input":
+                    self._finish(text)
+                elif self._mode == "line":
+                    self._finish(text.split("\n")[0])
+                else:   # while Eustace works, or while a question with buttons is open: it waits its turn
+                    self.queued.append(text)
+                    self.hub.set(queued=list(self.queued))
+        elif what == "answer":
+            with self._lock:
+                if self._mode != "menu" or data.get("id") != self._asked:
+                    return True   # an answer to a question that is no longer open: nothing to do, and no fault
+                keys = [key for key, _ in self.hub.state["ask"]["options"]]
+                key = data.get("key")
+                if key is not None and key not in keys:
+                    return False
+                self._finish(key)
+        elif what == "line":
+            with self._lock:
+                if self._mode == "line" and data.get("id") == self._asked and isinstance(data.get("text"), str):
+                    self._finish(data["text"].split("\n")[0][:SENT_LIMIT])
+        elif what == "stop":
+            with self._lock:
+                if self._mode == "busy":
+                    self._abort = True
+                elif self._mode == "input":
+                    pass
+                elif self._mode in ("menu", "line"):
+                    self._finish(None if self._mode == "menu" else "")
+        elif what == "unqueue":
+            with self._lock:
+                self.queued.clear()
+                self.hub.set(queued=[])
+        elif what == "size":
+            columns = data.get("columns")
+            if isinstance(columns, (int, float)) and columns == columns:
+                self.columns = int(min(max(columns, COLUMN_RANGE[0]), COLUMN_RANGE[1]))
+        elif what == "bye":
+            with self.hub.lock:
+                self.hub.said_bye = True
+        else:
+            return False
+        return True
+
+    # ---- running --------------------------------------------------------------------------------------
+
+    def close(self) -> None:
+        self.closed = True
+        self.hub.set(ended=True, mode="busy", ask=None, status=None)
+
+    def _worker(self, work) -> None:
+        try:
+            toolset.files._need("pythoncom", "Outlook support").CoInitialize()   # Outlook's COM objects live on this thread
+        except Exception:
+            pass
+        try:
+            work()
+        except BaseException as e:
+            self.error = e
+        finally:
+            self.close()
+
+    def run(self, work) -> None:
+        try:
+            self.server = _Server(self)
+        except OSError as e:
+            raise NoWindow(f"This PC did not give Eustace a local port: {e}") from e
+        serving = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True)
+        serving.start()
+        try:
+            self.hub.set(commands=[[name, entry[0]] for name, entry in ui.tips.COMMANDS.items()], bar=self._bar())
+            self.launch(self.server.url)
+            if not self.hub.connected.wait(CONNECT_SECONDS):
+                raise NoWindow(f"The window did not show within {CONNECT_SECONDS:.0f} seconds.")
+            _console_note("Eustace is open in its own window. Close that window to end it.")
+            self._thread = threading.Thread(target=self._worker, args=(work,), daemon=True)
+            self._thread.start()
+            while self._thread.is_alive():
+                try:
+                    self._thread.join(0.25)
+                except KeyboardInterrupt:   # Ctrl+C in the console Eustace was started from
+                    self._abort = True
+                if self.hub.window_closed():
+                    break
+            if self._thread.is_alive():   # the window was closed: whatever waits or works is let go
+                self.closed, self._abort = True, True
+                with self._lock:
+                    self._result = EOFError()
+                    self._answered.set()
+                self._thread.join(timeout=5)
+            else:
+                time.sleep(0.3)   # the page's last lines are on their way
+        finally:
+            self.closed = True
+            self.server.shutdown()
+            self.server.server_close()
+
+
+def _project_name() -> str:
+    """The name of the project the working folder is in, or ""."""
+    try:
+        folder = agent.projects.project_of(os.getcwd())
+        return agent.projects.project_name(folder) if folder else ""
+    except Exception:
+        return ""
+
+
+def _console_note(text: str) -> None:
+    """A line in the console Eustace was started from, which the view does not draw on."""
+    try:
+        out = sys.__stdout__
+        if out is not None:
+            out.write(text + "\n")
+            out.flush()
+    except Exception:
+        pass
+
+
+# ---- the page ---------------------------------------------------------------------------------------
+
+PAGE = r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Eustace</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root{--ground:#161618;--panel:#1f1f23;--raised:#26262b;--line:#3a3a41;--text:#d2d2d6;--strong:#ebebee;--dim:#93939b;
+--blue:#74b4e4;--cyan:#6fc2cf;--green:#84c98e;--yellow:#dcc472;--red:#e88484;--magenta:#c9a0dc;--on-blue:#10202c;color-scheme:dark}
+:root[data-theme=light]{--ground:#f7f6f3;--panel:#eceae4;--raised:#ffffff;--line:#cdcac2;--text:#33333a;--strong:#111114;
+--dim:#6b6b74;--blue:#1d6fb3;--cyan:#0f7684;--green:#2f7d3b;--yellow:#8a6a00;--red:#c0392b;--magenta:#7d4e9e;--on-blue:#ffffff;color-scheme:light}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--ground);color:var(--text);font:15px/1.5 "Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,sans-serif;
+overflow:hidden;display:flex;flex-direction:column}
+button{font:inherit;color:inherit;background:none;border:1px solid var(--line);border-radius:8px;padding:5px 12px;cursor:pointer}
+button:hover{border-color:var(--dim);background:var(--raised)}
+button:focus-visible,textarea:focus-visible,input:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+button.main{background:var(--blue);border-color:var(--blue);color:var(--on-blue);font-weight:600}
+button.main:hover{filter:brightness(1.08);background:var(--blue)}
+button[disabled]{opacity:.45;cursor:default}
+code,pre,.mono{font-family:"Cascadia Mono","Cascadia Code",Consolas,ui-monospace,monospace;font-size:13.5px}
+a{color:var(--blue)}
+::selection{background:color-mix(in srgb,var(--blue) 40%,transparent)}
+::-webkit-scrollbar{width:11px;height:11px}::-webkit-scrollbar-thumb{background:var(--line);border-radius:6px;border:2px solid var(--ground)}
+::-webkit-scrollbar-thumb:hover{background:var(--dim)}::-webkit-scrollbar-corner{background:transparent}
+
+#top{display:flex;align-items:center;gap:6px;padding:8px 14px;background:var(--panel);border-bottom:1px solid var(--line);white-space:nowrap}
+#top .name{font-weight:700;color:var(--strong);margin-right:8px}
+#top .name b{color:var(--blue);margin-right:6px}
+#top button{border-color:transparent;padding:4px 10px;color:var(--text)}
+#top button:hover{border-color:var(--line)}
+#top button.on{color:var(--strong);background:var(--raised);border-color:var(--line)}
+#where{margin-left:8px;overflow:hidden;text-overflow:ellipsis;color:var(--dim);flex:1 1 auto;min-width:0}
+#where b{color:var(--strong);font-weight:600}
+#facts{display:flex;gap:12px;color:var(--dim);font-size:13px;align-items:center;flex:0 0 auto}
+#facts .ok{color:var(--green)}#facts .warn{color:var(--yellow)}#facts .bad{color:var(--red)}
+#facts .badge{color:var(--yellow);font-weight:700}
+
+#scroll{flex:1 1 auto;overflow-y:auto;overflow-x:hidden;padding:18px 0 8px}
+#talk,#foot{width:min(940px,calc(100% - 36px));margin:0 auto}
+.item{margin:0}
+.item pre{margin:0;white-space:pre;overflow-x:auto;line-height:1.25}
+.item.reply{margin:10px 0 12px;color:var(--text)}
+.reply>:first-child{margin-top:0}.reply>:last-child{margin-bottom:0}
+.reply h1,.reply h2,.reply h3,.reply h4{color:var(--strong);margin:14px 0 6px;line-height:1.3}
+.reply h1{font-size:1.25em}.reply h2{font-size:1.15em}.reply h3,.reply h4{font-size:1.02em}
+.reply p{margin:8px 0}.reply ul,.reply ol{margin:8px 0;padding-left:24px}.reply li{margin:2px 0}
+.reply code{background:var(--raised);border:1px solid var(--line);border-radius:5px;padding:0 4px}
+.reply pre{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px;overflow-x:auto}
+.reply pre code{background:none;border:0;padding:0}
+.reply table{border-collapse:collapse;margin:10px 0;display:block;overflow-x:auto;max-width:100%}
+.reply th,.reply td{border:1px solid var(--line);padding:5px 10px;text-align:left;vertical-align:top}
+.reply th{background:var(--panel);color:var(--strong)}
+.reply blockquote{margin:8px 0;padding:2px 12px;border-left:3px solid var(--line);color:var(--dim)}
+.reply hr{border:0;border-top:1px solid var(--line);margin:14px 0}
+.item.tool pre:first-child{cursor:pointer;color:var(--dim)}
+.item.tool pre:first-child:hover{color:var(--text)}
+.item .d{display:none;color:var(--dim)}
+.item.open .d,body.details .item .d{display:block}
+.item.starter{margin:6px 0}
+.item.starter button{text-align:left;white-space:normal;color:var(--cyan);background:var(--panel)}
+#preview{opacity:.92}
+.c0{color:var(--panel)}.c1,.c9{color:var(--red)}.c2,.c10{color:var(--green)}.c3,.c11{color:var(--yellow)}.c4,.c12{color:var(--blue)}
+.c5,.c13{color:var(--magenta)}.c6,.c14{color:var(--cyan)}.c7{color:var(--text)}.c8{color:var(--dim)}.c15{color:var(--strong)}
+.b0{background:var(--panel)}.b1,.b9{background:color-mix(in srgb,var(--red) 30%,transparent)}.b2,.b10{background:color-mix(in srgb,var(--green) 26%,transparent)}
+.b3,.b11{background:color-mix(in srgb,var(--yellow) 26%,transparent)}.b4,.b12{background:color-mix(in srgb,var(--blue) 30%,transparent)}
+.b5,.b13{background:color-mix(in srgb,var(--magenta) 30%,transparent)}.b6,.b14{background:color-mix(in srgb,var(--cyan) 26%,transparent)}
+.b7,.b15{background:var(--raised)}.b8{background:var(--line)}
+.bold{font-weight:700}
+.dim{opacity:.72}.italic{font-style:italic}.under{text-decoration:underline}.strike{text-decoration:line-through}
+
+#foot{padding:4px 0 12px;flex:0 0 auto}
+#status{display:none;align-items:center;gap:10px;color:var(--dim);padding:4px 2px 8px}
+#status.on{display:flex}
+#status i{width:9px;height:9px;border-radius:50%;background:var(--blue);animation:beat 1.2s ease-in-out infinite}
+@keyframes beat{0%,100%{opacity:.25;transform:scale(.8)}50%{opacity:1;transform:scale(1.15)}}
+@media (prefers-reduced-motion:reduce){#status i{animation:none}}
+#queued div{color:var(--dim);padding:0 2px 6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#queued span{color:var(--text)}
+#card{display:none;border:1px solid var(--yellow);border-radius:12px;padding:14px 16px;margin:0 0 10px;background:var(--panel)}
+#card.on{display:block}
+#question{white-space:pre-wrap;color:var(--strong);font-weight:600;margin-bottom:10px}
+#choices{display:flex;flex-direction:column;align-items:flex-start;gap:8px}
+#choices button{text-align:left}
+#note{color:var(--dim);margin-top:8px;min-height:1.5em;white-space:pre-wrap}
+#lineask{display:none;gap:8px;align-items:center}
+#lineask.on{display:flex}
+#lineask input{flex:1;font:inherit;color:inherit;background:var(--ground);border:1px solid var(--line);border-radius:8px;padding:6px 10px}
+#compose{position:relative;display:flex;gap:8px;align-items:flex-end;border:1px solid var(--line);border-radius:12px;background:var(--panel);padding:8px 8px 8px 14px}
+#compose:focus-within{border-color:var(--blue)}
+#box{flex:1;resize:none;border:0;outline:0;background:none;color:var(--strong);font:inherit;max-height:40vh;min-height:24px;padding:3px 0}
+#box::placeholder{color:var(--dim)}
+#suggest{display:none;position:absolute;left:8px;right:8px;bottom:calc(100% + 6px);background:var(--raised);border:1px solid var(--line);border-radius:10px;
+max-height:260px;overflow-y:auto;box-shadow:0 6px 24px rgba(0,0,0,.35);z-index:5}
+#suggest.on{display:block}
+#suggest div{padding:5px 12px;cursor:pointer;display:flex;gap:14px}
+#suggest div.at,#suggest div:hover{background:var(--panel)}
+#suggest b{color:var(--cyan);font-weight:600;min-width:110px}
+#suggest span{color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#keys{color:var(--dim);font-size:12.5px;padding:6px 4px 0;display:flex;gap:16px}
+#keys b{color:var(--text);font-weight:600}
+#over{display:none;position:fixed;inset:0;background:color-mix(in srgb,var(--ground) 88%,transparent);align-items:center;justify-content:center;z-index:20;text-align:center}
+#over.on{display:flex}
+#over div{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:26px 34px;max-width:440px}
+#over h2{margin:0 0 6px;color:var(--strong);font-size:1.15em}
+#over p{margin:0;color:var(--dim)}
+#ruler{position:absolute;visibility:hidden;white-space:pre}
+</style></head>
+<body>
+<div id="top">
+  <span class="name"><b>&#10022;</b>Eustace</span>
+  <button data-send="/new" title="Start a new conversation">New</button>
+  <button data-send="/resume" title="Go back to an earlier conversation">Earlier</button>
+  <button data-send="/undo" title="Take back the last request's file changes">Undo</button>
+  <button data-send="/help" title="What Eustace can do">Help</button>
+  <button id="details" title="Show what each action did">Details</button>
+  <button id="theme" title="Light or dark colors">Light</button>
+  <span id="where"></span>
+  <span id="facts"></span>
+</div>
+<div id="scroll"><div id="talk" role="log" aria-live="polite"></div></div>
+<div id="foot">
+  <div id="status"><i></i><span></span></div>
+  <div id="queued"></div>
+  <div id="card" role="dialog" aria-labelledby="question">
+    <div id="question"></div><div id="choices"></div><div id="note"></div>
+    <div id="lineask"><input id="line" type="text" autocomplete="off" spellcheck="false"><button class="main" id="lineok">OK</button></div>
+  </div>
+  <div id="compose">
+    <div id="suggest"></div>
+    <textarea id="box" rows="1" placeholder="Ask Eustace, or type / for commands" autocomplete="off"></textarea>
+    <button id="stop" hidden>Stop</button>
+    <button id="go" class="main">Send</button>
+  </div>
+  <div id="keys"><span><b>Enter</b> sends</span><span><b>Shift+Enter</b> new line</span><span><b>Esc</b> stops Eustace</span></div>
+</div>
+<div id="over"><div><h2>Eustace has closed</h2><p>Your conversation is saved. You can close this window.</p></div></div>
+<pre id="ruler" class="mono">0000000000</pre>
+<script nonce="__NONCE__">
+"use strict";
+const $ = id => document.getElementById(id);
+const base = location.pathname;
+let S = {items: [], status: null, preview: "", mode: "busy", ask: null, queued: [], bar: {}, ended: false, commands: []};
+let shownAsk = 0, sent = [], sentAt = -1, draft = "", pick = -1, lost = false;
+const GRACE = 400;   // milliseconds
+
+function post(what, data) {
+  return fetch(base + "api/" + what, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(data || {})}).catch(() => {});
+}
+function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+function nearEnd() { const s = $("scroll"); return s.scrollHeight - s.scrollTop - s.clientHeight < 80; }
+function toEnd() { const s = $("scroll"); s.scrollTop = s.scrollHeight; }
+
+function drawItem(item) {
+  let node = document.getElementById("i" + item.n);
+  const fresh = !node;
+  if (fresh) { node = el("div"); node.id = "i" + item.n; }
+  const open = node.classList.contains("open");
+  node.className = "item " + item.kind + (open ? " open" : "");
+  node.textContent = "";
+  if (item.kind === "reply") {
+    node.innerHTML = item.parts.map(p => p.h).join("");
+  } else if (item.kind === "starter") {
+    const b = el("button"); b.innerHTML = item.parts[0].h; b.dataset.fill = item.fill; node.appendChild(b);
+  } else {
+    for (const part of item.parts) {
+      const pre = el("pre", part.d ? "d" : ""); pre.innerHTML = part.h; node.appendChild(pre);
+    }
+    if (item.kind === "detail") node.classList.add("alld");
+  }
+  if (fresh) $("talk").insertBefore(node, $("preview"));
+}
+function drawAll() {
+  const talk = $("talk"); talk.textContent = "";
+  const p = el("div", "item reply"); p.id = "preview"; talk.appendChild(p);
+  for (const item of S.items) drawItem(item);
+  drawPreview();
+}
+function drawPreview() { $("preview").innerHTML = S.preview || ""; }
+function drawBar() {
+  const b = S.bar || {};
+  const where = $("where"); where.textContent = "";
+  if (b.project) { where.appendChild(el("b", "", b.project)); where.appendChild(document.createTextNode("  \u00b7  ")); }
+  where.appendChild(document.createTextNode(b.folder || ""));
+  const facts = $("facts"); facts.textContent = "";
+  for (const badge of b.badges || []) facts.appendChild(el("span", "badge", badge));
+  for (const [text, cls] of [[b.model, ""], [b.tokens, ""], [b.credits, b.credits_state], [b.api, b.api_state]])
+    if (text) facts.appendChild(el("span", cls || "", text));
+}
+function drawState() {
+  const mode = S.ended ? "ended" : S.mode;
+  $("status").classList.toggle("on", !!S.status && !S.ended);
+  $("status").lastElementChild.textContent = S.status || "";
+  const q = $("queued"); q.textContent = "";
+  for (const text of (S.queued || []).slice(0, 3)) {
+    const row = el("div", "", "Sending at the next step: "); row.appendChild(el("span", "", text.replace(/\s+/g, " "))); q.appendChild(row);
+  }
+  const ask = S.ask || {};
+  const menu = mode === "menu", line = mode === "line";
+  $("card").classList.toggle("on", menu || line);
+  $("lineask").classList.toggle("on", line);
+  $("choices").style.display = menu ? "" : "none";
+  $("note").style.display = menu ? "" : "none";
+  if ((menu || line) && ask.id !== shownAsk) {
+    shownAsk = ask.id;
+    $("question").textContent = menu ? ask.question : (ask.prompt || "Your answer:");
+    const choices = $("choices"); choices.textContent = "";
+    if (menu) {
+      // A question that names no choice to start on highlights none: Enter alone then approves nothing. And a
+      // click or key in the first moment after a question appears was meant for what was there before it.
+      const shownAt = performance.now();
+      $("note").textContent = "";
+      ask.options.forEach(([key, label], n) => {
+        const b = el("button", n === ask.index ? "main" : "", label);
+        b.dataset.key = key;
+        b.addEventListener("focus", () => { $("note").textContent = (ask.notes || {})[key] || ""; });
+        b.addEventListener("click", () => { if (performance.now() - shownAt >= GRACE) post("answer", {id: ask.id, key}); });
+        choices.appendChild(b);
+      });
+      const first = ask.index == null ? null : choices.children[ask.index];
+      // The keys go to the question unless something is being typed in the box
+      if (first) first.focus(); else if (document.activeElement !== $("box") || !$("box").value) document.activeElement.blur();
+    } else { $("line").value = ""; $("line").focus(); }
+    toEnd();
+  }
+  if (mode === "input" && ask.id !== shownAsk) {
+    shownAsk = ask.id;
+    if (ask.prefill && !$("box").value) { $("box").value = ask.prefill; grow(); }
+    $("box").focus();
+  }
+  $("stop").hidden = mode !== "busy";
+  $("box").placeholder = menu ? "Answer with the buttons above (what you type here is sent afterward)"
+    : mode === "busy" ? "Eustace is working. What you send now joins at its next step" : "Ask Eustace, or type / for commands";
+  for (const b of document.querySelectorAll("#top [data-send]")) b.disabled = mode !== "input";
+  $("over").classList.toggle("on", !!S.ended || lost);
+  if (S.ended) { try { window.close(); } catch (e) {} }
+}
+
+function apply(event) {
+  const stick = nearEnd();
+  if (event.t === "all") { S = event.state; lost = false; drawAll(); drawBar(); drawState(); toEnd(); return; }
+  if (event.t === "item") {
+    const at = S.items.findIndex(i => i.n === event.item.n);
+    if (at < 0) S.items.push(event.item); else S.items[at] = event.item;
+    drawItem(event.item);
+  } else if (event.t === "clear") { S.items = []; S.preview = ""; drawAll(); }
+  else if (event.t === "drop") { S.items = S.items.filter(i => i.kind !== event.kind); for (const n of document.querySelectorAll(".item." + event.kind)) n.remove(); }
+  else if (event.t === "box") { const box = $("box"); box.value = event.text + (box.value ? "\n" + box.value : ""); grow(); box.focus(); }
+  else if (event.t === "set") {
+    Object.assign(S, event.set);
+    if ("preview" in event.set) drawPreview();
+    if ("bar" in event.set) drawBar();
+    drawState();
+  }
+  if (stick) toEnd();
+}
+
+function grow() { const box = $("box"); box.style.height = "auto"; box.style.height = Math.min(box.scrollHeight, innerHeight * 0.4) + "px"; }
+function send(text) {
+  text = text == null ? $("box").value : text;
+  if (!text.trim() || S.ended) return;
+  if (text === $("box").value) { $("box").value = ""; grow(); }
+  sent.push(text); if (sent.length > 200) sent.shift();
+  sentAt = -1; hideSuggest();
+  post("send", {text}); toEnd();
+}
+function matches() {
+  const text = $("box").value;
+  if (!/^\/\S*$/.test(text)) return [];
+  return (S.commands || []).filter(([name]) => name.startsWith(text)).slice(0, 40);
+}
+function hideSuggest() { $("suggest").classList.remove("on"); pick = -1; }
+function drawSuggest() {
+  const found = matches(), box = $("suggest");
+  if (!found.length || (found.length === 1 && found[0][0] === $("box").value)) return hideSuggest();
+  box.textContent = "";
+  found.forEach(([name, what], n) => {
+    const row = el("div", n === pick ? "at" : ""); row.appendChild(el("b", "", name)); row.appendChild(el("span", "", what));
+    row.addEventListener("mousedown", e => { e.preventDefault(); $("box").value = name + " "; hideSuggest(); $("box").focus(); });
+    box.appendChild(row);
+  });
+  box.classList.add("on");
+  const at = box.children[pick]; if (at) at.scrollIntoView({block: "nearest"});
+}
+
+$("box").addEventListener("input", () => { grow(); pick = -1; drawSuggest(); });
+$("box").addEventListener("keydown", e => {
+  const box = $("box"), open = $("suggest").classList.contains("on"), found = open ? matches() : [];
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    if (open && pick >= 0 && found[pick]) { box.value = found[pick][0] + " "; hideSuggest(); } else send();
+  } else if (open && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+    e.preventDefault(); pick = (pick + (e.key === "ArrowDown" ? 1 : -1) + found.length + (pick < 0 && e.key === "ArrowUp" ? 1 : 0)) % found.length; drawSuggest();
+  } else if (open && e.key === "Tab") { e.preventDefault(); box.value = (found[Math.max(pick, 0)] || [box.value])[0] + " "; hideSuggest(); }
+  else if (e.key === "ArrowUp" && !box.value.includes("\n") && (sentAt >= 0 || !box.value) && sent.length) {
+    e.preventDefault(); if (sentAt < 0) { draft = box.value; sentAt = sent.length; }
+    sentAt = Math.max(sentAt - 1, 0); box.value = sent[sentAt]; grow();
+  } else if (e.key === "ArrowDown" && sentAt >= 0) {
+    e.preventDefault(); sentAt += 1;
+    if (sentAt >= sent.length) { sentAt = -1; box.value = draft; } else box.value = sent[sentAt]; grow();
+  }
+});
+$("go").addEventListener("click", () => { send(); $("box").focus(); });
+$("stop").addEventListener("click", () => post("stop"));
+$("lineok").addEventListener("click", () => post("line", {id: (S.ask || {}).id, text: $("line").value}));
+$("line").addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); $("lineok").click(); } });
+$("choices").addEventListener("keydown", e => {
+  const all = [...$("choices").children], at = all.indexOf(document.activeElement);
+  if (["ArrowRight", "ArrowDown"].includes(e.key)) { e.preventDefault(); all[(at + 1) % all.length].focus(); }
+  else if (["ArrowLeft", "ArrowUp"].includes(e.key)) { e.preventDefault(); all[(at - 1 + all.length) % all.length].focus(); }
+});
+document.addEventListener("keydown", e => {
+  // a question with buttons is open and the focus is somewhere else (a click in the conversation): the arrow keys
+  // and Enter go back to its buttons. Enter then only puts the focus there, so nothing is approved by a stray key.
+  if (S.mode === "menu" && !S.ended && !$("choices").contains(document.activeElement) && (document.activeElement !== $("box") || !$("box").value)
+      && ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Enter", "Tab"].includes(e.key)) {
+    const first = $("choices").children[(S.ask || {}).index || 0];
+    if (first) { e.preventDefault(); first.focus(); }
+    return;
+  }
+  if (e.key !== "Escape") return;
+  if ($("suggest").classList.contains("on")) return hideSuggest();
+  if (S.mode === "menu" || S.mode === "line" || S.mode === "busy") { e.preventDefault(); post("stop"); }
+});
+$("top").addEventListener("click", e => { const b = e.target.closest("[data-send]"); if (b && !b.disabled) send(b.dataset.send); });
+$("talk").addEventListener("click", e => {
+  const fill = e.target.closest("[data-fill]");
+  if (fill) { $("box").value = fill.dataset.fill; grow(); $("box").focus(); return; }
+  const first = e.target.closest(".item.tool pre:first-child");
+  if (first && !String(getSelection())) first.parentNode.classList.toggle("open");
+});
+$("details").addEventListener("click", () => { $("details").classList.toggle("on", document.body.classList.toggle("details")); });
+function theme(light) {
+  if (light) document.documentElement.dataset.theme = "light"; else delete document.documentElement.dataset.theme;
+  $("theme").textContent = light ? "Dark" : "Light";
+  try { localStorage.setItem("eustace-theme", light ? "light" : "dark"); } catch (e) {}
+}
+$("theme").addEventListener("click", () => theme(document.documentElement.dataset.theme !== "light"));
+try { theme(localStorage.getItem("eustace-theme") === "light"); } catch (e) {}
+
+let told = 0;
+function measure() {
+  const one = $("ruler").getBoundingClientRect().width / 10;
+  const columns = Math.floor(($("talk").clientWidth - 2) / (one || 8));
+  if (columns !== told) { told = columns; post("size", {columns}); }
+}
+addEventListener("resize", () => { measure(); grow(); });
+addEventListener("pagehide", () => { navigator.sendBeacon(base + "api/bye", new Blob(["{}"], {type: "application/json"})); });
+
+function listen() {
+  const stream = new EventSource(base + "events");
+  let fails = 0;
+  stream.onmessage = m => { fails = 0; apply(JSON.parse(m.data)); };
+  stream.onerror = () => { fails += 1; if (fails > 8 && !S.ended) { lost = true; drawState(); } };
+}
+drawAll(); measure(); listen(); $("box").focus();
+</script></body></html>
+"""

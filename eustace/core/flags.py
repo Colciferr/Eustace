@@ -9,7 +9,7 @@ from eustace import core, install
 # --- Command-line flags (read before any path or client is derived from them) ---
 _ARGS = sys.argv[1:]
 _FLAGS = ("--auto", "--devmode", "--version", "--update", "--install-font", "--remove-font",
-          "--fix-start", "--shortcut", "--remove-shortcut", "--window", "--handover", "--support", "--uninstall", "--yes", "--help", "-h", "-p", "--print", "--allow")
+          "--fix-start", "--shortcut", "--remove-shortcut", "--window", "--edge", "--handover", "--support", "--uninstall", "--yes", "--help", "-h", "-p", "--print", "--allow")
 _PRINT_FLAGS = ("-p", "--print")
 # What "--allow" may name for a run with -p, and the kinds of request (see PERMISSIONS) each word lets through.
 # Changes to Outlook's own setup and to Eustace's instruction files are not on the list: those always ask a person.
@@ -57,7 +57,7 @@ if "--help" in _ARGS or "-h" in _ARGS:
     print(
         "usage: eustace [--auto] [--devmode] [--version] [--update [latest|RELEASE|BRANCH|TAG|COMMIT]]\n"
         "               [--install-font | --remove-font] [--fix-start] [--shortcut | --remove-shortcut]\n"
-        "               [--handover] [--support]\n"
+        "               [--edge] [--handover] [--support]\n"
         "               [--uninstall [--yes]]\n"
         "       eustace -p \"REQUEST\" [--auto] [--allow outlook,web,clipboard,open]\n"
         "       python -m eustace [the same flags]   starts Eustace on a PC that will not run eustace.exe\n\n"
@@ -101,6 +101,8 @@ if "--help" in _ARGS or "-h" in _ARGS:
         "  --remove-shortcut   Take that shortcut away again. Eustace then never makes it by itself.\n"
         "  --window        What the shortcut starts Eustace with: the window is Eustace's own, so when Eustace\n"
         "              stops with an error it waits for Enter before the window closes.\n"
+        "  --edge          Show Eustace in a window of its own, in Microsoft Edge, for this run. The page comes\n"
+        "              from this PC and goes nowhere else. \"view\": \"window\" in config.json does it every time.\n"
         "  --handover      Print the lines to send to someone who should get Eustace, and copy them to the\n"
         "              clipboard. They paste them into PowerShell: it installs Eustace or says what is missing.\n"
         "  --support       Write one file to send to whoever supports Eustace: version, settings and the ends of\n"
