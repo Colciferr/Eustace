@@ -288,6 +288,46 @@ class WholeSittingTests(WindowCase):
             self.ended()
 
 
+class AuthorizationBarTests(WindowCase):
+    """The green line the console views show is in the window too, under the same rule: only while the endpoint
+    in use is GenAI.mil's API itself."""
+
+    def setUp(self):
+        super().setUp()
+        saved = (core.backend.BACKEND_BASE_URL, core.backend.BACKEND_NAME, core.env.DEV_MODE)
+        self.addCleanup(lambda: (setattr(core.backend, "BACKEND_BASE_URL", saved[0]), setattr(core.backend, "BACKEND_NAME", saved[1]),
+                                 setattr(core.env, "DEV_MODE", saved[2])))
+
+    def bar_on(self, url, dev=False):
+        with sandbox():
+            core.backend.BACKEND_BASE_URL, core.env.DEV_MODE = url, dev
+            self.urls.clear()
+            view, page = self.start(lambda view: view.read_input())
+            line = page.until(lambda s: s["mode"] == "input" and "il5" in s["bar"])["bar"]["il5"]
+            page.post("send", {"text": "done"})
+            self.ended()
+        return line
+
+    def test_genai_mils_api_shows_the_whole_line(self):
+        self.assertEqual(self.bar_on("https://api.genai.mil/v1"), "IL5 - CUI AND PII ONLY - NO PHI")
+
+    def test_any_other_endpoint_shows_none(self):
+        for url in ("https://genai.mil/stark/api/v1", "http://localhost:11434/v1", "https://api.genai.mil/v2", ""):
+            self.assertEqual(self.bar_on(url), "", url)
+
+    def test_devmode_shows_none(self):
+        self.assertEqual(self.bar_on("https://api.genai.mil/v1", dev=True), "")
+
+    def test_the_page_draws_it_above_the_top_row_in_the_bars_colors_and_hides_an_empty_one(self):
+        page = wv.PAGE
+        self.assertLess(page.index('<div id="il5"></div>'), page.index('<div id="top">'))
+        text_color, bar_color = core.backend.IL5_BANNER_COLORS
+        self.assertIn(f"color:{text_color};background:{bar_color}}}", page)
+        self.assertIn("#il5{display:none;", page)
+        self.assertIn('$("il5").textContent = b.il5 || ""; $("il5").classList.toggle("on", !!b.il5);', page)   # text, never markup
+        self.assertNotIn("IL5", page)                         # the wording comes from the program, with the rule
+
+
 class HomeTests(WindowCase):
     """Today, the projects and one project's page, as the page is given them."""
 

@@ -706,6 +706,8 @@ class _WindowView(ui.view.View):
                     "credits": service.limits.credits_label(short=True) if service.limits.credits_label() else "",
                     "credits_state": "ok" if percent is None or percent > low else "warn" if percent > lower else "bad",
                     "api": service.limits.api_label(),
+                    # the authorization line, under the console views' rule: only on GenAI.mil's API itself (core.backend)
+                    "il5": core.backend.il5_banner(len(core.backend.IL5_BANNER)).strip(),
                     "api_state": {"ok": "warn" if service.limits.key_expiry() else "ok", "locked": "bad", "unreachable": "warn"}.get(state, ""),
                     "badges": [badge for badge, on in (("DEV", core.env.DEV_MODE), (ui.widgets.ADMIN_BADGE.strip(), security.permissions.ELEVATED),
                                                        (ui.widgets.AUTO_BADGE.strip(), security.permissions.PERMISSION_MODE == "auto")) if on]}
@@ -954,6 +956,9 @@ a{color:var(--blue)}
 ::-webkit-scrollbar{width:11px;height:11px}::-webkit-scrollbar-thumb{background:var(--line);border-radius:6px;border:2px solid var(--ground)}
 ::-webkit-scrollbar-thumb:hover{background:var(--dim)}::-webkit-scrollbar-corner{background:transparent}
 
+#il5{display:none;flex:none;text-align:center;font-weight:700;letter-spacing:.04em;padding:2px 12px;white-space:nowrap;overflow:hidden;
+color:#ffffff;background:#007a33}
+#il5.on{display:block}
 #top{display:flex;align-items:center;gap:3px;padding:8px 12px;background:var(--panel);border-bottom:1px solid var(--line);white-space:nowrap}
 #top .name{font-weight:700;color:var(--strong);margin-right:8px}
 #top .name b{color:var(--blue);margin-right:6px}
@@ -1148,6 +1153,7 @@ max-height:260px;overflow-y:auto;box-shadow:0 6px 24px rgba(0,0,0,.35);z-index:5
 #ruler{position:absolute;visibility:hidden;white-space:pre}
 </style></head>
 <body>
+<div id="il5"></div>
 <div id="top">
   <span class="name"><b>&#10022;</b>Eustace</span>
   <span id="tabs"><button id="tab-home">Home</button><button id="tab-talk" class="on">Conversation</button><button id="tab-mail">Inbox</button><button id="tab-map">Connections</button><button id="tab-log">Activity</button><button id="tab-skills">Skills</button><button id="tab-set">Settings</button></span>
@@ -1232,6 +1238,7 @@ function drawAll() {
 function drawPreview() { $("preview").innerHTML = S.preview || ""; }
 function drawBar() {
   const b = S.bar || {};
+  $("il5").textContent = b.il5 || ""; $("il5").classList.toggle("on", !!b.il5);
   const where = $("where"); where.textContent = "";
   if (b.project) { where.appendChild(el("b", "", b.project)); where.appendChild(document.createTextNode("  \u00b7  ")); }
   where.appendChild(document.createTextNode(b.folder || ""));
