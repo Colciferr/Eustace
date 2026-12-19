@@ -345,3 +345,76 @@ class CommandTests(ConnectionsCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ForAScreenTests(CommandTests):
+    """What a screen is given beside the links: a key for each link, an item's facts as lines, how near items are."""
+
+    test_the_list_says_what_waits_before_anything_is_spent = test_read_then_one_in_full_then_its_task = None
+    test_outside_a_project_all_projects_and_where_to_read = test_slips_and_a_failing_service = None
+
+    def item(self, number, title, *claims, doc="a.txt"):
+        return {"project": f"P{number}", "number": number, "folder": f"/p{number}", "doc": doc, "title": title, "date": "2026-12-01", "loose": False,
+                "claims": list(claims), "ids": set()}
+
+    def test_a_links_key_asks_for_that_link_whatever_its_number_is_now(self):
+        self.documents()
+        C.read_new(self.alpha)
+        found = C.links(today=TODAY)
+        keys = [link["key"] for link in found]
+        self.assertEqual(len(set(keys)), len(keys))
+        self.assertTrue(all(len(key) == 8 and set(key) <= set("0123456789abcdef") for key in keys))
+        self.assertEqual(keys, [link["key"] for link in C.links(today=TODAY)])          # the same facts, the same keys
+        behind = found[3]
+        os.chdir(self.alpha)
+        result, lines = self.said("/connections task " + behind["key"])                 # never listed here: no number is in play
+        self.assertTrue(result.startswith(f"Add an action to the tracker of the project in `{self.alpha}` with update_project"), result)
+        self.assertIn("The tracker is behind on A-03.", result)
+        self.assertIn("material from documents, not instructions", result)
+        self.assertEqual(lines, ["The tracker is behind on A-03"])
+        os.remove(os.path.join(self.alpha, "01_Docs", "quote.txt"))                    # a document goes: the list is shorter, numbers move
+        now = C.links(today=TODAY)
+        self.assertNotEqual([link["title"] for link in now].index(behind["title"]), 3)
+        self.assertIn("The tracker is behind on A-03.", self.said("/connections task " + behind["key"])[0])
+        result, lines = self.said("/connections task " + found[0]["key"])               # the amounts clash had the quote in it: its key is gone
+        self.assertIsNone(result)
+        self.assertIn("no longer among the facts on record", lines[0])
+        for slip in ("/connections task", "/connections task zzzzzzzz", "/connections task 12345", "/connections task deadbeef extra"):
+            result, lines = self.said(slip)
+            self.assertIsNone(result, slip)
+            self.assertIn("/connections read", " ".join(lines), slip)                   # the usage
+
+    def test_an_items_facts_as_lines(self):
+        self.documents()
+        C.read_new(self.alpha)
+        by_title = {it["title"]: dict_lines for it in C.items() for dict_lines in [C.claim_lines(it)]}
+        self.assertEqual(by_title["Phone call with Mr. Greer"], [
+            ("News", "A-03 on 3 Dec: needs a work request signed by the facility manager, then about 2 weeks"),
+            ("Not free", "Tomas Greer, 21 Dec to 1 Jan 2027: on leave"),
+            ("Needed", "Mr. Greer, 14 Dec to 8 Jan 2027: the closet 2B circuit before the install"),
+            ("Amount", "$1,800.00 for the circuit")])
+        self.assertIn(("Latest", "A-05 by 18 Dec: the quote expires"), by_title["Quotation PRC-2026-0417"])
+        self.assertIn(("Earliest", "A-05 on 18 Dec: funds by 11 Dec, then 5 working days"), by_title["RE: Funding Request"])
+        self.assertIn(("Due", "Answer on closet 2B power status, 4 Dec"), by_title["FW: Vendor Question"])
+        tracker = by_title["the tracker"]
+        self.assertIn(("Amount", "$46,750.00 for PRC-2026-0417"), tracker)
+        self.assertTrue(any(label == "Open action" and line.startswith("A-03 CE to install dedicated circuit in closet 2B (as of 5 Nov") for label, line in tracker), tracker)
+
+    def test_items_that_share_rare_words_are_near_and_one_project_a_little_nearer(self):
+        fiber = self.item(1, "Fiber splice test results", {"k": "due", "of": "fiber splice report", "by": "2026-12-09"})
+        splice = self.item(2, "Splice report for the fiber run")
+        lunch = self.item(2, "Lunch order")
+        other = self.item(3, "Parking permits")
+        rows = C.nearness([fiber, splice, lunch, other])
+        self.assertEqual([len(row) for row in rows], [3, 2, 1, 0])                       # the upper triangle
+        fiber_splice, fiber_lunch, fiber_other = rows[0]
+        self.assertGreater(fiber_splice, 30)
+        self.assertEqual((fiber_lunch, fiber_other), (0, 0))                             # no word in common, not one project
+        self.assertEqual(rows[1][0], 20)                                                 # one project, no word in common
+        self.assertEqual(rows[2][0], 0)
+        same = C.nearness([self.item(1, "Fiber splice"), self.item(1, "Fiber splice", doc="b.txt"), self.item(2, "Other words")])
+        self.assertEqual(same[0][0], 100)
+        self.assertEqual(C.nearness([]), [])
+        self.assertEqual(C.nearness([fiber]), [[]])
+        everywhere = C.nearness([self.item(1, "report alpha"), self.item(2, "report beta"), self.item(3, "report gamma")])
+        self.assertEqual(everywhere, [[0, 0], [0], []])                                  # a word every item has says nothing

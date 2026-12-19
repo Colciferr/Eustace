@@ -966,18 +966,27 @@ def _cmd_connections(state: dict, arg: str) -> str | None:
                 core.term.console.print(f"  [dim]{_plural(count, 'document')} of {_shown(project['name'])} not read yet"
                                         + (": /connections read reads them, one request each.[/dim]" if folder else f": /project {project['number']}, then /connections read.[/dim]"))
         return None
-    if words[0].isdigit() and words[1:] in ([], ["task"]):
-        if not 1 <= int(words[0]) <= len(_LINKS):
+    by_key = len(words) == 2 and words[0] == "task" and re.fullmatch(r"[0-9a-f]{8}", words[1])
+    if by_key or (words[0].isdigit() and words[1:] in ([], ["task"])):
+        if by_key:        # asked for by a screen that showed the link: found again in the facts as they are now, whatever its number is
+            link = next((link for link in agent.connections.links() if link["key"] == words[1]), None)
+            if link is None:
+                core.term.console.print("  [dim yellow]That connection is no longer among the facts on record. /connections lists what is there now.[/dim yellow]")
+                return None
+        elif not 1 <= int(words[0]) <= len(_LINKS):
             core.term.console.print(f"  [dim yellow]There is no connection {words[0]} in the list. /connections lists them.[/dim yellow]")
             return None
-        link = _LINKS[int(words[0]) - 1]
-        if not words[1:]:
+        else:
+            link = _LINKS[int(words[0]) - 1]
+        if not by_key and not words[1:]:
             core.term.console.print(f"  [bold {_LINK_COLOR[link['kind']]}]{_shown(link['title'])}[/]")
             core.term.console.print(Padding(Text(security.paths._visible_controls(link["why"])), (0, 0, 0, 4)))
             for it in link["items"]:
                 core.term.console.print(f"    [dim]- {_shown(it['doc'] or toolset.project.PF_NAME)} in {_shown(it['project'])}[/dim]", no_wrap=True, overflow="ellipsis")
             core.term.console.print(Padding(Text.from_markup(f"[bold]Proposed:[/bold] {_shown(link['task'])} [dim](/connections {words[0]} task)[/dim]"), (0, 0, 0, 4)))
             return None
+        if by_key:
+            core.term.console.print(f"  [dim]{_shown(link['title'])}[/dim]", no_wrap=True, overflow="ellipsis")
         first = link["items"][0]
         said = f"{link['title']}. {link['why'][:500]} Proposed: {link['task']}".replace('"', "'")      # built from checked, single-line fields
         return (f"Add an action to the tracker of the project in `{first['folder']}` with update_project, for this finding. The finding was worked out "
