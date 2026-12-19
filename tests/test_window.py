@@ -288,6 +288,59 @@ class WholeSittingTests(WindowCase):
             self.ended()
 
 
+class HomeTests(WindowCase):
+    """Today, the projects and one project's page, as the page is given them."""
+
+    def get(self, view, what):
+        conn = http.client.HTTPConnection("127.0.0.1", view.server.server_port, timeout=10)
+        conn.request("GET", f"/{view.server.key}/{what}")
+        response = conn.getresponse()
+        body = response.read()
+        conn.close()
+        return response.status, (json.loads(body) if response.status == 200 else None)
+
+    def test_home_and_a_project_page_come_from_the_records_at_no_cost(self):
+        import datetime
+        from test_projects import keep_in, make_project
+        client = ScriptedClient()
+        with sandbox(client=client, approval=RecordingApproval()) as (ws, _), \
+                mock.patch.object(wv.toolset.project, "_pf_today", lambda: datetime.date(2026, 12, 7)):
+            wv.agent.board._SEEN.update(loaded=False, entries={})
+            kept = os.path.join(ws, "Projects")
+            os.makedirs(kept)
+            keep_in(kept)
+            folder = make_project(kept, "Wireless &lt;b&gt; & co")
+            view, page = self.start(lambda view: view.read_input())
+            page.until(lambda s: s["mode"] == "input")
+            status, home = self.get(view, "home")
+            self.assertEqual(status, 200)
+            self.assertEqual(home["today"]["day"], "2026-12-07")
+            self.assertIsNone(home["today"]["meetings"])                 # Outlook is asked on the session's thread only
+            rows = home["board"]["rows"]
+            self.assertEqual([(r["name"], r["set_up"]) for r in rows], [("Wireless &lt;b&gt; & co", True)])
+            late = home["today"]["overdue"]
+            self.assertTrue(late and all(item["number"] == 1 for item in late))
+            self.assertTrue(home["greeting"])
+            status, project = self.get(view, "project/1")
+            self.assertEqual((status, project["name"], project["folder"], project["set_up"]), (200, rows[0]["name"], folder, True))
+            self.assertEqual(len(project["digest"]["actions"]), rows[0]["open"])
+            self.assertEqual(project["chats"], [])
+            self.assertEqual(self.get(view, "project/99"), (200, None))
+            for what in ("project/", "project/x", "project/2/..", "project/-1", "project/" + "1" * 30, "project/%D9%A2", "home/x"):
+                self.assertEqual(self.get(view, what)[0], 404, what)
+            self.assertEqual(client.requests if hasattr(client, "requests") else [], [])
+            page.post("send", {"text": "/exit"})
+            self.ended()
+
+    def test_the_page_puts_nothing_from_a_record_in_as_html(self):
+        script = wv.PAGE.split("// ---- home:")[1].split("let told = 0;")[0]
+        self.assertNotIn("innerHTML", script)
+        self.assertNotIn("insertAdjacentHTML", wv.PAGE)
+        self.assertEqual(wv.PAGE.count("innerHTML"), 4)                 # the conversation's own HTML, made and escaped in Python
+        self.assertIn('send(command.dataset.command)', script)          # opening a project is the typed command, with its rules
+        self.assertIn('if (S.mode === "input")', script)
+
+
 class QuestionTests(WindowCase):
     def test_a_choice_a_typed_line_and_backing_out(self):
         got = []

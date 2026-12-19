@@ -180,6 +180,34 @@ def _names_action(objects) -> bool:
         return False
 
 
+# ---- home: what needs the user today, the projects, one project -------------------------------------
+
+def _plain(value):
+    """A date as text, for JSON."""
+    return value.isoformat() if hasattr(value, "isoformat") else str(value)
+
+
+def home_data() -> dict:
+    """Today and the projects board (eustace/agent/board.py), read on this PC at no cost. Meetings are left
+    out: Outlook is asked on the session's thread only."""
+    here = os.getcwd()
+    return {"today": agent.board.today(meetings=False), "board": agent.board.board(here=here), "greeting": ui.startscreen._greeting()}
+
+
+def project_data(number: int) -> dict | None:
+    """One project's page by its number on the board, or None. The page never names a folder itself."""
+    row = next((row for row in agent.board.board()["rows"] if row["number"] == number and row["number"]), None)
+    if row is None:
+        return None
+    page = agent.board.page(row["folder"]) if row["set_up"] else None
+    if page is None:
+        return {"number": number, "name": row["name"], "folder": row["folder"], "set_up": False}
+    chats = [{"n": n, "title": security.paths._visible_controls(str(item.get("title") or item.get("name") or "")), "when": str(item.get("updated_at") or "")[:16].replace("T", " "), "turns": item.get("turn_count") or 0}
+             for n, item in page["chats"]]
+    return {"number": number, "name": page["name"], "folder": page["folder"], "set_up": True, "day": page["day"], "old_name": page["old_name"],
+            "digest": page["digest"], "chats": chats, "next_date": page["next_date"]}
+
+
 # ---- what the page is told --------------------------------------------------------------------------
 
 class _Hub:
@@ -287,6 +315,13 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def json(self, value) -> None:
+        try:
+            body = json.dumps(value, default=_plain).encode("utf-8")
+        except Exception as e:   # a record anyone can edit: whatever is wrong with it is said, not a dropped connection
+            body = json.dumps({"error": f"{type(e).__name__}: {e}"[:300]}).encode("utf-8")
+        self.reply(200, body, "application/json")
+
     def do_GET(self) -> None:
         try:
             where = self.route()
@@ -297,6 +332,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                                                "img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"})
             elif where == "events":
                 self.events()
+            elif where == "home":
+                self.json(home_data())
+            elif where is not None and where.startswith("project/") and where[8:].isascii() and where[8:].isdecimal() and len(where) < 20:
+                self.json(project_data(int(where[8:])))
             else:
                 self.close_connection = True
                 self.reply(404, b"Not found", "text/plain")
@@ -366,6 +405,7 @@ class _WindowView(ui.view.View):
     help_keys = (("Shift+Enter", "Add a line"),
                  ("Click an action's line", "Show or hide its details (Details, at the top, shows them all)"),
                  ("Click a word at the top", "New conversation, Earlier conversations, Undo and Help, without typing"),
+                 ("Home, at the top", "What is due across your projects, and the projects themselves; a click opens one"),
                  ("Close the window", "Ends Eustace; the conversation is saved as always"))
 
     launch = staticmethod(open_window)   # what shows the page at an address (tests put their own here)
@@ -777,9 +817,9 @@ a{color:var(--blue)}
 #top button{border-color:transparent;padding:4px 10px;color:var(--text)}
 #top button:hover{border-color:var(--line)}
 #top button.on{color:var(--strong);background:var(--raised);border-color:var(--line)}
-#where{margin-left:8px;overflow:hidden;text-overflow:ellipsis;color:var(--dim);flex:1 1 auto;min-width:0}
+#where{margin-left:8px;overflow:hidden;text-overflow:ellipsis;color:var(--dim);flex:1 1 auto;min-width:140px}
 #where b{color:var(--strong);font-weight:600}
-#facts{display:flex;gap:12px;color:var(--dim);font-size:13px;align-items:center;flex:0 0 auto}
+#facts{display:flex;gap:12px;color:var(--dim);font-size:13px;align-items:center;flex:0 1 auto;overflow:hidden}
 #facts .ok{color:var(--green)}#facts .warn{color:var(--yellow)}#facts .bad{color:var(--red)}
 #facts .badge{color:var(--yellow);font-weight:700}
 
@@ -816,6 +856,43 @@ a{color:var(--blue)}
 .bold{font-weight:700}
 .dim{opacity:.72}.italic{font-style:italic}.under{text-decoration:underline}.strike{text-decoration:line-through}
 
+#tabs{display:flex;gap:2px;margin-right:10px;padding:2px;border:1px solid var(--line);border-radius:10px}
+#tabs button{padding:3px 12px;border-radius:8px}
+#home{display:none;flex:1 1 auto;overflow-y:auto;padding:22px 0 14px}
+body.home #home{display:block}
+body.home #scroll{display:none}
+#homein{width:min(1100px,calc(100% - 36px));margin:0 auto}
+#homein h1{font-size:1.3em;color:var(--strong);margin:0 0 4px}
+#homein .sub{color:var(--dim);margin-bottom:18px}
+.cols{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,6fr);gap:22px;align-items:start}
+@media (max-width:900px){.cols{grid-template-columns:1fr}}
+.pane h2{font-size:.82em;letter-spacing:.06em;text-transform:uppercase;color:var(--dim);margin:0 0 8px;font-weight:600}
+.group{border:1px solid var(--line);border-radius:12px;background:var(--panel);margin-bottom:14px;overflow:hidden}
+.group h3{margin:0;padding:8px 14px;font-size:.95em;color:var(--strong);border-bottom:1px solid var(--line);display:flex;gap:8px;align-items:baseline}
+.group h3 small{color:var(--dim);font-weight:400}
+.row{display:block;width:100%;text-align:left;border:0;border-radius:0;border-top:1px solid var(--line);padding:8px 14px;background:none}
+.group h3+.row{border-top:0}
+button.row:hover{background:var(--raised);border-color:var(--line)}
+.row .what{color:var(--strong);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.row .more{color:var(--dim);font-size:.9em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.late{color:var(--red)}.soon{color:var(--yellow)}.fine{color:var(--green)}
+.empty{color:var(--dim);padding:10px 14px}
+.dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:8px;background:var(--dim);flex:0 0 auto}
+.dot.RED{background:var(--red)}.dot.AMBER,.dot.YELLOW{background:var(--yellow)}.dot.GREEN{background:var(--green)}
+.proj{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:2px 4px;align-items:baseline}
+.proj .name{color:var(--strong);font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.proj .when{color:var(--dim);font-size:.9em;white-space:nowrap}
+.proj .more{grid-column:2 / 4}
+.here{color:var(--blue);font-size:.85em;margin-left:8px;font-weight:400}
+#back{margin-bottom:12px}
+.head{display:flex;align-items:center;gap:12px;margin-bottom:4px;flex-wrap:wrap}
+.head h1{margin:0}
+table.plain{border-collapse:collapse;width:100%}
+table.plain th,table.plain td{text-align:left;padding:6px 14px;border-top:1px solid var(--line);vertical-align:top}
+table.plain th{color:var(--dim);font-weight:600;font-size:.88em;border-top:0}
+table.plain td.n{white-space:nowrap}
+#foot .hint{color:var(--dim);font-size:.9em;padding:0 2px 6px;display:none}
+body.home #foot .hint.on{display:block}
 #foot{padding:4px 0 12px;flex:0 0 auto}
 #status{display:none;align-items:center;gap:10px;color:var(--dim);padding:4px 2px 8px}
 #status.on{display:flex}
@@ -856,6 +933,7 @@ max-height:260px;overflow-y:auto;box-shadow:0 6px 24px rgba(0,0,0,.35);z-index:5
 <body>
 <div id="top">
   <span class="name"><b>&#10022;</b>Eustace</span>
+  <span id="tabs"><button id="tab-home">Home</button><button id="tab-talk" class="on">Conversation</button></span>
   <button data-send="/new" title="Start a new conversation">New</button>
   <button data-send="/resume" title="Go back to an earlier conversation">Earlier</button>
   <button data-send="/undo" title="Take back the last request's file changes">Undo</button>
@@ -865,8 +943,10 @@ max-height:260px;overflow-y:auto;box-shadow:0 6px 24px rgba(0,0,0,.35);z-index:5
   <span id="where"></span>
   <span id="facts"></span>
 </div>
+<div id="home"><div id="homein"></div></div>
 <div id="scroll"><div id="talk" role="log" aria-live="polite"></div></div>
 <div id="foot">
+  <div class="hint" id="homehint"></div>
   <div id="status"><i></i><span></span></div>
   <div id="queued"></div>
   <div id="card" role="dialog" aria-labelledby="question">
@@ -890,6 +970,7 @@ const base = location.pathname;
 let S = {items: [], status: null, preview: "", mode: "busy", ask: null, queued: [], bar: {}, ended: false, commands: []};
 let shownAsk = 0, sent = [], sentAt = -1, draft = "", pick = -1, lost = false;
 const GRACE = 400;   // milliseconds
+let lastMode = "";
 
 function post(what, data) {
   return fetch(base + "api/" + what, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(data || {})}).catch(() => {});
@@ -979,6 +1060,11 @@ function drawState() {
   $("box").placeholder = menu ? "Answer with the buttons above (what you type here is sent afterward)"
     : mode === "busy" ? "Eustace is working. What you send now joins at its next step" : "Ask Eustace, or type / for commands";
   for (const b of document.querySelectorAll("#top [data-send]")) b.disabled = mode !== "input";
+  if ((menu || line) && document.body.classList.contains("home")) show("talk");
+  $("homehint").textContent = mode === "input" ? "" : "Eustace is working: opening a project waits until it is done.";
+  $("homehint").classList.toggle("on", mode !== "input");
+  if (mode === "input" && lastMode !== "input" && document.body.classList.contains("home")) loadHome();
+  lastMode = mode;
   $("over").classList.toggle("on", !!S.ended || lost);
   if (S.ended) { try { window.close(); } catch (e) {} }
 }
@@ -1009,7 +1095,7 @@ function send(text) {
   if (text === $("box").value) { $("box").value = ""; grow(); }
   sent.push(text); if (sent.length > 200) sent.shift();
   sentAt = -1; hideSuggest();
-  post("send", {text}); toEnd();
+  post("send", {text}); if (document.body.classList.contains("home")) show("talk"); toEnd();
 }
 function matches() {
   const text = $("box").value;
@@ -1084,6 +1170,128 @@ function theme(light) {
 }
 $("theme").addEventListener("click", () => theme(document.documentElement.dataset.theme !== "light"));
 try { theme(localStorage.getItem("eustace-theme") === "light"); } catch (e) {}
+
+// ---- home: today, the projects, one project. Everything from a record is put in as text, never as HTML ----
+let homeAt = null;   // null: the lists; a number: that project's page
+function day(text) {
+  if (!text) return "";
+  const d = new Date(text + "T12:00:00");
+  return isNaN(d) ? text : d.toLocaleDateString(undefined, {day: "numeric", month: "short"});
+}
+function days(n) { return n + (n === 1 ? " day" : " days"); }
+function group(title, count, rows, empty) {
+  const g = el("div", "group"), h = el("h3", "", title);
+  if (count != null) h.appendChild(el("small", "", String(count)));
+  g.appendChild(h);
+  if (!rows.length && empty) g.appendChild(el("div", "empty", empty));
+  for (const row of rows) g.appendChild(row);
+  return g;
+}
+function itemRow(item, kind) {
+  const row = el("button", "row"); row.dataset.project = item.number;
+  row.appendChild(el("div", "what", item.what));
+  const more = el("div", "more");
+  const when = kind === "overdue" ? days(item.days) + " late" : kind === "waiting" ? "waiting " + days(item.days) : kind === "due_today" ? "due today" : "due " + day(item.date);
+  more.appendChild(el("span", kind === "overdue" ? "late" : kind === "week" ? "" : "soon", when));
+  more.appendChild(document.createTextNode("  \u00b7  " + item.project + (item.who ? "  \u00b7  " + (item.mine ? "yours" : item.who) : "")));
+  row.appendChild(more);
+  return row;
+}
+function projectRow(p) {
+  const row = el("button", "row proj"); row.dataset.project = p.number;
+  row.appendChild(el("span", "dot " + (p.set_up && !p.error ? p.flag || "" : "")));
+  const name = el("span", "name", p.name); if (p.here) name.appendChild(el("span", "here", "open now")); row.appendChild(name);
+  row.appendChild(el("span", "when", p.date ? "next " + day(p.date[0]) : ""));
+  let more = "";
+  if (!p.set_up) more = "Not set up yet: no project record in this folder";
+  else if (p.error) more = p.error;
+  else {
+    const bits = [];
+    if (p.next) bits.push(p.next.id + " " + p.next.task + (p.next.overdue ? " (" + days(p.next.overdue) + " late)" : ""));
+    bits.push(p.open + " open" + (p.overdue ? ", " + p.overdue + " late" : ""));
+    if (p.unfiled) bits.push(p.unfiled + " unfiled");
+    if (p.as_of) bits.push("as of " + day(p.as_of));
+    more = bits.join("  \u00b7  ");
+  }
+  row.appendChild(el("span", "more", more));
+  return row;
+}
+function drawHome(data) {
+  const root = $("homein"); root.textContent = "";
+  if (data.error) { root.appendChild(el("div", "empty", "Home could not be read: " + data.error)); return; }
+  const t = data.today, b = data.board;
+  root.appendChild(el("h1", "", data.greeting || "Today"));
+  const counts = [t.overdue.length + " overdue", t.due_today.length + " due today", b.rows.length + (b.rows.length === 1 ? " project" : " projects")];
+  root.appendChild(el("div", "sub", new Date(t.day + "T12:00:00").toLocaleDateString(undefined, {weekday: "long", day: "numeric", month: "long"}) + "  \u00b7  " + counts.join("  \u00b7  ")));
+  const cols = el("div", "cols"), left = el("div", "pane"), right = el("div", "pane");
+  left.appendChild(el("h2", "", "Today"));
+  left.appendChild(group("Overdue", t.overdue.length, t.overdue.map(i => itemRow(i, "overdue")), "Nothing is overdue."));
+  if (t.due_today.length) left.appendChild(group("Due today", t.due_today.length, t.due_today.map(i => itemRow(i, "due_today"))));
+  if (t.week.length) left.appendChild(group("This week", t.week.length, t.week.map(i => itemRow(i, "week"))));
+  if (t.waiting.length) left.appendChild(group("Waiting on someone else", t.waiting.length, t.waiting.map(i => itemRow(i, "waiting"))));
+  const also = [];
+  for (const [name, n] of t.unfiled) also.push(el("div", "row", n + (n === 1 ? " file" : " files") + " not filed in " + name));
+  for (const [name, why] of t.problems) also.push(el("div", "row late", name + ": " + why));
+  if (also.length) left.appendChild(group("Also", null, also));
+  right.appendChild(el("h2", "", "Projects"));
+  right.appendChild(group("Your projects", b.rows.length, b.rows.map(projectRow),
+    "No projects yet. A project is a folder with a PROJECT.md record: type /project folder to say where yours are kept."));
+  if (b.no_project) right.appendChild(el("div", "empty", b.no_project + (b.no_project === 1 ? " conversation belongs" : " conversations belong") + " to no project: Earlier, at the top, lists them."));
+  cols.appendChild(left); cols.appendChild(right); root.appendChild(cols);
+}
+function cells(row, values) { for (const v of values) { const td = el("td", v[1] || "", v[0]); row.appendChild(td); } return row; }
+function drawProject(p) {
+  const root = $("homein"); root.textContent = "";
+  const back = el("button", "", "\u2190 Home"); back.id = "back"; root.appendChild(back);
+  if (!p || p.error) { root.appendChild(el("div", "empty", p ? "This project could not be read: " + p.error : "That project is no longer on the list.")); return; }
+  const d = p.digest || {};
+  const head = el("div", "head");
+  const h = el("h1"); h.appendChild(el("span", "dot " + (d.flag || ""))); h.appendChild(document.createTextNode(p.name)); head.appendChild(h);
+  const open = el("button", "main", "Open this project"); open.dataset.command = "/project " + p.number; head.appendChild(open);
+  root.appendChild(head);
+  root.appendChild(el("div", "sub", p.folder + (d.why ? "  \u00b7  " + d.why : "")));
+  if (!p.set_up) { root.appendChild(el("div", "empty", "This folder has no project record yet. Open it, then ask Eustace to set the project up (/project setup).")); return; }
+  if (d.error) { root.appendChild(el("div", "empty late", d.error)); return; }
+  const cols = el("div", "cols"), left = el("div", "pane"), right = el("div", "pane");
+  const acts = el("table", "plain"); cells(acts.appendChild(el("tr")), [["Action"], ["Who"], ["Due"]]).querySelectorAll("td").forEach(td => { const th = el("th", "", td.textContent); td.replaceWith(th); });
+  for (const a of d.actions) cells(acts.appendChild(el("tr")), [[a.id + "  " + a.task], [a.mine ? "You" : a.who], [a.overdue ? days(a.overdue) + " late" : day(a.due), "n " + (a.overdue ? "late" : "")]]);
+  const ag = group("Open actions", d.actions.length, [], d.actions.length ? null : "No open actions."); if (d.actions.length) ag.appendChild(acts); left.appendChild(ag);
+  const todo = d.steps.filter(s => !s.done);
+  if (d.steps.length) {
+    const st = el("table", "plain"); cells(st.appendChild(el("tr")), [["Step"], ["Owner"], ["When"]]).querySelectorAll("td").forEach(td => { const th = el("th", "", td.textContent); td.replaceWith(th); });
+    for (const s2 of todo.slice(0, 12)) cells(st.appendChild(el("tr")), [[s2.n + "  " + s2.name], [s2.owner], [day(s2.start) + " to " + day(s2.end), "n " + (s2.late ? "late" : "")]]);
+    const sg = group("Schedule", todo.length + " of " + d.steps.length + " to go", [], todo.length ? null : "Every step is done."); if (todo.length) sg.appendChild(st); left.appendChild(sg);
+  }
+  if (d.unfiled.length) left.appendChild(group("Not filed yet", d.unfiled.length, d.unfiled.slice(0, 12).map(n => el("div", "row", n))));
+  const facts = d.overview.map(([k, v]) => { const r = el("div", "row"); r.appendChild(el("div", "more", k)); r.appendChild(el("div", "", v)); return r; });
+  if (d.last && d.last.length) { const r = el("div", "row"); r.appendChild(el("div", "more", "Last logged, " + day(d.last[0]))); r.appendChild(el("div", "", d.last[1])); facts.push(r); }
+  if (facts.length) right.appendChild(group("Overview", null, facts));
+  if (d.notes.length) right.appendChild(group("Notes for Eustace", d.notes.length, d.notes.slice(0, 8).map(([n]) => el("div", "row", n))));
+  right.appendChild(group("Conversations", p.chats.length, p.chats.slice(0, 12).map(c => {
+    const r = el("button", "row"); r.dataset.command = "/resume " + c.n; r.appendChild(el("div", "what", c.title || "Conversation " + c.n)); r.appendChild(el("div", "more", c.when)); return r;
+  }), "No saved conversations in this project yet."));
+  cols.appendChild(left); cols.appendChild(right); root.appendChild(cols);
+}
+function loadHome() {
+  const at = homeAt;
+  fetch(base + (at == null ? "home" : "project/" + at)).then(r => r.json()).then(data => { if (at === homeAt) (at == null ? drawHome : drawProject)(data); })
+    .catch(() => {});
+}
+function show(tab) {
+  const home = tab === "home";
+  document.body.classList.toggle("home", home);
+  $("tab-home").classList.toggle("on", home); $("tab-talk").classList.toggle("on", !home);
+  if (home) loadHome(); else toEnd();
+}
+$("tab-home").addEventListener("click", () => { homeAt = null; show("home"); });
+$("tab-talk").addEventListener("click", () => show("talk"));
+$("homein").addEventListener("click", e => {
+  if (e.target.closest("#back")) { homeAt = null; return loadHome(); }
+  const command = e.target.closest("[data-command]");
+  if (command) { if (S.mode === "input") { send(command.dataset.command); show("talk"); } return; }
+  const project = e.target.closest("[data-project]");
+  if (project && Number(project.dataset.project)) { homeAt = Number(project.dataset.project); loadHome(); $("home").scrollTop = 0; }
+});
 
 let told = 0;
 function measure() {
