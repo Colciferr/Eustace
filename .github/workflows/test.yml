@@ -404,7 +404,7 @@ jobs:
         run: |
           $says = (python -P -m eustace --version) -join ""
           if ($says -ne $env:EUSTACE_WANT) { Write-Host $says; exit 1 }
-          python -P -c "import sys; sys.argv = ['x']; import cli, eustace, os; print(cli.__file__); print(eustace.install.update.SHIPPED_PROMPT_PATH); assert eustace.install.update._in_user_site() and eustace.install.startcmd._is_installed(); assert os.path.isfile(eustace.install.update.SHIPPED_PROMPT_PATH); assert os.path.isfile(eustace.install.font.SHIPPED_FONT_PATH); assert os.path.isfile(os.path.join(eustace.agent.skills.BUILTIN_SKILLS_DIRS[0], 'memo', 'SKILL.md'))"
+          python -P -c "import sys; sys.argv = ['x']; import cli, eustace, os; print(cli.__file__); print(eustace.install.update.SHIPPED_PROMPT_PATH); assert eustace.install.update._in_user_site() and eustace.install.startcmd._is_installed(); assert os.path.isfile(eustace.install.update.SHIPPED_PROMPT_PATH); assert os.path.isfile(eustace.install.font.SHIPPED_FONT_PATH); assert all(os.path.isfile(os.path.join(eustace.agent.skills.BUILTIN_SKILLS_DIRS[0], n, 'SKILL.md')) for n in ('briefing', 'draft-email', 'memo', 'project-management', 'summarize'))"
           if ($LASTEXITCODE -ne 0) { exit 1 }
           python -P -m eustace --install-font
           if ($LASTEXITCODE -ne 0) { exit 1 }
