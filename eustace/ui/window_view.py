@@ -240,7 +240,7 @@ def skills_data() -> dict:
 def activity_data() -> dict:
     """Every request that changed files in the last days (eustace/security/checkpoints.py keeps their earlier
     versions), newest first: when, what was asked, and each file with its folder, its project, and whether it was
-    new. Nothing is taken back from here: the screen's button types /undo list, which asks first."""
+    new. Nothing is undone from here: the screen's button types /undo list, which asks first."""
     clean, projects = security.paths._visible_controls, {}
 
     def project(folder: str) -> str:
@@ -1578,9 +1578,9 @@ function drawActivity(d) {
   const root = $("homein"); root.textContent = "";
   if (!d || d.error) { root.appendChild(el("div", "empty", "The activity could not be shown" + (d ? ": " + d.error : "."))); return; }
   const head = el("div", "head"); head.appendChild(el("h1", "", "Activity"));
-  if (d.entries.length) { const undo = el("button", "", "Take something back"); undo.dataset.command = "/undo list"; undo.title = "Lists what can be taken back and asks which. Nothing is undone by this click."; head.appendChild(undo); }
+  if (d.entries.length) { const undo = el("button", "", "Undo"); undo.dataset.command = "/undo list"; undo.title = "Lists what can be undone and asks which. Nothing is undone by this click."; head.appendChild(undo); }
   root.appendChild(head);
-  root.appendChild(el("div", "sub", "Every request that changed a file in the last " + d.days + " days, newest first. Eustace keeps each file as it was before, so a request can be taken back."));
+  root.appendChild(el("div", "sub", "Every request that changed a file in the last " + d.days + " days, newest first. Eustace keeps each file as it was before, so a request can be undone."));
   if (!d.entries.length) { root.appendChild(el("div", "empty", "No file changes on record.")); return; }
   for (const e of d.entries) {
     const t = new Date(e.when), when = isNaN(t) ? "" : t.toLocaleString(undefined, {weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit"});
