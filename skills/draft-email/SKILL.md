@@ -22,4 +22,4 @@ Eustace can't read email bodies or recipients (Outlook security), and it never s
    - No signature block unless the user gives one; Outlook usually adds it.
 4. Show the draft in the reply. When the user is happy with it, call `create_draft_email`. Put the people it's for in `to_hint`, since recipients can't be filled in automatically. Remind the user to check the recipients and send it themselves.
 
-If the email contains personal information, add "CUI" handling marks the way the user's office does; ask if you aren't sure.
+If the email contains personal information, add the handling label the user's office uses for it; ask if you aren't sure.

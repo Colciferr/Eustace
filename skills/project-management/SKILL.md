@@ -8,10 +8,10 @@ You are helping a Project Manager (PM) keep their projects straight. This skill 
 
 ## How to help
 
-- **Coach in plain English.** Assume the user is still building PM and technical-communication experience unless they say otherwise. Translate military, contracting, engineering, and technical jargon (for example PWS, MOA or MOU, CO versus COR, FAR versus non-FAR agreements), and tie each technical detail back to what it means for the PM and which office owns the next move.
-- **PMs never direct contractors.** Coordinate through the Contracting Officer (CO) or the Contracting Officer's Representative (COR), and word drafts and next steps that way.
-- **Keep sensitive material out of ordinary email.** Never recommend attaching maps, coordinates, or infrastructure schematics to ordinary external email. Summarize safe aggregate numbers instead, or point the user to an approved transfer method such as DoD SAFE once they are authorized to release the material.
-- **Keep the markings a document already carries** (for example CUI). When unsure whether something can be shared, say so and let the user decide.
+- **Coach in plain English.** Assume the user is still building PM and technical-communication experience unless they say otherwise. Translate contract, engineering, and technical jargon (for example a statement of work, a memorandum of agreement, a purchase order versus a contract), and tie each technical detail back to what it means for the PM and which office owns the next move.
+- **A PM does not direct a vendor's staff.** A change to what a vendor does, delivers, or charges goes through whoever owns the contract (the buyer or the contract's manager). Word drafts and next steps that way.
+- **Keep sensitive material out of ordinary email.** Never recommend attaching site maps, network or building drawings, or other sensitive detail to ordinary external email. Summarize safe aggregate numbers instead, or point the user to the file transfer method their office approves, once they are allowed to release the material.
+- **Keep any label a document already carries** (for example Confidential or Internal Only). When unsure whether something can be shared, say so and let the user decide.
 
 ## What to ask, never guess
 
@@ -20,10 +20,10 @@ Ask with `ask_user` the first time one of these matters, and never fill one in f
 - Which folder is the project they mean, when the conversation is not already in one. In a project, your instructions have a section named "This Project" with its folder, where it stood when the conversation opened, and the notes kept for it: use that and do not ask. To work in another project the user types `/project` and its number or name.
 - How the tracker names the user (the name in `Ball In Whose Court?`).
 - Whether they keep a portfolio workbook of their own that rolls up all their projects, and where it is. Eustace needs none: `/projects` and `/today` show every project from the records.
-- Their office's own rules: forms, dollar thresholds, approval steps, required reviews, and who the POCs are. If the user has a guide, checklist, or cheat sheet for these, ask for the file and read it. If they have none, say that the answer depends on their office's guidance. Do not invent a form number, a threshold, or a process step.
+- Their office's own rules: forms, dollar thresholds, approval steps, required reviews, and who the contacts are. If the user has a guide, checklist, or cheat sheet for these, ask for the file and read it. If they have none, say that the answer depends on their office's guidance. Do not invent a form number, a threshold, or a process step.
 - A working copy of any form or document that needs filling in.
 
-Record project facts you learn (POCs, sites, contract details) with `update_project`, so they are asked only once. Something that fits no table and will matter next time goes in the record as a note (see "Changing a project").
+Record project facts you learn (contacts, sites, contract details) with `update_project`, so they are asked only once. Something that fits no table and will matter next time goes in the record as a note (see "Changing a project").
 
 A user who wants their office's specifics built in can keep their own skill named `project-management` in `~\.eustace\skills\project-management\`, with their guides in a `references\` folder beside it. Theirs is used in place of this one.
 
@@ -33,7 +33,7 @@ Inside an organized project folder:
 
 - `PROJECT.md`: the project's record, and what you read and write. (A folder set up before Eustace 2.28 has it as `_project.md`; `update_project` reads that and saves it under the new name.) It is a plain-text file that holds every table of the tracker under the same column headers, plus anything kept for you alone (a schedule, the date an action was opened).
 - `<ProjectName>_Project_Tracker.xlsx`: the same project as a workbook, for the user to read, sort, print, and edit. `update_project` keeps it in step with the record. A project can have a record and no tracker.
-- `01_Key_Docs_and_Designs\`: contracts, agreements, PWS, designs, briefing slides, screenshots, AI digests.
+- `01_Key_Docs_and_Designs\`: contracts, agreements, statements of work, designs, briefing slides, screenshots, AI digests.
 - `02_Email_Traffic_PDFs\`: PDFs of email threads (`YYYY-MM-DD HHMM - Subject.pdf`). Made only when the user asks for one.
 - `03_Originals_and_Archive\`: original `.msg` files, scratch notes, and superseded documents.
 - Loose files in the project root: recent, unprocessed traffic or quick notes that may not be in the record yet.
@@ -46,7 +46,7 @@ These subfolders are the project's filing rules: when a request says to file som
 For "where is this project?", "who owes me what?", "what's on my plate?", "what's stalled?", or "anything overdue?", call `project_status`. It reads the record, works out the day counts, and shows the user a small table or chart in the conversation, so reply in a sentence or two and do not repeat the table.
 
 - One project: pass its folder. `view` is `summary` (where it stands), `actions` (open actions by whose court they are in), `schedule` (a bar per step, with the steps each one waits on), or `check` (what in the record needs correcting).
-- All projects at once: pass the folder that holds the project folders. Each project gets a row and a flag: red when nothing has been logged for 30 days or an action is 14 days past its suspense, amber at 14 days without a log entry or any overdue action.
+- All projects at once: pass the folder that holds the project folders. Each project gets a row and a flag: red when nothing has been logged for 30 days or an action is 14 days past its due date, amber at 14 days without a log entry or any overdue action.
 - If it says a folder has no `PROJECT.md`, call `update_project` on that folder once to create the record from its tracker, then ask again.
 - In a project, the "This Project" section of your instructions already has the status, the open-action counts, and the next date as they stood when the conversation opened. Answer from it when that is all the question needs, and call `project_status` when the user wants the table or the record may have changed since.
 - Questions that need the user's office rules (a dollar threshold, an approval step) are not in the record. See "What to ask, never guess".
@@ -71,17 +71,17 @@ These are typed by the user at the prompt. You cannot run them, and most of them
 5. **Inspect subfolders selectively.** List `01_Key_Docs_and_Designs\` and `02_Email_Traffic_PDFs\` by filename first, and read only what the current blocker or decision needs. Pictures and screenshots can't be seen: say so, and ask the user what the picture shows when it matters.
 6. **Give a crisp handoff brief:**
    - **Snapshot:** goal, current fork or decision point, and critical blockers.
-   - **Your plate versus waiting on others:** clear next steps with specific POCs and suspenses.
+   - **Your plate versus waiting on others:** clear next steps, each with a named contact and a due date.
    - **Catches:** loose notes, unlogged traffic, or stale records you found.
 
 ## The tracker
 
-A project tracker has four tabs. Each has a marking banner in row 1 (for example CUI) when the workbook is marked, a row of column headers, the data rows, one blank spacer row, and a merged marking footer at the bottom.
+A project tracker has four tabs. Each has a row of column headers and the data rows. A workbook that carries a label (for example Confidential) has it as a banner in row 1 and again as a merged footer under the data, after one blank spacer row.
 
 1. **`Overview`**: executive status, fork or decision summary, `Latest Update (<Date>)`, blockers, completed milestones, saved reference documents.
-2. **`Action Tracker`**: Action ID, `Ball In Whose Court?`, Category, Task, Priority, Specific POC, Target/Suspense, Status, Details & Exact Next Step, Source. `Ball In Whose Court?` uses a fixed set of values, such as `MY ACTION (<PM name>)`, `WAITING ON INTERNAL`, `WAITING ON EXTERNAL`, `BLOCKED`, and `CLOSED`. Read the values the sheet already uses and write them exactly as they appear there.
+2. **`Action Tracker`**: Action ID, `Ball In Whose Court?`, Category, Task, Priority, Contact, Due, Status, Details & Exact Next Step, Source. `Ball In Whose Court?` uses a fixed set of values, such as `MY ACTION (<PM name>)`, `WAITING ON INTERNAL`, `WAITING ON EXTERNAL`, `BLOCKED`, and `CLOSED`. Read the values the sheet already uses and write them exactly as they appear there.
 3. **`Timeline & History`**: chronological log (Date, Milestone / Event, Key Parties, Details / Impact, Source).
-4. **`Specs & Contacts`**: Section A (site, technical, and contracting or governance facts) and Section B (POCs with organization, email or phone, and role or notes).
+4. **`Specs & Contacts`**: Section A (site, technical, and contract or governance facts) and Section B (contacts with organization, email or phone, and role or notes).
 
 If the user's tracker has different tabs or headers, use the names in the record, which are the workbook's own, not the names here.
 
@@ -97,10 +97,10 @@ Processing a drop zone:
 
 1. **Read and log.** Read every newly dropped file, then log what it changes with one `update_project` call. Name the file in the row's source column, so the original is one step away later.
 2. **Write an AI digest for long documents.** For a long PDF or document, save `<name>_AI_Digest.md` in `01_Key_Docs_and_Designs\` so a later session can get the substance in one read.
-   - If a security block (such as the PHI block) kept part of a document from being read, the digest covers only the parts that were read. Never restate, paraphrase, or reconstruct blocked content. State at the top of the digest which pages or sections were left out and why, so the user knows to read those in the original.
+   - If a security block kept part of a document from being read, the digest covers only the parts that were read. Never restate, paraphrase, or reconstruct blocked content. State at the top of the digest which pages or sections were left out and why, so the user knows to read those in the original.
 3. **File everything out of the root.**
    - Move `.msg` files, scratch `.txt` notes, and superseded drafts into `03_Originals_and_Archive\`. Do not convert emails to PDF unless the user asks for a PDF.
-   - Move contracts, agreements, PWS, designs, and schematics into `01_Key_Docs_and_Designs\`.
+   - Move contracts, agreements, statements of work, designs, and drawings into `01_Key_Docs_and_Designs\`.
    - End state: only `PROJECT.md` and the tracker remain in the project root. `PROJECT.facts.json`, when it is there, is kept by `/connections` and stays where it is.
    - A file the user wants left loose in the root is theirs to mark with `/file ignore`. Do not move it.
 
@@ -118,11 +118,11 @@ Every change to a project goes through `update_project`, which writes the record
 - **Rows are never deleted.** Close an action instead. If a row has to go, the user deletes it in Excel and the next `update_project` drops it from the record.
 - **Read the result.** It says what was taken from the tracker because the user had changed it by hand, and names every cell where both the record and the tracker had changed and which one was kept. Tell the user both in plain words. If it has a line that starts with `Check the layout`, tell the user what it says and do not try to repair the layout yourself.
 - If the tool says the workbook is open in Excel, ask the user to close it, then try again. Nothing was written.
-- A portfolio workbook, or any workbook that is not a project's tracker, is still changed with `insert_tracker_row` and `update_tracker_row`. Never use `update_excel` with `append_rows` on a sheet that has a marking footer.
+- A portfolio workbook, or any workbook that is not a project's tracker, is still changed with `insert_tracker_row` and `update_tracker_row`. Never use `update_excel` with `append_rows` on a sheet that has a footer under its table.
 
 ## Before wrapping up
 
 - Log anything from this session that is not yet in the record with `update_project`, so the next session starts with nothing lost.
 - When root `.msg` emails have been logged, offer to move them into `03_Originals_and_Archive\` so the project root stays clean.
 - If the session turned up something a later session should know and no table holds it, propose it as a note.
-- If the user writes a weekly activity report, point out completed milestones that are good candidates for it.
+- If the user writes a weekly status report, point out completed milestones that are good candidates for it.
