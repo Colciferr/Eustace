@@ -143,8 +143,8 @@ def build_system_prompt() -> str:
     else:
         data_policy = (
             "- Data Handling Policy (IL5): GenAI.mil is authorized to process Controlled Unclassified Information (CUI) "
-            "and Personally Identifiable Information (PII) consistent with DoW IL5 security protocols. If generating "
-            "outputs containing PII, portion-mark appropriately as `(CUI)`. You are strictly PROHIBITED from processing, "
+            "and Personally Identifiable Information (PII) consistent with DoW IL5 security protocols. Do not add "
+            "`(CUI)` or any other handling mark to what you write unless the user asks for one. You are strictly PROHIBITED from processing, "
             "extracting, or generating Protected Health Information (PHI / medical records) or local credential/secret files.\n"
         )
         heading = "Runtime Environment & Security Boundary (IL5 / DoW)"
