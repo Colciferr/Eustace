@@ -5,7 +5,7 @@ import re
 import unittest
 
 from _harness import RecordingApproval, ScriptedClient, sandbox, typed, output, keys, text
-from eustace import agent, toolset
+from eustace import agent, toolset, ui
 
 ENTER, ESC = "\r", "\x1b"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -88,6 +88,31 @@ class StarterSkillTests(unittest.TestCase):
         with open(os.path.join(ROOT, "pyproject.toml"), encoding="utf-8") as f:
             shipped = set(re.findall(r'"share/eustace/skills/([a-z0-9-]+)" = \["skills/\1/SKILL.md"\]', f.read()))
         self.assertEqual(sorted(shipped), self.names())
+
+    def test_the_release_and_install_checks_look_for_every_starter_skill(self):
+        """2.32.1: the check of the built wheel named four of the five, and the installed-copy check only memo."""
+        flows = os.path.join(ROOT, ".github", "workflows")
+        with open(os.path.join(flows, "publish.yml"), encoding="utf-8") as f:
+            self.assertEqual(sorted(set(re.findall(r"skills/([a-z0-9-]+)/SKILL\.md", f.read()))), self.names())
+        with open(os.path.join(flows, "test.yml"), encoding="utf-8") as f:
+            line = next(ln for ln in f if "BUILTIN_SKILLS_DIRS[0]" in ln)
+        self.assertEqual(sorted(re.findall(r"'([a-z0-9-]+)'", line.split("BUILTIN_SKILLS_DIRS[0]", 1)[1].split("for n in", 1)[1])), self.names())
+
+    def test_the_project_skill_names_only_commands_that_exist(self):
+        with open(os.path.join(SKILLS_DIR, "project-management", "SKILL.md"), encoding="utf-8") as f:
+            typed_commands = set(re.findall(r"`(/[a-z]+)\b", f.read()))
+        self.assertGreaterEqual(typed_commands, {"/today", "/projects", "/project", "/file", "/inbox", "/connections", "/remember", "/notes"})
+        self.assertEqual(sorted(typed_commands - set(ui.tips.COMMANDS)), [])
+
+    def test_nothing_tells_eustace_to_mark_what_it_writes(self):
+        """2.32.1: no skill and no part of the instructions asks for a handling mark on what Eustace writes."""
+        for name in self.names():
+            with open(os.path.join(SKILLS_DIR, name, "SKILL.md"), encoding="utf-8") as f:
+                self.assertNotRegex(f.read(), r"(?i)\bCUI\b|portion.mark|handling (mark|label)", name)
+        with sandbox():
+            prompt = agent.trim.build_system_prompt()
+        self.assertNotIn("portion-mark", prompt)
+        self.assertIn("Do not add `(CUI)` or any other handling mark to what you write unless the user asks for one.", prompt)
 
     def test_skills_use_only_real_tools(self):
         for name in self.names():
