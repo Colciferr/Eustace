@@ -25,6 +25,7 @@ import io
 import json
 import os
 import queue
+import re
 import secrets
 import shutil
 import socketserver
@@ -221,6 +222,17 @@ def settings_data() -> dict:
             "config": core.env.CONFIG_PATH, "view": ui.view._view_asked() or "window"}
 
 
+def inbox_data() -> dict:
+    """The emails /inbox last listed in this sitting, each beside its project. Outlook is asked on the session's
+    thread only, by the typed command /inbox; this reads what that left, and asks Outlook nothing."""
+    clean = security.paths._visible_controls
+    projects = [{"number": n, "name": clean(p["name"])} for n, p in enumerate(agent.projects.find_projects()[0], start=1) if p["record"]]
+    return {"read_at": ui.commands._INBOX_READ["at"], "projects": projects, "most": ui.commands.INBOX_SHOWN,
+            "emails": [{"n": n, "received": str(m["received"])[:16], "subject": clean(agent.projects._cell(m["subject"])), "unread": bool(m["unread"]),
+                        "project": m["project"]["number"] if m["project"] else 0, "why": clean(m["why"]),
+                        "usable": bool(re.fullmatch(r"[0-9A-Fa-f]{16,}", str(m["entry_id"])))} for n, m in enumerate(list(ui.commands._INBOX), start=1)]}
+
+
 def connections_data() -> dict:
     """What the Connections screen draws (eustace/agent/connections.py): every item with facts on record, the
     links between them, how near each pair of items is, and what is not read yet. Read on this PC at no cost;
@@ -410,6 +422,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 self.json(home_data)
             elif where == "settings":
                 self.json(settings_data)
+            elif where == "inbox":
+                self.json(inbox_data)
             elif where == "connections":
                 self.json(connections_data)
             elif where is not None and where.startswith("project/") and where[8:].isascii() and where[8:].isdecimal() and len(where) < 20:
@@ -892,10 +906,10 @@ a{color:var(--blue)}
 ::-webkit-scrollbar{width:11px;height:11px}::-webkit-scrollbar-thumb{background:var(--line);border-radius:6px;border:2px solid var(--ground)}
 ::-webkit-scrollbar-thumb:hover{background:var(--dim)}::-webkit-scrollbar-corner{background:transparent}
 
-#top{display:flex;align-items:center;gap:6px;padding:8px 14px;background:var(--panel);border-bottom:1px solid var(--line);white-space:nowrap}
+#top{display:flex;align-items:center;gap:3px;padding:8px 12px;background:var(--panel);border-bottom:1px solid var(--line);white-space:nowrap}
 #top .name{font-weight:700;color:var(--strong);margin-right:8px}
 #top .name b{color:var(--blue);margin-right:6px}
-#top button{border-color:transparent;padding:4px 10px;color:var(--text)}
+#top button{border-color:transparent;padding:4px 8px;color:var(--text)}
 #top button:hover{border-color:var(--line)}
 #top button.on{color:var(--strong);background:var(--raised);border-color:var(--line)}
 #where{margin-left:8px;overflow:hidden;text-overflow:ellipsis;color:var(--dim);flex:1 1 auto;min-width:140px}
@@ -937,8 +951,8 @@ a{color:var(--blue)}
 .bold{font-weight:700}
 .dim{opacity:.72}.italic{font-style:italic}.under{text-decoration:underline}.strike{text-decoration:line-through}
 
-#tabs{display:flex;gap:2px;margin-right:10px;padding:2px;border:1px solid var(--line);border-radius:10px}
-#tabs button{padding:3px 12px;border-radius:8px}
+#tabs{display:flex;gap:1px;margin-right:6px;padding:2px;border:1px solid var(--line);border-radius:10px}
+#tabs button{padding:3px 9px;border-radius:8px}
 #home{display:none;flex:1 1 auto;overflow-y:auto;padding:22px 0 14px}
 body.home #home{display:block}
 body.home #scroll{display:none}
@@ -959,6 +973,11 @@ button.row:hover{background:var(--raised);border-color:var(--line)}
 .setrow{display:flex;gap:12px;align-items:center;justify-content:space-between}
 .setrow>div{min-width:0;overflow-wrap:anywhere}
 .setrow button{flex:0 0 auto}
+.mailrow{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 12px;align-items:center}
+.mailrow .acts{display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end}
+.mailrow .acts button{padding:2px 9px;font-size:.9em}
+.mailrow select{font:inherit;font-size:.9em;color:inherit;background:var(--ground);border:1px solid var(--line);border-radius:8px;padding:3px 6px;max-width:210px}
+.mailrow .what.new{font-weight:700}
 .late{color:var(--red)}.soon{color:var(--yellow)}.fine{color:var(--green)}
 .empty{color:var(--dim);padding:10px 14px}
 .dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:8px;background:var(--dim);flex:0 0 auto}
@@ -1080,7 +1099,7 @@ max-height:260px;overflow-y:auto;box-shadow:0 6px 24px rgba(0,0,0,.35);z-index:5
 <body>
 <div id="top">
   <span class="name"><b>&#10022;</b>Eustace</span>
-  <span id="tabs"><button id="tab-home">Home</button><button id="tab-talk" class="on">Conversation</button><button id="tab-map">Connections</button><button id="tab-set">Settings</button></span>
+  <span id="tabs"><button id="tab-home">Home</button><button id="tab-talk" class="on">Conversation</button><button id="tab-mail">Inbox</button><button id="tab-map">Connections</button><button id="tab-set">Settings</button></span>
   <button data-send="/new" title="Start a new conversation">New</button>
   <button data-send="/resume" title="Go back to an earlier conversation">Earlier</button>
   <button data-send="/undo" title="Take back the last request's file changes">Undo</button>
@@ -1251,13 +1270,13 @@ function apply(event) {
 }
 
 function grow() { const box = $("box"); box.style.height = "auto"; box.style.height = Math.min(box.scrollHeight, innerHeight * 0.4) + "px"; }
-function send(text) {
+function send(text, stay) {
   text = text == null ? $("box").value : text;
   if (!text.trim() || S.ended) return;
   if (text === $("box").value) { $("box").value = ""; grow(); }
   sent.push(text); if (sent.length > 200) sent.shift();
   sentAt = -1; hideSuggest();
-  post("send", {text}); if (document.body.classList.contains("home")) show("talk"); toEnd();
+  post("send", {text}); if (!stay && document.body.classList.contains("home")) show("talk"); toEnd();
 }
 function matches() {
   const text = $("box").value;
@@ -1465,12 +1484,42 @@ function drawSettings(d) {
   right.appendChild(el("div", "empty", "Rules are kept in " + d.config));
   cols.appendChild(left); cols.appendChild(right); root.appendChild(cols);
 }
+function mailRow(m, d) {
+  const r = el("div", "row mailrow"), text = el("div"), acts = el("div", "acts"), pick = el("select");
+  text.style.minWidth = "0";
+  text.appendChild(el("div", "what" + (m.unread ? " new" : ""), m.subject || "(no subject)"));
+  text.appendChild(el("div", "more", m.received + (m.unread ? "  \u00b7  unread" : "") + (m.why ? "  \u00b7  " + m.why : "")));
+  pick.title = "The project this email belongs to"; pick.appendChild(new Option("Choose a project", ""));
+  for (const p of d.projects) pick.appendChild(new Option(p.name, String(p.number), false, p.number === m.project));
+  acts.appendChild(pick);
+  for (const [label, verb, needsId] of [["Propose a task", "task", true], ["Save as PDF", "pdf", true], ["How to save it", "save", false]]) {
+    const b = el("button", "", label); b.dataset.mail = m.n; b.dataset.verb = verb; b.disabled = !pick.value || (needsId && !m.usable); b.dataset.needs = needsId && !m.usable ? "id" : ""; acts.appendChild(b);
+  }
+  r.appendChild(text); r.appendChild(acts);
+  return r;
+}
+function drawInbox(d) {
+  const root = $("homein"); root.textContent = "";
+  if (!d || d.error) { root.appendChild(el("div", "empty", "The inbox could not be shown" + (d ? ": " + d.error : "."))); return; }
+  const head = el("div", "head"); head.appendChild(el("h1", "", "Inbox"));
+  const again = el("button", d.read_at ? "" : "main", d.read_at ? "Read again" : "Read the inbox"); again.id = "mailread"; head.appendChild(again);
+  root.appendChild(head);
+  root.appendChild(el("div", "sub", (d.read_at ? "Your " + d.emails.length + " newest emails as of " + d.read_at + ", each beside the project its subject line points to. "
+    : "Not read yet since Eustace opened. Reading lists your " + d.most + " newest emails, each beside the project its subject line points to. ")
+    + "Eustace is given the subject lines and times only, never who wrote an email or what it says."));
+  if (!d.read_at) return;
+  const yes = d.emails.filter(m => m.project), no = d.emails.filter(m => !m.project);
+  if (!d.emails.length) root.appendChild(el("div", "empty", "The inbox is empty."));
+  if (yes.length) root.appendChild(group("Beside a project", yes.length, yes.map(m => mailRow(m, d))));
+  if (no.length) root.appendChild(group("No project found", no.length, no.map(m => mailRow(m, d))));
+  if (d.emails.length && !d.projects.length) root.appendChild(el("div", "empty", "No project has a record yet, so there is nothing to sort into."));
+}
 let screen = "talk";
 function loadHome() {
   const at = homeAt, on = screen;
   if (on === "map") return loadMap();
-  const what = on === "set" ? "settings" : at == null ? "home" : "project/" + at;
-  fetch(base + what).then(r => r.json()).then(data => { if (at === homeAt && on === screen) (on === "set" ? drawSettings : at == null ? drawHome : drawProject)(data); })
+  const what = on === "set" ? "settings" : on === "mail" ? "inbox" : at == null ? "home" : "project/" + at;
+  fetch(base + what).then(r => r.json()).then(data => { if (at === homeAt && on === screen) (on === "set" ? drawSettings : on === "mail" ? drawInbox : at == null ? drawHome : drawProject)(data); })
     .catch(() => {});
 }
 function show(tab) {
@@ -1478,15 +1527,27 @@ function show(tab) {
   if (side && screen !== tab && tab !== "map") $("homein").textContent = "";
   screen = tab;
   document.body.classList.toggle("home", side); document.body.classList.toggle("map", tab === "map");
-  for (const name of ["home", "talk", "map", "set"]) $("tab-" + name).classList.toggle("on", tab === name);
+  for (const name of ["home", "talk", "mail", "map", "set"]) $("tab-" + name).classList.toggle("on", tab === name);
   if (side) loadHome(); else { measure(); toEnd(); }
 }
 $("tab-home").addEventListener("click", () => { homeAt = null; show("home"); });
 $("tab-talk").addEventListener("click", () => show("talk"));
 $("tab-set").addEventListener("click", () => show("set"));
 $("tab-map").addEventListener("click", () => show("map"));
+$("tab-mail").addEventListener("click", () => show("mail"));
+$("homein").addEventListener("change", e => {   // a project chosen for an email: its buttons work once there is one
+  const row = e.target.closest(".mailrow"); if (!row) return;
+  for (const b of row.querySelectorAll("button")) b.disabled = !e.target.value || b.dataset.needs === "id";
+});
 $("homein").addEventListener("click", e => {
   if (e.target.closest("#back")) { homeAt = null; return loadHome(); }
+  if (e.target.closest("#mailread")) { if (S.mode === "input") send("/inbox", true); return; }     // stays here: the list is drawn again when the command is done
+  const mail = e.target.closest("[data-mail]");
+  if (mail) {
+    const to = mail.closest(".mailrow").querySelector("select").value;
+    if (S.mode === "input" && !mail.disabled && Number(to)) send("/inbox " + Number(mail.dataset.mail) + " " + mail.dataset.verb + " " + Number(to));
+    return;
+  }
   const command = e.target.closest("[data-command]");
   if (command) { if (S.mode === "input") { send(command.dataset.command); show("talk"); } return; }
   const project = e.target.closest("[data-project]");

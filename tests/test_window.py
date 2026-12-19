@@ -484,6 +484,101 @@ class ConnectionsScreenTests(WholeSittingTests):
         self.assertNotIn("post(", script)
 
 
+class InboxScreenTests(WholeSittingTests):
+    """The Inbox screen: the emails the typed command /inbox listed, and what its buttons type."""
+
+    test_start_screen_request_reply_and_exit = test_an_approval_is_a_card_and_its_answer_writes_the_file = None
+    get = HomeTests.get
+    MAIL = [("2026-12-07 09:14:00", "FW: Quote PRC-2026-0417 expires <b>soon</b>", True), ("2026-12-07 08:02:00", "Lunch?\x1b[2J", False)]
+
+    def outlook(self, asked):
+        import types
+
+        class Item:
+            def __init__(self, n, received, subject, unread):
+                self.Subject, self.ReceivedTime, self.UnRead, self.EntryID = subject, received, unread, f"{n:02d}" + "AB" * 20
+                self.MessageClass, self.Categories = "IPM.Note", ""
+
+            def __getattr__(self, name):      # the sender and the body are what a managed Outlook stops and asks about
+                asked.append(name)
+                raise AttributeError(name)
+
+        class Items:
+            def __init__(self, items):
+                self.items, self.at = items, 0
+
+            def Sort(self, *a):
+                pass
+
+            def GetFirst(self):
+                self.at = 0
+                return self.GetNext()
+
+            def GetNext(self):
+                self.at += 1
+                return self.items[self.at - 1] if self.at <= len(self.items) else None
+
+        def folder(ns, wanted):
+            asked.append(threading.current_thread())
+            return types.SimpleNamespace(Items=Items([Item(n, *m) for n, m in enumerate(self.MAIL)]))
+        return [mock.patch.object(wv.toolset.outlook, "_get_outlook_ns", lambda: (object(), object())), mock.patch.object(wv.toolset.mailsetup, "_mail_folder", folder)]
+
+    def test_the_screen_shows_what_the_typed_command_listed_and_asks_outlook_nothing_itself(self):
+        import test_connections as tc
+        from test_projects import keep_in, make_project
+        asked, client = [], ScriptedClient([text("Proposed.")])
+        with sandbox(client=client, approval=RecordingApproval()) as (ws, _), mock.patch.object(wv.toolset.project, "_pf_today", lambda: tc.TODAY), \
+                mock.patch.dict(ui.commands._INBOX_READ, {"at": ""}), mock.patch.object(ui.commands, "_INBOX", []):
+            for patch in self.outlook(asked):
+                patch.start()
+                self.addCleanup(patch.stop)
+            wv.agent.board._SEEN.update(loaded=False, entries={})
+            kept = os.path.join(ws, "Projects")
+            os.makedirs(kept)
+            keep_in(kept)
+            alpha = make_project(kept, "Alpha", text=tc.RECORD)
+            make_project(kept, "Beta")
+            os.makedirs(os.path.join(kept, "No record yet"))
+            view, page = self.sitting()
+            page.until(lambda s: s["mode"] == "input")
+            status, got = self.get(view, "inbox")
+            self.assertEqual((status, got["read_at"], got["emails"], got["most"]), (200, "", [], 30))
+            self.assertEqual(got["projects"], [{"number": 1, "name": "Alpha"}, {"number": 2, "name": "Beta"}])     # only projects with a record
+            self.assertEqual(asked, [])                                                         # opening the screen asks Outlook nothing
+            page.post("send", {"text": "/inbox"})
+            page.until(lambda s: s["mode"] == "input" and "2 newest" in page.html())
+            self.assertEqual(["_worker" in a.name for a in asked if isinstance(a, threading.Thread)], [True])   # Outlook is asked on the session's thread, not by the server
+            status, got = self.get(view, "inbox")
+            self.assertRegex(got["read_at"], r"^\d\d:\d\d$")
+            first, second = got["emails"]
+            self.assertEqual((first["n"], first["received"], first["subject"], first["unread"], first["project"], first["usable"]),
+                             (1, "2026-12-07 09:14", "FW: Quote PRC-2026-0417 expires <b>soon</b>", True, 1, True))
+            self.assertEqual((second["n"], second["project"], second["unread"]), (2, 0, False))
+            self.assertNotIn("\x1b", second["subject"])
+            self.assertEqual(len([a for a in asked if isinstance(a, threading.Thread)]), 1)      # showing the list again asks nothing
+            self.assertEqual([a for a in asked if isinstance(a, str)], [])                      # neither sender nor body was touched
+            for what in ("inbox/1", "inbox/x"):
+                self.assertEqual(self.get(view, what)[0], 404, what)
+            self.assertEqual(page.post("inbox", {"read": True}), 400)
+            self.assertEqual(client.requests, [])
+            page.post("send", {"text": "/inbox 2 task 1"})                                      # what a button types: email, what to do, project
+            page.until(lambda s: s["mode"] == "input" and "Proposed." in page.html())
+            request = client.requests[-1]["messages"][-1]["content"]
+            self.assertIn(f"Propose a task for the project in `{alpha}`", request)
+            self.assertIn("EntryID 01" + "AB" * 20, request)
+            self.assertNotIn("Lunch", request)                                                  # the subject reaches the model only as tool output
+            page.post("send", {"text": "/exit"})
+            self.ended()
+
+    def test_the_page_types_commands_made_of_numbers_only(self):
+        script = wv.PAGE.split("function mailRow")[1].split("let screen =")[0]
+        self.assertNotIn("innerHTML", script)
+        self.assertIn('send("/inbox", true)', wv.PAGE)
+        self.assertIn('send("/inbox " + Number(mail.dataset.mail) + " " + mail.dataset.verb + " " + Number(to))', wv.PAGE)
+        self.assertIn('[["Propose a task", "task", true], ["Save as PDF", "pdf", true], ["How to save it", "save", false]]', script)
+        self.assertIn("b.disabled = !pick.value", script)
+
+
 class QuestionTests(WindowCase):
     def test_a_choice_a_typed_line_and_backing_out(self):
         got = []
