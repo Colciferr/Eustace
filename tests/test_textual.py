@@ -646,9 +646,9 @@ class BoxTests(unittest.TestCase):
             await until(pilot, view, lambda: view.mode == "input")
             await pilot.press("/", "s")
             self.assertGreater(len(suggest.items), 1)
+            first = suggest.items[0][0]
             await pilot.click(suggest, offset=(3, 0))
-            await pilot.pause()
-            self.assertEqual(view.input_buf.text, suggest.items[0][0] if suggest.items else view.input_buf.text)
+            await until(pilot, view, lambda: view.input_buf.text == first)   # one pause is not always enough for the click to land
             self.assertTrue(view.input_buf.text.startswith("/s"))
             await pilot.press("escape")
             self.assertFalse(suggest.display and suggest.index is not None)
