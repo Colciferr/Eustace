@@ -4,7 +4,7 @@
   $dir = Join-Path $HOME ".eustace"
   $log = Join-Path $dir "install.log"
   New-Item -ItemType Directory -Force $dir | Out-Null
-  Set-Content $log ("Eustace install " + (Get-Date -Format s) + ", PowerShell " + $PSVersionTable.PSVersion)
+  Set-Content $log ("Eustace install " + (Get-Date -Format s) + ", PowerShell " + $PSVersionTable.PSVersion + ", " + $ExecutionContext.SessionState.LanguageMode)
   function Say($text, $color) { Write-Host $text -ForegroundColor $color; Add-Content $log $text }
   function Give-Up($text) {
     Say "[!!] $text" "Red"
@@ -15,7 +15,11 @@
   function Python-At($exe, $pre) {
     if (-not (Get-Command $exe -ErrorAction SilentlyContinue)) { return }
     try { $out = & $exe @pre -c "import sys; print('%d.%d|%s' % (sys.version_info[0], sys.version_info[1], sys.executable))" 2>$null } catch { return }
-    if ($LASTEXITCODE -eq 0 -and "$out" -match "^(\d+\.\d+)\|(.+)$") { [pscustomobject]@{ V = [version]$Matches[1]; P = $Matches[2].Trim() } }
+    # Select-Object makes the answer: a PC in Constrained Language Mode refuses [pscustomobject] and New-Object
+    if ($LASTEXITCODE -eq 0 -and "$out" -match "^(\d+\.\d+)\|(.+)$") {
+      $v = [version]$Matches[1]; $at = $Matches[2].Trim()
+      "" | Select-Object @{ Name = "V"; Expression = { $v } }, @{ Name = "P"; Expression = { $at } }
+    }
   }
   function Find-Python {
     $found = @(Python-At "py" @("-3"); Python-At "python" @())
@@ -26,12 +30,18 @@
   }
   function Fetch($url, $file) {
     $ProgressPreference = "SilentlyContinue"
-    try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072 } catch { }
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072 } catch { }  # TLS 1.2; refused, harmlessly, in Constrained Language Mode
     try { Invoke-WebRequest -Uri $url -OutFile $file -UseBasicParsing -ErrorAction Stop; return $true } catch { Add-Content $log "$url : $_" }
     $curl = Join-Path $env:SystemRoot "System32\curl.exe"
     if (-not (Test-Path $curl)) { return $false }
     Add-Content $log ("curl: " + "$(& $curl -fsSL --retry 2 --connect-timeout 20 -o $file $url 2>&1)")
     $LASTEXITCODE -eq 0
+  }
+  function Saved-Path {
+    # The PATH as the registry has it now. Read with a cmdlet: Constrained Language Mode refuses [Environment]::
+    $machine = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment" -ErrorAction SilentlyContinue).Path
+    $mine = (Get-ItemProperty "HKCU:\Environment" -ErrorAction SilentlyContinue).Path
+    if ("$machine$mine") { "$machine;$mine" } else { $env:PATH }
   }
   $state = @{ blocked = $false }
   function Unpack-Python {
@@ -80,11 +90,15 @@
       $p = Start-Process $exe -ArgumentList $arguments -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError "$out.err" -ErrorAction Stop
       $null = $p.Handle  # read now, or Windows PowerShell loses ExitCode
       $waited = 0
-      while (-not $p.WaitForExit(20000)) {
+      # Wait-Process and not $p.WaitForExit(): Constrained Language Mode allows cmdlets and reading properties,
+      # but no method calls on a process
+      while ($true) {
+        Wait-Process -InputObject $p -Timeout 20 -ErrorAction SilentlyContinue
+        if ($p.HasExited) { break }
         $waited += 20
         if ($waited -ge $seconds) {
           & (Join-Path $env:SystemRoot "System32\taskkill.exe") /T /F /PID $p.Id *> $null
-          $null = $p.WaitForExit(5000)
+          Wait-Process -InputObject $p -Timeout 5 -ErrorAction SilentlyContinue
           $code = "stopped"
           break
         }
@@ -160,7 +174,7 @@
     $w = Run (Get-Command winget).Source $wargs (Limit 600)
     if ($w -eq "stopped") { $stuck = $true } elseif ($w -ne 0) { Say "[..] winget could not install it ($w)." "Gray" }
     if (-not $stuck) {
-      $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
+      $env:PATH = Saved-Path
       $python = Find-Python
     }
   }
