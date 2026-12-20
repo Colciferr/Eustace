@@ -786,3 +786,111 @@ jobs:
           if ($out -notmatch "The download did not get through" -or $out -notmatch "Open the Software Center") { exit 1 }
           if (Test-Path "$nothing\Programs\Python") { if (Get-ChildItem "$nothing\Programs\Python") { Write-Host "Something was left behind."; exit 1 } }
           exit 0  # setup.ps1's own exit code, 1, is the expected one and not this step's
+
+  constrained-language:
+    # Both install scripts in PowerShell's Constrained Language Mode, which managed PCs with an application
+    # control policy put every unsigned script in: cmdlets and core types only, no [pscustomobject], no
+    # New-Object, no .NET method calls. The machine-wide __PSLockdownPolicy=4 switch makes Windows PowerShell
+    # start that way, for pasted text and for script files alike. Each step switches it on only around the
+    # PowerShell it starts, so the step's own checks keep full language, and proves the mode was on.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065   # v5
+        with:
+          python-version: '3.14'
+      - name: Build this commit as a wheel for the block to find ahead of the release on PyPI
+        shell: powershell
+        run: |
+          python -m pip install --quiet build
+          python -m build --wheel --outdir "$env:RUNNER_TEMP\wheels"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $want = (Select-String -Path eustace\core\base.py -Pattern '^VERSION = "(.+)"').Matches[0].Groups[1].Value
+          "EUSTACE_WANT=Eustace v$want" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "PIP_FIND_LINKS=$env:RUNNER_TEMP\wheels" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "PS51=$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: The switch puts Windows PowerShell in Constrained Language Mode
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Continue"
+          [Environment]::SetEnvironmentVariable("__PSLockdownPolicy", "4", "Machine")   # for the PowerShell started below; this one keeps full language
+          $typed = "$('$ExecutionContext.SessionState.LanguageMode' | & $env:PS51 -NoLogo -NoProfile -Command - 2>&1)"
+          Set-Content "$env:RUNNER_TEMP\probe.ps1" 'try { $x = [pscustomobject]@{ a = 1 }; "cast allowed" } catch { "cast refused" }; "" + $ExecutionContext.SessionState.LanguageMode'
+          $file = "$(& $env:PS51 -NoProfile -ExecutionPolicy Bypass -File "$env:RUNNER_TEMP\probe.ps1" 2>&1)"
+          [Environment]::SetEnvironmentVariable("__PSLockdownPolicy", $null, "Machine")
+          "typed: $typed"; "file: $file"
+          if ($typed -notmatch "ConstrainedLanguage") { Write-Host "Typed lines still run in full language."; exit 1 }
+          if ($file -notmatch "ConstrainedLanguage") { Write-Host "Script files still run in full language."; exit 1 }
+      - name: Each helper of the install block works there, the wait that stops a stuck program included
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          $ErrorActionPreference = "Continue"
+          $block = Get-Content "$env:GITHUB_WORKSPACE\install-block.ps1" -Raw
+          $cut = $block.IndexOf('  $python = Find-Python')
+          if ($cut -lt 0) { Write-Host "The block's first line after its functions has changed; update this test."; exit 1 }
+          $tests = @'
+            "MODE " + $ExecutionContext.SessionState.LanguageMode
+            $one = Python-At "python" @()
+            "PYTHON " + ($one.V -ge [version]"3.11") + " " + (Test-Path $one.P)
+            "FOUND " + (Find-Python).V
+            "QUICK " + (Run "python" "-c `"import sys; print('said this'); sys.exit(3)`"" 60) + " " + ($last.said -join "|")
+            "STUCK " + (Run (Join-Path $env:SystemRoot "System32\ping.exe") "-n 120 127.0.0.1" 20)
+            "PATH " + ((Saved-Path) -match "System32")
+          }
+          '@
+          [Environment]::SetEnvironmentVariable("__PSLockdownPolicy", "4", "Machine")   # for the PowerShell started below; this one keeps full language
+          # the blank line at the end is what makes PowerShell run a block that arrives on standard input
+          $out = (($block.Substring(0, $cut) + $tests + "`n`n") | & $env:PS51 -NoLogo -NoProfile -Command - 2>&1 | ForEach-Object { "$_" }) -join "`n"
+          [Environment]::SetEnvironmentVariable("__PSLockdownPolicy", $null, "Machine")
+          $out
+          foreach ($want in "MODE ConstrainedLanguage", "PYTHON True True", "FOUND 3\.\d+", "QUICK 3 said this", "STUCK stopped", "PATH True") {
+            if ($out -notmatch $want) { Write-Host "Missing: $want"; exit 1 }
+          }
+          if ($out -match "language mode|core types") { Write-Host "Something was refused."; exit 1 }
+      - name: The install block, pasted where there is no Python, unpacks one and installs Eustace
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          $ErrorActionPreference = "Continue"
+          $nothing = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\nothing"
+          $local = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\local-block"
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
+          $env:LOCALAPPDATA = "$local"
+          $env:ProgramFiles = "$nothing"
+          $env:PIPX_HOME = "$env:RUNNER_TEMP\pipx-block"
+          $env:PIPX_BIN_DIR = "$env:RUNNER_TEMP\pipx-block-bin"
+          [Environment]::SetEnvironmentVariable("__PSLockdownPolicy", "4", "Machine")   # for the PowerShell started below; this one keeps full language
+          $out = (Get-Content "$env:GITHUB_WORKSPACE\install-block.ps1" -Raw | & $env:PS51 -NoLogo -NoProfile -Command - 2>&1 | ForEach-Object { "$_" }) -join "`n"
+          [Environment]::SetEnvironmentVariable("__PSLockdownPolicy", $null, "Machine")
+          $out
+          "---- install.log"; Get-Content "$env:USERPROFILE\.eustace\install.log"
+          if (-not (Select-String -Path "$env:USERPROFILE\.eustace\install.log" -Pattern "ConstrainedLanguage" -Quiet)) { Write-Host "The block ran in full language."; exit 1 }
+          if ($out -notmatch "Getting Python for your account") { Write-Host "A Python was found; the unpack was not tested."; exit 1 }
+          if ($out -match "language mode|core types|Could not unpack") { Write-Host "Something was refused."; exit 1 }
+          if ($out -notmatch [regex]::Escape("[ok] Python 3.14")) { Write-Host "The unpacked Python was not used."; exit 1 }
+          if ($out -notmatch [regex]::Escape("[ok] $env:EUSTACE_WANT is installed. Starting it...")) { Write-Host "The block did not report the install."; exit 1 }
+          if ($out -notmatch "needs the address of your AI service") { Write-Host "Eustace itself did not start."; exit 1 }
+      - name: setup.ps1 where there is no Python does the same
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Continue"
+          $nothing = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\nothing"
+          $local = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\local-setup"
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
+          $env:LOCALAPPDATA = "$local"
+          $env:ProgramFiles = "$nothing"
+          $env:PIPX_HOME = "$env:RUNNER_TEMP\pipx-setup"
+          $env:PIPX_BIN_DIR = "$env:RUNNER_TEMP\pipx-setup-bin"
+          [Environment]::SetEnvironmentVariable("__PSLockdownPolicy", "4", "Machine")   # for the PowerShell started below; this one keeps full language
+          $out = (& $env:PS51 -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1 2>&1 | ForEach-Object { "$_" }) -join "`n"
+          $code = $LASTEXITCODE
+          [Environment]::SetEnvironmentVariable("__PSLockdownPolicy", $null, "Machine")
+          $out
+          if ($code -ne 0) { Write-Host "setup.ps1 ended with $code."; exit 1 }
+          if ($out -match "language mode|core types|Could not unpack") { Write-Host "Something was refused."; exit 1 }
+          $exe = "$local\Programs\Python\Python314-eustace\python.exe"
+          if ($out -notmatch [regex]::Escape("[ok] Python 3.14 at $exe")) { Write-Host "The unpacked Python was not the one used."; exit 1 }
+          $venvs = "$(& $exe -m pipx environment --value PIPX_LOCAL_VENVS | Select-Object -Last 1)".Trim()
+          $says = "$(& "$venvs\eustace\Scripts\python.exe" -P -m eustace --version | Select-Object -Last 1)"
+          if ($says -ne $env:EUSTACE_WANT) { Write-Host "The install says: $says"; exit 1 }

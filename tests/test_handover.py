@@ -46,6 +46,23 @@ class BlockTextTests(unittest.TestCase):
         self.assertNotIn("Stop-Process", self.code)
         self.assertNotIn('$ErrorActionPreference = "Stop"', self.text)
 
+    def test_it_uses_nothing_constrained_language_mode_refuses(self):
+        # Managed PCs run pasted PowerShell in Constrained Language Mode: cmdlets, core types and property reads
+        # only. The CI job constrained-language runs both scripts there; this names the usual offenders early.
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(here, "setup.ps1"), encoding="utf-8") as f:
+            setup = "\n".join(line.split("#")[0] for line in f.read().splitlines())
+        for name, code in (("install-block.ps1", self.code), ("setup.ps1", setup)):
+            for refused in ("[pscustomobject]", "New-Object", "Add-Type", "[Environment]::", "[IO.", "[System.",
+                            ".WaitForExit(", ".Kill(", "::new("):
+                self.assertNotIn(refused.lower(), code.lower(), f"{name}: {refused}")
+            # the one .NET call left sets TLS 1.2 for old Windows, inside try/catch: refused there, harmlessly
+            calls = [c for c in re.findall(r"\[([A-Za-z.]+)\]::", code) if c.lower() not in ("regex", "version")]
+            self.assertEqual(set(calls), {"Net.ServicePointManager"}, name)
+            for line in code.splitlines():
+                if "ServicePointManager" in line:
+                    self.assertRegex(line, r"try \{ \[Net\.ServicePointManager\].*\} catch \{ \}", name)
+
     def test_the_one_change_to_the_windows_environment_is_the_path_after_installing_python(self):
         assigned = re.findall(r"\$env:(\w+)\s*=", self.code)
         # pipx's setting is put back as it was after each step (see the next test)
@@ -83,7 +100,7 @@ class BlockTextTests(unittest.TestCase):
         # a person watching "Getting pipx..." for five minutes cannot tell a slow network from a hang
         self.assertNotIn("--quiet", self.text)
         self.assertIn("so far.", self.text)
-        self.assertIn("WaitForExit(20000)", self.text)
+        self.assertIn("Wait-Process -InputObject $p -Timeout 20", self.text)
         self.assertIn("taskkill.exe", self.text)
         steps = re.findall(r'\bStep "[^\n]*?(?:"|\$install) (\d+)\)?\)?(?: \{| \| Out-Null)?$', self.text, re.M)
         self.assertEqual(steps, ["10", "30", "30"])  # minutes: pipx, update, install

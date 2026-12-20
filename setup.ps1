@@ -8,8 +8,10 @@ if (-not $here) { $here = Split-Path -Parent $MyInvocation.MyCommand.Path }
 
 function Refresh-Path {
     # Installers write PATH to the registry; this process keeps its startup copy until we reload it.
-    $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" +
-                [Environment]::GetEnvironmentVariable("PATH", "User")
+    # Read with a cmdlet: a PC in Constrained Language Mode refuses [Environment]:: and every other .NET call.
+    $machine = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment" -ErrorAction SilentlyContinue).Path
+    $mine = (Get-ItemProperty "HKCU:\Environment" -ErrorAction SilentlyContinue).Path
+    if ("$machine$mine") { $env:PATH = "$machine;$mine" }
 }
 
 # Any Python 3.11 or later will do. This version is installed only when none is found.
@@ -28,7 +30,9 @@ function Get-PythonInfo {
     try {
         $out = & $Exe @PreArgs -c "import sys; print('%d.%d|%s' % (sys.version_info[0], sys.version_info[1], sys.executable))" 2>$null
         if ($LASTEXITCODE -eq 0 -and "$out" -match "^(\d+\.\d+)\|(.+)$") {
-            return [pscustomobject]@{ Version = [version]$Matches[1]; Path = $Matches[2].Trim() }
+            # Select-Object makes the answer: Constrained Language Mode refuses [pscustomobject] and New-Object
+            $version = [version]$Matches[1]; $path = $Matches[2].Trim()
+            return "" | Select-Object @{ Name = "Version"; Expression = { $version } }, @{ Name = "Path"; Expression = { $path } }
         }
     } catch {
     } finally {
@@ -55,7 +59,7 @@ function Get-Download {
     # ships with Windows and gets through some proxies the first does not.
     param([string]$Url, [string]$OutFile)
     $ProgressPreference = "SilentlyContinue"  # the progress bar makes Windows PowerShell downloads many times slower
-    try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072 } catch { }  # TLS 1.2
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072 } catch { }  # TLS 1.2; refused, harmlessly, in Constrained Language Mode
     try { Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing; return $true } catch { }
     $curl = Join-Path $env:SystemRoot "System32\curl.exe"
     if (-not (Test-Path $curl)) { return $false }
