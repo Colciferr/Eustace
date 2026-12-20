@@ -840,7 +840,8 @@ jobs:
           }
           '@
           [Environment]::SetEnvironmentVariable("__PSLockdownPolicy", "4", "Machine")   # for the PowerShell started below; this one keeps full language
-          $out = (($block.Substring(0, $cut) + $tests) | & $env:PS51 -NoLogo -NoProfile -Command - 2>&1 | ForEach-Object { "$_" }) -join "`n"
+          # the blank line at the end is what makes PowerShell run a block that arrives on standard input
+          $out = (($block.Substring(0, $cut) + $tests + "`n`n") | & $env:PS51 -NoLogo -NoProfile -Command - 2>&1 | ForEach-Object { "$_" }) -join "`n"
           [Environment]::SetEnvironmentVariable("__PSLockdownPolicy", $null, "Machine")
           $out
           foreach ($want in "MODE ConstrainedLanguage", "PYTHON True True", "FOUND 3\.\d+", "QUICK 3 said this", "STUCK stopped", "PATH True") {
