@@ -104,13 +104,18 @@ class BlockTextTests(unittest.TestCase):
         self.assertIn("taskkill.exe", self.text)
         steps = re.findall(r'\bStep "[^\n]*?(?:"|\$install) (\d+)\)?\)?(?: \{| \| Out-Null)?$', self.text, re.M)
         self.assertEqual(steps, ["10", "30", "30"])  # minutes: pipx, update, install
-        self.assertEqual(self.text.count("& $py -m"), 3)  # the three that only ask pipx a question
+        self.assertEqual(self.text.count("& $py -m"), 4)  # the four that only ask pipx a question
         self.assertIn("It had not finished in the time allowed and was stopped", self.text)
         # a dropped download is tried again without the person pasting anything, and only a dropped download
         self.assertIn('if ((Cause) -in "stopped", "nothing", "certificate") { break }', self.text)
         # the first try does without pipx's download of pip, which a filtered network refused on a real PC; and
         # the command pipx echoes ("--timeout 180") is not taken for a network that timed out
-        self.assertIn('$env:PIPX_DISABLE_SHARED_LIBS_AUTO_UPGRADE = if ($try -eq 2) { "1" } else { $mine }', self.text)
+        self.assertIn('$env:PIPX_DISABLE_SHARED_LIBS_AUTO_UPGRADE = if ($try -eq 2) { "1" } else { $fetch }', self.text)
+        # a Python whose own pip is older than pipx accepts: pipx's shared folder, left holding that pip, is
+        # removed and the next try lets pipx download one (seen on a real PC: three tries, the same refusal)
+        self.assertIn('-match "must be at\\s+least\\s+version"', self.text)
+        self.assertIn("PIPX_SHARED_LIBS", self.text)
+        self.assertLess(self.text.index("PIPX_SHARED_LIBS"), self.text.index('$fetch = "0"'))
         self.assertNotIn("|Timeout|", self.text)
         self.assertIn("PIPX_LOG_DIR", self.text)
         self.assertIn("foreach ($try in 2, 3, 4)", self.text)

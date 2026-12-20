@@ -894,3 +894,82 @@ jobs:
           $venvs = "$(& $exe -m pipx environment --value PIPX_LOCAL_VENVS | Select-Object -Last 1)".Trim()
           $says = "$(& "$venvs\eustace\Scripts\python.exe" -P -m eustace --version | Select-Object -Last 1)"
           if ($says -ne $env:EUSTACE_WANT) { Write-Host "The install says: $says"; exit 1 }
+
+  old-bundled-pip:
+    # A Python whose own pip is older than pipx accepts, and a pipx home that does not exist yet. The first try,
+    # which has pipx set up its pip from the copy inside Python, is refused ("must be at least version"), and
+    # pipx would refuse every later try the same way. Both install scripts say so, clear pipx's shared folder,
+    # and let pipx download its pip: the install then goes through. Seen on a real PC with pip 25.3.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065   # v5
+        with:
+          python-version: '3.11'
+      - name: Build this commit as a wheel for the block to find ahead of the release on PyPI
+        shell: powershell
+        run: |
+          "The pip inside this Python: " + (python -I -m ensurepip --version)
+          python -m pip install --quiet build
+          python -m build --wheel --outdir "$env:RUNNER_TEMP\wheels"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python -m pip uninstall -y pipx
+          $want = (Select-String -Path eustace\core\base.py -Pattern '^VERSION = "(.+)"').Matches[0].Groups[1].Value
+          "EUSTACE_WANT=Eustace v$want" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "PIP_FIND_LINKS=$env:RUNNER_TEMP\wheels" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: The install block says the pip is too old, lets pipx download one, and installs Eustace
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          $ErrorActionPreference = "Continue"
+          # this Python alone: the runner has newer ones, and the install takes the newest it finds
+          $env:PATH = "$(Split-Path (Get-Command python).Source);$env:SystemRoot\System32;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
+          $env:LOCALAPPDATA = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\local-old"
+          $env:ProgramFiles = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\nothing"
+          $env:PIPX_HOME = "$env:RUNNER_TEMP\pipx-old-block"
+          $env:PIPX_BIN_DIR = "$env:RUNNER_TEMP\pipx-old-block-bin"
+          $out = (Get-Content "$env:GITHUB_WORKSPACE\install-block.ps1" -Raw | powershell -NoLogo -NoProfile -Command - 2>&1 | ForEach-Object { "$_" }) -join "`n"
+          $out
+          "---- install.log"; Get-Content "$env:USERPROFILE\.eustace\install.log"
+          if ($out -notmatch [regex]::Escape("[ok] Python 3.11")) { Write-Host "Another Python was used."; exit 1 }
+          if ($out -notmatch "older than pipx accepts") { Write-Host "This Python's pip was new enough; the case was not tested."; exit 1 }
+          if ($out -match "try 3 of 3") { Write-Host "It took more than one more try."; exit 1 }
+          if ($out -notmatch [regex]::Escape("[ok] $env:EUSTACE_WANT is installed. Starting it...")) { Write-Host "The block did not report the install."; exit 1 }
+      - name: Pasted again over the shared folder a failed run left behind, as on that PC, it repairs it
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          $ErrorActionPreference = "Continue"
+          # this Python alone: the runner has newer ones, and the install takes the newest it finds
+          $env:PATH = "$(Split-Path (Get-Command python).Source);$env:SystemRoot\System32;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
+          $env:LOCALAPPDATA = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\local-old"
+          $env:ProgramFiles = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\nothing"
+          $env:PIPX_HOME = "$env:RUNNER_TEMP\pipx-old-left"
+          $env:PIPX_BIN_DIR = "$env:RUNNER_TEMP\pipx-old-left-bin"
+          # what three refused tries leave: a shared folder holding the old pip, and no Eustace
+          $env:PIPX_DISABLE_SHARED_LIBS_AUTO_UPGRADE = "1"
+          python -m pipx install --force "--python=$((Get-Command python).Source)" eustace 2>&1 | ForEach-Object { "$_" }
+          $env:PIPX_DISABLE_SHARED_LIBS_AUTO_UPGRADE = $null
+          $shared = "$(python -m pipx environment --value PIPX_SHARED_LIBS | Select-Object -Last 1)".Trim()
+          if (-not (Test-Path "$shared\pyvenv.cfg")) { Write-Host "No shared folder was left at $shared."; exit 1 }
+          $out = (Get-Content "$env:GITHUB_WORKSPACE\install-block.ps1" -Raw | powershell -NoLogo -NoProfile -Command - 2>&1 | ForEach-Object { "$_" }) -join "`n"
+          $out
+          if ($out -notmatch "older than pipx accepts") { exit 1 }
+          if ($out -notmatch [regex]::Escape("[ok] $env:EUSTACE_WANT is installed. Starting it...")) { Write-Host "The block did not report the install."; exit 1 }
+      - name: setup.ps1 does the same
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Continue"
+          # this Python alone: the runner has newer ones, and the install takes the newest it finds
+          $env:PATH = "$(Split-Path (Get-Command python).Source);$env:SystemRoot\System32;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
+          $env:LOCALAPPDATA = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\local-old"
+          $env:ProgramFiles = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\nothing"
+          $env:PIPX_HOME = "$env:RUNNER_TEMP\pipx-old-setup"
+          $env:PIPX_BIN_DIR = "$env:RUNNER_TEMP\pipx-old-setup-bin"
+          $out = (powershell -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1 2>&1 | ForEach-Object { "$_" }) -join "`n"
+          $code = $LASTEXITCODE
+          $out
+          if ($code -ne 0) { Write-Host "setup.ps1 ended with $code."; exit 1 }
+          if ($out -notmatch "older than pipx accepts") { Write-Host "This Python's pip was new enough; the case was not tested."; exit 1 }
+          $says = "$(& "$env:PIPX_HOME\venvs\eustace\Scripts\python.exe" -P -m eustace --version | Select-Object -Last 1)"
+          if ($says -ne $env:EUSTACE_WANT) { Write-Host "The install says: $says"; exit 1 }

@@ -201,13 +201,29 @@ if ($venvs) {
 Write-Host "[..] Installing eustace from $here (downloads dependencies; can take several minutes) ..." -ForegroundColor Yellow
 # pipx is first told to set up its own pip from the copy inside Python and not to download it again, a download
 # that filtered networks refuse. If that fails (a Python whose own pip is too old for pipx), pipx may download it.
+# A Python whose own pip is older than pipx accepts makes that first try fail with "must be at least version",
+# and leaves pipx a shared folder holding the old pip, which pipx refuses from then on without replacing it. So
+# the first try's lines are kept as well as shown; on that message the folder is removed (pipx makes it again)
+# and pipx is told to download its pip.
 $mine = $env:PIPX_DISABLE_SHARED_LIBS_AUTO_UPGRADE
 $env:PIPX_DISABLE_SHARED_LIBS_AUTO_UPGRADE = "1"
-& $py -m pipx install "$here" --force --python "$py"
+$ErrorActionPreference = "Continue"  # Windows PowerShell would otherwise end the script on pipx's first line to stderr
+& $py -u -m pipx install "$here" --force --python "$py" 2>&1 | ForEach-Object { "$_" } | Tee-Object -Variable said
+$failed = $LASTEXITCODE -ne 0
+$ErrorActionPreference = "Stop"
 $env:PIPX_DISABLE_SHARED_LIBS_AUTO_UPGRADE = $mine
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "[..] That did not work. Trying once more..." -ForegroundColor Yellow
+if ($failed) {
+    if (($said -join " ") -match "must be at\s+least\s+version") {
+        Write-Host "[..] The pip inside this Python is older than pipx accepts. pipx will download a newer one for itself..." -ForegroundColor Yellow
+        $shared = $null
+        try { $shared = "$(& $py -m pipx environment --value PIPX_SHARED_LIBS 2>$null | Select-Object -Last 1)".Trim() } catch { }
+        if ($shared -and (Test-Path (Join-Path $shared "pyvenv.cfg"))) { Remove-Item $shared -Recurse -Force -ErrorAction SilentlyContinue }
+        $env:PIPX_DISABLE_SHARED_LIBS_AUTO_UPGRADE = "0"
+    } else {
+        Write-Host "[..] That did not work. Trying once more..." -ForegroundColor Yellow
+    }
     & $py -m pipx install "$here" --force --python "$py"
+    $env:PIPX_DISABLE_SHARED_LIBS_AUTO_UPGRADE = $mine
 }
 if ($LASTEXITCODE -ne 0) {
     Write-Host "[!!] pipx install failed. See output above." -ForegroundColor Red
