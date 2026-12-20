@@ -139,11 +139,15 @@
     # up its own pip from the copy inside Python and not to download it again, a download that filtered networks
     # refuse; if that try fails, the next ones let pipx download it. pipx shows a summary and keeps pip's own
     # words in its log folder, so after a failure the end of those is added to the log and to what Cause reads.
+    # A Python whose own pip is older than pipx accepts makes the first try fail with "must be at least version",
+    # and leaves pipx a shared folder holding that old pip, which pipx then refuses on every later try without
+    # ever replacing it. The folder is removed (pipx makes it again) and pipx is told to download its pip.
     $mine = $env:PIPX_DISABLE_SHARED_LIBS_AUTO_UPGRADE
+    $fetch = $mine
     foreach ($try in 2, 3, 4) {
       Say "[..] $what" "Yellow"
       try {
-        $env:PIPX_DISABLE_SHARED_LIBS_AUTO_UPGRADE = if ($try -eq 2) { "1" } else { $mine }
+        $env:PIPX_DISABLE_SHARED_LIBS_AUTO_UPGRADE = if ($try -eq 2) { "1" } else { $fetch }
         $code = Run $py "-u $arguments" (Limit ($minutes * 60))
       } finally { $env:PIPX_DISABLE_SHARED_LIBS_AUTO_UPGRADE = $mine }
       if ($code -eq 0) { return $true }
@@ -154,6 +158,15 @@
       }
       if ((Cause) -in "stopped", "nothing", "certificate") { break }
       $what = "That did not work. Trying again (try $try of 3; downloads that finished are kept)..."
+      if (($last.said -join " ") -match "must be at\s+least\s+version") {
+        $shared = "$(& $py -m pipx environment --value PIPX_SHARED_LIBS 2>$null | Select-Object -Last 1)".Trim()
+        if ($shared -and (Test-Path (Join-Path $shared "pyvenv.cfg"))) {
+          Add-Content $log "Removing $($shared): its pip is older than pipx accepts"
+          Remove-Item $shared -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        $fetch = "0"
+        $what = "The pip inside this Python is older than pipx accepts. pipx will download a newer one for itself (try $try of 3)..."
+      }
     }
     $false
   }
