@@ -561,6 +561,30 @@ class RealClientTests(Base):
             self.assertEqual(service.keystatus.API_STATUS["state"], "locked")
             self.assertIn("https://127.0.0.1/unlock/9", "".join(output().split()))
 
+    def test_a_busy_service_is_waited_out_through_the_real_client(self):
+        """3.6.0. The public Gemini API's own 503, body and all (a list holding the error). The client asks twice
+        by itself half a second apart; Eustace then waits where the user can see it and asks again."""
+        high_demand = (503, {}, [{"error": {"code": 503, "status": "UNAVAILABLE", "message":
+                       "This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later."}}])
+        with sandbox():
+            self.connect()
+            service.limits.BUSY_WAITS_SECONDS = (0.05, 0.05)
+            Stark.script = [high_demand] * 3 + [(200, {}, "After the rush.")]
+            messages = TURN()
+            agent.loop.run_agent_turn(messages)
+            self.assertEqual(messages[-1]["content"], "After the rush.")
+            self.assertEqual(len([p for p in Stark.seen if p.endswith("/chat/completions")]), 4)
+            self.assertIn("GenAI.mil is busy. Asking again in 1 second (try 2 of 3)", " ".join(output().split()))
+            self.assertEqual(service.keystatus.API_STATUS["state"], "ok")
+
+            Stark.script, before = [high_demand] * 6, len(Stark.seen)
+            messages = TURN()
+            agent.loop.run_agent_turn(messages)
+            self.assertEqual(len(Stark.seen) - before, 6)                      # three tries, two requests each, and no more
+            shown = " ".join(output().split())
+            self.assertIn("Eustace asked 3 times and none got through", shown)
+            self.assertIn("API error 503 | This model is currently experiencing high demand", messages[-1]["content"])
+
 
 if __name__ == "__main__":
     unittest.main()

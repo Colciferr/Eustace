@@ -1,11 +1,13 @@
 """What a session costs, and the request that is sent."""
 
 import json
+import os
 import re
 import time
+from rich.markup import escape
 
 import eustace.agent.groups  # noqa: F401  (the module before this one: see eustace/__init__.py)
-from eustace import agent, core, service, ui
+from eustace import agent, core, security, service, ui
 
 # ---------------------------------------------------------------------
 # What a session costs. Every request re-sends the whole conversation and the tool list, so the count that
@@ -84,6 +86,9 @@ class _ChatRequest:
             del self.kwargs["tools"], self.kwargs["tool_choice"]
         self.worker = None
         self.reply_chars = 0
+        # dev mode's turn to another model (_fall_back): the failure that started it, the model the user chose,
+        # the models still to try and the ones tried
+        self.first_failure, self.chosen, self.fallbacks, self.tried = None, "", [], []
 
     def _start(self, with_counts: bool):
         kwargs = dict(self.kwargs)
@@ -99,29 +104,91 @@ class _ChatRequest:
             self.worker.cancel()
 
     def __iter__(self):
-        """The reply's chunks. A per-minute limit met before anything arrived is waited out and the request sent
-        again, where the service says how long that is (see _limit_wait)."""
-        for waits in range(service.limits.LIMIT_WAITS_PER_REQUEST + 1):
+        """The reply's chunks. A failure that may pass, met before anything arrived, is waited out and the request
+        sent again: a per-minute limit where the service says how long that is (see _limit_wait), and a service
+        too busy to answer, a few times with longer waits (see _busy_wait). In dev mode a model that stays busy
+        or over its quota is then left for another one (_fall_back)."""
+        limit_waits = busy_waits = 0
+        while True:
             arrived = False
             try:
                 for chunk in self._attempt():
+                    if not arrived and self.first_failure is not None:
+                        self._keep_fallback()
                     arrived = True
                     yield chunk
                 return
             except Exception as e:
-                seconds = None if arrived or waits == service.limits.LIMIT_WAITS_PER_REQUEST else service.limits._limit_wait(e)
-                if seconds is None:
+                if arrived:
                     raise
                 self.cancel()
-                ui.status._show_status_line(f"A per-minute limit was reached. Waiting {service.limits._span(seconds)}, then asking again... "
-                                  "(press ESC or Ctrl+C to stop)")
-                until = time.monotonic() + seconds
-                while time.monotonic() < until:
-                    ui.esc.check_user_abort()
-                    ui.status._star_tick()
-                    time.sleep(0.1)
-                if self.status:
-                    ui.status._show_status_line(self.status)
+                if self.first_failure is not None:      # a model turned to instead: the next one, with no waiting
+                    self._fall_back(e)
+                    continue
+                seconds = service.limits._limit_wait(e) if limit_waits < service.limits.LIMIT_WAITS_PER_REQUEST else None
+                if seconds is not None:
+                    limit_waits += 1
+                    self._wait(seconds, f"A per-minute limit was reached. Waiting {service.limits._span(seconds)}, then asking again...")
+                    continue
+                seconds = service.limits._busy_wait(e, busy_waits)
+                if seconds is not None:
+                    busy_waits += 1
+                    tries = len(service.limits.busy_waits()) + 1
+                    ui.view._detail(f"  [dim]{escape(service.client._format_api_error(e))}[/dim]")
+                    self._wait(seconds, f"{core.backend.BACKEND_NAME} is busy. Asking again in {service.limits._span(seconds)} "
+                                        f"(try {busy_waits + 1} of {tries})...")
+                    continue
+                if busy_waits:
+                    e.eustace_tries = busy_waits + 1    # for what the user is told (agent.loop._explain_failure)
+                self._fall_back(e)
+
+    def _wait(self, seconds: float, saying: str) -> None:
+        """Waits with `saying` on the status line. ESC or Ctrl+C ends the wait and the request."""
+        ui.status._clear_status_line()
+        ui.status._show_status_line(f"{saying} (press ESC or Ctrl+C to stop)")
+        until = time.monotonic() + seconds
+        while time.monotonic() < until:
+            ui.esc.check_user_abort()
+            ui.status._star_tick()
+            time.sleep(min(0.1, max(until - time.monotonic(), 0)))
+        ui.status._clear_status_line()
+        if self.status:
+            ui.status._show_status_line(self.status)
+
+    def _fall_back(self, e: Exception) -> None:
+        """DEV MODE ONLY. After a failure that waiting did not cure (the model is too busy, or over its quota):
+        points the request at the next model to turn to, or raises the first failure when there is none left.
+        On any other service the failure is raised as it came: service.limits.dev_fallback_models is empty there."""
+        if self.first_failure is None:
+            if not core.env.DEV_MODE or not (service.limits._busy(e) or getattr(e, "status_code", None) == 429):
+                raise e
+            ui.status._show_status_line(f"{self.kwargs['model']} is not answering. Looking for another model... (press ESC or Ctrl+C to stop)")
+            self.first_failure, self.chosen = e, self.kwargs["model"]
+            listed = [] if os.environ.get(service.limits.DEV_FALLBACK_ENV, "").strip() else [m for m, _ in service.keystatus._live_models()]
+            self.fallbacks = service.limits.dev_fallback_models(self.chosen, listed)
+            ui.esc.check_user_abort()
+        else:
+            ui.view._detail(f"  [dim]{escape(self.kwargs['model'])}: {escape(service.client._format_api_error(e))}[/dim]")
+        if not self.fallbacks:
+            failure, self.first_failure, self.kwargs["model"] = self.first_failure, None, self.chosen
+            if self.tried:
+                failure.eustace_also_tried = list(self.tried)
+            raise failure
+        self.kwargs["model"] = self.fallbacks.pop(0)
+        self.tried.append(self.kwargs["model"])
+        ui.status._show_status_line(f"{self.chosen} is not answering. Trying {self.kwargs['model']}... (press ESC or Ctrl+C to stop)")
+
+    def _keep_fallback(self) -> None:
+        """The model turned to has begun to answer: it is the model in use until Eustace is closed or /model
+        picks another. config.json keeps the user's own choice, so the next start is back on it."""
+        was, now, failure = self.chosen, self.kwargs["model"], self.first_failure
+        self.first_failure = None
+        core.models.MODEL = now
+        security.paths.log_event("model_fallback", was=was, now=now)
+        ui.status._clear_status_line()
+        why = "over its limit" if getattr(failure, "status_code", None) == 429 else "too busy to answer"
+        core.term.console.print(f"  [yellow]{escape(was)} is {why}, so Eustace is using {escape(now)} for the rest of this "
+                                "session. /model switches back.[/yellow]")
 
     def _attempt(self):
         model = self.kwargs["model"]
@@ -137,10 +204,12 @@ class _ChatRequest:
                 finished = True
             except Exception as e:
                 # Only an untried ask is retried, and only when the service answered with a refusal before anything
-                # arrived: that may be the ask itself. A key or quota refusal (401, 403, 429) is never that.
+                # arrived: that may be the ask itself. A key or quota refusal (401, 403, 429) is never that, and
+                # neither is a service too busy to answer (a 5xx): a second try that got through would be taken
+                # for proof that the model refuses the ask, and its counts would never be asked for again.
                 status = getattr(e, "status_code", None)
                 if not (asked and known is None and not started and isinstance(status, int)
-                        and status not in (401, 403, 429) and not _is_context_error(e)):
+                        and status not in (401, 403, 429) and status < 500 and not _is_context_error(e)):
                     raise
                 self.cancel()
                 asked = False

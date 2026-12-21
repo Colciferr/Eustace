@@ -139,7 +139,8 @@ def sandbox(client=None, approval=None):
              "AGENTS_SKILLS_HOME", "SHIPPED_PROMPT_PATH", "_UPDATE_HOME", "_console_font_face", "_console_is_hosted",
              "_install_star_font", "_read_console_font", "_set_console_font", "BUILTIN_SKILLS_DIRS",
              "_ensure_star_font", "_console_lacks_star_font", "_check_start_command", "_read_console_title",
-             "_set_console_title", "_event_log_wanted", "POLICY", "_on_network_drive")
+             "_set_console_title", "_event_log_wanted", "POLICY", "_on_network_drive", "BUSY_WAITS_SECONDS",
+             "DEV_BUSY_WAITS_SECONDS")
     saved = {n: getattr(owner(n), n) for n in names}
     cwd = os.getcwd()
     core.term.console = core.term.Console(file=io.StringIO(), width=120)  # keep test logs readable; inspect via core.term.console.file
@@ -152,6 +153,8 @@ def sandbox(client=None, approval=None):
     # an installed Eustace ships a persona under sys.prefix; tests must not see the machine's own copy or home
     install.update.SHIPPED_PROMPT_PATH = os.path.join(home, "shipped", "system_prompt.md")
     install.update._UPDATE_HOME = home
+    # a busy service is asked again after waits of seconds; the tests of that (test_busy.py) set their own
+    service.limits.BUSY_WAITS_SECONDS = service.limits.DEV_BUSY_WAITS_SECONDS = ()
     security.paths._event_log_wanted = lambda: False  # the PC's own Application log is not the tests' to write to
     core.policy.POLICY = {"hosts": [], **{field: False for field in core.policy._POLICY_SWITCHES.values()}}  # no policy, whatever this PC has
     security.paths._on_network_drive = lambda path: False  # temp folders on a CI runner can sit on a mapped drive
