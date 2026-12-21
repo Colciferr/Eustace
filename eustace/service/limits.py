@@ -2,6 +2,8 @@
 
 from datetime import datetime, timezone
 import math
+import os
+import re
 import time
 
 import eustace.service.keystatus  # noqa: F401  (the module before this one: see eustace/__init__.py)
@@ -25,6 +27,17 @@ CREDIT_WARNING_LEVELS = (10, 25)     # percent of the day's credits left at whic
 LIMIT_WAIT_MAX_SECONDS = 90.0        # a per-minute limit is waited out; a longer wait is the user's to decide
 LIMIT_WAIT_PAD_SECONDS = 1.0
 LIMIT_WAITS_PER_REQUEST = 1
+# A service that is too busy to answer (a 5xx: Gemini's "This model is currently experiencing high demand") is
+# asked again after each of these waits, with the wait showing and ESC ending it. Dev mode waits less: it has
+# other models to turn to (dev_fallback_models), and an overloaded model often stays that way for minutes.
+BUSY_WAITS_SECONDS = (2.0, 4.0, 8.0, 16.0)
+DEV_BUSY_WAITS_SECONDS = (2.0, 5.0)
+DEV_FALLBACK_ENV = "EUSTACE_DEV_FALLBACK_MODELS"   # model IDs to turn to, in order, or "none" to stay with the model chosen
+DEV_FALLBACK_TRIES = 3
+# What the public API listed on 2026-12-21, for when its model list does not answer either
+DEV_FALLBACK_MODELS = ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.8-flash", "gemini-3.6-flash")
+_FLASH_MODEL = re.compile(r"gemini-(\d+)(?:\.(\d+))?-flash(-lite)?")   # the released ones: no -preview, no dated copy
+_BUSY_WORDS = re.compile(r"overloaded|high demand", re.IGNORECASE)
 
 
 def _number(value) -> float | None:
@@ -183,12 +196,23 @@ def service_notices() -> list[str]:
     return out
 
 
+def _retry_delay(err: dict) -> float | None:
+    """The wait the public Gemini API names inside a refusal (details: retryDelay "23s"), in seconds."""
+    details = err.get("details")
+    for d in details if isinstance(details, list) else []:
+        delay = d.get("retryDelay") if isinstance(d, dict) else None
+        if isinstance(delay, str) and delay.endswith("s"):
+            return _number(delay[:-1])
+    return None
+
+
 def _limit_hit(e: Exception) -> tuple[str | None, float | None]:
     """Which limit a 429 is about, and how many seconds until it lifts where the service says: "day" (the day's
     credits are used up), "minute" (a per-minute limit, short enough to wait out), "long" (told to wait longer
     than that), or None when the service gave nothing to go on."""
     headers, err = _headers_of(e), service.client._error_body(e)
-    hint = next((n for n in (_number(headers.get("retry-after")), _number(err.get("retry_after_seconds"))) if n is not None), None)
+    hint = next((n for n in (_number(headers.get("retry-after")), _number(err.get("retry_after_seconds")), _retry_delay(err))
+                 if n is not None), None)
     left = _number(headers.get("x-ratelimit-remaining-credits-day"))
     if "credit" in f"{err.get('code')} {err.get('type')}".lower() or (left is not None and left <= 0):
         reset = _number(headers.get("x-ratelimit-reset-credits-day"))
@@ -213,7 +237,9 @@ def _limit_advice(e: Exception) -> str:
     if kind == "minute":
         return f"A per-minute limit was reached. Try again in {_span(seconds)}."
     if kind == "long":
-        return f"The service asks you to try again {wait}."
+        # the public Gemini API (the one that names its wait this way) counts each model's quota by itself
+        other = " Or switch models with /model." if _retry_delay(service.client._error_body(e)) is not None else ""
+        return f"The service asks you to try again {wait}.{other}"
     return "Switch models with /model" + (" or set EUSTACE_DEV_MODEL." if core.env.DEV_MODE else ", or wait and retry.")
 
 
@@ -223,3 +249,58 @@ def _limit_wait(e: Exception) -> float | None:
         return None
     kind, seconds = _limit_hit(e)
     return seconds + LIMIT_WAIT_PAD_SECONDS if kind == "minute" else None
+
+
+def _busy(e: Exception) -> bool:
+    """Whether a failure is the service saying it cannot answer just now (a 5xx, or the same said inside a
+    reply that had not begun), which a moment's wait may cure. A refusal of the request itself never is."""
+    status = getattr(e, "status_code", None)
+    if isinstance(status, int):
+        return status >= 500
+    if not isinstance(e, service.client.APIStatusError):
+        return False
+    err = service.client._error_body(e)
+    code = _number(err.get("code"))
+    return ((code is not None and code >= 500) or str(err.get("status") or "").upper() == "UNAVAILABLE"
+            or bool(_BUSY_WORDS.search(str(err.get("message") or ""))))
+
+
+def busy_waits() -> tuple:
+    return DEV_BUSY_WAITS_SECONDS if core.env.DEV_MODE else BUSY_WAITS_SECONDS
+
+
+def _busy_wait(e: Exception, waited: int) -> float | None:
+    """Seconds to wait before sending a request again after this failure, having waited `waited` times for it
+    already; None when the service is not merely busy, the tries are used up, or it asks to be left alone for
+    longer than Eustace waits by itself."""
+    waits = busy_waits()
+    if not _busy(e) or waited >= len(waits):
+        return None
+    asked = _number(_headers_of(e).get("retry-after"))
+    if asked is not None and asked > LIMIT_WAIT_MAX_SECONDS:
+        return None
+    return max(waits[waited], asked or 0.0)
+
+
+def _flash_rank(model_id: str, lite: bool):
+    """Sort key among the public API's flash models: the kind in use first (lite or not), newest first."""
+    major, minor, is_lite = _FLASH_MODEL.fullmatch(model_id).groups()
+    return (bool(is_lite) != lite, -int(major), -int(minor or 0))
+
+
+def dev_fallback_models(current: str, listed: list[str] | None = None) -> list[str]:
+    """The models to turn to when `current` stays too busy or over its quota, best first. DEV MODE ONLY: on any
+    other service this is empty, and Eustace never answers with a model the user did not choose. They are the
+    released flash models the public API lists now (listed; the built-in names when it does not say), the kind
+    in use first and the newest first, or the ones EUSTACE_DEV_FALLBACK_MODELS names, in its order."""
+    if not core.env.DEV_MODE:
+        return []
+    named = os.environ.get(DEV_FALLBACK_ENV, "").strip()
+    if named:
+        wanted = [] if named.lower() in ("none", "off", "0") else [m.strip() for m in named.split(",")]
+        found = [m for m in dict.fromkeys(wanted) if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", m)]
+    else:
+        found = [m for m in dict.fromkeys(listed or DEV_FALLBACK_MODELS)
+                 if _FLASH_MODEL.fullmatch(m) and core.models.MODEL_INFO.get(m, {}).get("tools") is not False]
+        found.sort(key=lambda m: _flash_rank(m, lite="lite" in current.lower()))
+    return [m for m in found if m != current][:DEV_FALLBACK_TRIES]

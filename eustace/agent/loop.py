@@ -64,6 +64,8 @@ def _explain_failure(e: Exception) -> str:
     said = str(service.client._error_body(e).get("message") or "").strip()
     if status == 429:
         advice = service.limits._limit_advice(e)
+        if getattr(e, "eustace_also_tried", []):
+            advice += f" Eustace tried {' and '.join(e.eustace_also_tried)} as well."
         return advice if service.limits._limit_hit(e)[0] else f"{name} is turning requests away for the moment. {advice}"
     if service.keystatus._model_refused(e):
         return service.keystatus.MODEL_REFUSED_HELP
@@ -77,7 +79,11 @@ def _explain_failure(e: Exception) -> str:
                 "to pick a model. If that does not help, eustace --support writes a file to send to whoever helps you "
                 "with Eustace.")
     if isinstance(status, int) and status >= 500:
-        return f"{name} is having trouble of its own right now. Wait a minute, then send your request again."
+        tries, also = getattr(e, "eustace_tries", 0), getattr(e, "eustace_also_tried", [])
+        return (f"{name} is having trouble of its own right now."
+                + (f" Eustace asked {tries} times and none got through." if tries else "")
+                + (f" It tried {' and '.join(also)} as well." if also else "")
+                + (" Wait a few minutes" if tries else " Wait a minute") + ", then send your request again.")
     if isinstance(status, int):
         return (f"{name} turned this request down. " + (f"It said: {said[:300].rstrip('.')}. " if said else "")
                 + "Wording it another way sometimes helps.")
