@@ -10,9 +10,10 @@ from eustace import agent, core, install, program, security, service, toolset, u
 
 
 def _note_start() -> None:
-    """Start-of-run housekeeping that leaves a trace: the audit log is kept to its size, conversations past
+    """Start-of-run housekeeping that leaves a trace: conversations past
     their keep time go, and the start (and a change of version since the last one) is recorded."""
-    security.paths._rotate_audit_log()
+    for problem in core.policy.POLICY_PROBLEMS:   # found as the policy was read, before there was a log to write to
+        install.font._LOG.warning("PC policy: %s", problem)
     security.checkpoints.prune_checkpoints()
     agent.sessions._prune_autosaves()
     before = core.config._read_config().get("last_version")
@@ -23,7 +24,8 @@ def _note_start() -> None:
             core.config._update_config(last_version=core.base.VERSION)
         except Exception:
             pass
-    security.paths.log_event("start", policy=sorted(k for k, v in core.policy.POLICY.items() if v), allow_rules=len(security.permissions.get_allow_rules()),
+    security.paths.log_event("start", policy=sorted(k for k, v in core.policy.POLICY.items() if v),
+              policy_problems=list(core.policy.POLICY_PROBLEMS) or None, allow_rules=len(security.permissions.get_allow_rules()),
               key=core.key.key_at_rest(), keep_days=agent.sessions.get_keep_days())
 
 

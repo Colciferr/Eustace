@@ -398,7 +398,7 @@ def _audit_digest(value) -> str:
     return f"<{size}, sha256:{hashlib.sha256(blob.encode('utf-8', errors='replace')).hexdigest()[:12]}>"
 
 
-AUDIT_MAX_BYTES = 5_000_000   # past this the file is set aside as audit.1.jsonl at the next start (see _rotate_audit_log)
+AUDIT_MAX_BYTES = 5_000_000   # past this the file is set aside as audit.1.jsonl before the next record (see _rotate_audit_log)
 EVENT_LOG_SOURCE = "Eustace"  # the name the records carry in the Windows Application log
 _AUDIT_STATE = {"warned": False, "event_log": None}
 
@@ -453,6 +453,7 @@ def _write_audit(record: dict) -> None:
     problem = ""
     try:
         os.makedirs(core.env.EUSTACE_HOME, exist_ok=True)
+        _rotate_audit_log()   # here and not only at the start: one long sitting can fill the file many times over
         with open(security.guard.AUDIT_LOG_PATH, "a", encoding="utf-8") as f:
             f.write(line + "\n")
     except Exception as e:

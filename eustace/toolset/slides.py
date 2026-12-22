@@ -345,6 +345,7 @@ def _pptx_approve_and_save(prs, target: str, before: bytes | None, old_outline: 
     return None
 
 
+toolset.registry.OWN_SHAPES.add("write_pptx.slides.chart")   # read by toolset.files._office_chart, as loosely as the chart tool reads its own
 @toolset.registry.tool(
     "Building presentation",
     path="Relative or absolute path for the .pptx file to create or overwrite.",

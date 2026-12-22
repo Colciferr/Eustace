@@ -10,6 +10,8 @@ import time
 import unittest
 from unittest import mock
 
+from types import SimpleNamespace as NS
+
 from _harness import cli, ScriptedClient, RecordingApproval, sandbox, text, call, typed, output, everywhere
 import subprocess
 from eustace import agent, core, install, program, security, service, toolset, ui
@@ -1086,3 +1088,222 @@ class AgentLoopStillWorksTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HygieneTests(unittest.TestCase):
+    """3.6.1: five small gaps. The .env file is replaced whole, a key in plain text is said by /status, a policy
+    that cannot be read is said, the audit log is set aside during a sitting, and EUSTACE_DEBUG's dump leaves
+    credentials out."""
+
+    # --- 1. .env is replaced whole
+    def test_env_line_is_merged_and_the_other_lines_stay(self):
+        with sandbox() as (_, home):
+            env = os.path.join(home, "sub", ".env")
+            core.key._merge_env_line(env, "EUSTACE_API_URL", "https://one.example/v1")
+            core.key._merge_env_line(env, "STARK_API_KEY", "dpapi:abc=")
+            core.key._merge_env_line(env, "EUSTACE_API_URL", "https://two.example/v1")
+            with open(env, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "STARK_API_KEY=dpapi:abc=\nEUSTACE_API_URL=https://two.example/v1\n")
+            self.assertEqual(os.listdir(os.path.dirname(env)), [".env"])   # no temp file left beside it
+
+    def test_an_interrupted_write_leaves_the_file_as_it_was(self):
+        for failing in ("write", "fsync", "replace"):
+            with self.subTest(failing=failing), sandbox() as (_, home):
+                env = os.path.join(home, ".env")
+                before = "EUSTACE_API_URL=https://one.example/v1\nSTARK_API_KEY=dpapi:abc=\n"
+                with open(env, "w", encoding="utf-8") as f:
+                    f.write(before)
+                real_open = open
+
+                def full_disk(path, mode="r", *a, **k):
+                    handle = real_open(path, mode, *a, **k)
+                    if "w" in mode and str(path).endswith(".tmp"):
+                        handle.write = mock.Mock(side_effect=OSError(28, "No space left on device"))
+                    return handle
+                broken = {"write": mock.patch("builtins.open", full_disk),
+                          "fsync": mock.patch.object(os, "fsync", mock.Mock(side_effect=OSError("device gone"))),
+                          "replace": mock.patch.object(os, "replace", mock.Mock(side_effect=PermissionError("in use")))}[failing]
+                with broken, self.assertRaises(OSError):
+                    core.key._merge_env_line(env, "STARK_API_KEY", "dpapi:new=")
+                with open(env, encoding="utf-8") as f:
+                    self.assertEqual(f.read(), before)
+                self.assertEqual([n for n in os.listdir(home) if n.endswith(".tmp")], [])
+
+    def test_a_keyboard_interrupt_mid_write_leaves_the_file_as_it_was(self):
+        with sandbox() as (_, home):
+            env = os.path.join(home, ".env")
+            with open(env, "w", encoding="utf-8") as f:
+                f.write("A=1\n")
+            with mock.patch.object(os, "fsync", mock.Mock(side_effect=KeyboardInterrupt)), self.assertRaises(KeyboardInterrupt):
+                core.key._merge_env_line(env, "B", "2")
+            with open(env, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "A=1\n")
+            self.assertEqual([n for n in os.listdir(home) if n.endswith(".tmp")], [])
+
+    def test_config_json_is_still_written_the_same_way(self):
+        with sandbox() as (_, home):
+            core.config._update_config(view="classic", note="é")
+            with open(core.env.CONFIG_PATH, encoding="utf-8") as f:
+                text = f.read()
+            self.assertEqual(json.loads(text), {**json.loads(text), "view": "classic", "note": "é"})
+            self.assertIn('  "note": "é"', text)   # indented, not escaped: as before
+
+    # --- 2. a key in plain text is said by /status
+    def status(self) -> str:
+        output()   # forget what was printed before
+        ui.commands._cmd_status({"messages": []}, "")
+        return " ".join(output().split())
+
+    def key_file(self, home, value):
+        env = os.path.join(home, ".env")
+        with open(env, "w", encoding="utf-8") as f:
+            f.write(f"{core.backend.API_KEY_ENV}={value}\n")
+        return mock.patch.object(core.env, "global_env_path", env)
+
+    def test_status_says_why_the_key_is_in_plain_text(self):
+        on_windows = mock.patch.object(install.startcmd, "_on_windows", lambda: True)
+        with sandbox() as (_, home), self.key_file(home, "plain-key-1234"), on_windows:
+            core.key._KEY_STATE["refused"] = ""
+            self.assertTrue(core.key.key_in_plain_text())
+            self.assertIn("API key: plain text, not encrypted (Eustace encrypts it at the next start", self.status())
+            write_config(home, protect_key=False)
+            said = self.status()
+            self.assertIn('plain text, not encrypted ("protect_key" is false in', said)
+            self.assertIn("remove that line", said)
+            write_config(home, protect_key=True)
+            with mock.patch.object(core.key, "_dpapi", mock.Mock(side_effect=OSError("no profile loaded"))):
+                self.assertEqual(core.key._wrap_key("plain-key-1234"), "plain-key-1234")
+            self.assertIn("Windows could not encrypt it: OSError: no profile loaded", self.status())
+            self.assertNotIn("plain-key-1234", self.status())
+            with mock.patch.object(core.key, "_dpapi", lambda data, protect: b"wrapped"):
+                core.key._wrap_key("plain-key-1234")   # Windows agrees again: the reason goes
+            self.assertEqual(core.key._KEY_STATE["refused"], "")
+
+    def test_an_encrypted_key_or_one_from_the_environment_is_not_called_plain(self):
+        with sandbox() as (_, home), self.key_file(home, "dpapi:AAAA"):
+            self.assertFalse(core.key.key_in_plain_text())
+            self.assertIn("API key: encrypted for your Windows account", self.status())
+        with sandbox() as (_, home), mock.patch.object(core.env, "global_env_path", os.path.join(home, "none.env")):
+            self.assertFalse(core.key.key_in_plain_text())
+            self.assertIn("came from the environment", self.status())
+        with sandbox() as (_, home), self.key_file(home, ""):
+            self.assertFalse(core.key.key_in_plain_text())   # an empty line holds no key
+
+    # --- 3. a policy that cannot be read
+    def read_policy(self, registry):
+        problems = []
+        with everywhere("winreg", registry):
+            return core.policy._read_policy(problems), problems
+
+    def test_no_policy_key_is_not_a_problem(self):
+        self.assertEqual(self.read_policy(_Registry(None)), (policy(), []))
+        self.assertEqual(self.read_policy(_Registry({"DisableAutoMode": 1})), (policy(no_auto=True), []))
+
+    def test_a_key_that_is_there_and_cannot_be_opened_is_said(self):
+        registry = _Registry({})
+        registry.OpenKey = mock.Mock(side_effect=PermissionError(5, "Access is denied"))
+        got, problems = self.read_policy(registry)
+        self.assertEqual(got, policy())
+        self.assertEqual(len(problems), 1)
+        self.assertIn(r"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Eustace is there but could not be read (PermissionError", problems[0])
+
+    def test_a_value_that_cannot_be_read_or_is_the_wrong_type_is_said_and_the_rest_still_counts(self):
+        class Registry(_Registry):
+            def QueryValueEx(self, key, name):
+                if name == "DisableShell":
+                    raise PermissionError(5, "Access is denied")
+                return super().QueryValueEx(key, name)
+        got, problems = self.read_policy(Registry({"AllowedHosts": 7, "DisableAutoMode": "1", "DisableHeadless": 1, "DisableDevMode": 0}))
+        self.assertEqual(got, policy(no_headless=True))
+        self.assertEqual(len(problems), 3)
+        said = " | ".join(problems)
+        self.assertIn("AllowedHosts is not text", said)
+        self.assertIn("DisableAutoMode is not a number (REG_DWORD) (it is str)", said)
+        self.assertIn("DisableShell could not be read (PermissionError", said)
+
+    def test_the_problem_is_logged_at_the_start_and_shown_by_status_and_the_support_file(self):
+        problem = r"the policy key HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Eustace is there but could not be read (PermissionError: denied); nothing it sets is in force"
+        with sandbox() as (_, home), mock.patch.object(core.policy, "POLICY_PROBLEMS", [problem]), \
+                self.assertLogs("eustace", level="WARNING") as logged:
+            program.main._note_start()
+            self.assertIn("PC policy: " + problem, " ".join(logged.output))
+            self.assertEqual(audit(home, "start")[0]["policy_problems"], [problem])
+            self.assertIn("PC policy: " + problem, self.status())
+            self.assertIn("NOT READ: " + problem, program.support._support_report())
+        with sandbox() as (_, home), mock.patch.object(core.policy, "POLICY_PROBLEMS", []):
+            program.main._note_start()
+            self.assertNotIn("policy_problems", audit(home, "start")[0])
+
+    # --- 4. the audit log is set aside during a sitting
+    def test_a_log_that_fills_during_a_sitting_is_set_aside_before_the_next_record(self):
+        with sandbox() as (_, home), mock.patch.object(security.paths, "AUDIT_MAX_BYTES", 4_000):
+            older = os.path.join(home, "audit.1.jsonl")
+            for n in range(200):
+                security.paths.log_event("note", n=n)
+                self.assertLess(os.path.getsize(security.guard.AUDIT_LOG_PATH), 4_000 + 1_000)   # never far past the limit
+            self.assertTrue(os.path.exists(older))
+            with open(older, encoding="utf-8") as f:
+                set_aside = [json.loads(line)["n"] for line in f]
+            now = [r["n"] for r in audit(home)]
+            self.assertEqual(set_aside + now, list(range(set_aside[0], 200)))   # whole records, in order, none lost between the files
+            self.assertGreater(os.path.getsize(older), 4_000)
+
+    def test_a_log_that_cannot_be_set_aside_still_takes_the_record(self):
+        with sandbox() as (_, home), mock.patch.object(security.paths, "AUDIT_MAX_BYTES", 100):
+            security.paths.log_event("note", pad="x" * 200)
+            with mock.patch.object(os, "replace", mock.Mock(side_effect=PermissionError("open in another window"))):
+                security.paths.log_event("note", n=2)
+            self.assertEqual([r.get("n") for r in audit(home)], [None, 2])
+            self.assertNotIn("could not be written", output())
+
+    # --- 5. EUSTACE_DEBUG's dump
+    def dump(self, **answer) -> str:
+        class Refused(Exception):
+            status_code, body = 500, None
+            response = NS(**{"text": "oops", "url": "https://svc.example/v1/chat/completions", "headers": {}, **answer})
+        with mock.patch.dict(os.environ, {"EUSTACE_DEBUG": "1"}):
+            return service.client._format_api_error(Refused("Error code: 500"))
+
+    def test_debug_dump_keeps_header_names_and_drops_credentials(self):
+        line = self.dump(headers={"set-cookie": "sid=SECRET1", "Authorization": "Bearer SECRET2", "x-api-key": "SECRET3",
+                                  "proxy-authenticate": "Negotiate SECRET4", "x-amz-security-token": "SECRET5",
+                                  "x-ratelimit-remaining-credits": "412", "content-type": "text/html", "x-request-id": "req_9"})
+        for n in range(1, 6):
+            self.assertNotIn(f"SECRET{n}", line)
+        for kept in ("'set-cookie': '[removed]'", "'Authorization': '[removed]'", "'x-ratelimit-remaining-credits': '412'",
+                     "'content-type': 'text/html'", "'x-request-id': 'req_9'"):
+            self.assertIn(kept, line)
+
+    def test_debug_dump_cuts_a_long_body_and_says_how_long_it_was(self):
+        line = self.dump(text="<html>" + "A" * 50_000 + "TAIL</html>")
+        self.assertLess(len(line), service.client.DEBUG_BODY_MAX + 600)
+        self.assertNotIn("TAIL", line)
+        self.assertIn("[cut: 50,017 characters in all]", line)
+        self.assertNotIn("[cut", self.dump(text="short"))
+
+    def test_debug_dump_drops_credentials_from_the_url_and_the_key_from_anywhere(self):
+        line = self.dump(url="https://user:pw@svc.example:8443/v1/models?key=SECRETKEY&alt=sse&access_token=SECRETTOK&flag#frag")
+        self.assertIn("URL: https://svc.example:8443/v1/models?key=[removed]&alt=sse&access_token=[removed]&flag |", line)
+        for gone in ("SECRETKEY", "SECRETTOK", "user:pw", "frag"):
+            self.assertNotIn(gone, line)
+        with mock.patch.object(core.key, "client", NS(_api_key="sk-live-0123456789")):
+            line = self.dump(text='{"error": "Incorrect API key provided: sk-live-0123456789"}', headers={"x-echo": "sk-live-0123456789"})
+        self.assertNotIn("sk-live-0123456789", line)
+        self.assertIn("Incorrect API key provided: [removed]", line)
+        with mock.patch.object(core.key, "client", NS(_api_key="sk-live-0123456789")), mock.patch.dict(os.environ, {"EUSTACE_DEBUG": ""}):
+            class Quoted(Exception):   # without the switch too: the one-line message can quote the key as well
+                status_code, body, response = 401, {"error": {"message": "Incorrect API key provided: sk-live-0123456789."}}, None
+            self.assertEqual(service.client._format_api_error(Quoted("x")), "API error 401 | Incorrect API key provided: [removed].")
+
+    def test_debug_dump_survives_odd_answers(self):
+        self.assertIn("Body: ''", self.dump(text=None))
+        self.assertIn("URL: [removed]", self.dump(url="https://[bad/v1"))
+        self.assertIn("API error 500", self.dump(headers=None))   # nothing to dump from: the line is still made
+
+    def test_without_the_switch_nothing_is_dumped(self):
+        class Refused(Exception):
+            status_code, body = 500, None
+            response = NS(text="oops", url="https://svc.example/v1", headers={"x-request-id": "req_9"})
+        for off in ("", "0", " "):
+            with mock.patch.dict(os.environ, {"EUSTACE_DEBUG": off}):
+                self.assertNotIn("req_9", service.client._format_api_error(Refused("x")))

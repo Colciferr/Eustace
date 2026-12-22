@@ -283,6 +283,7 @@ def _cmd_status(state: dict, arg: str) -> None:
         + ("" if not security.permissions._UNTRUSTED["sources"] else
            f"  [dim]Commands:[/dim] ask every time, because this conversation contains {escape(security.permissions.untrusted_note())}\n")
         + ("" if not core.policy.policy_in_force() else f"  [dim]PC policy:[/dim] {escape('; '.join(core.policy.policy_in_force()))}\n")
+        + "".join(f"  [bold yellow]PC policy:[/bold yellow] {escape(problem)}\n" for problem in core.policy.POLICY_PROBLEMS)
         + ("" if not security.paths._NETWORK_SKIP_SAID else
            f"  [dim]Skipped:[/dim]  {len(security.paths._NETWORK_SKIP_SAID)} instruction file(s) or skills folder(s) on a network drive. "
            f'[dim]To load them, add "allow_network_instructions": true to {escape(core.env.CONFIG_PATH)}[/dim]\n') +
@@ -290,7 +291,8 @@ def _cmd_status(state: dict, arg: str) -> None:
         f"[dim]({'kept until you delete them' if not agent.sessions.get_keep_days() else f'deleted {agent.sessions.get_keep_days()} days after last use'}; "
         f"/forget deletes one now; ones saved by name stay)[/dim]\n"
         f"             copies for /undo, in {escape(security.checkpoints._checkpoints_base())} [dim]({security.checkpoints.CHECKPOINT_MAX_AGE_DAYS} days)[/dim]\n"
-        f"  [dim]API key:[/dim]  {escape(core.key.key_at_rest())}\n"
+        f"  [dim]API key:[/dim]  " + (f"[bold yellow]{escape(core.key.key_at_rest())}[/bold yellow]" if core.key.key_in_plain_text()
+                                     else escape(core.key.key_at_rest())) + "\n"
         f"  [dim]Audit log:[/dim] {escape(security.guard.AUDIT_LOG_PATH)}"
         + (" [dim]· also in the Windows Application log[/dim]" if security.paths._AUDIT_STATE["event_log"] else "") + "\n"
         f"  [dim]Log:[/dim]      {escape(core.log._log_path())} [dim]· {core.log._LOG_STATE['warnings']} warning(s) from libraries this run[/dim]\n"
