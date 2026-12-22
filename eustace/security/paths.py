@@ -745,7 +745,7 @@ class CLIApprovalHandler:
         return f"Yes, and never ask again {what} in {folder} or the folders in it"
 
     def _ask_typed(self, can_approve_all: bool, can_view: bool, rule: str | None = None) -> str:
-        """Plain typed prompt (no real console, EUSTACE_PLAIN=1, or prompt_toolkit unavailable)."""
+        """Plain typed prompt (no real console, EUSTACE_PLAIN=1, or no view could start)."""
         options = ["y", "n"] + (["a"] if can_approve_all else []) + (["r"] if rule else []) + (["v"] if can_view else [])
         core.term.console.print(f"  [bold yellow]Choice ({'/'.join(options)}) \\[default: N]:[/bold yellow] ", end="")
         # Whole-word answers only: stray typed-ahead text that merely starts with "y" must not approve

@@ -31,7 +31,7 @@ from rich.cells import cell_len, set_cell_size
 from rich.style import Style
 from rich.text import Text
 
-import eustace.ui.screen  # noqa: F401  (the module before this one: see eustace/__init__.py)
+import eustace.ui.theme  # noqa: F401  (the module before this one: see eustace/__init__.py)
 from eustace import core, security, toolset, ui
 
 KINDS = {".xlsx": "sheet", ".xlsm": "sheet", ".csv": "sheet", ".tsv": "sheet", ".pptx": "slides", ".docx": "text"}
@@ -45,7 +45,7 @@ COLUMN_WIDTHS = (3, 24)                    # of a column in cells, when the work
 MIN_PANE_WIDTH = 40
 SETTLE_SECONDS = 2.0    # a file that cannot be read this soon after it changed is probably still being saved
 
-_C = ui.screen.THEME    # the pane is drawn in the dark theme's colors; the view turns them into the light one's
+_C = ui.theme.THEME    # the pane is drawn in the dark theme's colors; the view turns them into the light one's
 CHANGED = Style(color="#b9f0c0", bgcolor="#12361a")
 _HEAD = Style(color=_C["dim"], bgcolor=_C["panel"])
 _DIM, _STRONG, _LINE = Style(color=_C["dim"]), Style(color=_C["strong"], bold=True), Style(color=_C["line"])

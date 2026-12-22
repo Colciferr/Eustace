@@ -164,7 +164,7 @@ class StderrStreamTests(unittest.TestCase):
         with logging_set_up() as (log, console):
             shown, screen = fullscreen(session, lambda pipe, screen: None)
             self.assertIs(sys.stderr, console, "the console's stderr is back once the view has closed")
-            self.assertIsInstance(seen["during"], core.log._LogStream)
+            self.assertIsNot(seen["during"], console)
             self.assertEqual(console.getvalue(), "")
             for line in ("stderr: a library wrote this to stderr", "stderr: and this without a newline",
                          "pypdf._reader: Ignoring wrong pointing object"):
@@ -184,7 +184,7 @@ class StderrStreamTests(unittest.TestCase):
         def script(pipe, screen):
             mode(screen, "input")
             pipe.send_text("what does scan.pdf say" + ENTER)
-            wait_for(lambda: "One blank page." in screen.transcript.plain_text())
+            wait_for(lambda: "One blank page." in screen.plain_text())
             mode(screen, "input")
             pipe.send_text("/exit" + ENTER)
 

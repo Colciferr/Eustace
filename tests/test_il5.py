@@ -1,13 +1,13 @@
 """The authorization bar: a green bar across the top of the screen that reads "IL5 - CUI AND PII ONLY - NO PHI".
 Eustace shows it while the endpoint in use is https://api.genai.mil/v1, and only then (2.15.2): of any other
 address, GenAI.mil's other ones included, the line is not shown."""
-import asyncio
 import unittest
 from unittest import mock
 
 from _harness import sandbox, output, owner
 from eustace import core, security, ui
-from test_screen import bare_screen
+from test_screen import bare_screen, side_text
+from test_textual import sitting, until, waiting
 
 GENAI = "https://api.genai.mil/v1"
 LINE = "IL5 - CUI AND PII ONLY - NO PHI"
@@ -25,24 +25,16 @@ class Base(unittest.TestCase):
         core.backend.BACKEND_BASE_URL, core.backend.BACKEND_NAME = url, core.backend._backend_name(url)
 
 
-def painted(screen, columns, rows=30):
-    """The screen as the view would paint it at this size: its rows as text, and the style of each row's cells."""
-    from prompt_toolkit.application.current import set_app
-    from prompt_toolkit.data_structures import Size
-    from prompt_toolkit.layout.mouse_handlers import MouseHandlers
-    from prompt_toolkit.layout.screen import Screen, WritePosition
+def sized(screen, columns, rows=30):
+    """Gives a view that is not running a window of this size."""
+    size = type("Size", (), {"rows": rows, "columns": columns})
+    screen._size = lambda: size
+    return screen
 
-    screen._size = lambda: Size(rows=rows, columns=columns)
-    canvas = Screen()
-    screen.app.render_counter += 1   # as each real paint does; the parts keep what they drew for one paint
-    async def paint():   # the input box reads its history on the view's loop, so painting it needs one running
-        with set_app(screen.app):
-            screen.app.layout.container.write_to_screen(
-                canvas, MouseHandlers(), WritePosition(xpos=0, ypos=0, width=columns, height=rows), "", True, None)
 
-    asyncio.run(paint())
-    cells = [[canvas.data_buffer[y][x] for x in range(columns)] for y in range(rows)]
-    return ["".join(c.char for c in row) for row in cells], [[c.style for c in row] for row in cells]
+def bar(screen) -> str:
+    """What the view's authorization bar says, edge to edge ("" when it has none)."""
+    return "".join(text for _, text in screen._il5_text()) if screen._il5_rows() else ""
 
 
 class WordingTests(Base):
@@ -109,62 +101,72 @@ class WordingTests(Base):
 
 class ScreenTests(Base):
     def test_it_is_the_top_row_white_on_green_from_edge_to_edge(self):
-        with sandbox(), bare_screen() as screen:
-            self.endpoint(GENAI)
-            for columns in (140, 80, 50):
-                rows, styles = painted(screen, columns)
-                self.assertEqual(rows[0].strip(), LINE, columns)
-                self.assertTrue(all("class:il5" in style for style in styles[0]), columns)   # the bar has no gaps
-                self.assertTrue(rows[1].startswith(" Eustace"), columns)                     # the old top row is under it
-                self.assertFalse(any("class:il5" in style for row in styles[1:] for style in row))
-            self.assertEqual(ui.screen._FS_STYLE["il5"], "bg:#007a33 #ffffff bold")
+        async def script(pilot, view):
+            await until(pilot, view, lambda: view.mode == "input")
+            top, under = view._part("#il5"), view._part("#bar")
+            self.assertEqual(str(top.render()).strip(), LINE)
+            self.assertEqual((top.region.x, top.region.y, top.region.width, top.region.height), (0, 0, view.app.size.width, 1))
+            self.assertEqual(len(str(top.render())), view.app.size.width)               # the bar has no gaps
+            self.assertEqual(under.region.y, 1)                                          # the old top row is under it
+            self.assertTrue(str(under.render()).startswith(" Eustace"))
+            self.assertEqual([style for style, _ in view._il5_text()], ["class:il5"])
+
+        for columns in (140, 80, 50):
+            with sandbox():
+                self.endpoint(GENAI)
+                sitting(waiting(None), script, size=(columns, 30))
+        self.assertEqual(ui.theme._FS_STYLE["il5"], "bg:#007a33 #ffffff bold")
 
     def test_a_narrow_window_shortens_it_and_a_tiny_one_goes_without(self):
         with sandbox(), bare_screen() as screen:
             self.endpoint(GENAI)
             for columns, wording in ((31, LINE), (30, "IL5 - NO PHI"), (12, "IL5 - NO PHI"), (11, "IL5"), (3, "IL5")):
-                rows, styles = painted(screen, columns)
-                self.assertEqual(rows[0].strip(), wording, columns)
-                self.assertTrue(all("class:il5" in style for style in styles[0]), columns)
-            rows, styles = painted(screen, 2)
-            self.assertFalse(any("class:il5" in style for row in styles for style in row))
+                shown = bar(sized(screen, columns))
+                self.assertEqual((shown.strip(), len(shown)), (wording, columns))
+            self.assertEqual(bar(sized(screen, 2)), "")
 
     def test_another_service_has_no_bar_and_loses_no_row(self):
-        with sandbox(), bare_screen() as screen:
-            for url in ("https://llm.example.org/v1", "https://genai.mil/stark/api/v1"):
+        async def script(pilot, view):
+            await until(pilot, view, lambda: view.mode == "input")
+            self.assertFalse(view._part("#il5").display)
+            self.assertEqual(view._part("#bar").region.y, 0)
+            self.assertNotIn("IL5", view.app.export_screenshot())
+
+        for url in ("https://llm.example.org/v1", "https://genai.mil/stark/api/v1"):
+            with sandbox():
                 self.endpoint(url)
-                rows, styles = painted(screen, 120)
-                self.assertTrue(rows[0].startswith(" Eustace"), url)
-                self.assertNotIn("IL5", "\n".join(rows), url)
-                self.assertFalse(any("class:il5" in style for row in styles for style in row), url)
-            without = (screen.body_size(), screen._height())
+                sitting(waiting(None), script)
+        with sandbox(), bare_screen() as screen:
+            self.endpoint("https://llm.example.org/v1")
+            without = sized(screen, 120).body_size()
             self.endpoint(GENAI)                         # the endpoint can be set after the screen is built (first run)
-            rows, _ = painted(screen, 120)
-            self.assertEqual(rows[0].strip(), LINE)
-            self.assertEqual(screen.body_size(), (without[0][0], without[0][1] - 1))   # the bar's row comes off the conversation
+            self.assertEqual(bar(screen).strip(), LINE)
+            self.assertEqual(screen.body_size(), (without[0], without[1] - 1))   # the bar's row comes off the conversation
             core.env.DEV_MODE = True
-            rows, _ = painted(screen, 120)
-            self.assertNotIn("IL5", "\n".join(rows))
+            self.assertEqual(bar(screen), "")
 
     def test_the_bar_takes_its_row_from_the_conversation_and_nothing_is_pushed_off_the_screen(self):
-        with sandbox(), bare_screen() as screen:
-            for url in (GENAI, "https://llm.example.org/v1"):
-                self.endpoint(url)
-                for columns, height in ((140, 40), (124, 36), (80, 24), (40, 12), (20, 8)):
-                    rows, _ = painted(screen, columns, height)
-                    self.assertIn(f"v{core.base.VERSION}", rows[-1], (url, columns, height))    # the key row is still the last
-                    self.assertEqual(sum(row.startswith(" Eustace") for row in rows[:2]), 1)
+        async def script(pilot, view):
+            await until(pilot, view, lambda: view.mode == "input")
+            hints = view._part("#hints")
+            self.assertEqual(hints.region.y + hints.region.height, view.app.size.height)   # the key row is still the last
+            self.assertIn(f"v{core.base.VERSION}", str(hints.render()))
+            self.assertEqual(view._part("#bar").region.y, view._il5_rows())
+
+        for url in (GENAI, "https://llm.example.org/v1"):
+            for size in ((140, 40), (124, 36), (80, 24)):
+                with sandbox():
+                    self.endpoint(url)
+                    sitting(waiting(None), script, size=size)
 
     def test_the_side_panel_starts_under_the_bar_and_fits_what_is_left(self):
         with sandbox(), bare_screen() as screen:
             self.endpoint(GENAI)
             screen.started = True
             security.checkpoints._ACTIVITY["using"][:] = [f"file{n}.docx" for n in range(30)]
-            rows, styles = painted(screen, 140, 20)
-            self.assertEqual(rows[0].strip(), LINE)
-            self.assertIn(f"v{core.base.VERSION}", rows[-1])
-            lines = lambda parts: sum(t.count("\n") for _, t in parts)
-            self.assertLessEqual(lines(screen._side_text()), 20 - 4)   # the bar, the top row, its rule and the key row
+            sized(screen, 140, 20)
+            self.assertEqual(bar(screen).strip(), LINE)
+            self.assertLessEqual(side_text(screen).count("\n"), 20 - 4)   # the bar, the top row, its rule and the key row
 
     def test_white_on_the_bars_green_is_readable(self):
         text, bar = core.backend.IL5_BANNER_COLORS

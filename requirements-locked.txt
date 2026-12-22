@@ -294,10 +294,6 @@ platformdirs==4.14.10 \
     --hash=sha256:07e98f10d92bf06a67da3ed7c0ddaf972b44d2325294e42e63bf7ac56eb98207 \
     --hash=sha256:4c3da89ceb5c706064290a7c1e38bda618f8efeeecb10b738312a35ed6d9e2f0
     # via textual
-prompt-toolkit==3.0.53 \
-    --hash=sha256:01c0891d7f9237d5e339f7d3e42cdae80b7534abb1c7c0e3352efba6231492f2 \
-    --hash=sha256:9ec8a0ad96d5c56148b3f914aa79c1564c3fde5d2e6b876e7bc327e353cf8fa6
-    # via eustace (pyproject.toml)
 pygments==2.21.0 \
     --hash=sha256:2363c69b61c4a97c838da3b130dcd6468f4848992b21a82f2a63ec34377137d9 \
     --hash=sha256:610ca751c9bc2492b38eb9a38a7fbc93edbbb2d7182edaf34e66ae493dee5c8c
@@ -364,12 +360,6 @@ typing-extensions==4.16.0 \
     #   python-docx
     #   python-pptx
     #   textual
-wcwidth==0.8.5 \
-    --hash=sha256:04c88cff9dc3766fe621898afcaff8af3d803b4268804c348f6d973d61e862dc \
-    --hash=sha256:720336056169eac7744c5a84165d563cc6f569652615071cbfd575f131e7537f
-    # via
-    #   eustace (pyproject.toml)
-    #   prompt-toolkit
 xlsxwriter==3.3.5 \
     --hash=sha256:428f41ab403564b0c4572112aa1f6ff92bbe2a4a75eb2f18e4e631b8d3645808 \
     --hash=sha256:655bd84020f3edbff5b5b6bd188d0b9865064c999aafccdae63e44d3f9dadf7e

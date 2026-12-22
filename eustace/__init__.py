@@ -24,8 +24,9 @@ Two rules keep this working as one program:
    name out of another module, so there is one copy of every name and replacing it (a test does, and so does
    Eustace itself, for the console and the model) is seen everywhere.
 
-One module stands outside rule 1: ui.textual_view, the full-screen view, loads only when the view is about to be
-shown (ui.view._view_class), so a run that shows no view never loads Textual. It follows rule 2 like the rest.
+Two modules stand outside rule 1 (LAZY_MODULES): ui.window_view, Eustace's own window, and ui.textual_view, the
+full-screen view in the terminal, load only when a view is about to be shown (ui.view._view_class), so a run
+that shows no view never loads Textual. They follow rule 2 like the rest.
 
 This file imports nothing: "python -m eustace" runs it before __main__.py has taken the working folder off
 Python's module path.
@@ -42,7 +43,7 @@ MODULES = (
     "toolset.emailpdf", "toolset.skilltool", "toolset.plan", "toolset.notes", "toolset.charts", "toolset.todo",
     "toolset.web", "toolset.report", "agent.prompt", "agent.groups", "agent.cost", "agent.trim", "agent.skills",
     "ui.esc", "agent.calls", "ui.star", "ui.title", "ui.status", "agent.loop", "agent.compact",
-    "agent.sessions", "agent.projects", "agent.board", "agent.memory", "agent.filing", "agent.connections", "ui.widgets", "ui.view", "ui.screen", "ui.preview",
+    "agent.sessions", "agent.projects", "agent.board", "agent.memory", "agent.filing", "agent.connections", "ui.widgets", "ui.view", "ui.theme", "ui.preview",
     "ui.commands", "ui.skillify", "ui.tips", "ui.startscreen", "program.support",
     "program.main",
 )

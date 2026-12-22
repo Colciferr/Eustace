@@ -1,6 +1,6 @@
 """2.12.0: the user's own to-do list. It is kept in the settings folder, changed by one tool (when the user
 asks) and by /todo (with no request to the model), and outlives the conversation. The side panel's part of it
-is in test_screen."""
+is in test_screen and test_textual."""
 import json
 import os
 import unittest

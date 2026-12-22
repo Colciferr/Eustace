@@ -227,6 +227,9 @@ def _main():
     service.client._init_client()
     service.keystatus.start_api_key_check()
     if not ui.widgets._ui_enabled():   # the plain typed prompt
+        notice = ui.view._fallback_notice()   # it is here because no view could start: said once, with why
+        if notice:
+            core.term.console.print(notice)
         _session()
         return
     try:

@@ -12,7 +12,7 @@ How it is put together:
     happens, over one long answer (server-sent events); a page that connects, or connects again, first gets the
     whole of it. What the person does comes back as short POSTs.
 
-The session runs on one worker thread, exactly as under the other views. The server's threads never run any of
+The session runs on one worker thread, exactly as under the view in the terminal. The server's threads never run any of
 it: they change the hub's state, or hand an answer to the worker that is waiting for one.
 
 Text from the conversation reaches the page as HTML made here: everything is escaped, and a reply's Markdown is
@@ -59,6 +59,7 @@ COLUMN_RANGE = (40, 160)
 SIDE_MIN_PIXELS = 1000          # how wide the window must be for the side column, in the page's own pixels
 ROW_PIXELS = 22                  # about the height of a row of the side panel
 PREVIEW_POLL_SECONDS = 1.0       # how often the file in the preview is looked at for changes
+TODO_ROWS_KEPT = 6               # rows the user's list always has under Eustace's notes
 SIDE_FILES = 8                   # the newest files of the request the side panel names, of those read and of those changed
 TOOL_MARK = "●"                  # a detail line that starts with this names an action (eustace/agent/loop.py prints it)
 _SINK = dict(force_terminal=True, color_system="truecolor", legacy_windows=False, highlight=False)
@@ -768,7 +769,7 @@ class _WindowView(ui.view.View):
         the whole side column, since the panel scrolls under the preview pane and nothing in it is ever cut."""
         rows = max(self.pixels[1] - 110, 0) // ROW_PIXELS
         tasks, todos = len(toolset.plan._TASKS), len(toolset.todo.todo_items())
-        return rows - (tasks + 3 if tasks else 0) - min(todos + 2 if todos else 0, ui.screen.SIDE_TODO_MIN_ROWS) - 2
+        return rows - (tasks + 3 if tasks else 0) - min(todos + 2 if todos else 0, TODO_ROWS_KEPT) - 2
 
     def _look(self, poll: bool = False) -> None:
         """Tells the page what is beside the conversation now. Takes a new reading of the preview's file into the

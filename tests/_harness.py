@@ -16,9 +16,9 @@ import time
 from types import SimpleNamespace as NS
 
 sys.argv = ["cli"]  # never let unittest flags reach cli's flag parser
-# The tests of the prompt_toolkit view type their keys into a pipe, so the view they start is that one. The Textual
-# view's own tests (test_textual.py) make theirs directly.
-os.environ["EUSTACE_VIEW"] = "classic"
+# Tests that type keys (keys(), below) and the terminal view's own tests (test_textual.py) make their view directly;
+# nothing a test starts may open a window on the machine it runs on.
+os.environ["EUSTACE_VIEW"] = "textual"
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 import cli  # noqa: E402, F401  (loads the whole program)
@@ -242,35 +242,31 @@ def output() -> str:
     conversation it shows."""
     said = core.term.console.file.getvalue() if hasattr(core.term.console.file, "getvalue") else ""
     if ui.view.SCREEN is not None:
-        said = _KEYS.get("before", "") + ui.view.SCREEN.transcript.plain_text()
+        said = _KEYS.get("before", "") + ui.view.SCREEN.plain_text()
     return said
 
 
 _KEYS: dict = {}
+# What a console sends for a key, and the name Textual knows that key by. Longest first: Esc starts most of them.
+_PRESSES = (("\x1b[5~", "pageup"), ("\x1b[6~", "pagedown"), ("\x1b[A", "up"), ("\x1b[B", "down"), ("\x1b[H", "home"),
+            ("\x1b[F", "end"), ("\x1b[Z", "shift+tab"), ("\x1b\r", "alt+enter"), ("\x1b", "escape"), ("\r", "enter"),
+            ("\x03", "ctrl+c"), ("\x04", "ctrl+d"), ("\x0f", "ctrl+o"), ("\t", "tab"), (" ", "space"))
 
 
-def _settle(screen) -> None:
-    """Waits until the view has taken in what was just typed."""
-    for _ in range(2):
-        seen = threading.Event()
-        try:
-            screen.app.loop.call_soon_threadsafe(seen.set)
-        except Exception:
-            return
-        seen.wait(1)
-    time.sleep(0.02)
-
-
-def _drawn(screen) -> None:
-    """Waits until the view has drawn what it is asking now."""
-    before = screen.app.render_counter
-    try:
-        screen.app.loop.call_soon_threadsafe(screen.app.invalidate)
-    except Exception:
-        return
-    end = time.monotonic() + 1
-    while screen.app.render_counter == before and time.monotonic() < end:
-        time.sleep(0.005)
+def _presses(chunk: str) -> list[str]:
+    """A chunk of console input as the keys a person pressed to type it."""
+    pressed = []
+    while chunk:
+        for sent, name in _PRESSES:
+            if chunk.startswith(sent):
+                pressed.append(name)
+                chunk = chunk[len(sent):]
+                break
+        else:
+            first = chunk[0]
+            pressed.append(f"ctrl+{chr(ord(first) + 96)}" if 0 < ord(first) < 27 else first)   # Ctrl+J is "\n", Ctrl+V "\x16"
+            chunk = chunk[1:]
+    return pressed
 
 
 @contextlib.contextmanager
@@ -280,59 +276,64 @@ def keys(*chunks):
     chunk answers the question the code under test has reached. What the view showed is added to output().
     Useful sequences: Enter "\\r", Down "\\x1b[B", Up "\\x1b[A", Alt+Enter "\\x1b\\r", Ctrl+C "\\x03", Ctrl+D "\\x04".
     If a test's keys never answer a question, a watchdog closes the view so the test fails instead of hanging."""
-    from prompt_toolkit.input import create_pipe_input
-    from prompt_toolkit.output import DummyOutput
+    import asyncio
+    import importlib
+    tv = importlib.import_module("eustace.ui.textual_view")
 
-    saved_io, saved_enabled, plain = dict(ui.widgets._UI_IO), ui.widgets._ui_enabled, core.term.console
-    over = threading.Event()
-    with create_pipe_input() as pipe:
-        ui.widgets._UI_IO.update(input=pipe, output=DummyOutput())
-        ui.widgets._ui_enabled = lambda: True
-        _KEYS["before"] = plain.file.getvalue()
-        # what _run_fullscreen does, without taking stderr away from the test runner
-        screen = ui.screen._Screen()
-        ui.view.SCREEN, core.term.console = screen, screen.console
-        view = threading.Thread(target=lambda: screen.run(over.wait), daemon=True)
-        view.start()
-        end = time.monotonic() + 10
-        while not screen.app.is_running and time.monotonic() < end:
-            time.sleep(0.005)
+    saved_enabled, plain = ui.widgets._ui_enabled, core.term.console
+    over, up = threading.Event(), threading.Event()
+    view = tv._TextualView()
 
-        def asking():
-            return screen.mode != "busy"
+    async def asked(pilot, seconds: float, still=lambda: True) -> bool:
+        """Waits until the view is asking for something (and still() no longer holds, when given)."""
+        end = time.monotonic() + seconds
+        while (view.mode == "busy" or not still()) and not over.is_set() and time.monotonic() < end:
+            await pilot.pause(0.005)
+        return view.mode != "busy" and not over.is_set()
 
-        def typist():
-            for chunk in chunks:
-                end = time.monotonic() + 5
-                while not asking() and not over.is_set() and time.monotonic() < end:
-                    time.sleep(0.005)
-                if over.is_set() or not asking():
-                    return
-                request = screen._request
-                _drawn(screen)   # a person answers what they can see
-                pipe.send_text(chunk)
-                _settle(screen)
-                if "\r" in chunk or chunk in ("\x03", "\x04"):   # it answers: wait for the next question, or the end
-                    end = time.monotonic() + 1
-                    while screen._request is request and asking() and not over.is_set() and time.monotonic() < end:
-                        time.sleep(0.005)
+    async def sit():
+        try:
+            async with view.app.run_test(size=(120, 34)) as pilot:
+                up.set()
+                for chunk in chunks:
+                    if not await asked(pilot, 5):
+                        break
+                    request = view._request
+                    await pilot.pause()      # a person answers what they can see
+                    await pilot.press(*_presses(chunk))
+                    await pilot.pause()
+                    if "\r" in chunk or chunk in ("\x03", "\x04"):   # it answers: wait for the next question, or the end
+                        end = time.monotonic() + 1
+                        while view._request is request and view.mode != "busy" and not over.is_set() and time.monotonic() < end:
+                            await pilot.pause(0.005)
+                while not over.is_set() and not view.closed:
+                    await pilot.pause(0.01)
+                view.close()
+                await pilot.pause()
+        finally:
+            up.set()
+            view._ended()   # releases the test if it is still waiting for an answer
 
-        typing = threading.Thread(target=typist, daemon=True)
-        watchdog = threading.Timer(8.0, screen.close)
+    ui.widgets._ui_enabled = lambda: True
+    _KEYS["before"] = plain.file.getvalue()
+    # what _run_fullscreen does, without a console
+    ui.view.SCREEN, core.term.console = view, view.console
+    side = tv.SIDE_PANEL_WIDTH
+    with mock.patch.object(tv, "PASTE_GAP_SECONDS", 0), mock.patch.object(tv, "CLICK_GRACE_SECONDS", 0):
+        sitting = threading.Thread(target=lambda: asyncio.run(sit()), daemon=True)
+        sitting.start()
+        up.wait(10)
+        watchdog = threading.Timer(8.0, view.close)
         watchdog.daemon = True
-        typing.start()
         watchdog.start()
         try:
-            yield pipe
+            yield view
         finally:
             watchdog.cancel()
             over.set()
-            typing.join(5)
-            screen.close()
-            view.join(5)
+            sitting.join(10)
             ui.view.SCREEN, core.term.console = None, plain
-            plain.file.write(screen.transcript.plain_text())
+            plain.file.write(view.plain_text())
             _KEYS.clear()
-            ui.widgets._UI_IO.clear()
-            ui.widgets._UI_IO.update(saved_io)
             ui.widgets._ui_enabled = saved_enabled
+            tv.SIDE_PANEL_WIDTH = side

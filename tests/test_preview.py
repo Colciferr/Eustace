@@ -21,6 +21,7 @@ from openpyxl.styles import Font, PatternFill
 from eustace import core, security, toolset, ui
 
 import test_textual as T
+from test_textual import tv
 
 p = ui.preview
 FUZZ = int(os.environ.get("EUSTACE_FUZZ", "1"))
@@ -815,7 +816,7 @@ class InTheViewTests(unittest.TestCase):
             side, pane = view._part("#side"), view._part("#pane")
             self.assertEqual(side.size.width, round(130 * 0.45))
             self.assertEqual(view.body_size()[0], full - side.size.width - 1)
-            self.assertEqual(ui.screen.SIDE_PANEL_WIDTH, side.size.width)
+            self.assertEqual(tv.SIDE_PANEL_WIDTH, side.size.width)
             text = str(pane.render())
             self.assertIn("PREVIEW t.xlsx", text)
             self.assertIn("Task number 1", text)
@@ -825,7 +826,7 @@ class InTheViewTests(unittest.TestCase):
             await pilot.press("ctrl+p")
             await pilot.pause(0.1)
             self.assertFalse(pane.display)
-            self.assertEqual((side.size.width, ui.screen.SIDE_PANEL_WIDTH), (32, 32))
+            self.assertEqual((side.size.width, tv.SIDE_PANEL_WIDTH), (32, 32))
             self.assertFalse(core.config._read_config()["preview"])
             self.assertIn("Preview off", T.shown(view, "#hints"))
             toolset.plan.set_tasks([])
@@ -928,17 +929,6 @@ class InTheViewTests(unittest.TestCase):
         with sandbox() as (ws, _):
             self.book = workbook(os.path.join(ws, "t.xlsx"))
             self.sit(script)
-
-    def test_the_other_view_has_no_pane_and_is_as_it_was(self):
-        self.assertFalse(ui.screen._Screen.preview)
-        self.assertTrue(importlib.import_module("eustace.ui.textual_view")._TextualView.preview)
-        with sandbox() as (ws, _), mock.patch.dict(security.checkpoints._ACTIVITY, using=[], changed=[]):
-            p.watch(workbook(os.path.join(ws, "t.xlsx")))
-            p.PANE.show(fed(p.FEED))
-            screen = mock.Mock(spec=ui.screen._Screen, side=True, started=True)
-            screen._size.return_value = mock.Mock(columns=140, rows=40)
-            screen.side_fits = lambda: ui.screen._Screen.side_fits(screen)
-            self.assertFalse(ui.screen._Screen.side_shown(screen))   # a file in the pane alone brings no side panel there
 
 
 if __name__ == "__main__":

@@ -133,12 +133,9 @@ class DrawnByTheViewTests(unittest.TestCase):
     """What a full-screen view draws itself, without the console."""
 
     def views(self):
-        from eustace.ui import screen, textual_view
-        for cls in (screen._Screen, textual_view._TextualView):
+        from eustace.ui import textual_view
+        for cls in (textual_view._TextualView,):
             view = cls.__new__(cls)
-            view._animating = True
-            if cls is screen._Screen:
-                view.body = view.line = None
             view.invalidate = view._do = lambda *a, **k: None
             view._ask = lambda kind, *a, **k: k
             yield view

@@ -377,11 +377,11 @@ class FullScreenTests(unittest.TestCase):
 
         def script(pipe, screen):
             mode(screen, "input")
-            seen["start"] = screen.transcript.plain_text()
+            seen["start"] = screen.plain_text()
             pipe.send_text("anything in my inbox?" + ENTER)
-            wait_for(lambda: "Tip:" in screen.transcript.plain_text())
+            wait_for(lambda: "Tip:" in screen.plain_text())
             mode(screen, "input")
-            seen["after"] = screen.transcript.plain_text()
+            seen["after"] = screen.plain_text()
             pipe.send_text(CTRL_D)
 
         seen = {}

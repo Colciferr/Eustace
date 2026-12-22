@@ -65,7 +65,7 @@ jobs:
             grep -qx ".*\.data/data/share/eustace/$f" <<< "$listing" || { echo "::error::$f is missing from the wheel"; exit 1; }
           done
           grep -qx "cli.py" <<< "$listing" || { echo "::error::cli.py is missing from the wheel"; exit 1; }
-          for part in __init__ __main__ core/base program/main ui/screen; do
+          for part in __init__ __main__ core/base program/main ui/view ui/theme ui/textual_view ui/window_view; do
             grep -qx "eustace/$part.py" <<< "$listing" || { echo "::error::eustace/$part.py is missing from the wheel"; exit 1; }
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02   # v4

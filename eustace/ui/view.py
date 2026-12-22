@@ -1,10 +1,11 @@
 """What the rest of Eustace may ask of the full-screen view.
 
 View is the whole interface: a view is one class that offers these methods, and nothing outside the module a view
-is written in may use anything else of the running view. Eustace has two: _TextualView in eustace/ui/textual_view.py,
-built with Textual, which is the one it shows, and _Screen in eustace/ui/screen.py, built with prompt_toolkit, which
-it shows when config.json says "view": "classic" or Textual cannot be loaded on this PC. _view_class below is the
-one place that picks.
+is written in may use anything else of the running view. Eustace has two: _WindowView in eustace/ui/window_view.py,
+a window of its own in Microsoft Edge, which is the one it shows, and _TextualView in eustace/ui/textual_view.py,
+built with Textual, in the terminal, which it shows when it is asked to (--terminal, "view": "textual") or the
+window cannot be opened. _view_class below is the one place that picks. Where neither can be shown Eustace is the
+plain typed prompt (the view it had before these, built with prompt_toolkit, was retired in 3.8.0).
 
 The view runs on the main thread. The session (the loop, the tools, the model's stream) runs on one worker thread
 and reaches the view through SCREEN, which is None at the plain prompt."""
@@ -148,7 +149,8 @@ class NoWindow(Exception):
     run, so the session can be run in another view instead."""
 
 
-VIEWS = ("window", "textual", "classic")   # the first is the one shown when nothing says otherwise
+VIEWS = ("window", "textual")   # the first is the one shown when nothing says otherwise
+_RETIRED = {"classic": "textual"}   # a view asked for by a name from before: the one it means now
 _TEXTUAL: dict = {"failed": None, "told": False}   # why Textual could not be loaded, once that has failed; whether the user was told
 _WINDOW: dict = {"failed": None, "told": False}    # the same for the view in an Edge window
 
@@ -161,22 +163,23 @@ def _view_asked() -> str:
     if "--terminal" in core.flags._ARGS:
         return "textual"
     value = os.environ.get("EUSTACE_VIEW", "").strip().lower() or str(core.config._read_config().get("view", "")).strip().lower()
+    value = _RETIRED.get(value, value)
     return value if value in VIEWS else ""
 
 
 def view_wanted() -> str:
     """Which view to show: "window" (a window of its own, in Microsoft Edge: eustace/ui/window_view.py), which is
-    the one shown when nothing says otherwise; "textual", the view in the terminal; or "classic", the older
-    prompt_toolkit one. See _view_asked for who says."""
+    the one shown when nothing says otherwise, or "textual", the view in the terminal. See _view_asked for who
+    says. "classic", the view retired in 3.8.0, means the one in the terminal."""
     return _view_asked() or VIEWS[0]
 
 
-def _view_class() -> type[View]:
-    """The class of the view Eustace shows. The one place that picks which. The Textual view's module is loaded
-    here, the first time a view is wanted: a run with -p, a piped run and the plain prompt never load it. A PC
-    where it does not load gets the classic view; the log says why, and so does the view's first line
-    (_fallback_notice), so nobody is left wondering which screen they are looking at. The view in a window is
-    loaded the same way, and a PC without Microsoft Edge gets the Textual view with a line that says so."""
+def _view_class() -> type[View] | None:
+    """The class of the view Eustace shows. The one place that picks which. A view's module is loaded here, the
+    first time a view is wanted: a run with -p, a piped run and the plain prompt never load one. A PC without
+    Microsoft Edge gets the view in the terminal, and a PC where that one does not load either gets None: Eustace
+    is then the plain typed prompt. The log says why each time, and so does the first line shown
+    (_fallback_notice), so nobody is left wondering which screen they are looking at."""
     if view_wanted() == "window" and _WINDOW["failed"] is None:
         try:
             window = importlib.import_module("eustace.ui.window_view")._WindowView
@@ -186,34 +189,38 @@ def _view_class() -> type[View]:
         except Exception as e:
             _WINDOW["failed"] = f"{type(e).__name__}: {e}"[:300]
         security.paths.log_event("view_fallback", view="window", error=_WINDOW["failed"])
-    if view_wanted() in ("textual", "window") and _TEXTUAL["failed"] is None:
+    if _TEXTUAL["failed"] is None:
         try:
             return importlib.import_module("eustace.ui.textual_view")._TextualView
         except Exception as e:
             _TEXTUAL["failed"] = f"{type(e).__name__}: {e}"[:300]
             security.paths.log_event("view_fallback", error=_TEXTUAL["failed"])
-    return ui.screen._Screen
+    return None
 
 
 def _fallback_notice() -> str:
-    """What to tell the user, once, when a view is shown only because the one asked for did not start; else ""."""
+    """What to tell the user, once, when a view is shown only because the one asked for did not start, or none
+    is; else ""."""
+    if _TEXTUAL["failed"] is not None:   # the plain prompt: one line for it says enough, whatever became of the window
+        if _TEXTUAL["told"]:
+            return ""
+        _TEXTUAL["told"] = _WINDOW["told"] = True
+        return ("[yellow]This is Eustace's plain prompt: its full-screen view could not start on this PC.[/yellow]\n"
+                f"[dim]Why: {escape(_TEXTUAL['failed'])}\nEustace works here too: you type, and it asks its questions as numbered "
+                "lists. eustace --update latest puts a missing part back, and eustace --support writes a file with the reason in it.[/dim]")
     if _WINDOW["failed"] is not None and not _WINDOW["told"]:
         _WINDOW["told"] = True
         if not _view_asked() and "not found" in _WINDOW["failed"]:
             return ""   # nobody asked for the window and this PC has no Edge: the terminal view is simply the view here
         return ("[yellow]Eustace could not open its own window, so it is here instead.[/yellow]\n"
                 f"[dim]Why: {escape(_WINDOW['failed'])}\nEverything works here too.[/dim]")
-    if _TEXTUAL["failed"] is None or _TEXTUAL["told"]:
-        return ""
-    _TEXTUAL["told"] = True
-    return ("[yellow]This is Eustace's older screen: the current one could not start on this PC.[/yellow]\n"
-            f"[dim]Why: {escape(_TEXTUAL['failed'])}\nEverything works here too. eustace --update latest puts a missing part "
-            "back, and eustace --support writes a file with the reason in it.[/dim]")
+    return ""
 
 
-def _new_view() -> View:
-    """The view Eustace shows."""
-    return _view_class()()
+def _new_view() -> View | None:
+    """The view Eustace shows, or None where none can be shown."""
+    made = _view_class()
+    return made() if made is not None else None
 
 
 def _typed() -> str:
@@ -264,6 +271,11 @@ def _run_fullscreen(session) -> None:
     global SCREEN
     plain = core.term.console
     screen = _new_view()
+    if screen is None:   # no view can be shown on this PC: the session runs at the plain typed prompt, which says why first
+        notice = _fallback_notice()
+        if notice:
+            plain.print(notice)
+        return session()
     SCREEN, core.term.console = screen, screen.console
     # The classic console keeps mouse drags for selecting text (Quick Edit) and never passes the wheel on while
     # it does. With the mouse on, Quick Edit is off while the view runs and the window gets exactly its old

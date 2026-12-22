@@ -43,7 +43,7 @@ class LayoutTests(unittest.TestCase):
                 self.assertEqual(loads, ["eustace." + before] if before else [])
 
     def test_modules_reach_each_other_through_their_group_and_copy_no_names(self):
-        # "from eustace.ui.screen import SCREEN" would keep the old value after a test or the program replaces it.
+        # "from eustace.ui.view import SCREEN" would keep the old value after a test or the program replaces it.
         for name, path in list(zip(eustace.MODULES, program_files())) + list(zip(eustace.LAZY_MODULES, lazy_files())):
             for node in ast.walk(_tree(path)):
                 if isinstance(node, ast.ImportFrom) and (node.level or (node.module or "").split(".")[0] in ("eustace", "cli")):
@@ -62,8 +62,8 @@ class LayoutTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertFalse([node for node in ast.walk(_tree(path)) if isinstance(node, (ast.Import, ast.ImportFrom))])
 
-    def test_each_view_library_is_used_by_one_module(self):
-        homes = {"prompt_toolkit": "ui.screen", "textual": "ui.textual_view"}
+    def test_the_view_library_is_used_by_one_module_and_the_retired_one_by_none(self):
+        homes = {"prompt_toolkit": None, "textual": "ui.textual_view"}
         for name, path in list(zip(eustace.MODULES, program_files())) + list(zip(eustace.LAZY_MODULES, lazy_files())):
             for library, home in homes.items():
                 uses = re.search(rf"""_need\(["']{library}|import_module\(["']{library}|^\s*(import|from) {library}\b""", _text(path), re.M)
@@ -98,7 +98,7 @@ class ViewInterfaceTests(unittest.TestCase):
 
     def test_both_views_fill_in_every_method_of_the_interface(self):
         import importlib
-        for screen in (eustace.ui.screen._Screen, importlib.import_module("eustace.ui.textual_view")._TextualView):
+        for screen in (importlib.import_module("eustace.ui.window_view")._WindowView, importlib.import_module("eustace.ui.textual_view")._TextualView):
             self.assertTrue(issubclass(screen, eustace.ui.view.View))
             for name in sorted(self.OFFERED - {"console", "error", "mouse", "help_keys", "preview"}):
                 with self.subTest(view=screen.__name__, method=name):
@@ -112,10 +112,8 @@ class ViewInterfaceTests(unittest.TestCase):
             with self.subTest(method=name), self.assertRaises(NotImplementedError):
                 getattr(bare, name)(*[None for p in params if p.default is p.empty])
 
-    def test_nothing_outside_the_screen_module_uses_more_of_the_view_than_the_interface(self):
+    def test_nothing_outside_the_views_uses_more_of_the_view_than_the_interface(self):
         for name, path in zip(eustace.MODULES, program_files()):
-            if name == "ui.screen":
-                continue
             for node in ast.walk(_tree(path)):
                 if not isinstance(node, ast.Attribute):
                     continue
@@ -128,8 +126,8 @@ class ViewInterfaceTests(unittest.TestCase):
 
     def test_the_running_view_is_made_in_one_place(self):
         every = list(zip(eustace.MODULES, program_files())) + list(zip(eustace.LAZY_MODULES, lazy_files()))
-        makers = [name for name, path in every if re.search(r"(?<!class )(_Screen|_TextualView|_view_class\(\))\(", _text(path))]
-        self.assertEqual(makers, ["ui.view"])
+        makers = [name for name, path in every if re.search(r"(?<!class )(_WindowView|_TextualView)\(|\b_new_view\(\)", _text(path))]
+        self.assertEqual(makers, ["ui.view"])                       # _new_view, which makes whichever _view_class picked
         pickers = [name for name, path in every if re.search(r"textual_view\b", _text(path)) and name != "ui.textual_view"]
         self.assertEqual(pickers, ["ui.view"])
 

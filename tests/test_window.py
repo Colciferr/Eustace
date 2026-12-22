@@ -381,7 +381,7 @@ class HomeTests(WindowCase):
             status, got = self.get(view, "settings")
             self.assertEqual((status, got["version"], got["model"]), (200, core.base.VERSION, core.models.MODEL))
             self.assertEqual(got["rules"], [{"n": 1, "rule": "shell(git status)", "valid": True}, {"n": 2, "rule": "not a rule <b>", "valid": False}])
-            self.assertEqual((got["auto"], got["view"]), (False, "classic"))    # the tests name the classic view (tests/_harness.py)
+            self.assertEqual((got["auto"], got["view"]), (False, "textual"))    # the tests name the view in the terminal (tests/_harness.py)
             self.assertEqual(self.get(view, "settings/x")[0], 404)
             self.assertEqual(page.post("settings", {"model": "x"}), 400)       # nothing is changed by an address
             page.post("send", {"text": "/exit"})
@@ -976,8 +976,8 @@ class ChoosingTheViewTests(unittest.TestCase):
     def test_the_window_is_the_view_unless_another_is_named(self):
         self.assertEqual(self.wanted(), "window")
         self.assertEqual(self.wanted({"view": "textual"}), "textual")
-        self.assertEqual(self.wanted({"view": "Classic "}), "classic")
-        self.assertEqual(self.wanted({"view": "textual"}, env="classic"), "classic")
+        self.assertEqual(self.wanted({"view": "Classic "}), "textual")              # 3.8.0: the classic screen's name means the terminal
+        self.assertEqual(self.wanted({"view": "window"}, env="classic"), "textual")
         self.assertEqual(self.wanted({"view": "classic"}, args=["--edge"]), "window")
         self.assertEqual(self.wanted({"view": "window"}, args=["--terminal"]), "textual")
         self.assertEqual(self.wanted({"view": "edge"}), "window")
