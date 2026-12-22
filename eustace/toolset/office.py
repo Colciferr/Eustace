@@ -113,6 +113,150 @@ def write_docx(path: str, content: str, title: str = "") -> str:
         return f"Error writing Word document '{path}': {e}"
 
 
+# ---- fill_docx_template: placeholders are replaced in the document's XML, so nothing around them changes ----
+#
+# Word splits text into runs wherever it likes (the spelling checker alone can cut "{{NAME}}" into three), so a
+# placeholder is looked for in the text of neighbouring runs joined together. What replaces it is written into the
+# run that held the placeholder's first character and takes that run's look, as Word's own Replace does; every
+# other run, picture, link and field in the paragraph is left as it was.
+
+_W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+_XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
+_MC_FALLBACK = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback"
+_DOCX_TEXT_MARKS = {_W + "tab": "\t", _W + "br": "\n", _W + "cr": "\n", _W + "noBreakHyphen": "-"}
+_DOCX_NOT_TEXT = {_W + "rPr", _W + "lastRenderedPageBreak", _W + "softHyphen"}   # in a run, and no break in its text
+_DOCX_SKIPPED = {_W + "pPr", _W + "del", _W + "moveFrom"}       # deleted or moved-away text (tracked changes) is not there
+# The parts of a .docx that hold text besides the body, by the ending of their relationship type.
+_DOCX_STORIES = {"/header": "a header", "/footer": "a footer", "/footnotes": "a footnote", "/endnotes": "an endnote",
+                 "/comments": "a comment"}
+_XML_FORBIDDEN = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+_LEFT_PLACEHOLDER = re.compile(r"\{\{[^{}\n]{1,60}\}\}|«[^«»\n]{1,60}»|<<[^<>\n]{1,60}>>|\[[A-Z][A-Z0-9_ /-]{2,40}\]")
+
+
+def _docx_atom_text(node) -> str:
+    return node.text or "" if node.tag == _W + "t" else _DOCX_TEXT_MARKS[node.tag]
+
+
+def _docx_segments(paragraph) -> list[list]:
+    """The paragraph's text as lists of nodes (w:t, tabs, line breaks) that read as one unbroken string. A picture,
+    a field mark, a footnote number, a page break or an equation ends a list: no placeholder spans one."""
+    segments = [[]]
+
+    def walk(parent):
+        for child in parent:
+            if child.tag == _W + "r":
+                for item in child:
+                    if item.tag == _W + "t" or (item.tag in _DOCX_TEXT_MARKS and item.get(_W + "type") in (None, "textWrapping")):
+                        segments[-1].append(item)
+                    elif item.tag not in _DOCX_NOT_TEXT:
+                        segments.append([])
+            elif not isinstance(child.tag, str) or child.tag in _DOCX_SKIPPED:
+                continue
+            elif not child.tag.startswith(_W):
+                segments.append([])              # an equation (m:oMath) or anything else that is not Word's own text
+            elif child.tag != _W + "p":
+                walk(child)                      # a link, a content control, a tracked insertion: runs inside
+
+    walk(paragraph)
+    return [s for s in segments if s]
+
+
+def _docx_set_text(node, text: str) -> None:
+    """Gives one text node its new text. Line breaks and tabs in it become Word's own (w:br, w:tab) in the same run."""
+    run = node.getparent()
+    if node.tag == _W + "t" and text and "\n" not in text and "\t" not in text:
+        node.text = text
+        node.set(_XML_SPACE, "preserve")
+        return
+    for piece in re.split(r"([\n\t])", text):
+        if piece:
+            new = run.makeelement(_W + {"\n": "br", "\t": "tab"}.get(piece, "t"))
+            if new.tag == _W + "t":
+                new.text = piece
+                new.set(_XML_SPACE, "preserve")
+            node.addprevious(new)
+    run.remove(node)
+    if all(child.tag == _W + "rPr" for child in run) and run.getparent() is not None:
+        run.getparent().remove(run)              # a run left with no content at all
+
+
+def _docx_fill_tree(root, pattern, values: dict, counts: dict) -> bool:
+    """Replaces every placeholder under root (body, tables inside tables, text boxes, content controls, links).
+    counts gets one for each placeholder replaced. True when anything changed."""
+    changed = False
+    for paragraph in list(root.iter(_W + "p")):
+        counted = next(paragraph.iterancestors(_MC_FALLBACK), None) is None   # a text box is stored twice; count it once
+        for atoms in _docx_segments(paragraph):
+            texts = [_docx_atom_text(a) for a in atoms]
+            full = "".join(texts)
+            matches = list(pattern.finditer(full))
+            if not matches:
+                continue
+            changed = True
+            owner = [i for i, t in enumerate(texts) for _ in t]
+            out = [[] for _ in atoms]
+            at = 0
+            for m in matches:
+                for k in range(at, m.start()):
+                    out[owner[k]].append(full[k])
+                out[owner[m.start()]].append(values[m.group()])
+                at = m.end()
+                if counted:
+                    counts[m.group()] = counts.get(m.group(), 0) + 1
+            for k in range(at, len(full)):
+                out[owner[k]].append(full[k])
+            for node, old, new in zip(atoms, texts, out):
+                if "".join(new) != old:
+                    _docx_set_text(node, "".join(new))
+    return changed
+
+
+def _docx_left_placeholders(root) -> list[str]:
+    found = []
+    for paragraph in root.iter(_W + "p"):
+        for atoms in _docx_segments(paragraph):
+            found += _LEFT_PLACEHOLDER.findall("".join(_docx_atom_text(a) for a in atoms))
+    return found
+
+
+def _docx_stories(doc):
+    """Every part of the document that holds text: (what to call it, the part, its XML root)."""
+    from lxml import etree
+    yield "the body", doc.part, doc.part.element
+    seen = set()
+    for rel in doc.part.rels.values():
+        name = next((n for end, n in _DOCX_STORIES.items() if rel.reltype.endswith(end)), None)
+        if name is None or rel.is_external or id(rel.target_part) in seen:
+            continue
+        seen.add(id(rel.target_part))
+        part = rel.target_part
+        # python-docx reads headers, footers and comments as XML; footnotes and endnotes it keeps as bytes
+        yield name, part, part.element if hasattr(part, "element") else etree.fromstring(part.blob)
+
+
+def _fill_docx(doc, replacements: dict) -> tuple[dict, list[str]]:
+    """Fills the open document. Returns how often each placeholder was replaced, and text that still looks like a
+    placeholder afterwards (with where it is, when not in the body)."""
+    from lxml import etree
+    values = {}
+    for key, val in (replacements or {}).items():
+        if isinstance(key, str) and key:
+            text = "" if val is None else str(val).replace("\r\n", "\n").replace("\r", "\n")
+            values[key] = _XML_FORBIDDEN.sub("", text)
+    counts, left = {}, []
+    # One pass, longest placeholder first: "[NAME]" never eats part of "[NAME] [RANK]", and a value that happens to
+    # contain another placeholder is not filled a second time.
+    pattern = re.compile("|".join(re.escape(k) for k in sorted(values, key=len, reverse=True))) if values else None
+    for name, part, root in _docx_stories(doc):
+        if pattern is not None and _docx_fill_tree(root, pattern, values, counts) and not hasattr(part, "element"):
+            part._blob = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+        for text in _docx_left_placeholders(root):
+            note = text if name == "the body" else f"{text} (in {name})"
+            if note not in left:
+                left.append(note)
+    return counts, left
+
+
 @toolset.registry.tool(
     "Filling Word template",
     template_path="Path to the existing .docx template file.",
@@ -121,7 +265,8 @@ def write_docx(path: str, content: str, title: str = "") -> str:
 )
 def fill_docx_template(template_path: str, output_path: str, replacements: dict) -> str:
     """Fill placeholders (such as '{{DATE}}', '{{SUBJECT}}', '[NAME]') inside an existing Word (.docx) template
-    (preserving headers, footers, tables, and formatting) and save to a new .docx file."""
+    and save to a new .docx file. Everywhere in the document is filled (body, tables, headers, footers, footnotes,
+    text boxes) and all formatting is kept; the result names any placeholder that was not found."""
     try:
         Document = toolset.files._need("docx", "Word support").Document
         src, err = security.paths._resolve_model_path(template_path)
@@ -149,37 +294,21 @@ def fill_docx_template(template_path: str, output_path: str, replacements: dict)
             return err
 
         doc = Document(src)
-        count = 0
-
-        def _replace_in_paragraphs(paragraphs):
-            nonlocal count
-            for p in paragraphs:
-                for key, val in replacements.items():
-                    if key in p.text:
-                        count += p.text.count(key)
-                        # Try run-level replacement first to preserve styling; fallback to paragraph text
-                        replaced_in_run = False
-                        for run in p.runs:
-                            if key in run.text:
-                                run.text = run.text.replace(key, str(val))
-                                replaced_in_run = True
-                        if not replaced_in_run:
-                            p.text = p.text.replace(key, str(val))
-
-        _replace_in_paragraphs(doc.paragraphs)
-        for table in doc.tables:
-            for row in table.rows:
-                for cell in row.cells:
-                    _replace_in_paragraphs(cell.paragraphs)
-        for section in doc.sections:
-            _replace_in_paragraphs(section.header.paragraphs)
-            _replace_in_paragraphs(section.footer.paragraphs)
+        counts, left = _fill_docx(doc, replacements)
+        count = sum(counts.values())
 
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         doc.save(dst)
         security.paths._mark_of_the_web(dst)
         core.term.console.print(f"[bold green]✓ Template filled ({count} replacements): {escape(dst)}[/bold green]\n")
-        return f"Success: Saved filled document to {dst} ({count} replacements made)."
+        said = f"Success: Saved filled document to {dst} ({count} replacements made)."
+        missing = [k for k in replacements if k not in counts]
+        if missing:
+            said += " Not found in the template, so not filled: " + ", ".join(repr(k) for k in missing[:20]) + "."
+        if left:
+            said += (" Text in the saved document that still looks like a placeholder: " + ", ".join(left[:20])
+                     + (f" and {len(left) - 20} more" if len(left) > 20 else "") + ".")
+        return said
     except Exception as e:
         return f"Error filling Word template: {e}"
 

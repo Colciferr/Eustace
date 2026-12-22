@@ -232,7 +232,7 @@
     "type": "function",
     "function": {
       "name": "fill_docx_template",
-      "description": "Fill placeholders (such as '{{DATE}}', '{{SUBJECT}}', '[NAME]') inside an existing Word (.docx) template (preserving headers, footers, tables, and formatting) and save to a new .docx file.",
+      "description": "Fill placeholders (such as '{{DATE}}', '{{SUBJECT}}', '[NAME]') inside an existing Word (.docx) template and save to a new .docx file. Everywhere in the document is filled (body, tables, headers, footers, footnotes, text boxes) and all formatting is kept; the result names any placeholder that was not found.",
       "parameters": {
         "type": "object",
         "properties": {
