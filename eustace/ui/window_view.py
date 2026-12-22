@@ -16,7 +16,12 @@ The session runs on one worker thread, exactly as under the other views. The ser
 it: they change the hub's state, or hand an answer to the worker that is waiting for one.
 
 Text from the conversation reaches the page as HTML made here: everything is escaped, and a reply's Markdown is
-turned into HTML with raw HTML switched off, so nothing a document or the model writes can become a script."""
+turned into HTML with raw HTML switched off, so nothing a document or the model writes can become a script.
+
+Beside the conversation the page has a side column, as the view in the terminal has: the preview pane (the
+workbook, deck or document Eustace is working on: eustace/ui/preview.py reads the file and says what changed, and
+the page draws it as a table, a slide or paragraphs) over the side panel (the plan, Eustace's notes, the files of
+the request, the user's own list). Both reach the page as plain data and are put in as text, never as HTML."""
 
 import collections
 import html
@@ -42,7 +47,7 @@ from rich.text import Text
 
 from eustace import agent, core, security, service, toolset, ui
 
-WINDOW_SIZE = "1180,860"
+WINDOW_SIZE = "1280,860"      # wide enough for the preview pane beside a conversation that still reads well
 POST_LIMIT = 256 * 1024          # bytes of one message from the page
 SENT_LIMIT = 100_000             # characters of one typed message
 CONNECT_SECONDS = 20.0           # how long the window may take to show before Eustace gives up on it
@@ -51,6 +56,10 @@ BYE_SECONDS = 1.5                # the same, once the page has said it is going
 PREVIEW_SECONDS = 0.1            # a reply being streamed is sent again at most this often
 DEFAULT_COLUMNS = 96             # how wide prints are made until the page has said how wide it is
 COLUMN_RANGE = (40, 160)
+SIDE_MIN_PIXELS = 1000          # how wide the window must be for the side column, in the page's own pixels
+ROW_PIXELS = 22                  # about the height of a row of the side panel
+PREVIEW_POLL_SECONDS = 1.0       # how often the file in the preview is looked at for changes
+SIDE_FILES = 8                   # the newest files of the request the side panel names, of those read and of those changed
 TOOL_MARK = "●"                  # a detail line that starts with this names an action (eustace/agent/loop.py prints it)
 _SINK = dict(force_terminal=True, color_system="truecolor", legacy_windows=False, highlight=False)
 
@@ -314,6 +323,138 @@ def _starts_on_home() -> bool:
         return False
 
 
+# ---- beside the conversation: the side panel and the preview pane -----------------------------------
+
+def _chart_parts(spec: dict) -> list[list[list[str]]]:
+    """A chart among the notes, drawn as the terminal's side panel draws it (toolset.charts): its rows, each a
+    list of [how it is colored, text]. How: a series' color, "dim", or "" for plain."""
+    colors = toolset.charts.CHART_COLORS
+    return [[[colors[key % len(colors)] if isinstance(key, int) else "dim" if key else "", part] for key, part in row]
+            for row in toolset.charts.chart_rows(spec, toolset.charts.CHART_PANEL_WIDTH, toolset.charts._chart_fine(), False)[0]]
+
+
+def _request_files() -> tuple[list[str], list[tuple[str, bool]]]:
+    """What the request has read and what it has changed, oldest first (security.checkpoints keeps both)."""
+    return ([str(u) for u in list(security.checkpoints._ACTIVITY["using"])],
+            [(str(path), bool(existed)) for path, existed in list(security.checkpoints._ACTIVITY["changed"])])
+
+
+def _file_name(path: str) -> str:
+    return security.paths._visible_controls(os.path.basename(path.rstrip("\\/")) or path)
+
+
+def side_data() -> dict:
+    """What the side panel says, top to bottom as in the terminal: Eustace's progress on the plan, its notes, the
+    files of this request, the user's own list. Lists are copied first: the request's thread writes them while
+    this is read. A file the preview can draw says so ("see"), and "at" is its place in the request's list, which
+    is how the page names it back (_WindowView._from_page, "pane")."""
+    clean = security.paths._visible_controls
+    notes = []
+    for name, text in list(toolset.notes._PAD.items()):
+        if isinstance(text, toolset.charts.ChartNote):
+            notes.append({"name": clean(str(text.spec["title"])), "chart": _chart_parts(text.spec)})
+        else:
+            notes.append({"name": clean(str(name)), "text": str(text)})
+    using, changed = _request_files()
+    return {"tasks": [{"text": clean(str(t["text"])), "status": str(t["status"])} for t in list(toolset.plan._TASKS)],
+            "notes": [] if toolset.notes.pad_hidden() else notes, "notes_hidden": bool(notes) and toolset.notes.pad_hidden(),
+            "using": [{"at": at, "name": _file_name(path), "see": ui.preview.kind_of(path) is not None} for at, path in enumerate(using)][-SIDE_FILES:],
+            "using_earlier": max(len(using) - SIDE_FILES, 0),
+            "changed": [{"at": at, "name": _file_name(path), "new": not existed, "see": ui.preview.kind_of(path) is not None}
+                        for at, (path, existed) in enumerate(changed)][-SIDE_FILES:],
+            "changed_earlier": max(len(changed) - SIDE_FILES, 0),
+            "todos": [{"n": n, "text": clean(str(t["text"])), "done": bool(t["done"])} for n, t in enumerate(toolset.todo.todo_items(), 1)]}
+
+
+def _sheet_data(sheet, changed: set) -> dict:
+    """One sheet for the page: its columns in sight with their widths in characters, and each row's cells as
+    [place among the columns, text, what it is, fill and the text color that reads on it, how many columns it
+    covers]. What it is: 1 a number or
+    date (set to the right), 2 bold, 4 a formula shown as written, 8 changed by this request. Text runs on over
+    the empty cells to its right, as in Excel; a cell the request emptied is still sent, to be marked."""
+    place = {c: n for n, c in enumerate(sheet.cols)}
+    by_row: dict[int, dict[int, object]] = {}
+    for (r, c), cell in sheet.cells.items():
+        if c in place:
+            by_row.setdefault(r, {})[c] = cell
+    for r, c in changed:
+        if c in place and (r, c) not in sheet.cells:
+            by_row.setdefault(r, {})[c] = None
+    rows, first, spill = [], None, 0
+    for r in sheet.rows:
+        cells = []
+        held = by_row.get(r, {})
+        for c in sorted(held):
+            cell, marked = held[c], (r, c) in changed
+            if marked and first is None:
+                first = len(rows)
+            if cell is None:
+                cells.append([place[c], "", 8, "", 1])
+                continue
+            span, room, at = 1, sheet.widths[c], place[c] + 1
+            if not cell.right:
+                while at < len(sheet.cols) and sheet.cols[at] not in held and len(cell.text) > room:
+                    room += sheet.widths[sheet.cols[at]] + 1
+                    span, at = span + 1, at + 1
+                if at == len(sheet.cols) and len(cell.text) > room:   # past the last column: the page keeps an empty one there for it
+                    spill, span = max(spill, min(len(cell.text) - room, 80)), span + 1
+            cells.append([place[c], cell.text, (1 if cell.right else 0) | (2 if cell.bold else 0) | (4 if cell.formula else 0) | (8 if marked else 0),
+                          [cell.fill, ui.preview._on(cell.fill)] if cell.fill and not marked else "", span])
+        rows.append([r, cells])
+    return {"cols": [[ui.preview._letters(c), sheet.widths[c]] for c in sheet.cols], "rows": rows, "frozen": sheet.frozen,
+            "of": sheet.max_row, "cut": sheet.cut, "first": first, "spill": spill}
+
+
+def _slide_data(slide, marks: dict) -> dict:
+    """One slide: each shape with its place in parts of the slide (None for one that has none), its lines as
+    [level, text, changed] or its table's rows as [changed, cells]."""
+    shapes = []
+    for shape in slide.shapes:
+        mark = marks.get(shape.id, ())   # None: all of it is new; a set: these of its lines or rows
+        every = shape.id in marks and mark is None
+        hit = lambda n: every or n in (mark or ())
+        shapes.append({"kind": shape.kind, "box": [round(v, 4) for v in shape.box] if shape.box else None, "all": every,
+                       "bullets": shape.bullets, "centered": shape.centered,
+                       "lines": [[level, text, hit(n)] for n, (level, text) in enumerate(shape.lines)],
+                       "rows": [[hit(n), list(row)] for n, row in enumerate(shape.rows)]})
+    return {"shapes": shapes, "notes": slide.notes, "title": slide.title()}
+
+
+def preview_data() -> dict:
+    """What the preview pane shows now: the sheet, slide or text the one Pane (eustace/ui/preview.py) is at, for
+    the page to draw as a table, a slide or paragraphs. The page scrolls it; which sheet or slide is the Pane's
+    to say, so /preview next and a click in the page move the same thing."""
+    pane = ui.preview.PANE
+    state = pane.state
+    if state is None:
+        return {"kind": "none"}
+    changed = state["changed"]
+    out = {"kind": "error", "name": ui.preview._plain(os.path.basename(state["path"])), "error": state["error"], "tab": pane.tab,
+           "reading": ui.preview.FEED.serial,
+           "said": "new file" if state.get("new") else ui.preview.count_said(changed), "left_out": ""}
+    shot = state["shot"]
+    if shot is None:
+        return out
+    out.update(kind=shot.kind, left_out=shot.left_out)
+    if shot.kind == "sheet":
+        marked = changed.get("cells", {})
+        out["tabs"] = [[ui.preview._plain(sheet.name), sheet.name in marked] for sheet in shot.sheets]
+        if shot.sheets:
+            out["tab"] = max(0, min(pane.tab, len(shot.sheets) - 1))
+            sheet = shot.sheets[out["tab"]]
+            out["sheet"] = _sheet_data(sheet, marked.get(sheet.name, set()))
+    elif shot.kind == "slides":
+        out.update(count=len(shot.slides), ratio=shot.ratio, changed=sorted(changed.get("slides", ())))
+        if shot.slides:
+            out["tab"] = max(0, min(pane.tab, len(shot.slides) - 1))
+            out["slide"] = _slide_data(shot.slides[out["tab"]], changed.get("shapes", {}).get(out["tab"], {}))
+    else:
+        marked = changed.get("paragraphs", set())
+        out["paragraphs"] = [[what, text, n in marked] for n, (what, text) in enumerate(shot.paragraphs)]
+        out["first"] = min(marked) if marked else None
+    return out
+
+
 _SW_MINIMIZE, _SW_RESTORE = 6, 9
 
 
@@ -340,7 +481,8 @@ class _Hub:
     def __init__(self):
         self.lock = threading.RLock()
         self.state: dict = {"items": [], "status": None, "preview": "", "mode": "busy", "ask": None, "queued": [],
-                            "bar": {}, "ended": False, "commands": [], "start": "talk"}
+                            "bar": {}, "ended": False, "commands": [], "start": "talk", "side": None, "pane": None,
+                            "side_min": SIDE_MIN_PIXELS}
         self.pages: list[queue.Queue] = []
         self.ever = False            # a page has connected at some point
         self.empty_since = 0.0       # when the last page went
@@ -474,6 +616,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 self.json(inbox_data)
             elif where == "connections":
                 self.json(connections_data)
+            elif where == "preview":
+                self.json(preview_data)
             elif where is not None and where.startswith("project/") and where[8:].isascii() and where[8:].isdecimal() and len(where) < 20:
                 self.json(project_data, int(where[8:]))
             else:
@@ -541,8 +685,12 @@ class _WindowView(ui.view.View):
     server's threads; run() keeps the main thread until the session or the window ends."""
 
     mouse = False        # the console's mouse is not this view's to take
-    preview = False
+    preview = True
     help_keys = (("Shift+Enter", "Add a line"),
+                 ("Panel, at the top", "The same as Ctrl+B: what is beside the conversation (the plan, Eustace's notes, the files, your list, the preview)"),
+                 ("Click in the side panel", "An item of your list ticks it; a workbook, deck or document among the files shows it in the preview"),
+                 ("Drag the side panel's edge", "Make it wider or narrower (a double click puts it back)"),
+                 ("Ctrl+P", "Show or hide the preview of the file Eustace is working on"),
                  ("Click an action's line", "Show or hide its details (Details, at the top, shows them all)"),
                  ("Click a word at the top", "New conversation, Earlier conversations, Undo and Help, without typing"),
                  ("Home, at the top", "What is due across your projects, and the projects themselves; a click opens one"),
@@ -587,20 +735,65 @@ class _WindowView(ui.view.View):
         self._answered = threading.Event()
         self._preview, self._preview_sent, self._previewed = "", "", 0.0
         self._thread: threading.Thread | None = None
+        self.started = False                  # set by the first message sent
+        self.pixels = tuple(int(n) for n in WINDOW_SIZE.split(","))   # the page's width and height, until it says
+        self.side = True                      # Panel, at the top of the page, hides or shows the side column
+        self._fed = self._watched = -1        # the reading of the preview's file, and the file asked for, last taken in
+        self._jumps = 0                       # how often the pane was asked to go to what changed
 
-    # ---- sizes and the side panel: this view has no side panel yet ------------------------------------
+    # ---- sizes, the side panel and the preview pane ---------------------------------------------------
 
     def body_size(self) -> tuple[int, int]:
         return self.columns, 40
 
     def side_fits(self) -> bool:
-        return False
+        return self.side and self.pixels[0] >= SIDE_MIN_PIXELS
+
+    def _preview_up(self) -> bool:
+        """Whether the preview pane is in the window: it is wanted, there is a file in it, and the side column fits."""
+        return ui.preview.PANE.state is not None and ui.preview.preview_wanted() and self.side_fits()
+
+    def _panel_up(self) -> bool:
+        """The side panel needs something to show, by the terminal view's rule: a plan's steps, notes, files of
+        this request, or the user's list (before the first message, only a list with something left to do)."""
+        return self.side_fits() and bool(
+            toolset.plan._TASKS or toolset.notes._PAD or security.checkpoints._ACTIVITY["using"] or security.checkpoints._ACTIVITY["changed"]
+            or toolset.todo.todo_open() or (self.started and toolset.todo.todo_items()))
 
     def side_shown(self) -> bool:
-        return False
+        return self._panel_up() or self._preview_up()
 
     def side_note_rows(self) -> int:
-        return 0
+        """The rows Eustace's notes have, which decides whether a chart goes among them (toolset.charts): those of
+        the whole side column, since the panel scrolls under the preview pane and nothing in it is ever cut."""
+        rows = max(self.pixels[1] - 110, 0) // ROW_PIXELS
+        tasks, todos = len(toolset.plan._TASKS), len(toolset.todo.todo_items())
+        return rows - (tasks + 3 if tasks else 0) - min(todos + 2 if todos else 0, ui.screen.SIDE_TODO_MIN_ROWS) - 2
+
+    def _look(self, poll: bool = False) -> None:
+        """Tells the page what is beside the conversation now. Takes a new reading of the preview's file into the
+        pane first; with poll, or when another file has been asked for, the file is looked at again (never
+        waited on: eustace/ui/preview.py reads it on a thread of its own, and calls this when it has). Called
+        on any thread."""
+        try:
+            with self._lock:
+                feed = ui.preview.FEED
+                if (poll or ui.preview._WATCH["serial"] != self._watched) and ui.preview.preview_wanted() and self.side_fits():
+                    self._watched = ui.preview._WATCH["serial"]
+                    feed.poll()
+                if feed.serial != self._fed:
+                    self._fed = feed.serial
+                    ui.preview.PANE.show(feed.state)
+                pane = ui.preview.PANE
+                self.hub.set(side=side_data() if self._panel_up() else None,
+                             pane={"v": f"{self._fed}.{pane.version}.{self._jumps}", "jumps": self._jumps} if self._preview_up() else None)
+        except Exception:   # what is beside the conversation is never worth a failed request
+            pass
+
+    def _watch_preview(self) -> None:
+        while not self.closed:
+            time.sleep(PREVIEW_POLL_SECONDS)
+            self._look(poll=True)
 
     # ---- printing -------------------------------------------------------------------------------------
 
@@ -662,6 +855,7 @@ class _WindowView(ui.view.View):
 
     def clear(self, started: bool) -> None:
         with self._lock:
+            self.started = started
             self._items = []
             self._preview = self._preview_sent = ""
             with self.hub.lock:
@@ -716,9 +910,11 @@ class _WindowView(ui.view.View):
 
     def invalidate(self) -> None:
         self.hub.set(bar=self._bar())
+        self._look()
 
     def set_status(self, text: str | None) -> None:
         self.hub.set(status=text and core.term.visible_controls(text), bar=self._bar())
+        self._look()
 
     def tick(self) -> None:
         if self._preview != self._preview_sent and time.monotonic() - self._previewed >= PREVIEW_SECONDS:
@@ -746,6 +942,7 @@ class _WindowView(ui.view.View):
             self._asked += 1
             self._mode = mode
             self.hub.set(mode=mode, ask={"id": self._asked, **request}, bar=self._bar())
+            self._look()
         while not self._answered.wait(0.25):
             if self.closed:
                 raise EOFError()
@@ -763,6 +960,7 @@ class _WindowView(ui.view.View):
         with self._lock:
             if self.queued and not self.closed:
                 text = self.queued.popleft()
+                self.started = self.started or not text.lstrip().startswith("/")
                 self.hub.set(queued=list(self.queued))
                 return text
         return self._ask("input", prefill=prefill)
@@ -811,6 +1009,7 @@ class _WindowView(ui.view.View):
                 if not text.lstrip().startswith("/"):
                     self._drop_starters()
                 if self._mode == "input":
+                    self.started = self.started or not text.lstrip().startswith("/")
                     self._finish(text)
                 elif self._mode == "line":
                     self._finish(text.split("\n")[0])
@@ -843,14 +1042,61 @@ class _WindowView(ui.view.View):
                 self.queued.clear()
                 self.hub.set(queued=[])
         elif what == "size":
+            number = lambda value: isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value < 100_000
             columns = data.get("columns")
-            if isinstance(columns, (int, float)) and columns == columns:
+            if number(columns):
                 self.columns = int(min(max(columns, COLUMN_RANGE[0]), COLUMN_RANGE[1]))
+            if number(data.get("width")) and number(data.get("height")):
+                self.pixels = (int(data["width"]), int(data["height"]))
+            if isinstance(data.get("side"), bool):
+                self.side = data["side"]
+            self._look()
+        elif what == "pane":
+            return self._pane_asked(data)
+        elif what == "todo":
+            # a click on an item of the user's list ticks it, or opens it again: it names the item and what it is to become
+            n, done = data.get("n"), data.get("done")
+            items = toolset.todo.todo_items()
+            if not isinstance(n, int) or isinstance(n, bool) or not isinstance(done, bool) or not 1 <= n <= len(items):
+                return False
+            if bool(items[n - 1]["done"]) != done:
+                made, said = toolset.todo.change_todos("done" if done else "reopen", numbers=[n])
+                if made:
+                    toolset.todo._show_todo_change(said, undoable=True)
+            self._look()
         elif what == "bye":
             with self.hub.lock:
                 self.hub.said_bye = True
         else:
             return False
+        return True
+
+    def _pane_asked(self, data: dict) -> bool:
+        """What the page asks of the preview pane: another sheet or slide ("tab"), the first thing the request
+        changed ("change"), the pane put away ("off") or put away and brought back by turns ("toggle"), or one of the request's files shown ("show": which list,
+        its place there and its name, so a list that moved on meanwhile shows nothing rather than another file)."""
+        pane = ui.preview.PANE
+        if isinstance(data.get("tab"), int) and not isinstance(data["tab"], bool):
+            pane.go(data["tab"])
+        elif data.get("change") is True:
+            if pane.state is not None and pane.state["shot"] is not None and pane.state["changed"]:
+                pane.to_change()
+            self._jumps += 1
+        elif data.get("off") is True or data.get("toggle") is True:
+            ui.preview.set_wanted(not ui.preview.preview_wanted() if data.get("toggle") else False)
+        elif isinstance(data.get("show"), dict):
+            show = data["show"]
+            using, changed = _request_files()
+            paths = using if show.get("list") == "using" else [path for path, _ in changed] if show.get("list") == "changed" else None
+            at = show.get("at")
+            if paths is None or not isinstance(at, int) or isinstance(at, bool) or not 0 <= at < len(paths):
+                return False
+            if _file_name(paths[at]) == show.get("name") and ui.preview.kind_of(paths[at]) is not None:
+                ui.preview.set_wanted(True)
+                ui.preview.watch(os.path.abspath(paths[at]))
+        else:
+            return False
+        self._look()
         return True
 
     # ---- running --------------------------------------------------------------------------------------
@@ -886,6 +1132,8 @@ class _WindowView(ui.view.View):
                 raise NoWindow(f"The window did not show within {CONNECT_SECONDS:.0f} seconds.")
             _console_note("Eustace is open in its own window. Close that window to end it.")
             _console_window(_SW_MINIMIZE)
+            ui.preview.FEED.wake = self._look
+            threading.Thread(target=self._watch_preview, name="eustace-window-preview", daemon=True).start()
             self._thread = threading.Thread(target=self._worker, args=(work,), daemon=True)
             self._thread.start()
             while self._thread.is_alive():
@@ -905,6 +1153,7 @@ class _WindowView(ui.view.View):
                 time.sleep(0.3)   # the page's last lines are on their way
         finally:
             self.closed = True
+            ui.preview.FEED.wake = lambda: None
             _console_window(_SW_RESTORE)
             self.server.shutdown()
             self.server.server_close()
@@ -970,6 +1219,103 @@ color:#ffffff;background:#007a33}
 #facts{display:flex;gap:12px;color:var(--dim);font-size:13px;align-items:center;flex:0 1 auto;overflow:hidden}
 #facts .ok{color:var(--green)}#facts .warn{color:var(--yellow)}#facts .bad{color:var(--red)}
 #facts .badge{color:var(--yellow);font-weight:700}
+
+#work{flex:1 1 auto;min-height:0;display:flex}
+#left{flex:1 1 auto;min-width:0;min-height:0;display:flex;flex-direction:column}
+#divider{display:none;flex:0 0 7px;margin:0 -3px;z-index:3;cursor:col-resize;border-left:3px solid transparent;border-right:3px solid transparent;
+background:var(--line);background-clip:padding-box}
+#divider:hover,#divider.drag{background:var(--blue);background-clip:padding-box}
+#side{display:none;flex:0 0 auto;width:var(--side-width,300px);min-width:240px;max-width:calc(100% - 420px);flex-direction:column;min-height:0;background:var(--panel)}
+body.pane #side{width:var(--pane-width,46%);min-width:340px}
+body.side:not(.home) #side{display:flex}
+body.side:not(.home) #divider{display:block}
+#pane{display:none;flex:1 1 0;min-height:0;flex-direction:column;background:var(--ground);border-bottom:1px solid var(--line)}
+body.pane #pane{display:flex}
+#panehead{display:flex;gap:8px;align-items:center;padding:7px 10px 6px 12px;white-space:nowrap;flex:none}
+#panehead small{color:var(--dim);font-size:.75em;letter-spacing:.08em}
+#panename{color:var(--strong);font-weight:600;overflow:hidden;text-overflow:ellipsis;flex:1 1 auto;min-width:40px}
+#panehead button{padding:1px 9px;font-size:.88em;flex:none}
+#panesaid{color:var(--green);border-color:color-mix(in srgb,var(--green) 45%,transparent)}
+#panesaid[disabled]{opacity:1;border-color:transparent;padding:1px 0}
+#panetabs{display:flex;gap:4px;align-items:center;padding:0 10px 6px 12px;flex:none;overflow-x:auto;white-space:nowrap;font-size:.9em}
+#panetabs:empty{display:none}
+#panetabs button{padding:1px 10px;flex:none;color:var(--dim)}
+#panetabs button.on{color:var(--strong);background:var(--raised);border-color:var(--blue)}
+#panetabs button.chg{color:var(--green)}
+#panetabs span{color:var(--strong);font-weight:600;padding:0 4px}
+#panetabs small{color:var(--dim);margin-left:8px}
+#panebody{flex:1 1 auto;min-height:0;overflow:auto;position:relative}
+#panefoot{flex:none;color:var(--dim);font-size:.85em;padding:4px 12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;border-top:1px solid var(--line)}
+#panefoot:empty{display:none}
+.panesay{color:var(--dim);padding:14px}
+.panesay.bad{color:var(--yellow)}
+table.grid{border-collapse:separate;border-spacing:0;table-layout:fixed;font-size:13px;line-height:20px;font-variant-numeric:tabular-nums}
+table.grid td,table.grid th{height:21px;padding:0 5px;border-right:1px solid var(--line);border-bottom:1px solid var(--line);white-space:nowrap;overflow:hidden;
+text-overflow:ellipsis;text-align:left;font-weight:400}
+table.grid th{background:var(--panel);color:var(--dim);position:sticky;z-index:1;text-align:center;font-size:12px}
+table.grid thead th{top:0;z-index:2}
+table.grid th:first-child{left:0;z-index:2;text-align:right}
+table.grid thead th:first-child{z-index:4}
+table.grid tr.frozen td,table.grid tr.frozen th{top:var(--top)}
+table.grid tr.frozen td{position:sticky;z-index:1;background:var(--ground);color:var(--strong)}
+table.grid tr.frozen th{z-index:3}
+table.grid td.past{border-color:transparent}
+table.grid td.r{text-align:right}
+table.grid td.b{font-weight:700;color:var(--strong)}
+table.grid td.f{color:var(--dim);font-style:italic}
+table.grid td.chg,.chg{background:color-mix(in srgb,var(--green) 24%,var(--ground));color:var(--strong)}
+table.grid td.chg{box-shadow:inset 0 0 0 1px var(--green)}
+.slidewrap{padding:12px}
+.slide{position:relative;width:100%;margin:0 auto;background:var(--raised);border:1px solid var(--line);border-radius:4px;overflow:hidden;container-type:inline-size}
+.shape{position:absolute;overflow:hidden;font-size:3.1cqw;line-height:1.25;color:var(--text);padding:.3cqw .6cqw;border:1px solid transparent}
+.shape.title{font-size:4.8cqw;font-weight:700;color:var(--strong)}
+.shape.subtitle{font-size:3.3cqw;color:var(--dim)}
+.shape.centered{text-align:center}
+.shape.all{border-color:var(--green);background:color-mix(in srgb,var(--green) 14%,transparent)}
+.shape.picture,.shape.chart{border:1px dashed var(--line);color:var(--dim);display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center}
+.shape p,.loose p{margin:0 0 .2em}
+.shape p.chg,.loose p.chg{border-radius:3px}
+.shape table,.loose table{border-collapse:collapse;width:100%;table-layout:fixed}
+.shape.table{font-size:2.4cqw}
+.shape td,.loose td{border:1px solid var(--line);padding:0 .4em;overflow:hidden;text-overflow:ellipsis;vertical-align:top}
+.shape tr:first-child td{font-weight:600;color:var(--strong)}
+.loose{margin-top:10px;font-size:.92em}
+.loose h6,.slidenotes h6{margin:10px 0 4px;color:var(--dim);font-size:.8em;letter-spacing:.06em;text-transform:uppercase;font-weight:600}
+.slidenotes{color:var(--dim);font-size:.92em;white-space:pre-wrap;overflow-wrap:anywhere}
+.doc{padding:14px 18px;max-width:760px;overflow-wrap:anywhere}
+.doc p{margin:0 0 8px;padding:0 4px;border-radius:3px}
+.doc .title{font-size:1.4em;font-weight:700;color:var(--strong)}
+.doc .h1{font-size:1.2em;font-weight:700;color:var(--strong);margin-top:14px}
+.doc .h2{font-size:1.08em;font-weight:700;color:var(--blue);margin-top:10px}
+.doc .h3{font-weight:700;color:var(--strong)}
+.doc .bullet{padding-left:22px;text-indent:-14px}
+.doc .table{font-family:"Cascadia Mono",Consolas,ui-monospace,monospace;font-size:12.5px;margin-bottom:2px;color:var(--text)}
+#panel{flex:0 1 auto;max-height:45%;min-height:0;overflow-y:auto;padding:4px 0 12px}
+body:not(.pane) #panel{flex:1 1 auto;max-height:none}
+#panel:empty{display:none}
+#panel section{padding:8px 12px 0}
+#panel h5{margin:0 0 4px;font-size:.75em;letter-spacing:.08em;color:var(--dim);font-weight:600;cursor:pointer;user-select:none;display:flex;gap:6px}
+#panel h5 b{color:var(--text);font-weight:600}
+#panel h5::after{content:"\25be";margin-left:auto;opacity:.6}
+#panel section.folded h5::after{content:"\25b8"}
+#panel section.folded>:not(h5){display:none}
+#panel .meter{height:4px;border-radius:2px;background:var(--line);margin:2px 0 6px;overflow:hidden}
+#panel .meter i{display:block;height:100%;background:var(--blue)}
+#panel .meter.done i{background:var(--green)}
+.entry{display:grid;grid-template-columns:20px minmax(0,1fr);gap:0 4px;padding:1px 0;font-size:.93em;line-height:1.35;width:100%;text-align:left;border:0;border-radius:4px;background:none}
+.entry>i{font-style:normal;text-align:center;color:var(--dim)}
+.entry>span{overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.entry.done>i{color:var(--green)}.entry.done>span,.entry.todo>span{color:var(--dim)}
+.entry.now>i{color:var(--blue)}.entry.now>span{color:var(--strong)}
+.entry.mine>i{color:var(--blue);font-weight:600}
+button.entry{padding:1px 0;cursor:pointer}
+button.entry:hover{background:var(--raised)}
+.entry small{color:var(--dim);margin-left:6px}
+#panel .more{color:var(--dim);font-size:.88em;padding-left:24px}
+#panel .note{margin:0 0 8px}
+#panel .note b{display:block;color:var(--blue);font-weight:600;font-size:.93em}
+#panel .note div{white-space:pre-wrap;overflow-wrap:anywhere;font-size:.93em}
+#panel .note pre{margin:0;line-height:1.2;font-size:13px;overflow:hidden}
 
 #scroll{flex:1 1 auto;overflow-y:auto;overflow-x:hidden;padding:18px 0 8px}
 #talk,#foot{width:min(940px,calc(100% - 36px));margin:0 auto}
@@ -1161,9 +1507,11 @@ max-height:260px;overflow-y:auto;box-shadow:0 6px 24px rgba(0,0,0,.35);z-index:5
   <button data-send="/resume" title="Go back to an earlier conversation">Earlier</button>
   <button data-send="/help" title="What Eustace can do">Help</button>
   <button id="details" title="Show what each action did">Details</button>
+  <button id="sidetoggle" class="on" title="Show or hide the plan, the notes, the files and the preview beside the conversation (Ctrl+B)">Panel</button>
   <span id="where"></span>
   <span id="facts"></span>
 </div>
+<div id="work"><div id="left">
 <div id="home"><div id="homein"></div></div>
 <div id="map">
   <div id="mapbar"><span id="mapprojects"></span><input id="mapsearch" type="search" placeholder="Find in the items" autocomplete="off" spellcheck="false">
@@ -1191,13 +1539,25 @@ max-height:260px;overflow-y:auto;box-shadow:0 6px 24px rgba(0,0,0,.35);z-index:5
   </div>
   <div id="keys"><span><b>Enter</b> sends</span><span><b>Shift+Enter</b> new line</span><span><b>Esc</b> stops Eustace</span></div>
 </div>
+</div>
+<div id="divider" title="Drag to make this wider or narrower; a double click puts it back"></div>
+<div id="side">
+  <div id="pane">
+    <div id="panehead"><small>PREVIEW</small><span id="panename"></span><button id="panesaid" title="Go to what Eustace changed"></button>
+      <button id="paneopen" title="Open a read-only copy in Excel, PowerPoint or Word">Open a copy</button><button id="paneoff" title="Put the preview away (/preview on brings it back)">&times;</button></div>
+    <div id="panetabs"></div>
+    <div id="panebody" tabindex="0"></div>
+    <div id="panefoot"></div>
+  </div>
+  <div id="panel"></div>
+</div></div>
 <div id="over"><div><h2>Eustace has closed</h2><p>Your conversation is saved. You can close this window.</p></div></div>
 <pre id="ruler" class="mono">0000000000</pre>
 <script nonce="__NONCE__">
 "use strict";
 const $ = id => document.getElementById(id);
 const base = location.pathname;
-let S = {items: [], status: null, preview: "", mode: "busy", ask: null, queued: [], bar: {}, ended: false, commands: [], start: "talk"};
+let S = {items: [], status: null, preview: "", mode: "busy", ask: null, queued: [], bar: {}, ended: false, commands: [], start: "talk", side: null, pane: null};
 let opened = false;   // the first screen has been chosen
 let shownAsk = 0, sent = [], sentAt = -1, draft = "", pick = -1, lost = false;
 const GRACE = 400;   // milliseconds
@@ -1292,6 +1652,7 @@ function drawState() {
   $("box").placeholder = menu ? "Answer with the buttons above (what you type here is sent afterward)"
     : mode === "busy" ? "Eustace is working. What you send now joins at its next step" : "Ask Eustace, or type / for commands";
   for (const b of document.querySelectorAll("#top [data-send]")) b.disabled = mode !== "input";
+  $("paneopen").disabled = mode !== "input";
   if ((menu || line) && document.body.classList.contains("home")) show("talk");
   $("homehint").textContent = mode === "input" ? "" : "Eustace is working: the buttons here wait until it is done.";
   $("homehint").classList.toggle("on", mode !== "input");
@@ -1304,7 +1665,7 @@ function drawState() {
 function apply(event) {
   const stick = nearEnd();
   if (event.t === "all") {
-    S = event.state; lost = false; drawAll(); drawBar(); drawState(); toEnd();
+    S = event.state; lost = false; drawAll(); drawBar(); drawState(); drawSide(); toEnd();
     // Eustace opens on Home when there are projects, unless a question is already waiting in the conversation
     if (!opened) { opened = true; if (S.start === "home" && S.mode !== "menu" && S.mode !== "line" && !S.ended) show("home"); }
     return;
@@ -1320,6 +1681,7 @@ function apply(event) {
     Object.assign(S, event.set);
     if ("preview" in event.set) drawPreview();
     if ("bar" in event.set) drawBar();
+    if ("side" in event.set || "pane" in event.set) drawSide();
     drawState();
   }
   if (stick) toEnd();
@@ -1961,13 +2323,264 @@ $("zoomout").addEventListener("click", () => middle(1 / 1.3));
 $("zoomfit").addEventListener("click", () => frame(null, true));
 
 let told = 0;
+let sideOn = true, toldAll = "";
+try { sideOn = localStorage.getItem("eustace-side") !== "off"; } catch (e) {}
 function measure() {
-  if (!$("talk").clientWidth) return;      // another screen is shown: the conversation keeps the width it had
+  // the conversation's width in characters (kept as it was while another screen is shown), the window's size, and
+  // whether the side column is wanted: Eustace decides from these what goes beside the conversation
   const one = $("ruler").getBoundingClientRect().width / 10;
-  const columns = Math.floor(($("talk").clientWidth - 2) / (one || 8));
-  if (columns !== told) { told = columns; post("size", {columns}); }
+  if ($("talk").clientWidth) told = Math.floor(($("talk").clientWidth - 2) / (one || 8));
+  const now = [told, innerWidth, innerHeight, sideOn].join();
+  if (now === toldAll) return;
+  toldAll = now;
+  const size = {width: innerWidth, height: innerHeight, side: sideOn};
+  if (told) size.columns = told;
+  post("size", size);
 }
-addEventListener("resize", () => { measure(); grow(); if (screen === "map" && M.data) frame(null, false); });
+addEventListener("resize", () => { measure(); grow(); drawSide(); if (screen === "map" && M.data) frame(null, false); });
+new ResizeObserver(() => { measure(); if (P.data && P.data.kind === "slides") fitSlide(); }).observe($("talk"));
+new ResizeObserver(() => { if (P.data && P.data.kind === "slides") fitSlide(); }).observe($("panebody"));
+
+// ---- beside the conversation: the side panel and the preview pane. What a file, a note or a list says is put in as text ----
+const folded = new Set();
+const P = {v: "", data: null, key: "", reading: null, jumps: 0, shown: 0};   // the pane: what was asked for, what is drawn
+function entry(tag, cls, mark, text) { const e = el(tag, "entry " + cls); e.appendChild(el("i", "", mark)); e.appendChild(el("span", "", text)); return e; }
+function section(name, title, extra) {
+  const s = el("section", folded.has(name) ? "folded" : ""); s.dataset.name = name;
+  const h = el("h5", "", title); if (extra) h.appendChild(el("b", "", extra)); s.appendChild(h);
+  return s;
+}
+function fileRows(into, list, files, earlier) {
+  for (const f of files) {
+    const row = entry(f.see ? "button" : "div", "", f.see ? "\u25eb" : "\u00b7", f.name);
+    if (f.see) { row.dataset.list = list; row.dataset.at = f.at; row.dataset.name = f.name; row.title = "Show it in the preview"; }
+    if (f.new) row.lastElementChild.appendChild(el("small", "", "new"));
+    into.appendChild(row);
+  }
+  if (earlier) into.appendChild(el("div", "more", "and " + earlier + " earlier"));
+}
+function drawSide() {
+  const d = S.side, panel = $("panel"), at = panel.scrollTop;
+  document.body.classList.toggle("side", !!(d || S.pane)); document.body.classList.toggle("pane", !!S.pane);
+  const narrow = innerWidth < (S.side_min || 0);
+  $("sidetoggle").classList.toggle("on", sideOn && !narrow);
+  $("sidetoggle").title = narrow ? "The window is too narrow for the side panel: make it wider to see the plan, the notes, the files and the preview"
+    : "Show or hide the plan, the notes, the files and the preview beside the conversation (Ctrl+B)";
+  panel.textContent = "";
+  if (d) {
+    if (d.tasks.length) {
+      const done = d.tasks.filter(t => t.status === "done").length, all = done === d.tasks.length;
+      const s = section("progress", "PROGRESS", all ? "DONE" : done + " OF " + d.tasks.length);
+      const meter = el("div", "meter" + (all ? " done" : "")), bar = el("i"); bar.style.width = (100 * done / d.tasks.length) + "%"; meter.appendChild(bar); s.appendChild(meter);
+      for (const t of d.tasks) s.appendChild(t.status === "done" ? entry("div", "done", "\u2713", t.text) : t.status === "in_progress" ? entry("div", "now", "\u276f", t.text) : entry("div", "todo", "\u00b7", t.text));
+      panel.appendChild(s);
+    }
+    if (d.notes_hidden) {
+      const s = section("notes", "EUSTACE'S NOTES", "HIDDEN"); s.appendChild(el("div", "more", "/scratchpad show brings them back")); panel.appendChild(s);
+    } else if (d.notes.length) {
+      const s = section("notes", "EUSTACE'S NOTES");
+      for (const n of d.notes) {
+        const note = el("div", "note"); note.appendChild(el("b", "", n.name));
+        if (n.chart) {
+          const pre = el("pre", "mono");
+          n.chart.forEach((row, i) => {
+            if (i) pre.appendChild(document.createTextNode("\n"));
+            for (const [how, text] of row) { const part = el("span", how === "dim" ? "dim" : "", text); if (how && how !== "dim") part.style.color = how; pre.appendChild(part); }
+          });
+          note.appendChild(pre);
+        } else note.appendChild(el("div", "", n.text));
+        s.appendChild(note);
+      }
+      panel.appendChild(s);
+    }
+    if (d.using.length) { const s = section("using", "USING"); fileRows(s, "using", d.using, d.using_earlier); panel.appendChild(s); }
+    if (d.changed.length) { const s = section("changed", "CHANGED"); fileRows(s, "changed", d.changed, d.changed_earlier); panel.appendChild(s); }
+    if (d.todos.length) {
+      const left = d.todos.filter(t => !t.done).length;
+      const s = section("todos", "YOUR LIST", left ? left + " TO DO" : "ALL DONE");
+      for (const t of d.todos) {
+        const row = entry("button", t.done ? "done" : "mine", t.done ? "\u2713" : String(t.n), t.text);
+        row.dataset.todo = t.n; row.dataset.done = t.done ? "1" : ""; row.title = t.done ? "Open it again" : "Tick it off";
+        s.appendChild(row);
+      }
+      panel.appendChild(s);
+    }
+  }
+  panel.scrollTop = at;
+  if (!S.pane) { P.v = ""; P.data = null; P.key = ""; }
+  else if (S.pane.v !== P.v) {
+    const asked = P.v = S.pane.v, jumps = S.pane.jumps;
+    fetch(base + "preview").then(r => r.json()).then(data => { if (S.pane && S.pane.v === asked) drawPane(data, jumps); }).catch(() => {});
+  }
+  measure();
+}
+function paneSay(text, bad) { $("panebody").appendChild(el("div", "panesay" + (bad ? " bad" : ""), text)); }
+function gridRows(upTo) {   // a long sheet is drawn as far as it has been scrolled to
+  const g = P.grid; if (!g) return;
+  for (; g.shown < Math.min(upTo, g.sheet.rows.length); g.shown += 1) {
+    const [number, cells] = g.sheet.rows[g.shown], tr = el("tr");
+    tr.appendChild(el("th", "", String(number)));
+    if (g.shown < g.sheet.frozen) { tr.className = "frozen"; tr.style.setProperty("--top", (22 * (g.shown + 1)) + "px"); }
+    let at = 0;
+    for (const [place, text, what, fill, span] of cells) {
+      for (; at < place; at += 1) tr.appendChild(el("td"));
+      const td = el("td", [what & 1 ? "r" : "", what & 2 ? "b" : "", what & 4 ? "f" : "", what & 8 ? "chg" : ""].join(" ").trim(), text);
+      if (span > 1) td.colSpan = span;
+      if (fill) { td.style.background = fill[0]; td.style.color = fill[1]; }
+      if (text.length > 12) td.title = text;
+      tr.appendChild(td); at = place + span;
+    }
+    for (; at < g.sheet.cols.length; at += 1) tr.appendChild(el("td"));
+    if (at === g.sheet.cols.length && g.sheet.spill) tr.appendChild(el("td", "past"));
+    g.body.appendChild(tr);
+  }
+}
+function drawSheet(d) {
+  const tabs = $("panetabs"), body = $("panebody");
+  d.tabs.forEach(([name, changed], n) => {
+    const b = el("button", (n === d.tab ? "on " : "") + (changed ? "chg" : ""), (name.length > 28 ? name.slice(0, 27) + "\u2026" : name) + (changed ? " *" : ""));
+    b.dataset.tab = n; b.title = name + (changed ? " (changed)" : ""); tabs.appendChild(b);
+  });
+  const sheet = d.sheet;
+  if (!sheet) return paneSay("The workbook has no sheets.");
+  if (!sheet.rows.length) paneSay("An empty sheet.");
+  const table = el("table", "grid"), group = el("colgroup"), head = el("tr"), gutter = String(sheet.of).length + 2.5;
+  let wide = gutter;
+  const first = el("col"); first.style.width = gutter + "ch"; group.appendChild(first); head.appendChild(el("th"));
+  for (const [letters, width] of sheet.cols) { const col = el("col"); col.style.width = (width + 2) + "ch"; wide += width + 2; group.appendChild(col); head.appendChild(el("th", "", letters)); }
+  if (sheet.spill) { const col = el("col"); col.style.width = (sheet.spill + 2) + "ch"; wide += sheet.spill + 2; group.appendChild(col); head.appendChild(el("td", "past")); }
+  table.style.width = wide + "ch";
+  const thead = el("thead"); thead.appendChild(head); table.appendChild(group); table.appendChild(thead);
+  P.grid = {sheet, body: el("tbody"), shown: 0}; table.appendChild(P.grid.body);
+  gridRows(Math.max(150, (sheet.first || 0) + 80));
+  if (sheet.rows.length) body.appendChild(table);
+  $("panefoot").textContent = [sheet.rows.length ? sheet.rows.length.toLocaleString() + (sheet.rows.length === 1 ? " row" : " rows") + " \u00b7 " + sheet.cols.length + (sheet.cols.length === 1 ? " column" : " columns") : "",
+    sheet.cut ? "more not shown" : "", d.left_out].filter(Boolean).join(" \u00b7 ");
+}
+function shapeText(shape, into) {
+  for (const [level, text, changed] of shape.lines) {
+    const p = el("p", changed && !shape.all ? "chg" : "", (shape.bullets ? "\u2022 " : "") + text);
+    if (level) p.style.paddingLeft = (level * 1.2) + "em";
+    into.appendChild(p);
+  }
+  if (shape.rows.length) {
+    const table = el("table");
+    for (const [changed, row] of shape.rows) { const tr = el("tr", changed && !shape.all ? "chg" : ""); for (const cell of row) tr.appendChild(el("td", "", cell)); table.appendChild(tr); }
+    into.appendChild(table);
+  }
+}
+function fitSlide() {   // the whole slide is in sight; text too long for its shape is made smaller, down to where it can still be read
+  const slide = document.querySelector("#panebody .slide");
+  if (slide) slide.style.maxWidth = Math.max(($("panebody").clientHeight - 26) / (P.data.ratio || 0.5625), 260) + "px";
+  for (const node of document.querySelectorAll("#panebody .shape")) {
+    node.style.fontSize = "";
+    let size = parseFloat(getComputedStyle(node).fontSize);
+    const least = Math.max(size * 0.5, 8);
+    while (node.scrollHeight > node.clientHeight + 1 && size > least) { size *= 0.93; node.style.fontSize = size + "px"; }
+  }
+}
+function drawSlide(d) {
+  const tabs = $("panetabs"), body = $("panebody");
+  if (!d.count) return paneSay("The deck has no slides.");
+  const back = el("button", "", "\u2039"), on = el("button", "", "\u203a");
+  back.dataset.tab = d.tab - 1; back.disabled = d.tab <= 0; back.title = "The slide before"; on.dataset.tab = d.tab + 1; on.disabled = d.tab >= d.count - 1; on.title = "The next slide";
+  tabs.appendChild(back); tabs.appendChild(el("span", "", "Slide " + (d.tab + 1) + " of " + d.count)); tabs.appendChild(on);
+  const others = d.changed.filter(n => n !== d.tab);
+  if (others.length) {
+    tabs.appendChild(el("small", "", "changed:"));
+    for (const n of others.slice(0, 12)) { const b = el("button", "chg", String(n + 1)); b.dataset.tab = n; tabs.appendChild(b); }
+  }
+  const wrap = el("div", "slidewrap"), slide = el("div", "slide"), loose = el("div", "loose");
+  slide.style.aspectRatio = String(1 / (d.ratio || 0.5625));
+  for (const shape of d.slide.shapes) {
+    const text = shape.kind === "picture" ? null : shape.kind === "chart" ? "Chart" : "";
+    if (!shape.box) {
+      if (shape.kind === "picture") continue;
+      const part = el("div", shape.all ? "chg" : ""); shapeText(shape, part); loose.appendChild(part);
+      continue;
+    }
+    const node = el("div", "shape " + shape.kind + (shape.centered ? " centered" : "") + (shape.all ? " all" : ""), shape.kind === "picture" ? "Picture" : text);
+    const [x, y, w, h] = shape.box.map(v => Math.round(v * 10000) / 100);
+    node.style.left = x + "%"; node.style.top = y + "%"; node.style.width = Math.max(w, 2) + "%"; node.style.height = Math.max(h, 2) + "%";
+    shapeText(shape, node); slide.appendChild(node);
+  }
+  wrap.appendChild(slide);
+  if (loose.childNodes.length) { loose.insertBefore(el("h6", "", "Also on this slide"), loose.firstChild); wrap.appendChild(loose); }
+  if (d.slide.notes) { const notes = el("div", "slidenotes"); notes.appendChild(el("h6", "", "Notes")); notes.appendChild(document.createTextNode(d.slide.notes)); wrap.appendChild(notes); }
+  body.appendChild(wrap);
+  $("panefoot").textContent = [d.slide.title, d.left_out].filter(Boolean).join(" \u00b7 ");
+  fitSlide();
+}
+function drawDoc(d) {
+  if (!d.paragraphs.length) return paneSay("No text.");
+  const doc = el("div", "doc");
+  for (const [what, text, changed] of d.paragraphs) doc.appendChild(el("p", what + (changed ? " chg" : ""), (what === "bullet" ? "\u2022 " : "") + text));
+  $("panebody").appendChild(doc);
+  $("panefoot").textContent = [d.paragraphs.length.toLocaleString() + (d.paragraphs.length === 1 ? " paragraph" : " paragraphs"), d.left_out].filter(Boolean).join(" \u00b7 ");
+}
+function toChange() {   // the first thing the request changed, brought into sight with a little above it
+  const body = $("panebody"), mark = body.querySelector(".chg, .all");
+  if (!mark) return;
+  const box = mark.getBoundingClientRect(), frame = body.getBoundingClientRect(), frozen = P.grid ? 22 * (P.grid.sheet.frozen + 1) : 0;
+  body.scrollTop += box.top - frame.top - frozen - Math.min(66, frame.height / 4);
+  if (box.left < frame.left + 60 || box.right > frame.right) body.scrollLeft += box.left - frame.left - 90;
+}
+function drawPane(d, jumps) {
+  const body = $("panebody"), key = [d.name, d.kind, d.tab].join("\n"), at = [body.scrollLeft, body.scrollTop];
+  const stay = key === P.key && d.reading === P.reading && jumps === P.jumps;   // the same thing read again: it stays where it was scrolled to
+  P.data = d; P.key = key; P.reading = d.reading; P.jumps = jumps; P.grid = null;
+  $("panename").textContent = d.name || ""; $("panename").title = d.name || "";
+  const said = $("panesaid"); said.textContent = d.said || ""; said.hidden = !d.said; said.disabled = !d.said || d.said === "new file";
+  $("panetabs").textContent = ""; body.textContent = ""; $("panefoot").textContent = "";
+  if (d.kind === "sheet") drawSheet(d);
+  else if (d.kind === "slides") drawSlide(d);
+  else if (d.kind === "text") drawDoc(d);
+  else paneSay(d.error || "There is no file in the preview.", true);
+  if (stay) { if (P.grid) gridRows(Math.ceil((at[1] + body.clientHeight) / 22) + 60); body.scrollLeft = at[0]; body.scrollTop = at[1]; }
+  else { body.scrollLeft = 0; body.scrollTop = 0; if (d.kind !== "slides") toChange(); }
+}
+$("panebody").addEventListener("scroll", () => {
+  const body = $("panebody");
+  if (P.grid && body.scrollHeight - body.scrollTop - body.clientHeight < 600) gridRows(P.grid.shown + 150);
+});
+$("panebody").addEventListener("keydown", e => {
+  if (!P.data || P.data.kind !== "slides" || !["ArrowLeft", "ArrowRight", "PageUp", "PageDown"].includes(e.key)) return;
+  e.preventDefault(); post("pane", {tab: P.data.tab + (e.key === "ArrowRight" || e.key === "PageDown" ? 1 : -1)});
+});
+$("panetabs").addEventListener("click", e => { const b = e.target.closest("[data-tab]"); if (b && !b.disabled) post("pane", {tab: Number(b.dataset.tab)}); });
+$("panesaid").addEventListener("click", () => post("pane", {change: true}));
+$("paneoff").addEventListener("click", () => post("pane", {off: true}));
+$("paneopen").addEventListener("click", () => { if (S.mode === "input") send("/preview open", true); });
+$("panel").addEventListener("click", e => {
+  const head = e.target.closest("h5");
+  if (head) { const name = head.parentNode.dataset.name; if (!folded.delete(name)) folded.add(name); head.parentNode.classList.toggle("folded", folded.has(name)); return; }
+  const todo = e.target.closest("[data-todo]");
+  if (todo) return void post("todo", {n: Number(todo.dataset.todo), done: !todo.dataset.done});
+  const file = e.target.closest("[data-list]");
+  if (file) post("pane", {show: {list: file.dataset.list, at: Number(file.dataset.at), name: file.dataset.name}});
+});
+function sideSwitch() { sideOn = !sideOn; try { localStorage.setItem("eustace-side", sideOn ? "on" : "off"); } catch (e) {} $("sidetoggle").classList.toggle("on", sideOn); measure(); }
+$("sidetoggle").addEventListener("click", sideSwitch);
+document.addEventListener("keydown", e => {
+  if (!e.ctrlKey || e.altKey || e.shiftKey || e.metaKey) return;
+  if (e.key.toLowerCase() === "b") { e.preventDefault(); sideSwitch(); }
+  else if (e.key.toLowerCase() === "p") { e.preventDefault(); post("pane", {toggle: true}); }   // the terminal view's key for the preview; there is nothing here worth printing
+});
+// the side column's width is the user's to set, one width with the preview in it and one without
+function sideWidth(px) {
+  const name = document.body.classList.contains("pane") ? "pane" : "side", root = document.documentElement.style;
+  if (px == null) root.removeProperty("--" + name + "-width"); else root.setProperty("--" + name + "-width", Math.round(px) + "px");
+  try { if (px == null) localStorage.removeItem("eustace-" + name + "-width"); else localStorage.setItem("eustace-" + name + "-width", String(Math.round(px))); } catch (e) {}
+}
+try { for (const name of ["pane", "side"]) { const px = Number(localStorage.getItem("eustace-" + name + "-width")); if (px > 0) document.documentElement.style.setProperty("--" + name + "-width", px + "px"); } } catch (e) {}
+$("divider").addEventListener("pointerdown", e => {
+  e.preventDefault(); $("divider").setPointerCapture(e.pointerId); $("divider").classList.add("drag");
+  const move = m => sideWidth(Math.max(240, innerWidth - m.clientX));
+  const done = () => { $("divider").classList.remove("drag"); $("divider").removeEventListener("pointermove", move); measure(); };
+  $("divider").addEventListener("pointermove", move);
+  $("divider").addEventListener("pointerup", done, {once: true}); $("divider").addEventListener("pointercancel", done, {once: true});
+});
+$("divider").addEventListener("dblclick", () => { sideWidth(null); measure(); });
 addEventListener("pagehide", () => { navigator.sendBeacon(base + "api/bye", new Blob(["{}"], {type: "application/json"})); });
 
 function listen() {

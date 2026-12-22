@@ -11,7 +11,9 @@ tools can save over it at any moment.
 
 This module knows nothing of the view's library. It has three parts: reading a file into a Shot (load), a Feed
 that does the reading on a thread of its own, and a Pane that draws a Shot as rows of text and says what a click
-on each row means. The full-screen view built with Textual puts the one Pane (PANE) on the screen."""
+on each row means. The full-screen view built with Textual puts the one Pane (PANE) on the screen. The view in an
+Edge window (eustace/ui/window_view.py) uses the same Feed and the same Pane for which sheet or slide is shown, and
+draws the Shot itself, as a table, a slide or paragraphs."""
 
 import atexit
 import csv
