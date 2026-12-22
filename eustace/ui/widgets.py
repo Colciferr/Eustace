@@ -13,13 +13,9 @@ from eustace import agent, core, security, toolset, ui
 # TERMINAL UI: diff rendering, approval menu, input box, slash commands
 # =====================================================================
 
-UI_FEATURE = "The interactive input box"
-_UI_IO: dict = {"input": None, "output": None}  # tests substitute a pipe input and a dummy output
 _DEL_STYLE, _ADD_STYLE = "#ffc1c5 on #4a1519", "#b9f0c0 on #12361a"
 _UI_STYLE = {
     "frame.border": "#6a6a6a", "prompt": "bold ansicyan", "status": "#8f8f8f",
-    # Not "menu.*": prompt_toolkit styles its own "menu" class white on gray, and these would inherit that
-    # background (the descriptions in the / list were gray on gray).
     "pick.current": "bg:#1f3a3a #ffffff", "pick.meta": "#a8a8a8", "question": "bold", "current": "ansicyan",
     "auto": "bold ansiyellow", "admin": "bg:ansired #0c0c0c bold", "flash": "ansiyellow",
 }
@@ -35,7 +31,8 @@ def _ui_enabled() -> bool:
     try:
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
             return False
-        return ui.view._view_class().available()
+        view = ui.view._view_class()   # None where neither view loads: the session then runs at the plain prompt, and says why
+        return view is not None and view.available()
     except Exception:
         return False
 

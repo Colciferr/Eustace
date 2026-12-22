@@ -3,6 +3,7 @@ import io
 import os
 import sys
 import unittest
+from unittest import mock
 
 from rich.console import Console
 
@@ -194,10 +195,6 @@ class InputBoxTests(unittest.TestCase):
         self.assertEqual(self.box("one\\", ENTER, "two", ENTER), "one\ntwo")
         self.assertEqual(self.box("one", "\n", "two", ENTER), "one\ntwo")  # Ctrl+J
 
-    def test_multi_line_paste_is_one_message(self):
-        pasted = "\x1b[200~first line\nsecond line\nthird line\x1b[201~"
-        self.assertEqual(self.box(pasted, ENTER), "first line\nsecond line\nthird line")
-
     def test_empty_enter_does_nothing(self):
         self.assertEqual(self.box(ENTER, "  ", ENTER, "x", ENTER), "  x")
 
@@ -209,12 +206,11 @@ class InputBoxTests(unittest.TestCase):
             self.box(CTRL_D)
 
     def test_history_is_saved_inside_the_eustace_home(self):
-        from prompt_toolkit.history import FileHistory
-        with sandbox() as (_, home), keys("remember me", ENTER):
+        with sandbox() as (_, home), keys("remember me", ENTER) as view:
             ui.commands._read_user_input([])
             path = os.path.join(home, "history")
             self.assertTrue(os.path.isfile(path))
-            self.assertEqual(list(FileHistory(path).load_history_strings()), ["remember me"])
+            self.assertEqual(type(view.composer.sent)(path).entries, ["remember me"])
 
     def test_read_user_input_leaves_the_message_in_the_transcript(self):
         with sandbox(), keys("what changed?", ENTER):
@@ -280,19 +276,13 @@ class FallbackTests(unittest.TestCase):
         sys.stdin = io.StringIO()
         self.assertFalse(ui.widgets._ui_enabled())
 
-    def test_blocked_prompt_toolkit_falls_back_to_plain_prompts(self):
-        real = importlib.import_module
-
+    def test_a_blocked_view_falls_back_to_plain_prompts(self):
         def blocked(name, *a, **k):
-            if name.startswith("prompt_toolkit"):
-                raise ImportError("An Application Control policy has blocked this file.")
-            return real(name, *a, **k)
+            raise ImportError("An Application Control policy has blocked this file.")
 
-        importlib.import_module = blocked
-        try:
+        with mock.patch.dict(os.environ, {"EUSTACE_VIEW": "textual"}), mock.patch.dict(ui.view._TEXTUAL, {"failed": None, "told": False}), \
+                mock.patch.object(ui.view.importlib, "import_module", blocked), mock.patch.object(security.paths, "log_event", lambda *a, **k: None):
             self.assertFalse(ui.widgets._ui_enabled())
-        finally:
-            importlib.import_module = real
 
     def test_plain_prompts_still_work(self):
         sys.stdin, sys.stdout = self.saved[:2]  # not a console: the plain path
@@ -307,10 +297,10 @@ class FallbackTests(unittest.TestCase):
 
 class DependencyTests(unittest.TestCase):
     def test_ui_dependencies_contain_no_compiled_code(self):
-        """Compiled modules are what application control blocks; the pin on wcwidth exists to keep it that way."""
-        import prompt_toolkit
-        import wcwidth
-        for package in (prompt_toolkit, wcwidth):
+        """Compiled modules are what application control blocks."""
+        import rich
+        import textual
+        for package in (rich, textual):
             folder = os.path.dirname(package.__file__)
             compiled = [f for _, _, files in os.walk(folder) for f in files if f.endswith((".pyd", ".so", ".dll"))]
             self.assertEqual(compiled, [], package.__name__)

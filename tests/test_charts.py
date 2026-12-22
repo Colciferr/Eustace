@@ -12,7 +12,7 @@ from rich.cells import cell_len
 from _harness import ScriptedClient, RecordingApproval, sandbox, text, call, output
 from rich.text import Text
 from eustace import agent, core, security, toolset, ui
-from test_screen import bare_screen
+from test_screen import bare_screen, side_fragments, side_text, tv
 
 SYSTEM = {"role": "system", "content": "s"}
 QUOTE = dict(type="bar", title="Quote by line item", labels=["Cable", "Labor", "Testing", "Travel"], values=[21400, 17250, 4600, 2300], unit="$")
@@ -328,16 +328,16 @@ class ToolTests(Base):
             small = toolset.charts.chart(**QUOTE)
             self.assertTrue(screen.side_shown())
             self.assertTrue(small.startswith(toolset.charts.CHART_IN_PANEL + ", under Quote by line item."), small)
-            self.assertIn("✓ Chart in the side panel: Quote by line item", screen.transcript.plain_text())
-            self.assertNotIn("$21,400", screen.transcript.plain_text())    # drawn once
-            side = "".join(t for _, t in screen._side_text())
+            self.assertIn("✓ Chart in the side panel: Quote by line item", screen.plain_text())
+            self.assertNotIn("$21,400", screen.plain_text())    # drawn once
+            side = side_text(screen)
             self.assertIn(" EUSTACE'S NOTES\n Quote by line item\n Cable   ▇▇▇▇▇▇▇▇▇▇▇▇▇▇ $21,400\n Labor   ▇▇▇▇▇▇▇▇▇▇▇    $17,250\n", side)
-            self.assertTrue(all(cell_len(row) <= ui.screen.SIDE_PANEL_WIDTH for row in side.split("\n")))
-            colors = {s for s, t in screen._side_text() if "▇" in t}
+            self.assertTrue(all(cell_len(row) <= tv.SIDE_PANEL_WIDTH for row in side.split("\n")))
+            colors = {s for s, t in side_fragments(screen) if "▇" in t}
             self.assertEqual(colors, {f"fg:{toolset.charts.CHART_COLORS[0]}"})
             big = dict(type="bar", title="Spend by office", labels=[f"Office number {n}" for n in range(14)], values=list(range(14)))
             self.assertEqual(toolset.charts.chart(**big), toolset.charts.CHART_SHOWN + ". It is the user's to read there: do not draw it again in a note.")
-            self.assertIn("  Spend by office\n  Office number 0 ", screen.transcript.plain_text())
+            self.assertIn("  Spend by office\n  Office number 0 ", screen.plain_text())
             self.assertEqual(list(toolset.notes._PAD), ["Quote by line item"])
 
     def test_what_keeps_a_chart_out_of_the_panel(self):
@@ -354,7 +354,7 @@ class ToolTests(Base):
                 before = dict(toolset.notes._PAD)
                 self.assertTrue(toolset.charts.chart(**fields).startswith(toolset.charts.CHART_SHOWN), why)
                 self.assertEqual(toolset.notes._PAD, before)
-                self.assertIn("$21,400" if "values" in fields and fields["values"][0] == 21400 else "  t\n", screen.transcript.plain_text())
+                self.assertIn("$21,400" if "values" in fields and fields["values"][0] == 21400 else "  t\n", screen.plain_text())
 
     def test_a_chart_with_the_same_title_takes_the_place_of_the_earlier_one(self):
         with sandbox(), bare_screen() as screen:
@@ -366,10 +366,10 @@ class ToolTests(Base):
             self.assertEqual(list(toolset.notes._PAD), ["Findings", "QUOTE BY LINE ITEM", "Open questions"])
             self.assertIsInstance(toolset.notes._PAD["QUOTE BY LINE ITEM"], toolset.charts.ChartNote)
             self.assertIn("Travel", toolset.notes._PAD["QUOTE BY LINE ITEM"])
-            self.assertNotIn("21,400", "".join(t for _, t in screen._side_text()))
+            self.assertNotIn("21,400", side_text(screen))
             ui.commands._cmd_scratchpad({"messages": [dict(SYSTEM)]}, "")           # /scratchpad shows the chart as the panel does
-            self.assertIn("QUOTE BY LINE ITEM\n", screen.transcript.plain_text())
-            self.assertRegex(screen.transcript.plain_text(), r"Travel +▇+ +\$4 ")
+            self.assertIn("QUOTE BY LINE ITEM\n", screen.plain_text())
+            self.assertRegex(screen.plain_text(), r"Travel +▇+ +\$4 ")
             toolset.notes.scratchpad("quote by line item", "now a note")              # and a note of that name takes the chart's
             self.assertNotIsInstance(toolset.notes._PAD["quote by line item"], toolset.charts.ChartNote)
             toolset.charts.chart(**QUOTE)
@@ -406,7 +406,7 @@ class ToolTests(Base):
             self.assertIn(kind, described["parameters"]["properties"]["type"]["description"])
         self.assertEqual(described["parameters"]["required"], ["type", "title"])
         self.assertLess(agent.cost._tools_tokens([t for t in toolset.registry.TOOLS if t["function"]["name"] == "chart"]), 500)
-        self.assertEqual(toolset.charts.CHART_PANEL_WIDTH, ui.screen.SIDE_PANEL_WIDTH - 2)
+        self.assertEqual(toolset.charts.CHART_PANEL_WIDTH, tv.SIDE_PANEL_WIDTH - 2)
         self.assertLessEqual(toolset.charts.MAX_CHART_SERIES, len(toolset.charts._CHART_FILLS))
 
     def test_in_a_turn_it_runs_beside_other_calls_asks_nothing_and_the_model_is_told_where_it_went(self):

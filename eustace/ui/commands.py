@@ -19,15 +19,15 @@ from eustace import agent, core, security, service, toolset, ui
 
 
 class _UserMessage:
-    """What the user typed, as the full-screen view shows it: a bar in the accent color down its left edge and,
-    in the soft theme, the panel's shade behind it. It is the only marked thing in the conversation, so the eye
+    """What the user typed, as the full-screen view shows it: a bar in the accent color down its left edge and
+    the panel's shade behind it. It is the only marked thing in the conversation, so the eye
     finds the user's messages when scrolling back, and everything between two of them is Eustace."""
 
     def __init__(self, text: str):
         self.text = text
 
     def __rich_console__(self, rich_console, options):
-        shade = Style(bgcolor=ui.screen.THEME["panel"]) if ui.screen.get_theme() == "soft" else Style()
+        shade = Style(bgcolor=ui.theme.THEME["panel"])
         bar = Style.parse(f"bold {ui.star._accent()}") + shade
         inner = options.update(width=max(options.max_width - 4, 10))
         for line in rich_console.render_lines(Text(self.text), inner, style=shade, pad=True):
@@ -105,7 +105,7 @@ def _show_user_message(text: str, when: str = "") -> None:
         core.term.console.print("[bold cyan]>[/bold cyan] " + escape(security.paths._sanitize_for_display(text)).replace("\n", "\n  "))
         return
     core.term.console.print()
-    core.term.console.print(Rule(Text(f" {when} ", style=ui.screen.THEME["dim"]) if when else "", align="right", style=ui.screen.THEME["line"]))
+    core.term.console.print(Rule(Text(f" {when} ", style=ui.theme.THEME["dim"]) if when else "", align="right", style=ui.theme.THEME["line"]))
     typed, dropped = ui.widgets.split_dropped(text)   # files dragged in are shown by name, under what was typed
     shown = "\n".join([typed] + [f"File: {ui.widgets.dropped_label(path)}" for path in dropped])
     core.term.console.print(_UserMessage(security.paths._sanitize_for_display(shown)))
@@ -153,7 +153,7 @@ def _cmd_help(state: dict, arg: str) -> None:
         "A skill's shortcut typed by itself asks for what it needs. eustace -p \"request\" answers one request without the window.\n"
         "EUSTACE_PLAIN=1 starts the plain typed prompt instead of this view.\n"
         "\"mouse\": false in .eustace\\config.json gives the console's own drag-selecting back and turns off the wheel and clicks.\n"
-        "\"view\": \"classic\" there brings back the window Eustace had before 2.24.\n"
+        "\"view\": \"textual\" there, or eustace --terminal, keeps Eustace in this console instead of its own window.\n"
         f"{ui.tips.AI_NOTICE}[/dim]", (0, 2)))
 
 

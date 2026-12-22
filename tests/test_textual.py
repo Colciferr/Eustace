@@ -1,5 +1,5 @@
-"""The full-screen view built with Textual (2.24): the same sitting the prompt_toolkit view's tests walk through,
-driven by Textual's own test pilot, and what is new with it (clicks, text selection, the light theme, pages)."""
+"""The full-screen view in the terminal, built with Textual (2.24): a whole sitting, driven by Textual's own test
+pilot, and what the view has that a console alone has not (clicks, text selection, the light theme, pages)."""
 from unittest import mock
 import asyncio
 import importlib
@@ -46,13 +46,10 @@ def sitting(session, script, size=(120, 34)):
                 await pilot.pause()
         finally:
             ui.view.SCREEN, core.term.console = None, plain
-            view._running, view.closed, view._result = False, True, EOFError()
-            view._answered.set()
-            if view._thread is not None:
-                view._thread.join(5)
+            view._ended()
         return view
     with mock.patch.object(tv, "PASTE_GAP_SECONDS", 0), mock.patch.object(tv, "CLICK_GRACE_SECONDS", 0), \
-            mock.patch.object(ui.screen, "SIDE_PANEL_WIDTH", ui.screen.SIDE_PANEL_WIDTH):
+            mock.patch.object(tv, "SIDE_PANEL_WIDTH", tv.SIDE_PANEL_WIDTH):
         return asyncio.run(run())
 
 
@@ -355,11 +352,11 @@ class ConversationTests(unittest.TestCase):
         dark, light = tv._Palette(False), tv._Palette(True)
         drawn = tv._draw([(("[cyan]named[/cyan] [dim]quiet[/dim] [bold]strong[/bold] [dim green]ok[/dim green] plain",), {})], 60, dark)
         styles = {drawn.plain[s.start:s.end]: s.style for s in drawn.spans}
-        self.assertEqual(styles["named"].color.name, ui.screen.THEME["cyan"])
-        self.assertEqual(styles["quiet"].color.name, ui.screen.THEME["dim"])       # "dim" is a color: the console ignores the attribute
-        self.assertEqual(styles["strong"].color.name, ui.screen.THEME["strong"])
-        self.assertEqual(styles["ok"].color.name, ui.screen.THEME["dim_green"])
-        drawn = tv._draw([((f"[{ui.screen.THEME['blue']}]exact[/] [cyan]named[/cyan]",), {})], 60, light)
+        self.assertEqual(styles["named"].color.name, ui.theme.THEME["cyan"])
+        self.assertEqual(styles["quiet"].color.name, ui.theme.THEME["dim"])       # "dim" is a color: the console ignores the attribute
+        self.assertEqual(styles["strong"].color.name, ui.theme.THEME["strong"])
+        self.assertEqual(styles["ok"].color.name, ui.theme.THEME["dim_green"])
+        drawn = tv._draw([((f"[{ui.theme.THEME['blue']}]exact[/] [cyan]named[/cyan]",), {})], 60, light)
         styles = {drawn.plain[s.start:s.end]: s.style for s in drawn.spans}
         self.assertEqual(styles["exact"].color.name, tv.LIGHT["blue"])             # a color written for the dark ground
         self.assertEqual(styles["named"].color.name, tv.LIGHT["cyan"])
@@ -377,8 +374,8 @@ class ConversationTests(unittest.TestCase):
             high, low = sorted((luminance(a), luminance(b)), reverse=True)
             return (high + 0.05) / (low + 0.05)
 
-        self.assertEqual(set(tv.LIGHT), set(ui.screen.THEME))
-        for name, colors in (("dark", ui.screen.THEME), ("light", tv.LIGHT)):
+        self.assertEqual(set(tv.LIGHT), set(ui.theme.THEME))
+        for name, colors in (("dark", ui.theme.THEME), ("light", tv.LIGHT)):
             for key, value in colors.items():
                 if key in ("ground", "panel", "line"):
                     continue
@@ -658,8 +655,7 @@ class BoxTests(unittest.TestCase):
                 f.write("x")
             sitting(session, script)
 
-    def test_earlier_messages_come_back_with_up_and_the_file_is_the_other_views(self):
-        from prompt_toolkit.history import FileHistory
+    def test_earlier_messages_come_back_with_up_and_the_file_keeps_its_first_format(self):
         got = []
 
         def session():
@@ -684,11 +680,10 @@ class BoxTests(unittest.TestCase):
 
         with sandbox() as (_, home):
             path = os.path.join(home, "history")
-            theirs = FileHistory(path)
-            theirs.store_string("older")
-            theirs.store_string("from the other view\nsecond line")
+            with open(path, "w", encoding="utf-8", newline="\n") as f:   # as the first full-screen view wrote it
+                f.write("\n# 2026-01-05 09:00:00.000000\n+older\n\n# 2026-01-05 09:01:00.000000\n+from the other view\n+second line\n")
             sitting(session, script)
-            self.assertEqual(list(FileHistory(path).load_history_strings())[0], "draft")   # and it reads what this one wrote
+            self.assertEqual(tv._History(path).entries[-1], "draft")
             with open(path, "rb") as f:
                 self.assertNotIn(b"\r", f.read())                  # also on Windows, where a text file gets them unasked
 
@@ -701,9 +696,9 @@ class BoxTests(unittest.TestCase):
             self.assertEqual(view.input_buf.text, "afirst line\nsecond line\n")   # control characters are dropped
             self.assertEqual(view.mode, "input")
             await pilot.press("ctrl+c")
-            clip["text"] = "x" * (ui.screen.MAX_PASTE_CHARS + 50)
+            clip["text"] = "x" * (tv.MAX_PASTE_CHARS + 50)
             await pilot.press("ctrl+v")
-            self.assertEqual(len(view.input_buf.text), ui.screen.MAX_PASTE_CHARS)
+            self.assertEqual(len(view.input_buf.text), tv.MAX_PASTE_CHARS)
             self.assertIn("Pasted the first 100,000 characters", shown(view, "#hints"))
             await pilot.press("ctrl+c")
             clip["text"] = None
@@ -898,7 +893,7 @@ class SidePanelTests(unittest.TestCase):
             view.invalidate()
             await pilot.pause(0.1)
             self.assertIsNotNone(shown(view, "#side"))
-            self.assertEqual(view.body_size()[0], full - ui.screen.SIDE_PANEL_WIDTH - 1)
+            self.assertEqual(view.body_size()[0], full - tv.SIDE_PANEL_WIDTH - 1)
             self.assertIn("PROGRESS · 1 OF 2", shown(view, "#side-progress"))
             self.assertIn("✓ Read the tracker", shown(view, "#side-progress"))
             self.assertIn("EUSTACE'S NOTES\n Funding\n approved 17 Nov", shown(view, "#side-notes"))
@@ -977,7 +972,7 @@ class SidePanelTests(unittest.TestCase):
 
         with sandbox():
             sitting(waiting(None), script, size=(140, 34))
-        self.assertEqual(ui.screen.SIDE_PANEL_WIDTH, 32)
+        self.assertEqual(tv.SIDE_PANEL_WIDTH, 32)
 
     def test_the_rows_for_notes_follow_the_window_as_in_the_other_view(self):
         with sandbox():
@@ -996,7 +991,7 @@ class ThemeAndChoiceTests(unittest.TestCase):
             core.term.console.print("[cyan]colored[/cyan]")
             await pilot.pause(0.05)
             entry = list(view.transcript.query(tv._Entry))[-1]
-            self.assertEqual(entry.render().spans[0].style.color.name, ui.screen.THEME["cyan"])
+            self.assertEqual(entry.render().spans[0].style.color.name, ui.theme.THEME["cyan"])
             await pilot.press("ctrl+t")
             await pilot.pause(0.05)
             self.assertEqual(view.app.theme, "eustace-light")
@@ -1009,34 +1004,37 @@ class ThemeAndChoiceTests(unittest.TestCase):
         with sandbox():
             sitting(waiting(None), script)
 
-    def test_the_textual_view_is_the_one_shown_unless_the_other_is_asked_for_or_it_cannot_load(self):
+    def test_the_textual_view_is_the_one_shown_without_the_window_and_the_plain_prompt_when_it_cannot_load(self):
         # on a PC where the window in Edge cannot be shown (it is the first choice since 3.0.0: tests/test_window.py)
         with sandbox(), mock.patch.dict(os.environ, {"EUSTACE_VIEW": ""}), mock.patch.dict(ui.view._TEXTUAL, {"failed": None}), \
                 mock.patch.dict(ui.view._WINDOW, {"failed": "Microsoft Edge was not found on this PC.", "told": True}):
             self.assertIs(ui.view._view_class(), tv._TextualView)
             core.config._update_config(view="classic")
-            self.assertIs(ui.view._view_class(), ui.screen._Screen)
-            with mock.patch.dict(os.environ, {"EUSTACE_VIEW": "textual"}):
-                self.assertIs(ui.view._view_class(), tv._TextualView)
+            self.assertIs(ui.view._view_class(), tv._TextualView)        # 3.8.0: the classic screen is retired; its name means this one
+            self.assertEqual(ui.view.view_wanted(), "textual")
             core.config._update_config(view="something else")
             self.assertIs(ui.view._view_class(), tv._TextualView)
 
             def blocked(name):
                 raise ImportError("blocked by application control")
             with mock.patch.object(ui.view.importlib, "import_module", blocked):
-                self.assertIs(ui.view._view_class(), ui.screen._Screen)
+                self.assertIsNone(ui.view._view_class())                 # no view at all: Eustace is the plain typed prompt
             self.assertIn("blocked by application control", ui.view._TEXTUAL["failed"])
-            self.assertIs(ui.view._view_class(), ui.screen._Screen)      # not tried again at every question
+            self.assertIsNone(ui.view._view_class())                     # not tried again at every question
+            self.assertFalse(ui.widgets._ui_enabled())
             with open(security.guard.AUDIT_LOG_PATH, encoding="utf-8") as f:
                 self.assertIn("view_fallback", f.read())
-            # and the person is told, once, on the screen they got instead: nobody has to guess which one it is
+            # and the person is told, once, at the prompt they got instead: nobody has to guess what they are looking at
             self.assertFalse(ui.view._TEXTUAL["told"])
-            said = ui.view._fallback_notice()
-            self.assertIn("older screen", said)
+            ran = []
+            ui.view._run_fullscreen(lambda: ran.append(ui.view.SCREEN))
+            self.assertEqual(ran, [None])                                # the session still runs, with no view
+            said = core.term.console.file.getvalue()
+            self.assertIn("plain prompt", said)
             self.assertIn("blocked by application control", said)
             self.assertEqual(ui.view._fallback_notice(), "")
         with mock.patch.dict(ui.view._TEXTUAL, {"failed": None, "told": False}):
-            self.assertEqual(ui.view._fallback_notice(), "")             # nothing to say where Textual loaded, or the classic view was asked for
+            self.assertEqual(ui.view._fallback_notice(), "")             # nothing to say where Textual loaded
 
     def test_help_lists_the_keys_of_the_view_that_is_running(self):
         async def script(pilot, view):
@@ -1044,7 +1042,7 @@ class ThemeAndChoiceTests(unittest.TestCase):
             ui.commands._cmd_help({}, "")
             await pilot.pause(0.05)
             said = view.plain_text()
-            for words in ("Ctrl+T", "Drag across text, then Ctrl+C", "Ctrl+J, or \\ at the end", "Ctrl+B", '"view": "classic"'):
+            for words in ("Ctrl+T", "Drag across text, then Ctrl+C", "Ctrl+J, or \\ at the end", "Ctrl+B", '"view": "textual"'):
                 self.assertIn(words, said)
             self.assertNotIn("Shift while dragging", said)
 

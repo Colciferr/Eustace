@@ -246,11 +246,9 @@ class FrameTests(unittest.TestCase):
         for steps in (ui.star._STAR_SPIN, ui.star._STAR_BOUNCE):  # no jumps: each step is one size or one height
             self.assertTrue(all(abs(a - b) <= 1 for a, b in zip(steps, steps[1:] + steps[:1])))
 
-    def test_every_glyph_takes_one_cell_in_both_width_tables(self):
-        import wcwidth
+    def test_every_glyph_takes_one_cell(self):
         for ch in GLYPHS:
-            self.assertEqual(cell_len(ch), 1)        # Rich: the status line and the transcript
-            self.assertEqual(wcwidth.wcwidth(ch), 1)  # prompt_toolkit: the input box
+            self.assertEqual(cell_len(ch), 1)        # Rich, which Textual measures with too
 
 
 class WhenTheStarShowsTests(unittest.TestCase):

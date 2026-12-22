@@ -13,14 +13,14 @@ from _harness import ScriptedClient, RecordingApproval, sandbox, text, call, out
 from rich import box
 from rich.cells import cell_len
 from eustace import agent, core, program, security, service, toolset, ui
-from test_screen import fullscreen, bare_screen, mode, wait_for, ENTER, DOWN, ESC, CTRL_D
+from test_screen import fullscreen, bare_screen, shown_text, menu_text, mode, wait_for, ENTER, DOWN, ESC, CTRL_D
 from test_ui import keys
 
 UP = "\x1b[A"
 
 
 def rows(screen, details):
-    return "\n".join("".join(t for _, t in row) for row in screen.transcript.visible(details))
+    return screen.plain_text() if details else shown_text(screen)
 
 
 def drawn(parts) -> str:
@@ -49,7 +49,7 @@ class StepTests(SessionCase):
             screen.set_status = lambda value: (statuses.append(value), real(value))[1]
             mode(screen, "input")
             pipe.send_text("what do they say" + ENTER)
-            wait_for(lambda: "Done reading." in screen.transcript.plain_text())
+            wait_for(lambda: "Done reading." in screen.plain_text())
             mode(screen, "input")
             if check:
                 check(screen)
@@ -68,9 +68,9 @@ class StepTests(SessionCase):
                                 [call("read_file", '{"path": "a.txt"}', id="3")], [text("Done reading.")])
         screen, statuses = self.run_turn(client)
         quiet, full = rows(screen, False), rows(screen, True)
-        self.assertNotIn("●", quiet)                       # the step lines used to stack up in the conversation
-        self.assertNotIn("Reading file", quiet)
-        self.assertEqual(full.count("● Reading file"), 3)   # all of them are still there under Ctrl+O
+        self.assertEqual(quiet.count("● Reading file"), 3)  # each action keeps its one line; what it did is under Ctrl+O, or a click on it
+        self.assertEqual(full.count("● Reading file"), 3)
+        self.assertGreater(len(full), len(quiet))
         named = [s for s in statuses if s and "action" in s]
         self.assertEqual(named, ["Reading file (a.txt) · action 1", "Reading file (b.txt) · action 2", "Reading file (a.txt) · action 3"])
         self.assertRegex(quiet, r"\n  ▸ 3 actions · 2 files · \d+s\n")   # a.txt read twice is one file
@@ -99,10 +99,10 @@ class StepTests(SessionCase):
         def script(pipe, screen):
             mode(screen, "input")
             pipe.send_text("one" + ENTER)
-            wait_for(lambda: "First." in screen.transcript.plain_text())
+            wait_for(lambda: "First." in screen.plain_text())
             mode(screen, "input")
             pipe.send_text("two" + ENTER)
-            wait_for(lambda: "Done reading." in screen.transcript.plain_text())
+            wait_for(lambda: "Done reading." in screen.plain_text())
             mode(screen, "input")
             pipe.send_text(CTRL_D)
 
@@ -129,16 +129,6 @@ class StepTests(SessionCase):
                              changed=[("b.pdf", True), ("c.txt", False)])
         self.assertEqual(agent.loop._turn_summary(4, 7), "▸ 4 actions · 3 files · 7s")
 
-    def test_the_status_row_is_hidden_while_a_question_waits(self):
-        with sandbox(), bare_screen() as screen:
-            screen.status = "Writing file (a.txt) · action 1"
-            self.assertTrue(screen.status_row.filter())
-            for waiting in ("menu", "line", "input"):
-                screen.mode = waiting
-                self.assertFalse(screen.status_row.filter(), waiting)
-            screen.mode, screen.status = "busy", None
-            self.assertFalse(screen.status_row.filter())
-
     def test_the_mark_keeps_moving_while_a_tool_runs(self):
         seen = {}
 
@@ -151,8 +141,6 @@ class StepTests(SessionCase):
             time.sleep(0.3)
             seen["frames_second"] = screen.frame
             screen.set_status(None)
-            time.sleep(0.3)
-            seen["still_animating"] = screen._animating
 
         with sandbox():
             fullscreen(session, lambda pipe, screen: None)
@@ -160,32 +148,12 @@ class StepTests(SessionCase):
         self.assertLessEqual(seen["frames"], 9)             # one clock, at the star's pace, however often it is set
         self.assertGreaterEqual(seen["frames_second"], 1)
         self.assertLessEqual(seen["frames_second"], 5)
-        self.assertFalse(seen["still_animating"])
-
-    def test_setting_the_row_again_does_not_start_a_second_clock(self):
-        seen = {"beats": 0}
-
-        def session():
-            screen = ui.view.SCREEN
-            real = screen._ui_animate
-            screen._ui_animate = lambda: (seen.__setitem__("beats", seen["beats"] + 1), real())[1]
-            for n in range(1, 9):   # eight actions one after another, as a turn that reads eight files does
-                screen.set_status(f"Reading file ({n}.pdf) · action {n}")
-                time.sleep(0.02)
-            time.sleep(0.5)
-            screen.set_status(None)
-
-        with sandbox():
-            fullscreen(session, lambda pipe, screen: None)
-        self.assertLessEqual(seen["beats"], 10)   # eight clocks would beat about sixty times in that time
-
 
 class SpeakerTests(SessionCase):
     @staticmethod
-    def printed(renderable, width=60, theme="soft") -> str:
-        core.config._update_config(theme=theme)
+    def printed(renderable, width=60) -> str:
         sink = io.StringIO()
-        Console(file=sink, width=width, **ui.screen._SCREEN_CONSOLE).print(renderable)
+        Console(file=sink, width=width, **ui.theme.SCREEN_CONSOLE).print(renderable)
         return sink.getvalue()
 
     def test_every_line_of_the_users_message_carries_the_bar(self):
@@ -208,32 +176,16 @@ class SpeakerTests(SessionCase):
                 self.assertLessEqual(cell_len(line), 50)
             self.assertEqual(" ".join(plain).count("word"), 40)   # and none of it is cut off at the edge
 
-    def test_the_shade_belongs_to_the_soft_theme_only(self):
+    def test_the_message_is_shaded_like_the_panels(self):
         with sandbox():
-            panel = ";".join(str(int(ui.screen.THEME["panel"][i:i + 2], 16)) for i in (1, 3, 5))
+            panel = ";".join(str(int(ui.theme.THEME["panel"][i:i + 2], 16)) for i in (1, 3, 5))
             self.assertIn(f"48;2;{panel}", self.printed(ui.commands._UserMessage("hello")))
-            self.assertNotIn("48;2", self.printed(ui.commands._UserMessage("hello"), theme="console"))
-            self.assertIn("▌", self.printed(ui.commands._UserMessage("hello"), theme="console"))
-
-    def test_a_resized_window_draws_the_message_again_with_its_bar(self):
-        with sandbox(), bare_screen() as screen:
-            class Size: rows, columns = 30, 90
-            screen._size = lambda: Size
-            screen.console.print(ui.commands._UserMessage("alpha " * 30))
-            before = screen.transcript.plain_text().splitlines()
-            Size.columns = 50
-            screen.transcript.reflow(screen.body_size()[0], ui.screen._printed_at)
-            after = screen.transcript.plain_text().splitlines()
-            self.assertGreater(len(after), len(before))
-            for line in after:
-                self.assertTrue(line.startswith(" ▌ "))
-                self.assertLessEqual(cell_len(line), 50)
 
     def test_a_turn_is_a_timed_rule_the_marked_message_and_an_unlabelled_reply(self):
         def script(pipe, screen):
             mode(screen, "input")
             pipe.send_text("what is on today" + ENTER)
-            wait_for(lambda: "Two meetings." in screen.transcript.plain_text())
+            wait_for(lambda: "Two meetings." in screen.plain_text())
             mode(screen, "input")
             pipe.send_text(CTRL_D)
 
@@ -255,7 +207,7 @@ class SpeakerTests(SessionCase):
             pipe.send_text("summarize the report" + ENTER)
             mode(screen, "menu")
             pipe.send_text(DOWN + ENTER)
-            wait_for(lambda: "On it." in screen.transcript.plain_text())
+            wait_for(lambda: "On it." in screen.plain_text())
             mode(screen, "input")
             pipe.send_text(CTRL_D)
 
@@ -348,12 +300,12 @@ class TopRowTests(SessionCase):
             seen["at_start"] = security.checkpoints._TURN["tokens"]              # the instructions Eustace starts with
             self.assertIn(f"~{ui.commands._short_count(seen['at_start'])} / 100k tokens", self.bar(screen))
             pipe.send_text("tell me a long story" + ENTER)
-            wait_for(lambda: "The end." in screen.transcript.plain_text())
+            wait_for(lambda: "The end." in screen.plain_text())
             mode(screen, "input")
             seen["after_reply"] = security.checkpoints._TURN["tokens"]
             self.assertIn(f"~{ui.commands._short_count(seen['after_reply'])} / 100k tokens", self.bar(screen))
             pipe.send_text("/clear" + ENTER)
-            wait_for(lambda: "New conversation" in screen.transcript.plain_text())
+            wait_for(lambda: "New conversation" in screen.plain_text())
             mode(screen, "input")
             seen["after_clear"] = security.checkpoints._TURN["tokens"]
             pipe.send_text(CTRL_D)
@@ -365,16 +317,6 @@ class TopRowTests(SessionCase):
         self.assertGreater(seen["at_start"], 0)
         self.assertGreaterEqual(seen["after_reply"], seen["at_start"] + len(story) // 4)
         self.assertEqual(seen["after_clear"], seen["at_start"])
-
-    def test_the_gap_beside_the_side_panel_is_shaded_like_the_panel(self):
-        with sandbox(), bare_screen() as screen:        # the soft theme is the default
-            self.assertEqual(screen.gap.style, "class:panel")
-        with sandbox():
-            core.config._update_config(theme="console")
-            with bare_screen() as screen:               # the console's own colors: a line, as before
-                self.assertEqual(screen.gap.style, "class:bar.rule")
-                self.assertEqual(screen.gap.char, "│")
-
 
 class MenuWindowTests(unittest.TestCase):
     def test_a_short_list_is_shown_whole(self):
@@ -391,26 +333,6 @@ class MenuWindowTests(unittest.TestCase):
             first, last = ui.widgets._menu_window(40, current)
             self.assertTrue(first <= current < last)
             self.assertEqual(last - first, rows_)
-
-    def test_the_view_draws_the_window_and_says_how_many_more(self):
-        options = [(str(i), f"choice {i}") for i in range(1, 26)]
-        with sandbox(), bare_screen() as screen:
-            screen._request = {"question": "Which?", "options": options, "index": 0}
-            shown = drawn(screen._menu_text())
-            self.assertEqual(shown.count("choice"), ui.widgets.MENU_ROWS)
-            self.assertNotIn("↑", shown)
-            self.assertIn(f"↓ {25 - ui.widgets.MENU_ROWS} more", shown)
-            self.assertIn("❯ 1. choice 1 ", shown)
-            screen._request["index"] = 24
-            shown = drawn(screen._menu_text())
-            self.assertIn(f"↑ {25 - ui.widgets.MENU_ROWS} more", shown)
-            self.assertNotIn("↓", shown)
-            self.assertIn("❯ 25. choice 25", shown)
-            screen._request["index"] = 12
-            shown = drawn(screen._menu_text())
-            self.assertIn("↑", shown)
-            self.assertIn("↓", shown)
-            self.assertEqual(shown.count("choice"), ui.widgets.MENU_ROWS)
 
     def test_a_long_menu_scrolls_and_can_start_on_a_choice(self):
         options = [(f"k{i}", f"choice {i}") for i in range(1, 15)]   # more than nine: used to fail on the key "10"
@@ -462,7 +384,7 @@ class PickerTests(SessionCase):
             seen["labels"] = [label for _, label in screen._request["options"]]
             seen["start"] = screen._request["index"]
             pipe.send_text(ENTER)
-            wait_for(lambda: "Picked up" in screen.transcript.plain_text())
+            wait_for(lambda: "Picked up" in screen.plain_text())
             mode(screen, "input")
             pipe.send_text("/quit" + ENTER)
 
@@ -485,7 +407,7 @@ class PickerTests(SessionCase):
             pipe.send_text(DOWN + UP + DOWN)
             wait_for(lambda: screen._request.get("index") == 2)
             pipe.send_text(ENTER)
-            wait_for(lambda: "Picked up" in screen.transcript.plain_text())
+            wait_for(lambda: "Picked up" in screen.plain_text())
             mode(screen, "input")
             pipe.send_text("/quit" + ENTER)
 
@@ -495,21 +417,21 @@ class PickerTests(SessionCase):
     def test_resuming_empties_the_screen_and_draws_the_earlier_conversation_again(self):
         def script(pipe, screen):
             mode(screen, "input")
-            seen["start"] = screen.transcript.plain_text()
+            seen["start"] = screen.plain_text()
             pipe.send_text("/resume" + ENTER)
             mode(screen, "menu")
-            seen["menu"] = drawn(screen._menu_text())
+            seen["menu"] = menu_text(screen)
             pipe.send_text(DOWN)
             wait_for(lambda: screen._request.get("index") == 1)
-            seen["menu_moved"] = drawn(screen._menu_text())
+            seen["menu_moved"] = menu_text(screen)
             pipe.send_text(ENTER)
-            wait_for(lambda: "Picked up" in screen.transcript.plain_text())
+            wait_for(lambda: "Picked up" in screen.plain_text())
             mode(screen, "input")
-            seen["resumed"], seen["started"] = screen.transcript.plain_text(), screen.started
+            seen["resumed"], seen["started"] = screen.plain_text(), screen.started
             pipe.send_text("/new" + ENTER)
-            wait_for(lambda: "New conversation" in screen.transcript.plain_text())
+            wait_for(lambda: "New conversation" in screen.plain_text())
             mode(screen, "input")
-            seen["new"], seen["started_after_new"] = screen.transcript.plain_text(), screen.started
+            seen["new"], seen["started_after_new"] = screen.plain_text(), screen.started
             pipe.send_text("/quit" + ENTER)
 
         seen = {}
@@ -534,7 +456,7 @@ class PickerTests(SessionCase):
         self.assertIn("/resume goes back to", seen["new"])              # ... which says how to get back
         self.assertFalse(seen["started_after_new"])
 
-    def test_a_new_conversation_scrolled_back_starts_at_its_newest_line(self):
+    def test_a_new_conversation_starts_on_an_empty_screen(self):
         from test_screen import bare_screen
         with sandbox(approval=RecordingApproval()), bare_screen() as screen:
             saved = ui.view.SCREEN, core.term.console
@@ -542,14 +464,14 @@ class PickerTests(SessionCase):
             try:
                 for n in range(200):
                     core.term.console.print(f"line {n}")
-                screen.scroll, screen.started = 50, True
+                screen.started = True
                 screen.set_preview("half a reply")
                 core.term.console.print("a question without its newline? ", end="")
                 ui.commands._cmd_new({"messages": [{"role": "system", "content": "s"}]}, "")
-                shown = screen.transcript.plain_text()
+                shown = screen.plain_text()
             finally:
                 ui.view.SCREEN, core.term.console = saved
-        self.assertEqual((screen.scroll, screen.started, screen.preview), (0, False, ""))
+        self.assertEqual((screen.started, screen.preview), (False, ""))
         self.assertNotIn("line 199", shown)
         self.assertNotIn("a question without", shown)
         self.assertLess(len(shown.splitlines()), 40)
@@ -560,7 +482,7 @@ class PickerTests(SessionCase):
             pipe.send_text("/resume" + ENTER)
             mode(screen, "menu")
             pipe.send_text(ESC)
-            wait_for(lambda: "Nothing resumed." in screen.transcript.plain_text())
+            wait_for(lambda: "Nothing resumed." in screen.plain_text())
             mode(screen, "input")
             pipe.send_text("/quit" + ENTER)
 
@@ -572,7 +494,7 @@ class PickerTests(SessionCase):
         def script(pipe, screen):
             mode(screen, "input")
             pipe.send_text("/resume msl" + ENTER)
-            wait_for(lambda: "Picked up" in screen.transcript.plain_text())
+            wait_for(lambda: "Picked up" in screen.plain_text())
             self.assertNotEqual(screen.mode, "menu")
             mode(screen, "input")
             pipe.send_text("/quit" + ENTER)
@@ -607,7 +529,7 @@ class PickerTests(SessionCase):
             seen["labels"] = [label for _, label in screen._request["options"]]
             seen["start"] = screen._request["index"]
             pipe.send_text(DOWN + ENTER)
-            wait_for(lambda: "Switched model to" in screen.transcript.plain_text())
+            wait_for(lambda: "Switched model to" in screen.plain_text())
             mode(screen, "input")
             pipe.send_text("/quit" + ENTER)
 
@@ -630,11 +552,11 @@ class PickerTests(SessionCase):
             pipe.send_text("/model" + ENTER)
             mode(screen, "menu")
             pipe.send_text(ESC)
-            wait_for(lambda: "Still using" in screen.transcript.plain_text())
+            wait_for(lambda: "Still using" in screen.plain_text())
             mode(screen, "input")
             seen["after_escape"] = core.models.MODEL
             pipe.send_text(f"/model {target}" + ENTER)
-            wait_for(lambda: "Switched model to" in screen.transcript.plain_text())
+            wait_for(lambda: "Switched model to" in screen.plain_text())
             self.assertNotEqual(screen.mode, "menu")
             mode(screen, "input")
             pipe.send_text("/quit" + ENTER)
@@ -678,7 +600,7 @@ class PersonaTests(unittest.TestCase):
         # dash is drawn one cell wide, which reads as a hyphen. The persona now asks for no em dashes.
         with sandbox(), bare_screen() as screen:
             screen.console.print(agent.calls._render_markdown(security.paths._sanitize_for_display("Well earned—go enjoy lunch")))
-            self.assertIn("earned—go", screen.transcript.plain_text())
+            self.assertIn("earned—go", screen.plain_text())
 
 
 if __name__ == "__main__":

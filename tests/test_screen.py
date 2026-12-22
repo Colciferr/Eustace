@@ -1,16 +1,24 @@
 """The full-screen view (2.0), the API key indicator, and the endpoint setting."""
+from types import SimpleNamespace as NS
 from unittest import mock
+import asyncio
+import contextlib
+import importlib
+import io
 import json
 import os
+import queue
 import re
 import threading
 import time
 import unittest
 
-from _harness import cli, ScriptedClient, RecordingApproval, sandbox, text, call, typed, output, program_source, program_files, MODULES
+from _harness import cli, _presses, ScriptedClient, RecordingApproval, sandbox, text, call, typed, output, program_source, program_files, MODULES
 from rich import box
 from rich.cells import cell_len
 from eustace import agent, core, program, security, service, toolset, ui
+
+tv = importlib.import_module("eustace.ui.textual_view")
 
 ENTER, DOWN, ESC, CTRL_C, CTRL_D, CTRL_O, PAGE_UP, PAGE_DOWN, SHIFT_TAB = "\r", "\x1b[B", "\x1b", "\x03", "\x04", "\x0f", "\x1b[5~", "\x1b[6~", "\x1b[Z"
 
@@ -30,64 +38,121 @@ def wait_for(predicate, seconds=5.0):
     raise AssertionError("the screen never got there")
 
 
-def fullscreen(session, script):
-    """Runs session() in the full-screen view against a pipe. script(pipe, screen) runs on its own thread and
-    types the keys; a watchdog closes the view if a test's keys never finish it. Returns the conversation text."""
-    from prompt_toolkit.input import create_pipe_input
-    from prompt_toolkit.output import DummyOutput
+class _Typist:
+    """What a script types with: send_text() hands a chunk of console input to the running view, which presses its
+    keys, and returns once they were taken in."""
 
-    saved_io, saved_enabled = dict(ui.widgets._UI_IO), ui.widgets._ui_enabled
-    result = {}
-    with create_pipe_input() as pipe:
-        ui.widgets._UI_IO.update(input=pipe, output=DummyOutput())
-        ui.widgets._ui_enabled = lambda: True
-        failures = []
+    def __init__(self):
+        self.chunks = queue.Queue()
 
-        def driver():
+    def send_text(self, chunk: str) -> None:
+        typed = threading.Event()
+        self.chunks.put((chunk, typed))
+        if not typed.wait(10):
+            raise AssertionError(f"the view never took {chunk!r}")
+
+    async def press(self, pilot) -> None:
+        """Presses what was sent since the last call. Runs in the view's own task, as a pilot's presses must."""
+        while not self.chunks.empty():
+            chunk, typed = self.chunks.get()
+            await pilot.press(*_presses(chunk))
+            await pilot.pause()
+            typed.set()
+
+
+def fullscreen(session, script, size=(120, 34)):
+    """Runs session() in the full-screen view with no console, through the door the program uses
+    (ui.view._run_fullscreen). script(pipe, screen) runs on its own thread and types the keys with
+    pipe.send_text(); a watchdog closes the view if a test's keys never finish it. Returns the conversation text
+    and the view."""
+    failures, made = [], []
+    pipe = _Typist()
+
+    class Driven(tv._TextualView):
+        def run(self, work):
+            made.append(self)
+            self._work = work
             try:
-                wait_for(lambda: ui.view.SCREEN is not None)
-                result["screen"] = ui.view.SCREEN
-                script(pipe, ui.view.SCREEN)
-            except BaseException as e:
-                failures.append(e)
-                if ui.view.SCREEN is not None:
-                    ui.view.SCREEN.close()
+                asyncio.run(self.sit())
+            finally:
+                self._ended()
 
-        thread = threading.Thread(target=driver, daemon=True)
-        watchdog = threading.Timer(15.0, lambda: ui.view.SCREEN is not None and ui.view.SCREEN.close())
-        watchdog.daemon = True
-        thread.start()
-        watchdog.start()
-        try:
-            ui.view._run_fullscreen(session)
-        finally:
-            watchdog.cancel()
-            thread.join(5)
-            ui.widgets._UI_IO.clear()
-            ui.widgets._UI_IO.update(saved_io)
-            ui.widgets._ui_enabled = saved_enabled
-        if failures:
-            raise failures[0]
-    return result["screen"].transcript.plain_text(), result["screen"]
+        async def sit(self):
+            async with self.app.run_test(size=size) as pilot:
+                def driver():
+                    try:
+                        script(pipe, self)
+                    except BaseException as e:
+                        failures.append(e)
+                        self.close()
+
+                thread = threading.Thread(target=driver, daemon=True)
+                thread.start()
+                end = time.monotonic() + 15
+                while not self.closed and time.monotonic() < end:
+                    await pipe.press(pilot)
+                    await pilot.pause(0.005)
+                self.close()
+                await pilot.pause()
+                await asyncio.to_thread(thread.join, 5)
+
+    saved_enabled, side = ui.widgets._ui_enabled, tv.SIDE_PANEL_WIDTH
+    ui.widgets._ui_enabled = lambda: True
+    try:
+        with mock.patch.object(tv, "PASTE_GAP_SECONDS", 0), mock.patch.object(tv, "CLICK_GRACE_SECONDS", 0), \
+                mock.patch.object(ui.view, "_view_class", lambda: Driven):
+            try:
+                ui.view._run_fullscreen(session)
+            except BaseException:
+                if not failures:   # the script's own failure says more than what it did to the session
+                    raise
+    finally:
+        ui.widgets._ui_enabled, tv.SIDE_PANEL_WIDTH = saved_enabled, side
+    if failures:
+        raise failures[0]
+    return made[0].plain_text(), made[0]
 
 
+@contextlib.contextmanager
 def bare_screen():
     """A view that is built but not run, for looking at what its parts would draw."""
-    from prompt_toolkit.input import create_pipe_input
-    from prompt_toolkit.output import DummyOutput
-    import contextlib
+    yield tv._TextualView()
 
-    @contextlib.contextmanager
-    def make():
-        saved = dict(ui.widgets._UI_IO)
-        with create_pipe_input() as pipe:
-            ui.widgets._UI_IO.update(input=pipe, output=DummyOutput())
-            try:
-                yield ui.screen._Screen()
-            finally:
-                ui.widgets._UI_IO.clear()
-                ui.widgets._UI_IO.update(saved)
-    return make()
+
+def side_fragments(screen) -> list:
+    """What the side panel's parts say at the view's size, top to bottom, as (style, text) pieces."""
+    rows = max(screen._size().rows - 3 - screen._il5_rows(), 1) + 1
+    return [piece for part in screen._side_parts(screen._side_split(rows)[1]).values() for piece in part]
+
+
+def side_text(screen) -> str:
+    """The side panel's text, without the blank row above its first part."""
+    return "".join(text for _, text in side_fragments(screen))[1:]
+
+
+def shown_text(screen) -> str:
+    """The conversation as it stands with the detail lines hidden."""
+    sink = core.term.Console(file=io.StringIO(), width=screen.body_size()[0], force_terminal=False, color_system=None, legacy_windows=False, highlight=False)
+    for item in list(screen.items):
+        for objects, kwargs in item.shown(False):
+            sink.print(*objects, **kwargs)
+    return ui.status._sym(sink.file.getvalue())
+
+
+def menu_text(screen) -> str:
+    """The question the view is asking: its choices, one to a row, and the notes under them."""
+    card = screen.card
+    return "\n".join([str(choice.render()) for choice in card.query(tv._Choice)] + [str(card.query_one("#card-notes").render())])
+
+
+class Typed:
+    """A box to paste into: its text, and a way to put more in."""
+
+    def __init__(self):
+        self.text = ""
+
+    def insert_text(self, more: str) -> None:
+        self.text += more
 
 
 def mode(screen, name):
@@ -103,40 +168,6 @@ class FullScreenSessionTests(unittest.TestCase):
         service.client._init_client, core.models.MODEL, agent.sessions.AUTOSAVE_NAME, security.checkpoints._TURN["id"], security.checkpoints._TURN["request"] = self.saved
         toolset.plan.set_tasks([])
 
-    def test_a_view_shown_only_because_textual_did_not_load_says_so_on_its_first_lines(self):
-        def script(pipe, screen):
-            mode(screen, "input")
-            said = screen.transcript.plain_text()
-            self.assertIn("This is Eustace's older screen: the current one could not start on this PC.", said)
-            self.assertIn("Why: ImportError: No module named 'textual'", said)
-            self.assertIn("What do you need done?", said)            # with the start screen, not in its place
-            pipe.send_text("/exit" + ENTER)
-
-        with sandbox(client=ScriptedClient([]), approval=RecordingApproval()), \
-                mock.patch.dict(ui.view._TEXTUAL, {"failed": "ImportError: No module named 'textual'", "told": False}):
-            fullscreen(program.main._session, script)
-            self.assertTrue(ui.view._TEXTUAL["told"])
-
-    def test_a_whole_sitting_start_screen_request_reply_and_exit(self):
-        def script(pipe, screen):
-            mode(screen, "input")
-            self.assertIn("What do you need done?", screen.transcript.plain_text())
-            pipe.send_text("hello there" + ENTER)
-            wait_for(lambda: "Hi." in screen.transcript.plain_text())
-            mode(screen, "input")
-            pipe.send_text("/exit" + ENTER)
-
-        with sandbox(client=ScriptedClient([text("Hi.")]), approval=RecordingApproval()):
-            shown, screen = fullscreen(program.main._session, script)
-            self.assertIsNone(ui.view.SCREEN)                      # the classic console is back afterwards
-            self.assertNotIn("hello there", output())
-        self.assertIn(" ▌ hello there", shown)                # the user's message is the marked one
-        self.assertNotIn("You\n", shown)
-        self.assertNotIn("  Eustace\n", shown)                # the reply has no label
-        self.assertIn("\n  Hi.", shown)
-        self.assertNotIn("╭", shown.split("hello there")[1])  # and no box
-        self.assertIn("Goodbye", shown)
-
     def test_main_uses_the_view_on_a_real_console_and_the_plain_prompt_otherwise(self):
         ran = []
         with sandbox(), mock.patch.object(service.client, "_init_client", lambda: None), \
@@ -148,153 +179,6 @@ class FullScreenSessionTests(unittest.TestCase):
                     cli.main()
                 self.assertEqual(ran.pop(), shown)
 
-    def test_tool_approval_menu_and_details_toggle(self):
-        client = ScriptedClient([call("write_file", json.dumps({"path": "a.txt", "content": "x"}), id="w")], [text("Saved.")])
-
-        def script(pipe, screen):
-            mode(screen, "input")
-            pipe.send_text("make a file" + ENTER)
-            mode(screen, "menu")
-            self.assertEqual(screen._request["question"], "Do you want to proceed?")
-            pipe.send_text(ENTER)                       # nothing is highlighted yet: Enter alone must not approve
-            time.sleep(0.15)
-            self.assertEqual(screen.mode, "menu")
-            pipe.send_text("1")
-            wait_for(lambda: screen._request.get("index") == 0)
-            pipe.send_text(ENTER)
-            wait_for(lambda: "Saved." in screen.transcript.plain_text())
-            mode(screen, "input")
-            hidden = "\n".join("".join(t for _, t in row) for row in screen.transcript.visible(False))
-            self.assertNotIn('write_file {"path"', hidden)
-            pipe.send_text(CTRL_O)
-            wait_for(lambda: screen.details)
-            shown = "\n".join("".join(t for _, t in row) for row in screen.transcript.visible(True))
-            self.assertIn('write_file {"path": "a.txt"', shown)
-            pipe.send_text(CTRL_D)
-
-        with sandbox(client=client) as (ws, _):
-            fullscreen(program.main._session, script)
-            self.assertTrue(os.path.exists(os.path.join(ws, "a.txt")))
-
-    def test_escape_denies_a_menu_and_stops_a_reply(self):
-        gate = threading.Event()
-
-        class SlowClient(ScriptedClient):
-            def _create(self, **kwargs):
-                first = not self.requests
-                stream = super()._create(**kwargs)
-                if first:
-                    def slow():
-                        gate.wait(5)   # the reply is "on its way" until the test has pressed Esc
-                        time.sleep(0.3)
-                        yield from stream
-                    return slow()
-                return stream
-
-        client = SlowClient([text("never shown")], [call("write_file", json.dumps({"path": "b.txt", "content": "x"}), id="w")],
-                            [text("Okay, not saved.")])
-
-        def script(pipe, screen):
-            mode(screen, "input")
-            pipe.send_text("long one" + ENTER)
-            wait_for(lambda: screen.status is not None)
-            pipe.send_text(ESC)
-            gate.set()
-            wait_for(lambda: "Stopped by user" in screen.transcript.plain_text())
-            mode(screen, "input")
-            pipe.send_text("save b" + ENTER)
-            mode(screen, "menu")
-            pipe.send_text(ESC)
-            wait_for(lambda: "Okay, not saved." in screen.transcript.plain_text())
-            mode(screen, "input")
-            pipe.send_text(CTRL_D)
-
-        with sandbox(client=client) as (ws, _):
-            shown, _screen = fullscreen(program.main._session, script)
-            self.assertFalse(os.path.exists(os.path.join(ws, "b.txt")))
-        self.assertNotIn("never shown", shown)
-
-    def test_typed_questions_and_free_text_use_the_docked_line(self):
-        answers = {}
-
-        def session():
-            core.term.console.print("  Trust this? (y/N): ", end="")
-            answers["typed"] = ui.view._typed()
-            answers["line"] = ui.widgets._ask_line("What instead? ")
-            answers["menu"] = ui.widgets._ask_menu("Pick", [("a", "First"), ("b", "Second")])
-            answers["ask"] = toolset.web.ask_user("Who is it for?", ["Just me", "My supervisor"])
-
-        def script(pipe, screen):
-            mode(screen, "line")
-            self.assertIn("Trust this? (y/N):", screen.transcript.plain_text())   # shown before its newline arrives
-            pipe.send_text("y" + ENTER)
-            wait_for(lambda: screen.mode == "line" and screen._request.get("prompt") == "What instead? ")
-            pipe.send_text("use the template" + ENTER)
-            mode(screen, "menu")
-            pipe.send_text(DOWN + DOWN)
-            wait_for(lambda: screen._request.get("index") == 1)
-            pipe.send_text(ENTER)
-            wait_for(lambda: screen.mode == "menu" and screen._request["question"] == "Who is it for?")
-            pipe.send_text("2")
-            wait_for(lambda: screen._request.get("index") == 1)
-            pipe.send_text(ENTER)
-
-        with sandbox():
-            fullscreen(session, script)
-        self.assertEqual(answers, {"typed": "y", "line": "use the template", "menu": "b",
-                                   "ask": "The user answered: My supervisor"})
-
-    def test_ctrl_c_clears_the_box_then_interrupts_and_shift_tab_switches_mode(self):
-        seen = {}
-
-        def session():
-            try:
-                ui.commands._read_user_input([])
-            except KeyboardInterrupt:
-                seen["interrupted"] = True
-            seen["mode"] = security.permissions.PERMISSION_MODE
-            seen["text"] = ui.commands._read_user_input([])
-
-        def script(pipe, screen):
-            mode(screen, "input")
-            pipe.send_text("half a thought")
-            wait_for(lambda: screen.input_buf.text == "half a thought")
-            pipe.send_text(CTRL_C)
-            wait_for(lambda: screen.input_buf.text == "")
-            pipe.send_text(SHIFT_TAB)
-            wait_for(lambda: security.permissions.PERMISSION_MODE == "auto")
-            self.assertIn("AUTO", "".join(t for _, t in screen._bar_text()))
-            pipe.send_text(CTRL_C)
-            wait_for(lambda: seen.get("interrupted"))
-            mode(screen, "input")
-            pipe.send_text("line one\\" + ENTER + "line two" + ENTER)
-
-        with sandbox():
-            fullscreen(session, script)
-        self.assertEqual(seen, {"interrupted": True, "mode": "auto", "text": "line one\nline two"})
-
-    def test_scrolling_back_and_the_newest_line_stays_in_view(self):
-        def session():
-            for n in range(200):
-                core.term.console.print(f"line {n}")
-            ui.commands._read_user_input([])
-
-        def script(pipe, screen):
-            mode(screen, "input")
-            time.sleep(0.2)
-            body = "".join(t for _, t in screen._body_text())
-            self.assertTrue(body.rstrip().endswith("line 199"))
-            pipe.send_text(PAGE_UP + PAGE_UP)
-            wait_for(lambda: screen.scroll > 0)
-            self.assertNotIn("line 199", "".join(t for _, t in screen._body_text()))
-            self.assertIn("Scrolled back", "".join(t for _, t in screen._hint_text()))
-            pipe.send_text(PAGE_DOWN + PAGE_DOWN + PAGE_DOWN)
-            wait_for(lambda: screen.scroll == 0)
-            pipe.send_text("x" + ENTER)
-
-        with sandbox():
-            fullscreen(session, script)
-
     def test_a_failure_in_the_session_closes_the_view_and_surfaces(self):
         def session():
             raise RuntimeError("boom")
@@ -303,22 +187,6 @@ class FullScreenSessionTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "boom"):
                 fullscreen(session, lambda pipe, screen: None)
             self.assertIsNone(ui.view.SCREEN)
-
-    def test_the_transcript_keeps_colors_caps_its_length_and_tags_details(self):
-        with sandbox(), bare_screen() as screen:
-            screen.console.print("[bold red]alert[/bold red] plain")
-            styles = [style for style, _ in screen.transcript.lines[-1][1]]
-            self.assertTrue(any("bold" in s for s in styles))
-            saved, ui.view.SCREEN = ui.view.SCREEN, screen
-            saved_console, core.term.console = core.term.console, screen.console
-            try:
-                ui.view._detail("secret detail")
-            finally:
-                ui.view.SCREEN, core.term.console = saved, saved_console
-            self.assertEqual(screen.transcript.lines[-1][0], "detail")
-            for n in range(ui.screen.MAX_TRANSCRIPT_LINES + 50):
-                screen.transcript.write(f"{n}\n")
-            self.assertEqual(len(screen.transcript.lines), ui.screen.MAX_TRANSCRIPT_LINES)
 
     def test_a_narrow_window_keeps_the_key_indicator(self):
         with sandbox(), bare_screen() as screen:
@@ -563,7 +431,7 @@ class SidePanelTests(unittest.TestCase):
         security.checkpoints._ACTIVITY.update(self.saved[1])
 
     def side(self, screen):
-        return "".join(t for _, t in screen._side_text())
+        return side_text(screen)
 
     def test_it_shows_progress_documents_and_changes_and_hides_when_narrow_or_empty(self):
         with sandbox(), bare_screen() as screen:
@@ -575,8 +443,8 @@ class SidePanelTests(unittest.TestCase):
             self.assertFalse(screen.side_shown())                      # not on the start screen
             screen.started = True                                      # the first request was sent
             self.assertFalse(screen.side_shown())                      # 2.21.1: and not while it has nothing to show
-            self.assertEqual(screen._side_text(), [])
-            self.assertEqual(screen.body_size()[0], 123)               # the conversation has the whole width
+            self.assertEqual(side_text(screen), "")
+            self.assertEqual(screen.body_size()[0], 122)               # the conversation has the whole width, less its scrollbar and a spare column
             screen.started = False
             toolset.plan.set_tasks([{"text": "Read the three reports", "status": "done"},
                            {"text": "Write a summary that is long enough to need a second line here", "status": "in_progress"}])
@@ -590,14 +458,14 @@ class SidePanelTests(unittest.TestCase):
             self.assertIn("notes.docx", shown)
             self.assertIn("Summary.docx new", shown)
             self.assertIn("roster.xlsx\n", shown)
-            self.assertTrue(all(cell_len(line) <= ui.screen.SIDE_PANEL_WIDTH for line in shown.splitlines()))
-            self.assertEqual(screen.body_size()[0], 124 - ui.screen.SIDE_PANEL_WIDTH - 2)   # Rich draws beside it, not under
+            self.assertTrue(all(cell_len(line) <= tv.SIDE_PANEL_WIDTH for line in shown.splitlines()))
+            self.assertEqual(screen.body_size()[0], 124 - tv.SIDE_PANEL_WIDTH - 3)   # Rich draws beside it, not under
             screen.side = False                                                       # Ctrl+B
             self.assertFalse(screen.side_shown())
             screen.side = True
             screen._size = lambda: Narrow
             self.assertFalse(screen.side_shown())
-            self.assertEqual(screen.body_size()[0], 89)
+            self.assertEqual(screen.body_size()[0], 88)
 
     def test_a_request_records_what_it_read_and_changed_and_the_next_one_starts_clean(self):
         client = ScriptedClient(
@@ -625,7 +493,7 @@ class SidePanelTests(unittest.TestCase):
                 toolset.plan.update_tasks([{"text": "Read them", "status": "done"}, {"text": "Write it", "status": "in_progress"}])
             finally:
                 ui.view.SCREEN, core.term.console = saved, saved_console
-            shown = screen.transcript.plain_text()
+            shown = screen.plain_text()
             self.assertIn("❯ Write it", shown)
             self.assertNotIn("Progress 1/2", shown)
 
@@ -647,7 +515,7 @@ class SidePanelTests(unittest.TestCase):
             self.assertIn(" 1 Send the trip report to Maj\n   Smith before Friday at noon\n 2 Book travel\n ✓ Call the clinic\n", shown)
             self.assertTrue(shown.endswith("Call the clinic\n"))
             self.assertFalse(shown.startswith("\n"))
-            self.assertTrue(all(cell_len(line) <= ui.screen.SIDE_PANEL_WIDTH for line in shown.splitlines()))
+            self.assertTrue(all(cell_len(line) <= tv.SIDE_PANEL_WIDTH for line in shown.splitlines()))
             toolset.todo.change_todos("done", numbers=[1, 2])
             self.assertIn("YOUR LIST · ALL DONE", self.side(screen))
 
@@ -717,7 +585,7 @@ class SidePanelTests(unittest.TestCase):
                 self.assertRegex(last, r"^ and \d+ more · /todo$")
                 listed = shown.split("YOUR LIST")[1].count("A thing")
                 self.assertEqual(int(last.split()[1]), 40 - listed)
-                self.assertTrue(all(cell_len(line) <= ui.screen.SIDE_PANEL_WIDTH for line in shown.splitlines()))
+                self.assertTrue(all(cell_len(line) <= tv.SIDE_PANEL_WIDTH for line in shown.splitlines()))
             # a plan and a request's files above it: the files give room before the list goes under its few rows
             class Short: rows, columns = 24, 124
             screen._size = lambda: Short
@@ -728,7 +596,7 @@ class SidePanelTests(unittest.TestCase):
             self.assertIn("and 7 earlier", shown)
             self.assertNotIn("out6.docx", shown)
             self.assertIn("out7.docx", shown)
-            self.assertGreaterEqual(shown.split("YOUR LIST")[1].count("\n"), ui.screen.SIDE_TODO_MIN_ROWS - 1)
+            self.assertGreaterEqual(shown.split("YOUR LIST")[1].count("\n"), tv.SIDE_TODO_MIN_ROWS - 1)
             self.assertTrue(shown.endswith(" 3 A thing to do that takes mo…\n and 37 more · /todo\n"))
             self.assertEqual(shown.count("\n"), Short.rows - 3)
             toolset.plan.set_tasks([{"text": f"Step {n}", "status": "pending"} for n in range(1, 13)])   # a plan that leaves no room for both
@@ -759,7 +627,7 @@ class SidePanelTests(unittest.TestCase):
                     toolset.todo.update_todo_list("add", items=["Call the clinic", "Book travel"])
                 finally:
                     ui.view.SCREEN, core.term.console = saved, saved_console
-                shown = screen.transcript.plain_text()
+                shown = screen.plain_text()
                 self.assertIn("✓ Your list · Added: 2 items", shown)
                 self.assertEqual("2 Book travel" in shown, not panel)
                 self.assertEqual("Your list · 2 to do" in shown, not panel)
@@ -769,7 +637,6 @@ class PlainCardTests(unittest.TestCase):
     """Approval and result cards in the full-screen view."""
 
     def card(self, ws, context, title, detail="", diff=""):
-        from prompt_toolkit.input import create_pipe_input
         with bare_screen() as screen:
             saved, saved_console = ui.view.SCREEN, core.term.console
             ui.view.SCREEN, core.term.console = screen, screen.console
@@ -779,7 +646,7 @@ class PlainCardTests(unittest.TestCase):
                 cut = handler._plain_card(title, detail, diff)
             finally:
                 ui.view.SCREEN, core.term.console = saved, saved_console
-            return screen.transcript.plain_text(), cut, "\n".join("".join(t for _, t in row) for row in screen.transcript.visible(False))
+            return screen.plain_text(), cut, shown_text(screen)
 
     def test_a_line_that_looks_like_a_diff_header_is_shown_and_a_long_one_is_marked_cut(self):
         with sandbox() as (ws, _):
@@ -884,7 +751,7 @@ class PlainCardTests(unittest.TestCase):
                     toolset.textio.write_file("tool.ps1", "x")
                     security.checkpoints._finalize_checkpoints(security.checkpoints._TURN["id"])
                     security.checkpoints._print_result_card(security.checkpoints._TURN["id"])
-                    shown = screen.transcript.plain_text()
+                    shown = screen.plain_text()
                     self.assertIn("Saved", shown)
                     self.assertIn("Summary.txt", shown)
                     self.assertIn("New · in", shown)
@@ -899,7 +766,7 @@ class PlainCardTests(unittest.TestCase):
                     self.assertEqual(opened, [os.path.join(ws, "Summary.txt")])
                     security.checkpoints._cmd_open({}, "tool")                  # a script is never launched
                     self.assertEqual(len(opened), 1)
-                    self.assertIn("only opens documents", screen.transcript.plain_text())
+                    self.assertIn("only opens documents", screen.plain_text())
                     security.checkpoints._cmd_show({}, "2")
                     self.assertEqual(opened[-1], ws)
                 finally:
@@ -975,15 +842,6 @@ class RegressionsFromTheFirstRealRunTests(unittest.TestCase):
             self.assertIn("Hello!", output())
             self.assertNotIn("Try again", output())
 
-    def test_the_slash_list_descriptions_have_no_background_of_their_own(self):
-        from prompt_toolkit.styles import Style, merge_styles, default_ui_style
-        style = merge_styles([default_ui_style(), Style.from_dict(ui.screen._FS_STYLE)])
-        meta = style.get_attrs_for_style_str("class:pick.meta")
-        self.assertFalse(meta.bgcolor)                          # "menu.meta" inherited gray from prompt_toolkit's own menus
-        self.assertTrue(meta.color)
-        self.assertTrue(style.get_attrs_for_style_str("class:pick.current").bgcolor)
-        self.assertFalse(any(key.startswith("menu") for key in ui.widgets._UI_STYLE))
-
     def test_the_top_bar_shows_auto_only_in_auto_mode(self):
         with sandbox(), bare_screen() as screen:
             class Wide: rows, columns = 36, 124
@@ -1010,40 +868,35 @@ class ThemeTests(unittest.TestCase):
         return (hi + 0.05) / (lo + 0.05)
 
     def test_every_text_color_is_readable_on_both_grounds_and_none_is_harsh(self):
-        grounds = (ui.screen.THEME["ground"], ui.screen.THEME["panel"])
-        for name, color in ui.screen.THEME.items():
+        grounds = (ui.theme.THEME["ground"], ui.theme.THEME["panel"])
+        for name, color in ui.theme.THEME.items():
             if name in ("ground", "panel", "line"):
                 continue
             for ground in grounds:
                 ratio = self.contrast(color, ground)
                 self.assertGreaterEqual(ratio, 4.5, f"{name} on {ground}: {ratio:.1f}")   # WCAG AA for body text
                 self.assertLessEqual(ratio, 15.5, f"{name} on {ground} is harsher than the theme means to be")
-        self.assertGreaterEqual(self.contrast(ui.screen.THEME["text"], ui.screen.THEME["ground"]), 10)
-        self.assertLess(self.contrast(ui.screen.THEME["ground"], "#000000"), 1.3)           # off-black, not gray
-        self.assertGreater(self.contrast(ui.screen.THEME["panel"], ui.screen.THEME["ground"]), 1.05)
+        self.assertGreaterEqual(self.contrast(ui.theme.THEME["text"], ui.theme.THEME["ground"]), 10)
+        self.assertLess(self.contrast(ui.theme.THEME["ground"], "#000000"), 1.3)           # off-black, not gray
+        self.assertGreater(self.contrast(ui.theme.THEME["panel"], ui.theme.THEME["ground"]), 1.05)
 
     def test_no_style_depends_on_the_consoles_own_sixteen_colors(self):
-        for key, value in ui.screen._FS_STYLE.items():
+        for key, value in ui.theme._FS_STYLE.items():
             if key in ui.widgets._UI_STYLE and key not in ("frame.border", "prompt", "status", "question", "pick.current", "pick.meta",
                                                     "current", "auto", "admin", "flash"):
                 continue
             self.assertNotIn("ansi", value, key)
 
     def test_rich_colors_and_dim_become_exact_theme_colors(self):
-        soft = ui.screen._soften_style
-        self.assertEqual(soft("ansiyellow bold"), f"{ui.screen.THEME['yellow']} bold")       # PowerShell's "dark yellow" is nearly white
-        self.assertEqual(soft("dim"), ui.screen.THEME["dim"])                               # the console ignores "dim"
-        self.assertEqual(soft("ansigreen dim"), ui.screen.THEME["dim_green"])
-        self.assertEqual(soft("bold"), f"bold {ui.screen.THEME['strong']}")
-        self.assertEqual(soft("ansicyan bg:ansiblack bold"), f"{ui.screen.THEME['cyan']} bg:{ui.screen.THEME['panel']} bold")
+        soft = ui.theme._soften_style
+        self.assertEqual(soft("ansiyellow bold"), f"{ui.theme.THEME['yellow']} bold")       # PowerShell's "dark yellow" is nearly white
+        self.assertEqual(soft("dim"), ui.theme.THEME["dim"])                               # the console ignores "dim"
+        self.assertEqual(soft("ansigreen dim"), ui.theme.THEME["dim_green"])
+        self.assertEqual(soft("bold"), f"bold {ui.theme.THEME['strong']}")
+        self.assertEqual(soft("ansicyan bg:ansiblack bold"), f"{ui.theme.THEME['cyan']} bg:{ui.theme.THEME['panel']} bold")
         self.assertEqual(soft("#ffc1c5 bg:#4a1519"), "#ffc1c5 bg:#4a1519")           # exact colors pass through
         self.assertEqual(soft(""), "")
         self.assertEqual(soft("italic underline"), "italic underline")
-        with sandbox(), bare_screen() as screen:
-            screen.console.print("[dim]quiet[/dim] [bold yellow]loud[/bold yellow]")
-            styles = " ".join(style for style, _ in screen.transcript.lines[-1][1])
-        self.assertNotIn("ansi", styles)
-        self.assertNotIn("dim", styles)
 
     def test_the_version_sits_at_the_bottom_right_in_every_mode(self):
         with sandbox(), bare_screen() as screen:
@@ -1063,18 +916,6 @@ class ThemeTests(unittest.TestCase):
             screen._size = lambda: Tiny
             self.assertLessEqual(cell_len("".join(t for _, t in screen._hint_text())), 14)
 
-    def test_the_theme_setting(self):
-        with sandbox():
-            self.assertEqual(ui.screen.get_theme(), "soft")
-            core.config._update_config(theme="Console")
-            self.assertEqual(ui.screen.get_theme(), "console")
-            with bare_screen() as screen:                      # builds without painting its own ground
-                self.assertTrue(screen.app is not None)
-            core.config._update_config(theme=7)
-            self.assertEqual(ui.screen.get_theme(), "soft")
-
-
-
 class SecondLookTests(unittest.TestCase):
     """Defects found by going over 2.0 again after its first real run."""
 
@@ -1091,8 +932,8 @@ class SecondLookTests(unittest.TestCase):
                                {"text": "one two three four five six seven eight nine ten eleven twelve", "status": "pending"}])
                 security.checkpoints._ACTIVITY.update(using=["日本語のとても長いファイル名のレポート最終版.docx"], changed=[("/x/" + "長" * 40 + ".docx", False)])
                 self.assertLessEqual(cell_len("".join(t for _, t in screen._bar_text())), 110)
-                side = "".join(t for _, t in screen._side_text())
-                self.assertLessEqual(max(cell_len(line) for line in side.splitlines()), ui.screen.SIDE_PANEL_WIDTH)
+                side = side_text(screen)
+                self.assertLessEqual(max(cell_len(line) for line in side.splitlines()), tv.SIDE_PANEL_WIDTH)
                 self.assertIn("…", side)
         finally:
             toolset.plan.set_tasks(saved[0])
@@ -1110,19 +951,8 @@ class SecondLookTests(unittest.TestCase):
             for rows, columns in ((5, 20), (3, 10), (1, 1), (40, 300)):
                 size = type("S", (), {"rows": rows, "columns": columns})
                 screen._size = lambda size=size: size
-                for part in (screen._bar_text, screen._hint_text, screen._body_text, screen._side_text, screen._menu_text):
+                for part in (screen._bar_text, screen._hint_text, lambda: side_text(screen)):
                     part()
-            screen._side_text = lambda: 1 / 0
-            screen._build()                                          # the layout wraps each part when it is built
-            from prompt_toolkit.layout.containers import Window
-            from prompt_toolkit.layout import walk
-            drawn = []
-            for window in walk(screen.app.layout.container):
-                control = getattr(window, "content", None)
-                text_fn = getattr(control, "text", None)
-                if callable(text_fn):
-                    drawn.append("".join(t for _, t, *_ in text_fn()))
-            self.assertTrue(any("could not be drawn: ZeroDivisionError" in d for d in drawn))
 
     def test_open_knows_the_file_in_the_classic_layout_too(self):
         opened = []
@@ -1190,78 +1020,23 @@ class PolishTests(unittest.TestCase):
     def rows(self, parts):
         return "".join(t for _, t, *_ in parts).split("\n")   # a choice also carries its click handler
 
-    def test_a_long_question_wraps_beside_the_side_panel_and_loses_nothing(self):
-        from prompt_toolkit.data_structures import Size
-        question = "Got it. " + "Does your office have a Word template for it, or should we use the standard layout? " * 3
-        options = [("a", "Yes, I'll point you to the template"), ("b", "No, " + "use the standard Tongue and Quill layout " * 4)]
-        with sandbox(), bare_screen() as screen:
-            screen.started = True
-            for columns, panel in ((140, True), (80, False), (30, False)):
-                screen._size = lambda c=columns: Size(rows=40, columns=c)
-                screen._request = {"question": question, "options": options, "index": 1}
-                self.assertEqual(screen.side_shown(), panel)
-                room = columns - (ui.screen.SIDE_PANEL_WIDTH + 1 if panel else 0)
-                rows = self.rows(screen._menu_text())
-                self.assertTrue(all(cell_len(r) <= room for r in rows), (columns, rows))
-                said = " ".join(" ".join(rows).split())
-                self.assertIn(" ".join(question.split()), said)
-                self.assertIn("use the standard Tongue and Quill layout " * 3, said)
-                self.assertEqual(sum("❯" in r for r in rows), 1)   # the mark sits on the choice's first row only
-
-    def test_the_side_panel_stands_beside_the_question_and_the_input_box(self):
-        from prompt_toolkit.layout.containers import VSplit, HSplit
-        with sandbox(), bare_screen() as screen:
-            root = screen.app.layout.container
-            columns = [c for c in root.children if isinstance(c, VSplit)]
-            self.assertEqual(len(columns), 1)
-            left = columns[0].children[0]
-            self.assertIsInstance(left, HSplit)
-            inside = list(cli_walk(left))
-            self.assertIn(screen.body, inside)
-            self.assertIn(screen.editor, inside)
-            self.assertIn(screen.line, inside)
-            self.assertNotIn(screen.editor, [w for c in root.children if c is not columns[0] for w in cli_walk(c)])
-
-    def test_ctrl_v_pastes_the_clipboard_into_the_box_without_sending(self):
-        sent = []
-        client = ScriptedClient([text("Read it.")])
-
-        def script(pipe, screen):
-            mode(screen, "input")
-            pipe.send_text("Summarize: ")
-            pipe.send_text(CTRL_V)
-            wait_for(lambda: "line two" in screen.input_buf.text)
-            sent.append(screen.input_buf.text)
-            self.assertEqual(client.requests, [])       # pasting is not sending
-            pipe.send_text(ENTER)
-            wait_for(lambda: "Read it." in screen.transcript.plain_text())
-            mode(screen, "input")
-            pipe.send_text("/exit" + ENTER)
-
-        with sandbox(client=client):
-            toolset.desktop._clipboard_text_raw = lambda: "line one\r\nline two\x1b[31m\x00\ttabbed"
-            fullscreen(program.main._session, script)
-        self.assertEqual(sent, ["Summarize: line one\nline two[31m\ttabbed"])
-        self.assertIn("line two[31m", json.dumps(client.requests[0]["messages"]))
-
     def test_paste_says_why_when_there_is_nothing_to_paste_and_caps_a_huge_one(self):
-        from prompt_toolkit.buffer import Buffer
         with sandbox():
-            buf = Buffer(multiline=True)
+            buf = Typed()
             for clip, word in ((None, "Could not read"), ("", "no text"), (" \r\n ", "no text")):
                 toolset.desktop._clipboard_text_raw = lambda c=clip: c
-                self.assertIn(word, ui.screen._paste_clipboard(buf))
+                self.assertIn(word, tv._paste_clipboard(buf))
                 self.assertEqual(buf.text, "")
             def broken():
                 raise OSError("clipboard busy")
             toolset.desktop._clipboard_text_raw = broken
-            self.assertIn("Could not read", ui.screen._paste_clipboard(buf))
-            toolset.desktop._clipboard_text_raw = lambda: "x" * (ui.screen.MAX_PASTE_CHARS + 5)
-            self.assertIn("first 100,000", ui.screen._paste_clipboard(buf))
-            self.assertEqual(len(buf.text), ui.screen.MAX_PASTE_CHARS)
-            line = Buffer(multiline=False)
+            self.assertIn("Could not read", tv._paste_clipboard(buf))
+            toolset.desktop._clipboard_text_raw = lambda: "x" * (tv.MAX_PASTE_CHARS + 5)
+            self.assertIn("first 100,000", tv._paste_clipboard(buf))
+            self.assertEqual(len(buf.text), tv.MAX_PASTE_CHARS)
+            line = Typed()
             toolset.desktop._clipboard_text_raw = lambda: "C:\\Users\\cole\\a file.docx\r\n"
-            self.assertEqual(ui.screen._paste_clipboard(line, one_line=True), "")
+            self.assertEqual(tv._paste_clipboard(line, one_line=True), "")
             self.assertEqual(line.text, "C:\\Users\\cole\\a file.docx")
 
     def test_ctrl_v_in_a_typed_answer_stays_on_one_line(self):
@@ -1273,7 +1048,7 @@ class PolishTests(unittest.TestCase):
         def script(pipe, screen):
             mode(screen, "line")
             pipe.send_text(CTRL_V)
-            wait_for(lambda: screen.line_buf.text)
+            wait_for(lambda: screen.line.value)
             pipe.send_text(ENTER)
 
         with sandbox():
@@ -1296,221 +1071,9 @@ class PolishTests(unittest.TestCase):
                 self.assertTrue(rows[0].rstrip().endswith("…" if width < 140 else ")"))
 
 
-def cli_walk(container):
-    from prompt_toolkit.layout import walk
-    return walk(container)
-
-
-class ReflowTests(unittest.TestCase):
-    """The conversation is drawn again when its width changes, so nothing is cut off by the side panel and
-    nothing stays wrapped for a window size that is gone."""
-
-    LONG = "The quarterly report covers travel, training, and equipment, and it runs long enough to wrap twice. " * 2
-
-    def say(self, screen):
-        from rich.markdown import Markdown
-        from rich.padding import Padding
-        from rich.panel import Panel
-        from rich.table import Table
-        c = screen.console
-        c.print(f"  [bold]{self.LONG}[/bold]")
-        c.print(Padding(Markdown(f"# Heading\n\n{self.LONG}\n\n- one\n- {self.LONG}\n\n```\ncode stays as it is\n```"), (0, 0, 0, 2)))
-        c.print(Panel(self.LONG, title="Save this file?", border_style="yellow"))
-        table = Table("Name", "What it does")
-        table.add_row("/memo", self.LONG)
-        c.print(table)
-        c.print("    [cyan]/briefing[/cyan] [dim]" + self.LONG + "[/dim]", no_wrap=True, overflow="ellipsis")
-        screen.transcript.tag = "detail"
-        c.print("[dim]" + self.LONG + "[/dim]")
-        screen.transcript.tag = None
-        c.print("日本語の長い文章です。" * 12)
-        c.print()
-
-    def sized(self, screen, columns):
-        from prompt_toolkit.data_structures import Size
-        screen._size = lambda: Size(rows=40, columns=columns)
-
-    def settle(self, screen):
-        screen._body_text()
-        screen._width_since = 0
-        screen._body_text()
-
-    def test_a_new_width_gives_exactly_what_printing_at_that_width_gives(self):
-        for first, then in ((150, 90), (90, 150), (150, 40), (60, 61)):
-            with sandbox(), bare_screen() as resized, bare_screen() as direct:
-                resized.side = direct.side = False
-                self.sized(resized, first)
-                self.say(resized)
-                self.sized(resized, then)
-                self.settle(resized)
-                self.sized(direct, then)
-                self.say(direct)
-                self.assertEqual(resized.transcript.lines, direct.transcript.lines, (first, then))
-                self.assertFalse(resized.transcript.stale(resized.body_size()[0]))
-                self.assertEqual(resized.transcript._count, len(resized.transcript.lines))
-                for _, row in resized.transcript.lines:
-                    self.assertLessEqual(cell_len("".join(t for _, t in row)), then - 1)
-
-    def test_the_side_panel_arriving_rewraps_what_was_already_there(self):
-        with sandbox(), bare_screen() as screen:
-            self.sized(screen, 140)
-            self.assertFalse(screen.side_shown())
-            screen.console.print("    " + self.LONG)
-            before = screen.transcript.plain_text()
-            security.checkpoints._ACTIVITY.update(using=["notes.docx"], changed=[])   # the panel has something to show
-            self.assertTrue(screen.side_shown())
-            self.settle(screen)
-            after = screen.transcript.plain_text()
-            self.assertNotEqual(before, after)
-            self.assertEqual(" ".join(after.split()), " ".join(before.split()))   # every word is still there
-            room = 140 - ui.screen.SIDE_PANEL_WIDTH - 1
-            self.assertTrue(all(cell_len(r) < room for r in after.splitlines()))
-
-    def test_a_drag_is_redrawn_once_it_stops(self):
-        with sandbox(), bare_screen() as screen:
-            screen.side = False
-            self.sized(screen, 150)
-            screen.console.print(self.LONG)
-            screen._body_text()
-            drawn = []
-            saved, ui.screen._printed_at = ui.screen._printed_at, lambda source, width: drawn.append(width) or saved(source, width)
-            try:
-                for columns in range(149, 100, -1):   # every step of a drag
-                    self.sized(screen, columns)
-                    screen._body_text()
-                self.assertEqual(drawn, [])
-                screen._width_since -= 2 * ui.screen.RESIZE_SETTLE_SECONDS   # the window has been still for a while
-                screen._body_text()
-                screen._body_text()
-                self.assertEqual(drawn, [100])
-            finally:
-                ui.screen._printed_at = saved
-
-    def test_prompts_mid_line_raw_writes_and_failures_keep_what_they_drew(self):
-        with sandbox(), bare_screen() as screen:
-            screen.side = False
-            self.sized(screen, 120)
-            c = screen.console
-            c.print("[bold yellow]Choice (y/n):[/bold yellow] ", end="")
-            c.print("y")
-            screen.transcript.write("raw line\n")
-            c.print(self.LONG)
-
-            class Fragile:
-                drawn = 0
-                def __rich__(self):
-                    Fragile.drawn += 1
-                    if Fragile.drawn > 1:
-                        raise RuntimeError("only once")
-                    return "fragile but shown"
-            c.print(Fragile())
-            self.sized(screen, 70)
-            self.settle(screen)
-            shown = screen.transcript.plain_text().splitlines()
-            self.assertEqual(shown[0], "Choice (y/n): y")
-            self.assertEqual(shown[1], "raw line")
-            self.assertEqual(shown[-1], "fragile but shown")
-            self.assertGreater(len(shown), 5)   # the long line was wrapped again
-            self.settle(screen)                 # and a failed entry is not tried at every draw
-            self.assertEqual(Fragile.drawn, 2)
-
-    def test_the_cap_drops_the_oldest_and_a_resize_never_brings_it_back(self):
-        with sandbox(), bare_screen() as screen:
-            screen.side = False
-            self.sized(screen, 120)
-            for n in range(ui.screen.MAX_TRANSCRIPT_LINES + 300):
-                screen.console.print(f"line {n} " + "word " * 15)
-            t = screen.transcript
-            self.assertEqual(len(t.lines), ui.screen.MAX_TRANSCRIPT_LINES)
-            self.assertEqual(t._count, ui.screen.MAX_TRANSCRIPT_LINES)
-            self.assertIn("line 300 ", t.plain_text().splitlines()[0])
-            self.sized(screen, 40)
-            self.settle(screen)
-            self.assertEqual(len(t.lines), ui.screen.MAX_TRANSCRIPT_LINES)   # each line now takes several rows
-            self.assertEqual(t._count, ui.screen.MAX_TRANSCRIPT_LINES)
-            self.assertTrue(t.plain_text().splitlines()[-1].strip().endswith("word"))
-            self.assertIn(f"line {ui.screen.MAX_TRANSCRIPT_LINES + 299} ", t.plain_text())
-
-    def test_printing_and_resizing_at_once_lose_nothing(self):
-        with sandbox(), bare_screen() as screen:
-            screen.side = False
-            self.sized(screen, 120)
-            stop = threading.Event()
-            failures = []
-
-            def resize():
-                widths = [60, 150, 90, 120]
-                n = 0
-                while not stop.is_set():
-                    try:
-                        self.sized(screen, widths[n % 4])
-                        screen._width_since = 0
-                        screen._body_text()
-                        screen._width_since = 0
-                        screen._body_text()
-                    except BaseException as e:
-                        failures.append(e)
-                    n += 1
-            thread = threading.Thread(target=resize, daemon=True)
-            thread.start()
-            for n in range(300):
-                screen.console.print(f"[bold]item {n}[/bold] " + "word " * 25)
-                if n % 50 == 0:
-                    cli_detail(screen, f"detail {n}")
-            stop.set()
-            thread.join(5)
-            self.assertEqual(failures, [])
-            self.sized(screen, 100)
-            self.settle(screen)
-            said = " ".join(screen.transcript.plain_text().split())
-            self.assertEqual(said.count("item "), 300)
-            self.assertTrue(all(f"item {n} " in said for n in range(300)))
-            self.assertEqual(sum(tag == "detail" for tag, _ in screen.transcript.lines), 6)
-            self.assertLess(said.index("item 0 "), said.index("detail 0"))
-            self.assertLess(said.index("detail 0"), said.index("item 1 "))
-
-    def test_a_real_sitting_rewraps_while_it_runs(self):
-        from prompt_toolkit.data_structures import Size
-        client = ScriptedClient([text(self.LONG)])
-        seen = {}
-
-        def script(pipe, screen):
-            screen.side = False
-            screen._size = lambda: Size(rows=40, columns=150)
-            mode(screen, "input")
-            pipe.send_text("Tell me about the report" + ENTER)
-            wait_for(lambda: "wrap twice" in screen.transcript.plain_text())
-            mode(screen, "input")
-            wait_for(lambda: not screen.transcript.stale(149))
-            seen["wide"] = [r for r in screen.transcript.plain_text().splitlines() if "quarterly" in r]
-            screen._size = lambda: Size(rows=40, columns=50)
-            screen.invalidate()
-            wait_for(lambda: not screen.transcript.stale(49))
-            seen["narrow"] = screen.transcript.plain_text().splitlines()
-            pipe.send_text("/exit" + ENTER)
-
-        with sandbox(client=client):
-            fullscreen(program.main._session, script)
-        self.assertTrue(any(cell_len(r) > 100 for r in seen["wide"]))
-        self.assertTrue(all(cell_len(r) <= 49 for r in seen["narrow"]))
-        self.assertIn("Tell me about the report", "\n".join(seen["narrow"]))
-
-
-def cli_detail(screen, markup):
-    screen.transcript.tag = "detail"
-    try:
-        screen.console.print(markup)
-    finally:
-        screen.transcript.tag = None
-
-
 WHEEL_UP, WHEEL_DOWN = "\x1b[<64;5;5M", "\x1b[<65;5;5M"   # SGR mouse reports: one notch, over the conversation
 CTRL_UP, CTRL_DOWN, CTRL_HOME, CTRL_END = "\x1b[1;5A", "\x1b[1;5B", "\x1b[1;5H", "\x1b[1;5F"
 UP, HOME, END = "\x1b[A", "\x1b[H", "\x1b[F"
-
-
-def body(screen) -> str:
-    return "".join(t for _, t, *_ in screen._body_text())
 
 
 def hint(screen) -> str:
@@ -1526,152 +1089,12 @@ class ScrollingTests(unittest.TestCase):
     def tearDown(self):
         toolset.desktop._set_clipboard_text = self.saved
 
-    def test_the_wheel_scrolls_over_the_conversation_and_stops_at_the_newest(self):
-        def session():
-            for n in range(200):
-                core.term.console.print(f"line {n}")
-            ui.commands._read_user_input([])
-
-        def script(pipe, screen):
-            mode(screen, "input")
-            time.sleep(0.2)
-            self.assertTrue(screen.app.mouse_support())
-            pipe.send_text(WHEEL_UP)
-            wait_for(lambda: screen.scroll == ui.screen.WHEEL_LINES)
-            pipe.send_text(WHEEL_UP)
-            wait_for(lambda: screen.scroll == 2 * ui.screen.WHEEL_LINES)
-            self.assertTrue(body(screen).rstrip().endswith(f"line {199 - 2 * ui.screen.WHEEL_LINES}"))
-            self.assertIn("Scrolled back", hint(screen))
-            pipe.send_text(WHEEL_DOWN * 5)                     # past the newest stops there
-            wait_for(lambda: screen.scroll == 0)
-            self.assertTrue(body(screen).rstrip().endswith("line 199"))
-            pipe.send_text("x" + ENTER)
-
-        with sandbox():
-            fullscreen(session, script)
-
-    def test_ctrl_arrows_scroll_a_line_while_typing_and_ctrl_home_end_jump(self):
-        def session():
-            for n in range(200):
-                core.term.console.print(f"line {n}")
-            ui.commands._read_user_input([])
-
-        def script(pipe, screen):
-            mode(screen, "input")
-            pipe.send_text("draft")
-            pipe.send_text(CTRL_UP + CTRL_UP)
-            wait_for(lambda: screen.scroll == 2)
-            pipe.send_text(CTRL_DOWN)
-            wait_for(lambda: screen.scroll == 1)
-            pipe.send_text(CTRL_HOME)
-            wait_for(lambda: "line 0\n" in body(screen))
-            pipe.send_text(CTRL_END)
-            wait_for(lambda: screen.scroll == 0)
-            self.assertEqual(screen.input_buf.text, "draft")   # scrolling never touches what is being typed
-            pipe.send_text(ENTER)
-
-        with sandbox():
-            fullscreen(session, script)
-
-    def test_lines_that_arrived_before_the_first_scroll_key_do_not_push_the_view_back(self):
-        with sandbox(), bare_screen() as screen:
-            for n in range(150):
-                screen.console.print(f"line {n}")
-            body(screen)                       # drawn with 150 lines, at the newest
-            for n in range(150, 200):
-                screen.console.print(f"line {n}")
-            screen.scroll_by(2)                # the key lands before the next draw
-            body(screen)
-            self.assertEqual(screen.scroll, 2)
-            screen.console.print("line 200")   # from here on the lines being read stay put
-            body(screen)
-            self.assertEqual(screen.scroll, 3)
-
-    def test_while_eustace_works_plain_arrows_home_and_end_scroll(self):
-        go_on = threading.Event()
-
-        def session():
-            for n in range(200):
-                core.term.console.print(f"line {n}")
-            go_on.wait(10)
-
-        def script(pipe, screen):
-            wait_for(lambda: "line 199" in body(screen))
-            self.assertEqual(screen.mode, "busy")
-            pipe.send_text(UP)
-            wait_for(lambda: screen.scroll == 1)
-            self.assertIn("Up/Down", hint(screen))
-            pipe.send_text(HOME)
-            wait_for(lambda: "line 0\n" in body(screen))
-            pipe.send_text(END)
-            wait_for(lambda: screen.scroll == 0)
-            go_on.set()
-
-        with sandbox():
-            fullscreen(session, script)
-
-    def test_scrolled_back_the_lines_being_read_stay_put_while_new_ones_arrive(self):
-        from prompt_toolkit.data_structures import Size
-        with sandbox(), bare_screen() as screen:
-            screen._size = lambda: Size(rows=40, columns=100)
-            for n in range(100):
-                screen.console.print(f"line {n}")
-            screen._body_text()
-            screen.scroll_by(20)
-            before = body(screen)
-            for n in range(100, 130):
-                screen.console.print(f"line {n}")
-            self.assertEqual(body(screen), before)
-            self.assertNotIn("line 129", before)
-            screen.scroll = 0                                  # at the newest, new lines come into view
-            self.assertTrue(body(screen).rstrip().endswith("line 129"))
-            screen.console.print("line 130")
-            self.assertTrue(body(screen).rstrip().endswith("line 130"))
-
-    def test_a_click_highlights_a_choice_and_a_second_click_confirms_it(self):
-        from prompt_toolkit.mouse_events import MouseEvent, MouseEventType, MouseButton
-        from prompt_toolkit.data_structures import Point
-        click = lambda kind=MouseEventType.MOUSE_UP: MouseEvent(Point(0, 0), kind, MouseButton.LEFT, frozenset())
-        with sandbox(), bare_screen() as screen:
-            chosen = []
-            screen._ui_finish = chosen.append
-            screen.mode = "menu"
-            screen._request = {"question": "Go ahead?", "options": [("yes", "Yes"), ("no", "No")], "index": None}
-            handlers = {t.strip(): h for _, t, *h in screen._menu_text() if h}
-            self.assertEqual(set(handlers), {"1. Yes", "2. No"})
-            handlers["2. No"][0](click(MouseEventType.MOUSE_DOWN))   # only a release counts
-            self.assertIsNone(screen._request["index"])
-            handlers["2. No"][0](click())
-            self.assertEqual((screen._request["index"], chosen), (1, []))   # one click never chooses
-            handlers["1. Yes"][0](click())
-            self.assertEqual((screen._request["index"], chosen), (0, []))
-            handlers["1. Yes"][0](click())
-            self.assertEqual(chosen, ["yes"])
-
-    def test_the_mouse_can_be_switched_off_and_the_hints_follow(self):
-        from prompt_toolkit.data_structures import Size
-        with sandbox():
-            with bare_screen() as screen:
-                screen._size = lambda: Size(rows=40, columns=140)
-                screen.mode = "input"
-                self.assertTrue(screen.app.mouse_support())
-                self.assertIn("Wheel/PgUp", hint(screen))
-            with open(core.env.CONFIG_PATH, "w") as f:
-                json.dump({"mouse": False}, f)
-            with bare_screen() as screen:
-                screen._size = lambda: Size(rows=40, columns=140)
-                screen.mode = "input"
-                self.assertFalse(screen.app.mouse_support())
-                self.assertNotIn("Wheel", hint(screen))
-                self.assertIn("PgUp", hint(screen))
-
     def test_the_scrolled_back_row_fits_any_width_and_keeps_the_version(self):
-        from prompt_toolkit.data_structures import Size
         with sandbox(), bare_screen() as screen:
             screen.scroll = 5
             for columns in (140, 70, 30, 14):
                 for name in ("input", "busy", "menu", "line"):
-                    screen._size = lambda c=columns: Size(rows=40, columns=c)
+                    screen._size = lambda c=columns: NS(rows=40, columns=c)
                     screen.mode, screen._request = name, {"options": []}
                     row = hint(screen)
                     self.assertLessEqual(cell_len(row), columns, (columns, name, row))
@@ -1709,32 +1132,18 @@ class ScrollingTests(unittest.TestCase):
         ui.view._console_input_mode = lambda: 0x01F7          # Quick Edit (0x40) on, as the classic console ships
         ui.view._set_console_input_mode = modes.append
         try:
-            with sandbox():
-                fullscreen(lambda: None, lambda pipe, screen: None)
+            class Stub(tv._TextualView):
+                def run(self, work):
+                    pass
+
+            with sandbox(), mock.patch.object(ui.view, "_view_class", lambda: Stub):
+                ui.view._run_fullscreen(lambda: None)
                 with open(core.env.CONFIG_PATH, "w") as f:
                     json.dump({"mouse": False}, f)
-                fullscreen(lambda: None, lambda pipe, screen: None)
+                ui.view._run_fullscreen(lambda: None)
         finally:
             ui.view._console_input_mode, ui.view._set_console_input_mode = saved
         self.assertEqual(modes, [(0x01F7 | 0x80) & ~0x40, 0x01F7])   # and nothing at all with the mouse off
-
-    def test_a_click_in_the_conversation_leaves_typing_in_the_box(self):
-        seen = {}
-
-        def session():
-            core.term.console.print("hello")
-            seen["text"] = ui.commands._read_user_input([])
-
-        def script(pipe, screen):
-            mode(screen, "input")
-            pipe.send_text("ab")
-            pipe.send_text("\x1b[<0;5;3M\x1b[<0;5;3m")    # press and release over the conversation
-            pipe.send_text("c" + ENTER)
-
-        with sandbox():
-            fullscreen(session, script)
-        self.assertEqual(seen["text"], "abc")
-
 
 class PlainSymbolTests(unittest.TestCase):
     """In a classic console window whose font is not Eustace Mono, the view draws with characters every console
@@ -1767,27 +1176,25 @@ class PlainSymbolTests(unittest.TestCase):
             self.other_font()
             screen.console.print(Panel("the plan", box=box.ROUNDED))
             screen.console.print("  ✓ Approved")
-            shown = screen.transcript.plain_text()
+            shown = screen.plain_text()
             self.assertIn("┌", shown)
             self.assertIn("┘", shown)
             self.assertIn("√ Approved", shown)
             for missing in "╭╮╰╯✓":
                 self.assertNotIn(missing, shown)
 
-    def test_the_input_box_the_side_panel_and_the_menu_use_them_too(self):
+    def test_the_side_panel_uses_them_too(self):
         with sandbox(), bare_screen() as screen:
             self.other_font()
-            corners = {w.char() for w in screen.app.layout.find_all_windows() if callable(w.char)}
-            self.assertEqual(corners & set("╭╮╰╯┌┐└┘"), set("┌┐└┘"))
+            class Wide: rows, columns = 36, 124
+            screen._size = lambda: Wide
             toolset.plan.set_tasks([{"text": "Read the emails", "status": "done"}, {"text": "Write the briefing", "status": "in_progress"}])
             try:
-                panel = next(w for w in screen.app.layout.find_all_windows() if w.width == ui.screen.SIDE_PANEL_WIDTH)
-                side = "".join(t for _, t in panel.content.text())
+                side = ui.status._sym(side_text(screen))
             finally:
                 toolset.plan.set_tasks([])
             self.assertIn("√ Read the emails", side)
             self.assertIn("> Write the briefing", side)
-            self.assertIn("─", side)
             for missing in "✓❯━":
                 self.assertNotIn(missing, side)
 
@@ -1796,9 +1203,7 @@ class PlainSymbolTests(unittest.TestCase):
         with sandbox(), bare_screen() as screen:
             self.other_font(False)
             screen.console.print(Panel("the plan", box=box.ROUNDED))
-            self.assertIn("╭", screen.transcript.plain_text())
-            self.assertEqual({w.char() for w in screen.app.layout.find_all_windows() if callable(w.char)} & set("╭╮╰╯┌┐└┘"),
-                             set("╭╮╰╯"))
+            self.assertIn("╭", screen.plain_text())
 
     def test_the_start_screen_already_knows_the_font(self):
         body = program_source()

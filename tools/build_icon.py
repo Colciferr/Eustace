@@ -11,7 +11,7 @@ import os
 
 from PIL import Image, ImageDraw
 
-GROUND, STAR = "#1f1f23", "#74b4e4"   # ui.screen.THEME "panel" and "blue"
+GROUND, STAR = "#1f1f23", "#74b4e4"   # ui.theme.THEME "panel" and "blue"
 SIZES = (16, 24, 32, 48, 64, 256)
 
 

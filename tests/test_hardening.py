@@ -1041,7 +1041,7 @@ class ReleaseDisciplineTests(unittest.TestCase):
         locked = dict(re.findall(r"^([a-z0-9][a-z0-9._-]*)==(\S+) \\$", self.read("requirements-locked.txt"), re.M))
         self.assertEqual(names - set(locked), set(), "a dependency in pyproject.toml is not in requirements-locked.txt")
         self.assertNotEqual(locked["lxml"], "6.2.1")                       # the limits pyproject.toml sets
-        self.assertLess(tuple(map(int, locked["wcwidth"].split(".")[:2])), (0, 9))
+        self.assertFalse({"prompt-toolkit", "wcwidth"} & (names | set(locked)))   # 3.8.0: the classic screen's libraries went with it
         # every pinned release carries at least one hash, and nothing is taken from a path or an address
         blocks = re.split(r"\n(?=[a-z0-9])", "\n".join(
             line for line in self.read("requirements-locked.txt").splitlines() if not line.startswith("#")))

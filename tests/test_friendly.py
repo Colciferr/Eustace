@@ -205,7 +205,6 @@ class StarterTests(Sitting):
         with sandbox(client=ScriptedClient(), approval=RecordingApproval()) as (_, home):
             config(home, mouse=False)
             sitting(program.main._session, script)
-        self.assertIsNone(ui.screen._Screen.offer(None, ["x"]))
 
 
 class DroppedPathTests(unittest.TestCase):

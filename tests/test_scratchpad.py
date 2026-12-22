@@ -11,7 +11,7 @@ from _harness import ScriptedClient, RecordingApproval, sandbox, text, call, out
 from rich.text import Text
 from rich.cells import cell_len
 from eustace import agent, core, security, toolset, ui
-from test_screen import bare_screen
+from test_screen import bare_screen, side_fragments, side_text, tv
 
 SYSTEM = {"role": "system", "content": "s"}
 
@@ -104,7 +104,7 @@ class ToolTests(Base):
     def test_the_description_states_the_limits_the_code_keeps(self):
         described = next(t["function"]["description"] for t in toolset.registry.TOOLS if t["function"]["name"] == "scratchpad")
         self.assertIn(f"At most {toolset.notes.MAX_PAD_SECTIONS} sections of {toolset.notes.MAX_PAD_LINES} lines", described)
-        self.assertIn(f"{ui.screen.SIDE_PANEL_WIDTH - 2} characters wide", described)
+        self.assertIn(f"{tv.SIDE_PANEL_WIDTH - 2} characters wide", described)
         self.assertIn("at a milestone", described)
         self.assertIn("in the same reply as your other tool calls", described)
         self.assertLess(agent.cost._tools_tokens([t for t in toolset.registry.TOOLS if t["function"]["name"] == "scratchpad"]), 300)
@@ -336,7 +336,7 @@ class CommandTests(Base):
             screen._size = lambda: Wide
             state = self.state()
             toolset.notes.scratchpad("Findings", "3 of 9 emails read")
-            side = lambda: "".join(t for _, t in screen._side_text())
+            side = lambda: side_text(screen)
             self.assertIn(" EUSTACE'S NOTES\n Findings\n 3 of 9 emails read\n", side())
             ui.commands._cmd_scratchpad(state, "hide")
             self.assertIn(" EUSTACE'S NOTES · HIDDEN\n /scratchpad show\n", side())
@@ -361,7 +361,7 @@ class CommandTests(Base):
 
 class PanelTests(Base):
     def side(self, screen):
-        return "".join(t for _, t in screen._side_text())
+        return side_text(screen)
 
     def test_the_notes_sit_under_their_own_heading_between_the_plan_and_the_users_list(self):
         with sandbox(), bare_screen() as screen:
@@ -378,11 +378,11 @@ class PanelTests(Base):
             self.assertLess(shown.index("EUSTACE'S NOTES"), shown.index("USING"))
             self.assertLess(shown.index("USING"), shown.index("YOUR LIST"))
             self.assertIn(" Assumptions\n - Treating ECD as the end date\n   of each task in the tracker\n", shown)
-            styles = {t.strip(): s for s, t in screen._side_text()}
+            styles = {t.strip(): s for s, t in side_fragments(screen)}
             self.assertEqual(styles["Assumptions"], "class:prompt")
 
     def test_a_table_keeps_its_columns_and_nothing_is_wider_than_the_panel(self):
-        width = ui.screen.SIDE_PANEL_WIDTH - 2
+        width = tv.SIDE_PANEL_WIDTH - 2
         table = "Task   Start  End\n" + "T1     12/01  12/15\n" + "x" * 75 + "\n    indented text that has to go over more than one row\n" \
                 + "日本語のテキスト" * 6 + "\nA│███░░░░░░░│"
         self.assertEqual(toolset.notes._pad_rows("Task   Start  End", width), ["Task   Start  End"])
@@ -401,7 +401,7 @@ class PanelTests(Base):
             shown = self.side(screen)
             self.assertIn(" Task   Start  End\n T1     12/01  12/15\n", shown)
             self.assertIn(" A│███░░░░░░░│\n", shown)
-            self.assertTrue(all(cell_len(line) <= ui.screen.SIDE_PANEL_WIDTH for line in shown.splitlines()), shown)
+            self.assertTrue(all(cell_len(line) <= tv.SIDE_PANEL_WIDTH for line in shown.splitlines()), shown)
 
     def test_full_notes_never_push_the_plan_or_the_users_list_off_the_panel(self):
         with sandbox(), bare_screen() as screen:
@@ -418,8 +418,8 @@ class PanelTests(Base):
                 shown = self.side(screen)
                 self.assertLessEqual(shown.count("\n"), max(rows - 3, 12), rows)   # the plan alone is 9 rows and the list 3
                 self.assertIn("Step 6", shown)
-                self.assertGreaterEqual(shown.split("YOUR LIST")[1].count("\n"), min(ui.screen.SIDE_TODO_MIN_ROWS - 1, rows - 12), rows)
-                self.assertTrue(all(cell_len(line) <= ui.screen.SIDE_PANEL_WIDTH for line in shown.splitlines()))
+                self.assertGreaterEqual(shown.split("YOUR LIST")[1].count("\n"), min(tv.SIDE_TODO_MIN_ROWS - 1, rows - 12), rows)
+                self.assertTrue(all(cell_len(line) <= tv.SIDE_PANEL_WIDTH for line in shown.splitlines()))
                 if rows <= 18:    # no room under the plan and over the list: the notes are in /scratchpad
                     self.assertNotIn("EUSTACE'S NOTES", shown)
                     continue
@@ -448,7 +448,7 @@ class PanelTests(Base):
                     toolset.notes.scratchpad("Open questions")
                 finally:
                     core.term.console = saved_console
-                shown = screen.transcript.plain_text()
+                shown = screen.plain_text()
                 self.assertIn("✓ Notes: Open questions removed", shown)
                 self.assertEqual("✓ Noted: Open questions" in shown, panel)
                 self.assertEqual("Who signs the SOW?" in shown, not panel)

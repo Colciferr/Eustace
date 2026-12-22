@@ -7,8 +7,8 @@ never touches a widget: it changes plain state under a lock (the conversation's 
 and posts one message that wakes the view, which then draws what changed. A question blocks the worker on an
 event until the view sets its answer.
 
-What the bars, the key row and the side panel say is decided by the same code the prompt_toolkit view uses
-(the methods taken from ui.screen._Screen below), so both views follow one set of rules."""
+What the bars, the key row and the side panel say is put together as (style, text) parts, in the styles of
+eustace/ui/theme.py, and drawn by _styled below."""
 
 import collections
 import datetime
@@ -17,7 +17,7 @@ import os
 import re
 import threading
 import time
-from rich.cells import cell_len
+from rich.cells import cell_len, set_cell_size
 from rich.color import ColorType
 from rich.console import ConsoleDimensions
 from rich.markdown import Heading, Markdown
@@ -35,9 +35,9 @@ from textual.theme import Theme
 from textual.widget import Widget
 from textual.widgets import Input, Static, TextArea
 
-from eustace import core, security, toolset, ui
+from eustace import core, security, service, toolset, ui
 
-# The light theme. The dark one is ui.screen.THEME; every color the view draws is one of that table's or is looked
+# The light theme. The dark one is ui.theme.THEME; every color the view draws is one of that table's or is looked
 # up in it, so a color printed for the dark ground becomes its light counterpart. Each text color keeps a contrast
 # of at least 4.5:1 on both of its grounds (tests check this).
 LIGHT = {
@@ -59,7 +59,12 @@ RESIZE_SETTLE_SECONDS = 0.2
 PREVIEW_SECONDS = 0.1   # a reply being streamed is drawn again at most this often
 CLICK_GRACE_SECONDS = 0.4   # a click on a choice in the first moments of a question only highlights it
 PASTE_GAP_SECONDS = 0.012   # an Enter this soon after the key before it was pasted, not pressed
-SIDE_WIDTH_RANGE = (ui.screen.SIDE_PANEL_WIDTH, 70)
+MAX_TRANSCRIPT_LINES = 5000
+SIDE_PANEL_WIDTH = 32       # the side column's width now: the view sets it as the user drags the edge, and the panel's text is cut to it
+SIDE_PANEL_MIN_COLUMNS = 100
+SIDE_NOTES_MIN_ROWS = 3     # blank row, heading, and one row: how many rows of notes there are and where to read them
+SIDE_TODO_MIN_ROWS = 6      # blank row, heading, and four rows of the user's list, however long the plan above it is
+SIDE_WIDTH_RANGE = (SIDE_PANEL_WIDTH, 70)
 DROP_SETTLE_SECONDS = 0.15  # a run of keys that stopped this long ago is over: was it a file dropped on the window?
 DROP_RUN_KEYS = 3           # a run shorter than this is typing, whatever its speed
 MENU_MIN_SIZE = (40, 16)    # a window narrower or shorter than this has no room to give the menu row
@@ -74,8 +79,8 @@ class _Palette:
 
     def __init__(self, light: bool):
         self.light = light
-        self.colors = LIGHT if light else ui.screen.THEME
-        self._swap = {**{ui.screen.THEME[k]: LIGHT[k] for k in LIGHT}, **_LIGHT_ALSO} if light else {}
+        self.colors = LIGHT if light else ui.theme.THEME
+        self._swap = {**{ui.theme.THEME[k]: LIGHT[k] for k in LIGHT}, **_LIGHT_ALSO} if light else {}
         self._styles: dict = {}
 
     def tone(self, value: str) -> str:
@@ -110,15 +115,15 @@ class _Palette:
         return found
 
     def named(self, spec: str) -> Style:
-        """A style written the way ui.screen._FS_STYLE writes them ("class:bar", "bg:#1f1f23 bold", "fg:#74b4e4")."""
+        """A style written the way ui.theme._FS_STYLE writes them ("class:bar", "bg:#1f1f23 bold", "fg:#74b4e4")."""
         found = self._styles.get(spec)
         if found is None:
             words = []
             for word in spec.split():
-                words += ui.screen._FS_STYLE.get(word[6:], "").split() if word.startswith("class:") else [word]
+                words += ui.theme._FS_STYLE.get(word[6:], "").split() if word.startswith("class:") else [word]
             fg = bg = None
             flags = {}
-            for word in ui.screen._soften_style(" ".join(words)).split():
+            for word in ui.theme._soften_style(" ".join(words)).split():
                 if word.startswith("bg:"):
                     bg = self.tone(word[3:])
                 elif word.startswith("fg:"):
@@ -148,7 +153,7 @@ def _append(out: Text, text: str, style: Style) -> None:
 
 
 def _fragments_text(fragments, palette: _Palette) -> Text:
-    """(style, text) parts as ui.screen._Screen's methods give them, as text to draw."""
+    """(style, text) parts, as the view's _bar_text, _hint_text and _side_* methods give them, as text to draw."""
     out = Text(no_wrap=True, overflow="crop", end="")
     for style, text, *_ in fragments:
         _append(out, ui.status._sym(text), palette.named(style))
@@ -177,7 +182,7 @@ def _reply_markdown(renderable):
 
 def _draw(parts, width: int, palette: _Palette) -> Text:
     """What Rich prints for parts, each (objects, kwargs), at width, as text in the theme's colors."""
-    sink = core.term.Console(file=io.StringIO(), width=max(width, 10), **ui.screen._SCREEN_CONSOLE)
+    sink = core.term.Console(file=io.StringIO(), width=max(width, 10), **ui.theme.SCREEN_CONSOLE)
     with sink.capture() as capture:
         for objects, kwargs in parts:
             sink.print(*objects, **kwargs)
@@ -559,8 +564,8 @@ class _Suggest(Static):
 
 
 class _History:
-    """What was sent before, for Up and Down in the box. The file is the one the prompt_toolkit view keeps
-    (~/.eustace/history), in its format: a blank line, a line with the time after a #, then the message with a +
+    """What was sent before, for Up and Down in the box. The file is ~/.eustace/history, in the format it has
+    had since Eustace's first full-screen view: a blank line, a line with the time after a #, then the message with a +
     before each of its lines."""
 
     def __init__(self, path: str):
@@ -585,14 +590,14 @@ class _History:
             return
         self.entries.append(text)
         try:
-            with open(self.path, "a", encoding="utf-8", newline="\n") as f:   # the other view reads the file as bytes
+            with open(self.path, "a", encoding="utf-8", newline="\n") as f:
                 f.write(f"\n# {datetime.datetime.now()}\n" + "".join(f"+{line}\n" for line in text.split("\n")))
         except OSError:
             pass   # the message is still sent; it just cannot be brought back with Up next time
 
 
 class _Box:
-    """The typing box as ui.screen's shared code knows one: its text, and a way to put text in at the cursor."""
+    """The typing box as _paste_clipboard and the key row know one: its text, and a way to put text in at the cursor."""
 
     def __init__(self, read, insert):
         self._read, self.insert_text = read, insert
@@ -770,13 +775,13 @@ class _Composer(TextArea):
             elif view.mode == "input":
                 view._ui_finish(EOFError())
         elif key == "ctrl+v":
-            view._flash = ui.screen._paste_clipboard(view.input_buf)
+            view._flash = _paste_clipboard(view.input_buf)
         elif key == "backspace" and not self.text and view.attached:
             view.attached.pop()
         elif key in ("up", "down") and view.mode == "busy" and not self.text:
             view.scroll_by(1 if key == "up" else -1)
         elif key in ("home", "end") and view.mode == "busy" and not self.text:
-            view.scroll_by(ui.screen.MAX_TRANSCRIPT_LINES * 4) if key == "home" else view._ui_scroll_end()
+            view.scroll_by(MAX_TRANSCRIPT_LINES * 4) if key == "home" else view._ui_scroll_end()
         elif key == "up" and self.cursor_location[0] == 0 and self._recall(-1):
             pass
         elif key == "down" and self.cursor_location[0] == self.document.line_count - 1 and self._recall(1):
@@ -795,9 +800,9 @@ class _Composer(TextArea):
         event.stop()
         event.prevent_default()
         pasted = "".join(c for c in event.text.replace("\r\n", "\n").replace("\r", "\n") if c in "\n\t" or (ord(c) >= 32 and ord(c) != 127))
-        if len(pasted) > ui.screen.MAX_PASTE_CHARS:
-            pasted = pasted[:ui.screen.MAX_PASTE_CHARS]
-            self.view._flash = f"Pasted the first {ui.screen.MAX_PASTE_CHARS:,} characters. For anything longer, save it as a file and name the file."
+        if len(pasted) > MAX_PASTE_CHARS:
+            pasted = pasted[:MAX_PASTE_CHARS]
+            self.view._flash = f"Pasted the first {MAX_PASTE_CHARS:,} characters. For anything longer, save it as a file and name the file."
         self.paste(pasted)
         self.view._ui_refresh()
 
@@ -884,12 +889,12 @@ class _ViewApp(App):
     def __init__(self, view):
         super().__init__()
         self.view = view
-        self.register_theme(_textual_theme("eustace", ui.screen.THEME, True))
+        self.register_theme(_textual_theme("eustace", ui.theme.THEME, True))
         self.register_theme(_textual_theme("eustace-light", LIGHT, False))
         self.theme = "eustace-light" if view.palette.light else "eustace"
 
     def get_theme_variable_defaults(self) -> dict[str, str]:
-        return {"eu-dim": ui.screen.THEME["dim"], "eu-strong": ui.screen.THEME["strong"], "eu-line": ui.screen.THEME["line"]}
+        return {"eu-dim": ui.theme.THEME["dim"], "eu-strong": ui.theme.THEME["strong"], "eu-line": ui.theme.THEME["line"]}
 
     def compose(self):
         view = self.view
@@ -957,7 +962,7 @@ class _ViewApp(App):
                 view.line.value = ""
                 view._ui_finish("")
             elif event.key == "ctrl+v":
-                view._flash = ui.screen._paste_clipboard(view.line_buf, one_line=True)
+                view._flash = _paste_clipboard(view.line_buf, one_line=True)
                 view._ui_refresh()
             elif self.focused is not view.line:
                 view.line.focus()
@@ -977,7 +982,7 @@ class _ViewApp(App):
         """The right button does what it does in the classic console: copies what is selected, or else pastes."""
         if event.button == 3:
             if not self.view._ui_copy_selection() and self.view.mode in ("input", "busy"):
-                self.view._flash = ui.screen._paste_clipboard(self.view.input_buf)
+                self.view._flash = _paste_clipboard(self.view.input_buf)
             self.view._ui_refresh()
 
     def copy_to_clipboard(self, text: str) -> None:
@@ -1021,7 +1026,7 @@ class _ViewApp(App):
         self.view.scroll_by(direction * (max(self.view.transcript.size.height - 2, 1) if page else 1))
 
     def action_scroll_to(self, oldest: bool) -> None:
-        self.view.scroll_by(ui.screen.MAX_TRANSCRIPT_LINES * 4) if oldest else self.view._ui_scroll_end()
+        self.view.scroll_by(MAX_TRANSCRIPT_LINES * 4) if oldest else self.view._ui_scroll_end()
 
 
 class _NoRoom(Exception):
@@ -1029,12 +1034,48 @@ class _NoRoom(Exception):
 
 
 _Size = collections.namedtuple("_Size", "columns rows")
-_SHARED = ui.screen._Screen   # what both views decide the same way; these move here if the other view is retired
+
+
+WHEEL_LINES = 3   # lines one notch of the mouse wheel moves the conversation
+
+
+def mouse_wanted() -> bool:
+    """config.json "mouse": false turns the mouse off in the full-screen view. With it on, the wheel scrolls and a
+    click picks a choice, but the classic console no longer selects text by dragging (Windows Terminal still does
+    with Shift held); /copy puts the last reply on the clipboard either way."""
+    value = core.config._read_config().get("mouse", True)
+    return not (value is False or value == 0 or str(value).strip().lower() in ("false", "off", "no"))
+
+
+MAX_PASTE_CHARS = 100_000
+
+
+def _paste_clipboard(buf, one_line: bool = False) -> str:
+    """Ctrl+V: puts the clipboard's text into buf at the cursor. The old console window hands Ctrl+V to the
+    program instead of pasting, so Eustace reads the clipboard itself. Returns a note for the key row ("" if
+    there is nothing to say). Pasted text is only ever text in the box: nothing is sent until Enter."""
+    try:
+        raw = toolset.desktop._clipboard_text_raw()
+    except Exception:
+        raw = None
+    if raw is None:
+        return "Could not read the clipboard. Try again, or right-click to paste."
+    pasted = raw.replace("\r\n", "\n").replace("\r", "\n")
+    pasted = "".join(c for c in pasted if c in "\n\t" or (ord(c) >= 32 and ord(c) != 127))
+    if one_line:
+        pasted = " ".join(pasted.split())
+    if not pasted.strip():
+        return "There is no text on the clipboard to paste."
+    note = ""
+    if len(pasted) > MAX_PASTE_CHARS:
+        pasted = pasted[:MAX_PASTE_CHARS]
+        note = f"Pasted the first {MAX_PASTE_CHARS:,} characters. For anything longer, save it as a file and name the file."
+    buf.insert_text(pasted)
+    return note
 
 
 def view_theme() -> str:
-    """config.json "theme": "light" for the light theme; anything else is the dark one ("soft", the default, and
-    "console", which only the prompt_toolkit view can honor: this view always paints its own ground)."""
+    """config.json "theme": "light" for the light theme; anything else is the dark one."""
     value = core.config._read_config().get("theme", "soft")
     return "light" if isinstance(value, str) and value.strip().lower() == "light" else "dark"
 
@@ -1048,12 +1089,6 @@ class _TextualView(ui.view.View):
     """The full-screen view. Methods named ask_*/read_input/check_abort and the other methods of View are called
     from the worker thread; everything prefixed _ui_ runs on the view's own (main) thread."""
 
-    _bar_text, _hint_text, _hint_keys = _SHARED._bar_text, _SHARED._hint_text, _SHARED._hint_keys
-    _status_text, _queued_text = _SHARED._status_text, _SHARED._queued_text
-    _il5_rows, _il5_text = _SHARED._il5_rows, _SHARED._il5_text
-    _side_entry, _side_progress, _side_notes = staticmethod(_SHARED._side_entry), _SHARED._side_progress, _SHARED._side_notes
-    _side_files, _side_todos = _SHARED._side_files, _SHARED._side_todos
-    side_fits = _SHARED.side_fits
     preview = True
 
     help_keys = (("Ctrl+J, or \\ at the end", "Add a line"),
@@ -1087,9 +1122,9 @@ class _TextualView(ui.view.View):
             def print(self, *objects, **kwargs):
                 view._printed(objects, kwargs, False)
 
-        self.console = ViewConsole(file=io.StringIO(), **ui.screen._SCREEN_CONSOLE)
+        self.console = ViewConsole(file=io.StringIO(), **ui.theme.SCREEN_CONSOLE)
         self.palette = _Palette(view_theme() == "light")
-        self.mouse = ui.screen.mouse_wanted()
+        self.mouse = mouse_wanted()
         self.mode = "busy"          # busy | input | menu | line
         self.details = False
         self.side = True            # Ctrl+B hides or shows the side panel
@@ -1163,9 +1198,9 @@ class _TextualView(ui.view.View):
 
     def _saved_side_width(self) -> int:
         try:
-            wanted = int(core.config._read_config().get("side_width", ui.screen.SIDE_PANEL_WIDTH))
+            wanted = int(core.config._read_config().get("side_width", SIDE_PANEL_WIDTH))
         except (TypeError, ValueError):
-            wanted = ui.screen.SIDE_PANEL_WIDTH
+            wanted = SIDE_PANEL_WIDTH
         return max(SIDE_WIDTH_RANGE[0], min(wanted, SIDE_WIDTH_RANGE[1]))
 
     def _saved_preview_width(self) -> int | None:
@@ -1188,6 +1223,229 @@ class _TextualView(ui.view.View):
         low, high = self._side_width_limits()
         return max(low, min(self.preview_width or round(self._size().columns * PREVIEW_SHARE), high))
 
+    # ---- what the bars, the key row and the side panel say ------------------------------------------------
+
+    def _il5_rows(self) -> int:
+        """1 while the authorization bar is on the screen (the endpoint is GenAI.mil's), else 0."""
+        return 1 if core.backend.il5_banner(self._size().columns) else 0
+
+    def _il5_text(self):
+        return [("class:il5", core.backend.il5_banner(self._size().columns))]
+
+    def _bar_text(self):
+        """The row under the authorization bar (the top row when that is not shown): the name at the left; at the right the folder Eustace works in, the model, the size of
+        the conversation, the auto-mode badge and the state of the API key. It says where Eustace is and what
+        it is set to, never what was last asked: that is in the conversation."""
+        columns = self._size().columns
+        star = (ui.star.STAR_IDLE + " ") if ui.star._STAR["on"] else ""
+        state = service.keystatus.API_STATUS["state"]
+        api_style = {"ok": "class:warn" if service.limits.key_expiry() else "class:ok", "locked": "class:bad",
+                     "unreachable": "class:warn"}.get(state, "class:bar")
+        api = ("○ " if state in ("checking", "unknown") else "● ") + service.limits.api_label()
+        percent, low, lower = (service.limits.credits_left() or (None,) * 3)[2], max(service.limits.CREDIT_WARNING_LEVELS), min(service.limits.CREDIT_WARNING_LEVELS)
+        credits_style = "class:bar" if percent is None or percent > low else "class:warn" if percent > lower else "class:bad"
+        dot = ("class:bar", " · ")
+        # Each part with the order it is given up in when the window is narrow (lowest first); the key's state
+        # and the badges that warn (ADMIN, DEV, AUTO) stay the longest.
+        todo = toolset.todo.todo_open() if not self.side_shown() else 0   # the side panel has the list; without it, its count
+        parts = [(7, [("class:warn", "DEV")] if core.env.DEV_MODE else []),
+                 (8, [("class:admin", ui.widgets.ADMIN_BADGE)] if security.permissions.ELEVATED else []),
+                 (3, [("class:bar", ui.commands._short_folder())]),
+                 (2, [("class:bar", core.models.short_model_label(core.models.MODEL))]),
+                 (1, [("class:bar", ui.commands._tokens_label(security.checkpoints._TURN['tokens']))] if security.checkpoints._TURN["tokens"] else []),
+                 (4, [("class:bar", f"{todo} to do")] if todo else []),
+                 (5, [(credits_style, service.limits.credits_label(short=True))] if service.limits.credits_label() else []),
+                 (6, [("class:auto", ui.widgets.AUTO_BADGE.strip())] if security.permissions.PERMISSION_MODE == "auto" else []),
+                 (9, [(api_style, api)])]
+        parts = [(rank, part) for rank, part in parts if part]
+        left = [("class:prompt", f" {star}"), ("class:bar.name", "Eustace")]
+
+        def joined():
+            out = []
+            for _, part in parts:
+                out += ([dot] if out else []) + part
+            return out
+
+        width = lambda fragments: sum(cell_len(t) for _, t in fragments)
+        while len(parts) > 1 and width(left) + 2 + width(joined()) + 1 > columns:
+            parts.remove(min(parts, key=lambda item: item[0]))
+        right = joined()
+        gap = columns - width(left) - width(right) - 1
+        if gap < 1:   # too narrow even for the key's state beside the name
+            return left
+        return left + [("", " " * gap)] + right + [("", " ")]
+
+    def _status_text(self):
+        if ui.star._STAR["on"]:
+            return [("class:prompt", f"  {ui.star.star_frame(self.frame)} "), ("class:working", self.status or "")]
+        # Without the star font: one dot that brightens and fades in place. (It used to swap between a dot and
+        # a colon, which looked like a drawing fault.)
+        return [("class:prompt" if self.frame // 5 % 2 == 0 else "class:hint", "  · "), ("class:working", self.status or "")]
+
+    def _queued_text(self):
+        """What was sent while Eustace worked and has not been taken yet, a row each above the box."""
+        room = self.body_size()[0] - 28
+        clip = lambda value: value if cell_len(value) <= room else set_cell_size(value, max(room - 1, 1)).rstrip() + "…"
+        out: list[tuple[str, str]] = []
+        for text in list(self.queued)[:3]:
+            out += [("class:hint", "  Sending at the next step: "), ("", clip(toolset.plan._clean_line(text, 400)) + "\n")]
+        return out[:-1] + [("", out[-1][1].rstrip("\n"))] if out else []
+
+    def _hint_text(self):
+        """The bottom row: the keys that matter right now on the left, the running version at the far right."""
+        columns = self._size().columns
+        version = f"v{core.base.VERSION} "
+        left = self._hint_keys(columns - 1 - cell_len(version) - 1)
+        gap = columns - sum(cell_len(t) for _, t in left) - cell_len(version)
+        if gap < 1:   # a very narrow window keeps the keys and drops the version
+            return left
+        return left + [("", " " * gap), ("class:hint", version)]
+
+    def _hint_keys(self, room: int):
+
+        def keys(*pairs, lead=None):
+            style, text = lead or ("", " ")
+            out = [(style, text if cell_len(text) <= room else set_cell_size(text, max(room, 0)))]
+            used = cell_len(out[0][1])
+            for key, what in pairs:   # in order of importance: a narrow window loses the last ones
+                used += cell_len(key) + cell_len(what) + 4
+                if used > room:
+                    break
+                out += [("class:key", key), ("class:hint", f" {what}   ")]
+            return out
+        if self._flash:
+            return [("class:flash", " " + self._flash)]
+        details = ("Ctrl+O", "hide details" if self.details else "details")
+        scroll_key = "Wheel/PgUp" if self.mouse else "PgUp"
+        if self.mode == "input":
+            # Shift+Tab (auto mode) is not listed: the top row shows the AUTO badge, and /help names the key
+            parts = keys(("Enter", "send"), ("/", "shortcuts"), ("Ctrl+V", "paste"), details,
+                         (scroll_key, "scroll back"), ("Ctrl+B", "side panel"), ("@", "name a file"))
+        elif self.mode == "menu":
+            parts = keys(("Up/Down", "choose"), ("Enter", "confirm"), ("Esc", "cancel"),
+                         *([("V", "see every change")] if self._request.get("allow_view") else []), details)
+        elif self.mode == "line":
+            parts = keys(("Enter", "confirm"), ("Esc", "cancel"), ("Ctrl+V", "paste"))
+        elif self.input_buf.text:
+            parts = keys(("Enter", "send to Eustace now"), ("Esc", "stop"), details)
+        else:   # the one place that says the box works while Eustace does
+            parts = keys(("Esc", "stop"), ("Type", "to add to this request"), details, (scroll_key, "scroll back"))
+        if self.scroll:
+            return keys(("Ctrl+End", "newest"), ("PgDn", "down a page"),
+                        ("Up/Down" if self.mode == "busy" and not self.input_buf.text else "Ctrl+Up/Down", "a line"),
+                        lead=("class:flash", " Scrolled back. "))
+        return parts
+
+    def side_fits(self) -> bool:
+        """Whether the window is wide enough for the side panel and the user has not switched it off."""
+        return self.side and self._size().columns >= SIDE_PANEL_MIN_COLUMNS
+
+    def _panel_shown(self) -> bool:
+        """The side panel needs a wide window and something to show: a plan's steps, notes, files of this
+        request, or the user's list (on the start screen, only a list with something left to do). With none of
+        those the conversation has the whole width (2.21.1; before, each part held its place with a line saying
+        what would appear there)."""
+        return self.side_fits() and \
+            bool(toolset.plan._TASKS or toolset.notes._PAD or security.checkpoints._ACTIVITY["using"] or security.checkpoints._ACTIVITY["changed"] or toolset.todo.todo_open() or (self.started and toolset.todo.todo_items()))
+
+    @staticmethod
+    def _side_entry(mark: str, mark_style: str, text: str, style: str, wrap: bool = True) -> list[tuple[str, str]]:
+        """One entry of a list in the side panel: its mark, then its text over at most two lines (one without
+        wrap), cut with an ellipsis where it does not fit."""
+        lead = cell_len(mark) + 2
+        width = SIDE_PANEL_WIDTH - lead - 1
+        lines, current = [], ""
+        for word in security.paths._visible_controls(text).split() if wrap else []:
+            if cell_len(current) + cell_len(word) + 1 > width and current:
+                lines.append(current)
+                current = word
+            else:
+                current = f"{current} {word}".strip()
+        lines.append(current if wrap else security.paths._visible_controls(text))
+        if len(lines) > 2:
+            lines = [lines[0], " ".join(lines[1:])]
+        clip = lambda value: value if cell_len(value) <= width else set_cell_size(value, width - 1).rstrip() + "…"
+        return [(mark_style, f" {mark} "), (style, clip(lines[0]) + "\n")] + [(style, " " * lead + clip(extra) + "\n") for extra in lines[1:]]
+
+    def _side_progress(self) -> list[tuple[str, str]]:
+        room = SIDE_PANEL_WIDTH - 2
+        if not toolset.plan._TASKS:
+            return []
+        done = sum(t["status"] == "done" for t in toolset.plan._TASKS)
+        filled = round(room * done / len(toolset.plan._TASKS))
+        out = [("class:hint", f"\n PROGRESS · {'DONE' if done == len(toolset.plan._TASKS) else f'{done} OF {len(toolset.plan._TASKS)}'}\n"),
+               ("class:ok" if done == len(toolset.plan._TASKS) else "class:prompt", " " + "━" * filled),
+               ("class:bar.rule", "━" * (room - filled) + "\n")]
+        for t in toolset.plan._TASKS:
+            mark, style = {"done": ("✓", "class:ok"), "in_progress": ("❯", "class:prompt")}.get(t["status"], ("·", "class:hint"))
+            out += self._side_entry(mark, style, t["text"], "" if t["status"] == "in_progress" else "class:hint")
+        return out
+
+    def _side_notes(self, rows: int | None = None) -> list[tuple[str, str]]:
+        """Eustace's notes under their own heading, each section's name over its text, in at most `rows` rows
+        (None: all of them). What does not fit is counted, with where to read it. Folded away, they are one row
+        that says how to bring them back."""
+        if not toolset.notes._PAD:
+            return []
+        if toolset.notes.pad_hidden():
+            return [("class:hint", "\n EUSTACE'S NOTES · HIDDEN\n /scratchpad show\n")]
+        width = SIDE_PANEL_WIDTH - 2
+        body: list[list[tuple[str, str]]] = []   # one entry a row
+        for name, text in list(toolset.notes._PAD.items()):   # a copy: the request's own thread writes them while this one draws
+            if isinstance(text, toolset.charts.ChartNote):
+                name = text.spec["title"]
+            body.append([("class:prompt", f" {name if cell_len(name) <= width else set_cell_size(name, width - 1).rstrip() + '…'}\n")])
+            if isinstance(text, toolset.charts.ChartNote):
+                for row in toolset.charts.chart_rows(text.spec, width, toolset.charts._chart_fine(), False)[0]:
+                    body.append([("", " ")] + [(f"fg:{toolset.charts.CHART_COLORS[key % len(toolset.charts.CHART_COLORS)]}" if isinstance(key, int) else "class:hint" if key else "", part)
+                                               for key, part in row] + [("", "\n")])
+                continue
+            body += [[("", f" {row}\n")] for row in toolset.notes._pad_rows(text, width)]
+        room = len(body) if rows is None else max(rows - 2, 1)
+        if len(body) > room:
+            body = body[:room - 1] + [[("class:hint", f" and {len(body) - room + 1} more · /scratchpad\n")]]
+        return [("class:hint", "\n EUSTACE'S NOTES\n")] + [part for row in body for part in row]
+
+    def _side_files(self, most: int) -> list[tuple[str, str]]:
+        """What the request has read and changed, the newest `most` of each (none of it at 0)."""
+        def fit(value: str, room: int = SIDE_PANEL_WIDTH - 4) -> str:
+            value = security.paths._visible_controls(value)
+            return value if cell_len(value) <= room else set_cell_size(value, room - 1).rstrip() + "…"
+
+        out: list[tuple[str, str]] = []
+        if not most:
+            return out
+        if security.checkpoints._ACTIVITY["using"]:
+            out.append(("class:hint", "\n USING\n"))
+            names = [os.path.basename(str(u).rstrip("\\/")) or str(u) for u in security.checkpoints._ACTIVITY["using"]]
+            for name in names[-most:]:
+                out.append(("", f" {fit(name)}\n"))
+            if len(names) > most:
+                out.append(("class:hint", f" and {len(names) - most} earlier\n"))
+        if security.checkpoints._ACTIVITY["changed"]:
+            out.append(("class:hint", "\n CHANGED\n"))
+            for path, existed in security.checkpoints._ACTIVITY["changed"][-most:]:   # a long name leaves room for the word after it
+                out.append(("", f" {fit(os.path.basename(path), SIDE_PANEL_WIDTH - (4 if existed else 8))}"))
+                out.append(("class:hint", "\n" if existed else " new\n"))
+        return out
+
+    def _side_todos(self, rows: int) -> list[tuple[str, str]]:
+        """The user's own list in at most `rows` rows, each item still to do with the number /todo takes. A list
+        too long for the room goes to one row an item, and then says how many it left out."""
+        items = toolset.todo.todo_items()
+        if not items:
+            return []
+        left = sum(not t["done"] for t in items)
+        head = [("class:hint", f"\n YOUR LIST · {f'{left} TO DO' if left else 'ALL DONE'}\n")]
+        room = max(rows - 2, 1)
+        for wrap in (True, False):
+            entries = [self._side_entry("✓" if t["done"] else str(n), "class:ok" if t["done"] else "class:prompt", t["text"],
+                                        "class:hint" if t["done"] else "", wrap) for n, t in enumerate(items, 1)]
+            if sum(len(entry) - 1 for entry in entries) <= room:
+                return head + [part for entry in entries for part in entry]
+        shown = entries[:room - 1]
+        return head + [part for entry in shown for part in entry] + [("class:hint", f" and {len(items) - len(shown)} more · /todo\n")]
+
     # ---- the preview pane and the side panel under it ---------------------------------------------------
 
     def _preview_up(self) -> bool:
@@ -1196,7 +1454,7 @@ class _TextualView(ui.view.View):
         return ui.preview.PANE.state is not None and ui.preview.preview_wanted() and self.side_fits()
 
     def side_shown(self) -> bool:
-        return _SHARED.side_shown(self) or self._preview_up()
+        return self._panel_shown() or self._preview_up()
 
     def _side_split(self, rows: int) -> tuple[int, int]:
         """(rows for the preview pane, rows left for the side panel's parts) out of the side column's rows. The
@@ -1212,7 +1470,7 @@ class _TextualView(ui.view.View):
     def side_note_rows(self) -> int:
         rows = self._side_split(max(self._size().rows - 3 - self._il5_rows(), 1) + 1)[1]
         lines = lambda parts: sum(text.count("\n") for _, text in parts)
-        return rows - lines(self._side_progress()) - min(lines(self._side_todos(rows)), ui.screen.SIDE_TODO_MIN_ROWS) - 2
+        return rows - lines(self._side_progress()) - min(lines(self._side_todos(rows)), SIDE_TODO_MIN_ROWS) - 2
 
     def _ui_preview_poll(self) -> None:
         """Looks at the watched file (never waiting on it) and takes a new reading into the pane."""
@@ -1471,9 +1729,28 @@ class _TextualView(ui.view.View):
             if item.widget is not None:
                 item.widget.remove()
 
+    def _side_parts(self, rows: int) -> dict:
+        """What each part of the side panel says in this many rows: Eustace's progress on the plan, its notes, the
+        files of this request, the user's own list. When they do not all fit, the user's list gives up rows first,
+        down to SIDE_TODO_MIN_ROWS; then the files show fewer names, and then none (they are in the conversation
+        and under /open as well); last, Eustace's notes are cut to the rows that are left, and left out when those
+        are fewer than SIDE_NOTES_MIN_ROWS: /scratchpad shows all of them."""
+        lines = lambda parts: sum(text.count("\n") for _, text in parts)
+        floor = min(lines(self._side_todos(rows)), SIDE_TODO_MIN_ROWS)
+        progress, notes = self._side_progress(), self._side_notes()
+        for most in (8, 3, 1, 0):
+            files = self._side_files(most)
+            if lines(progress + notes + files) + floor <= rows:
+                break
+        else:
+            room = rows - floor - lines(progress)
+            notes = self._side_notes(room) if notes and room >= SIDE_NOTES_MIN_ROWS else []
+        todos = self._side_todos(max(rows - lines(progress + notes + files), 3))
+        return {"progress": progress, "notes": notes, "files": files, "todos": todos}
+
     def _ui_side(self) -> None:
-        """The side panel: Eustace's progress on the plan, its notes, the files of this request, the user's own
-        list, each under a heading that folds. The room is shared out as in ui.screen._Screen._side_text."""
+        """The side panel, each part (_side_parts) under a heading that folds, below the preview pane when a file
+        is being shown."""
         if ui.preview._WATCH["serial"] != self._watched:   # another file to show: read it now, not at the next poll
             self._watched = ui.preview._WATCH["serial"]
             self._ui_preview_poll()
@@ -1499,17 +1776,7 @@ class _TextualView(ui.view.View):
         try:
             if pane_rows and not rows:
                 raise _NoRoom()
-            floor = min(lines(self._side_todos(rows)), ui.screen.SIDE_TODO_MIN_ROWS)
-            progress, notes = self._side_progress(), self._side_notes()
-            for most in (8, 3, 1, 0):
-                files = self._side_files(most)
-                if lines(progress + notes + files) + floor <= rows:
-                    break
-            else:
-                room = rows - floor - lines(progress)
-                notes = self._side_notes(room) if notes and room >= ui.screen.SIDE_NOTES_MIN_ROWS else []
-            todos = self._side_todos(max(rows - lines(progress + notes + files), 3))
-            parts = {"progress": progress, "notes": notes, "files": files, "todos": todos}
+            parts = self._side_parts(rows)
         except _NoRoom:
             parts = {"progress": [], "notes": [], "files": [], "todos": []}
         except Exception as e:
@@ -1546,6 +1813,7 @@ class _TextualView(ui.view.View):
     def _ui_set_side_width(self, width: int | None = None, keep: bool = False) -> None:
         """Makes the side column `width` wide (None: as wide as it should be now). With the preview pane in it
         the width set is the pane's, kept apart from the panel's own, so each comes back as it was left."""
+        global SIDE_PANEL_WIDTH
         wide = self._preview_up()
         if width is not None:
             low, high = self._side_width_limits()
@@ -1556,7 +1824,7 @@ class _TextualView(ui.view.View):
                 self.panel_width = value
             if keep:
                 core.config._update_config(**{"preview_width" if wide else "side_width": value})
-        self._applied_width = ui.screen.SIDE_PANEL_WIDTH = self.side_width
+        self._applied_width = SIDE_PANEL_WIDTH = self.side_width
         self._part("#side").styles.width = self._applied_width
         self._shown.clear()
         self._ui_refresh()
@@ -1811,20 +2079,26 @@ class _TextualView(ui.view.View):
         finally:
             self.close()
 
+    def _ended(self) -> None:
+        """The window is gone, by its own end or by a failure: a session still waiting for an answer is released
+        (it gets EOFError), and the start of a line a library left on stderr goes to the log."""
+        self._running = False
+        self.closed = True
+        self._result = EOFError()
+        self._answered.set()
+        self._stray.flush()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+
     def run(self, work) -> None:
+        global SIDE_PANEL_WIDTH
         self._work = work
-        saved_width = ui.screen.SIDE_PANEL_WIDTH
+        saved_width = SIDE_PANEL_WIDTH
         try:
             self.app.run(mouse=self.mouse)
         finally:
-            # If the view itself failed, release a worker that is waiting for an answer
-            self._running = False
-            self.closed = True
-            self._result = EOFError()
-            self._answered.set()
-            ui.screen.SIDE_PANEL_WIDTH = saved_width
-        if self._thread is not None:
-            self._thread.join(timeout=5)
+            self._ended()
+            SIDE_PANEL_WIDTH = saved_width
         failed = getattr(self.app, "_exception", None)
         if self.error is None and failed is not None:
             self.error = failed

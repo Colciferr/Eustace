@@ -40,10 +40,6 @@ dependencies = [
     # typing-extensions) are pure Python, which application control lets through. No extras: "syntax" brings
     # tree-sitter, which is compiled.
     "textual==8.2.8",
-    # The earlier view, shown when config.json says "view": "classic" or Textual cannot be loaded
-    "prompt_toolkit",
-    # prompt_toolkit needs wcwidth; 0.9+ ships compiled Windows wheels, which application control can block
-    "wcwidth<0.9"
 ]
 
 [project.urls]
