@@ -12,15 +12,15 @@ from eustace import core, install, security, toolset
 
 
 def _merge_env_line(path: str, key: str, value: str) -> None:
-    """Sets KEY=value in a dotenv file, keeping every other line in place."""
+    """Sets KEY=value in a dotenv file, keeping every other line in place. The file holds the service's address
+    and the key together, so it is replaced whole (core.config._write_atomic): a write that is interrupted
+    leaves both as they were."""
     lines: list[str] = []
     if os.path.exists(path):
         with open(path, "r", encoding="utf-8") as f:
             lines = [ln for ln in f.read().splitlines() if not ln.startswith(f"{key}=")]
     lines.append(f"{key}={value}")
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
+    core.config._write_atomic(path, lambda f: f.write("\n".join(lines) + "\n"))
 
 
 def _clean_api_key(raw: str | None) -> str:
@@ -116,6 +116,7 @@ def confirm_service_host(url: str) -> None:
 # "protect_key": false in config.json keeps it in plain text, for going back to a version older than 2.18.
 KEY_WRAP = "dpapi:"
 _KEY_ENTROPY = b"Eustace API key"
+_KEY_STATE = {"refused": ""}   # why Windows would not encrypt the key this run, when it would not
 
 
 class _DataBlob(ctypes.Structure):
@@ -157,8 +158,11 @@ def _wrap_key(key: str) -> str:
     if not key or not _key_protection_wanted():
         return key
     try:
-        return KEY_WRAP + base64.b64encode(_dpapi(key.encode("ascii"), True)).decode("ascii")
+        wrapped = KEY_WRAP + base64.b64encode(_dpapi(key.encode("ascii"), True)).decode("ascii")
+        _KEY_STATE["refused"] = ""
+        return wrapped
     except Exception as e:
+        _KEY_STATE["refused"] = f"{type(e).__name__}: {e}"
         install.font._LOG.warning("the API key is stored in plain text: %s", e)
         core.term.console.print("[yellow]Windows could not encrypt your API key, so it is kept in plain text in "
                                 f"{escape(core.env.global_env_path)}. Eustace works as usual.[/yellow]")
@@ -194,7 +198,26 @@ def key_at_rest() -> str:
     held = _env_file_value(core.env.global_env_path, core.backend.API_KEY_ENV)
     if held is None:
         return "not in Eustace's own file (it came from the environment)"
-    return "encrypted for your Windows account" if held.startswith(KEY_WRAP) else "plain text"
+    if held.startswith(KEY_WRAP):
+        return "encrypted for your Windows account"
+    return f"plain text, not encrypted ({_plain_key_reason()})"
+
+
+def key_in_plain_text() -> bool:
+    """Whether Eustace's own file holds the key unencrypted: anyone or anything that can read the file can use it."""
+    held = _env_file_value(core.env.global_env_path, core.backend.API_KEY_ENV)
+    return bool(held) and not held.startswith(KEY_WRAP)
+
+
+def _plain_key_reason() -> str:
+    """Why the key in Eustace's own file is not encrypted, and what would change that."""
+    if not install.startcmd._on_windows():
+        return "encrypting it takes Windows"
+    if core.config._read_config().get("protect_key") is False:
+        return f'"protect_key" is false in {core.env.CONFIG_PATH}; remove that line and start Eustace again to encrypt it'
+    if _KEY_STATE["refused"]:
+        return f"Windows could not encrypt it: {_KEY_STATE['refused']}; Eustace tries again at each start"
+    return "Eustace encrypts it at the next start that uses this key"
 
 
 def ensure_api_key() -> str:

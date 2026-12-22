@@ -232,6 +232,19 @@ class DispatchValidationTests(unittest.TestCase):
         result, _, _ = self._run("write_file", '{"path": "a.txt"}')
         self.assertIn("missing required parameter(s): content", result)
 
+    def test_an_argument_of_the_wrong_kind_runs_nothing(self):
+        """3.6.2. Before, the list reached write_file's own code: "'list' object has no attribute 'replace'"."""
+        result, created, approval = self._run("write_file", '{"path": "a.txt", "content": ["line one", "line two"]}')
+        self.assertIn("content must be text, not a list", result)
+        self.assertEqual(created, ["note.txt"])
+        self.assertEqual(approval.calls, [])
+
+    def test_an_argument_that_can_only_mean_one_thing_is_run_as_that(self):
+        """3.6.2. Numbers and true/false sent as text, and null for parameters left out, reach the tool as what they mean."""
+        result, _, _ = self._run("read_file", '{"path": "note.txt", "start_line": "1", "end_line": 1.0, "whole": "false", "pages": null}')
+        self.assertNotIn("Error", result)
+        self.assertIn("x" * 100, result)
+
     def test_empty_arguments_string_means_no_arguments(self):
         result, _, _ = self._run("list_directory", "")
         self.assertIn("note.txt", result)

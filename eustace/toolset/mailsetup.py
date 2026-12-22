@@ -170,6 +170,7 @@ _CATEGORIES_SCHEMA = {
 }
 
 
+toolset.registry.OWN_SHAPES.add("manage_outlook_categories.categories")   # a category sent as its name alone is read
 @toolset.registry.tool(
     "Checking Outlook categories",
     action="'list' (default) shows the categories that exist; 'add' creates new ones.",
@@ -351,6 +352,9 @@ def _find_rule(rules, name: str):
     return None, f"Error: {len(matches)} Outlook rules are named '{name}'. Rename one in Outlook first."
 
 
+# _word_list reads one word or phrase sent bare
+toolset.registry.OWN_SHAPES.update("manage_outlook_rules." + name for name in ("subject_contains", "body_or_subject_contains",
+                                                                              "sender_address_contains", "assign_categories"))
 @toolset.registry.tool(
     "Checking Outlook rules",
     action="'list' (default), 'create', 'enable', 'disable', or 'remove'.",

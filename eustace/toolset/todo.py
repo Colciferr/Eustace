@@ -251,6 +251,7 @@ def _whole_numbers(raw) -> list[int] | None:
     return out
 
 
+toolset.registry.OWN_SHAPES.update({"update_todo_list.items", "update_todo_list.numbers"})   # one item or number sent bare is read
 @toolset.registry.tool(
     "Updating your list",
     action={"type": "string", "enum": list(TODO_ACTIONS),
