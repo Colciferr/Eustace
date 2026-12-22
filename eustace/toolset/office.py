@@ -312,6 +312,7 @@ def fill_docx_template(template_path: str, output_path: str, replacements: dict)
     except Exception as e:
         return f"Error filling Word template: {e}"
 
+toolset.registry.OWN_SHAPES.add("update_excel.chart")   # read by toolset.files._office_chart, as loosely as the chart tool reads its own
 @toolset.registry.tool(
     "Updating Excel workbook",
     path="Path to the .xlsx file (created automatically if it does not exist).",

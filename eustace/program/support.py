@@ -96,7 +96,7 @@ def _support_report() -> str:
                      f"this PC belongs to a domain: {'yes' if core.policy._domain_joined() else 'no'}"]),
         ("AI service", [f"{core.backend.BACKEND_NAME}: host {urlsplit(core.backend.BACKEND_BASE_URL).hostname or '(none set)'}", f"model: {core.models.MODEL}",
                         f"API key: {core.key.key_at_rest()}"]),
-        ("This PC's policy", core.policy.policy_in_force() or ["(none)"]),
+        ("This PC's policy", (core.policy.policy_in_force() + [f"NOT READ: {p}" for p in core.policy.POLICY_PROBLEMS]) or ["(none)"]),
         ("Settings (config.json)", _support_config()),
         ("Kept on this PC", [f"conversations deleted after: {agent.sessions.get_keep_days() or 'never'} day(s)",
                              f"saved rules that run without asking: {len(security.permissions.get_allow_rules())}"]),

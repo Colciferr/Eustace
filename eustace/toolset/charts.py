@@ -654,6 +654,9 @@ def _chart_styled(rows: list[Row], indent: str = "") -> Text:
     return out
 
 
+# chart_spec reads labels sent as one text, series sent as an object or as bare numbers, numbers written "$48,750"
+# or "45%", and x-y pairs; it says what is wrong with anything else.
+toolset.registry.OWN_SHAPES.update({"chart.labels", "chart.values", "chart.series"})
 @toolset.registry.tool(
     "Drawing chart",
     type="bar (compare amounts), stacked (what several totals are made of), share (the parts of one whole, as a pie "

@@ -16,6 +16,10 @@ TOOLS: list[dict] = []                    # schemas sent to the model, in declar
 AVAILABLE_FUNCTIONS: dict = {}            # tool name -> function
 TOOL_FRIENDLY_LABELS: dict[str, str] = {} # tool name -> short progress label
 _TOOL_SCHEMAS: dict[str, dict] = {}       # tool name -> its JSON-schema "parameters" object
+# Parameters whose tool reads more shapes than its schema names, and says in its own words what is wrong with the
+# rest: "tool.parameter", or "tool.parameter.field" for a field of the objects in it. The check of a call's
+# arguments (agent.calls._parse_tool_args) leaves these to the tool. A tool adds its own, above its definition.
+OWN_SHAPES: set[str] = set()
 _JSON_TYPES = {str: "string", int: "integer", float: "number", bool: "boolean", dict: "object"}
 
 

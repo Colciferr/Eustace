@@ -11,7 +11,7 @@ import ssl
 import threading
 import time
 import types
-from urllib.parse import unquote, urljoin, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 import urllib.request
 
 import eustace.core.key  # noqa: F401  (the module before this one: see eustace/__init__.py)
@@ -390,8 +390,7 @@ def _error_body(e: Exception) -> dict:
 
 def _format_api_error(e: Exception) -> str:
     """One readable line for an API failure: HTTP status, the provider's message, and (for quota errors)
-    the quota id, the retry delay and what to do. Set EUSTACE_DEBUG=1 to append the full response (URL,
-    headers, body)."""
+    the quota id, the retry delay and what to do. Set EUSTACE_DEBUG=1 to append the response (see _debug_dump)."""
     status = getattr(e, "status_code", None)
     err = _error_body(e)
     msg = str(err.get("message") or "").strip()
@@ -426,7 +425,38 @@ def _format_api_error(e: Exception) -> str:
             parts.append((raw.strip() or str(e))[:300])
     if resp is not None and os.environ.get("EUSTACE_DEBUG", "").strip() not in ("", "0"):
         try:
-            parts.append(f"URL: {resp.url} | Headers: {dict(resp.headers)} | Body: {resp.text!r}")
+            parts.append(_debug_dump(resp))
         except Exception:
             pass
-    return " | ".join(parts)
+    line = " | ".join(parts)
+    key = str(getattr(core.key.client, "_api_key", "") or "")
+    return line.replace(key, _REMOVED) if len(key) >= 8 else line   # a service that quotes the key back in its answer
+
+
+# EUSTACE_DEBUG's dump goes wherever the error line goes: the screen, the conversation, a support file someone
+# sends on. So it carries what explains a failure (status headers, the start of the body) and not what signs a
+# request: a header or a URL parameter whose name says it holds a credential keeps its name and loses its value.
+# (The API key itself is taken out of the whole error line, switch or no switch: see _format_api_error.)
+DEBUG_BODY_MAX = 2000
+_SECRET_NAME = re.compile(r"auth|cookie|token|secret|session|signature|credential|password|passwd|api[-_]?key|^key$|^sig$", re.I)
+_REMOVED = "[removed]"
+
+
+def _debug_url(url: str) -> str:
+    """The URL without a password, and without the value of any parameter that is named like a credential."""
+    try:
+        parts = urlsplit(url)
+        host = parts.netloc.rpartition("@")[2]
+        query = "&".join(f"{name}={_REMOVED}" if _SECRET_NAME.search(name) and sep else name + sep + value
+                         for name, sep, value in (pair.partition("=") for pair in parts.query.split("&")) if name or sep)
+        return urlunsplit((parts.scheme, host, parts.path, query, ""))
+    except ValueError:
+        return _REMOVED
+
+
+def _debug_dump(resp) -> str:
+    """URL, headers and the start of the body of an answer, for EUSTACE_DEBUG."""
+    headers = {str(name): (_REMOVED if _SECRET_NAME.search(str(name)) else value) for name, value in dict(resp.headers).items()}
+    body = str(resp.text or "")
+    cut = f" [cut: {len(body):,} characters in all]" if len(body) > DEBUG_BODY_MAX else ""
+    return f"URL: {_debug_url(str(resp.url))} | Headers: {headers} | Body: {body[:DEBUG_BODY_MAX]!r}{cut}"
