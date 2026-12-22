@@ -7,13 +7,17 @@ import eustace.core.backend  # noqa: F401  (the module before this one: see eust
 from eustace import core
 
 
-def _write_json_atomic(path: str, data) -> None:
-    """Writes JSON through a temp file and os.replace, so a crash mid-write cannot leave a truncated file."""
+def _write_atomic(path: str, write) -> None:
+    """Writes a whole text file through a temp file beside it and os.replace, so a write that is interrupted (a
+    crash, a full disk, the power) leaves the file as it was: never empty, never half written. write(f) puts
+    the content into the open file."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = f"{path}.{os.getpid()}.tmp"
     try:
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+            write(f)
+            f.flush()
+            os.fsync(f.fileno())   # on the disk before it takes the old file's place
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -21,6 +25,11 @@ def _write_json_atomic(path: str, data) -> None:
         except OSError:
             pass
         raise
+
+
+def _write_json_atomic(path: str, data) -> None:
+    """Writes JSON that way, so a crash mid-write cannot leave a truncated file."""
+    _write_atomic(path, lambda f: json.dump(data, f, ensure_ascii=False, indent=2))
 
 
 def _read_config() -> dict:
