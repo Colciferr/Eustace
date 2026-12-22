@@ -20,21 +20,35 @@ _POLICY_SWITCHES = {"DisableDevMode": "no_devmode", "DisableAutoMode": "no_auto"
 POLICY_SAYS = "This PC's administrator has"   # how every refusal that comes from the policy begins
 
 
-def _read_policy() -> dict:
+def _read_policy(problems: list[str] | None = None) -> dict:
     """{"hosts": [...], "no_devmode", "no_auto", "no_headless", "no_shell", "network_instructions": bool}.
-    A value of the wrong type counts as not set, and so does a key that cannot be read."""
+    A value of the wrong type counts as not set, and so does a key or value that cannot be read. Those are not
+    the same as no policy at all, so each is added to `problems` in words: a policy that is there and is not
+    being followed must not look like a PC without one."""
+    problems = [] if problems is None else problems
     policy: dict = {"hosts": [], **{field: False for field in _POLICY_SWITCHES.values()}}
+    where = "HKEY_LOCAL_MACHINE\\" + POLICY_KEY
     try:
         key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, POLICY_KEY, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY)
-    except Exception:
+    except FileNotFoundError:
+        return policy   # no policy on this PC: the usual case
+    except Exception as e:
+        problems.append(f"the policy key {where} is there but could not be read ({type(e).__name__}: {e}); "
+                        "nothing it sets is in force")
         return policy
 
     def value(name: str):
         try:
             got = winreg.QueryValueEx(key, name)
-        except Exception:
+        except FileNotFoundError:
+            return None   # not set
+        except Exception as e:
+            problems.append(f"the policy value {name} could not be read ({type(e).__name__}: {e}); it is not in force")
             return None
         return got[0] if isinstance(got, tuple) and len(got) == 2 else None
+
+    def wrong(name: str, got, wanted: str) -> None:
+        problems.append(f"the policy value {name} is not {wanted} (it is {type(got).__name__}); it is not in force")
 
     try:
         hosts = value("AllowedHosts")
@@ -42,8 +56,12 @@ def _read_policy() -> dict:
             hosts = re.split(r"[,;\s]+", hosts)
         if isinstance(hosts, list):
             policy["hosts"] = sorted({h.strip().lower().rstrip(".") for h in hosts if isinstance(h, str) and h.strip()})
+        elif hosts is not None:
+            wrong("AllowedHosts", hosts, "text (REG_SZ or REG_MULTI_SZ)")
         for name, field in _POLICY_SWITCHES.items():
             got = value(name)
+            if got is not None and (not isinstance(got, int) or isinstance(got, bool)):
+                wrong(name, got, "a number (REG_DWORD)")
             policy[field] = isinstance(got, int) and not isinstance(got, bool) and got == 1
     finally:
         try:
@@ -53,7 +71,8 @@ def _read_policy() -> dict:
     return policy
 
 
-POLICY = _read_policy()
+POLICY_PROBLEMS: list[str] = []   # what of the policy could not be read; logged at the start, shown by /status
+POLICY = _read_policy(POLICY_PROBLEMS)
 
 
 def policy_in_force() -> list[str]:
