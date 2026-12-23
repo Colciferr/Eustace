@@ -421,7 +421,8 @@ def _fix_command(args: list[str]) -> int:
     print("\n" + _findings_text(found) + "\n")
     report = _report_text(found, support)
     path = _write_report(report)
-    copied = bool(path) and install.handover._to_clipboard(report.replace("\n", "\r\n"))
+    # the clipboard is the person's own: it is taken only when there is something for them to send
+    copied = bool(path) and bool(wrong) and install.handover._to_clipboard(report.replace("\n", "\r\n"))
     if not wrong:
         print("Nothing is wrong that this check knows of." + (f" What it found is in {path}, should someone ask for it." if path else ""))
     else:

@@ -584,6 +584,11 @@ def _fix_start_command() -> int:
     return 0 if result["works"] else 1
 
 
+def _without_comments(text: str) -> str:
+    """A PowerShell file's text without the lines that are comments."""
+    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+
+
 def _today() -> str:
     return datetime.now().strftime("%Y-%m-%d")
 
@@ -592,15 +597,17 @@ def _start_went_bad(record: dict) -> bool:
     """Whether the way typing "eustace" was last seen to work has stopped working since. A PC's rules change
     after an install: application control starts refusing eustace.exe, a profile is replaced, a folder is
     cleaned out. Looked at without starting PowerShell: the file a .cmd start rests on, the lines a profile
-    start rests on, and for eustace.exe, once a day, whether it still runs."""
+    start rests on, and for eustace.exe, once a day, whether it still runs. Only that this install's Python is
+    still named is asked of a file: one a person tidied by hand still works, and is not a reason to check at
+    every start."""
     kind = record.get("kind")
     try:
         if kind == "cmd":
             with open(os.path.join(_shim_dir(), "eustace.cmd"), "rb") as f:
-                return f.read() != _shim_bytes()
+                return _shim_bytes().splitlines()[1].removesuffix(b" %*") not in f.read()
         if kind == "function":
             profiles = [p for p in record.get("profiles") or [] if isinstance(p, str)]
-            return not any(_start_block() in _read_profile(p)[0] for p in profiles)
+            return not any(_start_command_line() in _without_comments(_read_profile(p)[0]) for p in profiles)
         if kind == "exe" and record.get("checked") != _today():
             exes = _exe_candidates()
             if exes and not any(_runs_this_version([exe]) for exe in exes):
@@ -621,8 +628,8 @@ def _check_start_command() -> None:
     if install.font._same_path(record.get("python"), sys.executable):
         if not _start_went_bad(record):
             return
-        print('Typing "eustace" has stopped working on this PC since it was last checked. Setting it up again '
-              "(it can take a little while)...")
+        print('Typing "eustace" may have stopped working on this PC since it was set up. Checking, and setting it up '
+              "again if so (it can take a little while)...")
     else:
         print('Checking that typing "eustace" will start Eustace on this PC (once; it can take a little while)...')
     try:

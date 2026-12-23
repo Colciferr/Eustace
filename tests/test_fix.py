@@ -138,8 +138,12 @@ class StartWentBadTests(unittest.TestCase):
             self.assertTrue(install.startcmd._start_went_bad(pc.record()))
             self.assertTrue(install.startcmd._write_shim())
             self.assertFalse(install.startcmd._start_went_bad(pc.record()))
-            with open(os.path.join(pc.home, "bin", "eustace.cmd"), "w") as f:
-                f.write("@echo off\r\necho something else\r\n")
+            shim = os.path.join(pc.home, "bin", "eustace.cmd")
+            with open(shim, "w", newline="") as f:      # tidied by hand: it still starts this install
+                f.write(f'@echo off\nrem mine\n"{PYTHON}" -P -m eustace %*\n')
+            self.assertFalse(install.startcmd._start_went_bad(pc.record()))
+            with open(shim, "w") as f:
+                f.write('@echo off\r\n"C:\\old\\python.exe" -P -m eustace %*\r\n')
             self.assertTrue(install.startcmd._start_went_bad(pc.record()))
             self.assertEqual(pc.ran, [])   # looked at without starting anything
 
@@ -150,8 +154,11 @@ class StartWentBadTests(unittest.TestCase):
             self.assertTrue(install.startcmd._start_went_bad(record))
             install.startcmd._write_start_block(profile)
             self.assertFalse(install.startcmd._start_went_bad(record))
+            with open(profile, "w", newline="") as f:   # saved again by an editor with other line ends: still ours
+                f.write(install.startcmd._start_block().replace("\r\n", "\n"))
+            self.assertFalse(install.startcmd._start_went_bad(record))
             with open(profile, "w") as f:
-                f.write("$mine = 1\r\n")
+                f.write(f"$mine = 1\r\n# {install.startcmd._start_command_line()}\r\n")
             self.assertTrue(install.startcmd._start_went_bad(record))
 
     def test_a_pc_where_nothing_worked_is_not_tried_again_at_every_start(self):
@@ -171,7 +178,7 @@ class StartWentBadTests(unittest.TestCase):
                 mock.patch("builtins.input", lambda *a: ""), contextlib.redirect_stdout(io.StringIO()) as out:
             install.startcmd._check_start_command()
         self.assertEqual(fixed, [1])
-        self.assertIn("has stopped working on this PC since it was last checked", out.getvalue())
+        self.assertIn("may have stopped working on this PC since it was set up", out.getvalue())
         self.assertIn("Made eustace.cmd", out.getvalue())
 
     def test_a_start_that_finds_everything_as_it_was_says_nothing(self):
@@ -564,7 +571,7 @@ class FixCommandTests(unittest.TestCase):
             said = r.out.getvalue()
             self.assertIn("Nothing is wrong that this check knows of", said)
             self.assertIn("[..] GitHub does not answer this PC.", said)
-            self.assertEqual((r.asked, r.opened), ([], []))
+            self.assertEqual((r.asked, r.opened, r.copied), ([], [], []))   # the clipboard is left as the person had it
             self.assertEqual(len([n for n in os.listdir(r.home) if n.endswith(".txt")]), 1)
             self.assertEqual([n for n in os.listdir(r.home) if n.endswith(".eml")], [])
 
@@ -574,6 +581,7 @@ class FixCommandTests(unittest.TestCase):
             said = r.out.getvalue()
             self.assertIn("1 thing(s) are still wrong", said)
             self.assertIn("and on your clipboard", said)
+            self.assertEqual(len(r.copied), 1)
             self.assertIn("Nothing was sent: read it, fill in who it goes to, and press Send", said)
             self.assertEqual(len(r.opened), 1)
             self.assertTrue(r.opened[0].endswith(".eml"))
