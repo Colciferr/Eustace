@@ -338,7 +338,7 @@ def _remove_shim(later: list | None = None) -> bool:
 # --- Commands that Eustace's own shell commands start ---
 # A command Eustace runs gets this Python's folder first on its PATH, so that "python" is this Python
 # (toolset.textio._shell_env). In an environment that folder also holds a starter .exe for every command a package
-# brings: pip.exe, eustace.exe and more, made on this PC and signed by nobody. A folder of .cmd files with the same
+# brings: pip.exe (where the environment has its own pip), eustace.exe and more, made on this PC and signed by nobody. A folder of .cmd files with the same
 # names goes ahead of it, each reaching the same command through Python, so a command that says "pip" never
 # starts pip.exe.
 _SHELL_SHIMS = {"done": False}

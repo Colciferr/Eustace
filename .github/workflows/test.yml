@@ -475,18 +475,19 @@ jobs:
           "EUSTACE_TRIPPED=$tripped" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           # the script outlives the uninstall and is not read from a folder Python would import from
           Copy-Item tests\tripwire_launchers.py "$env:RUNNER_TEMP\tripwire_launchers.py"
-          foreach ($exe in "$scripts\eustace.exe", "$scripts\pip.exe", "$env:PIPX_BIN_DIR\eustace.exe", "$userScripts\pipx.exe") {
+          foreach ($exe in "$scripts\eustace.exe", "$env:PIPX_BIN_DIR\eustace.exe", "$userScripts\pipx.exe") {
             if (-not (Test-Path $exe)) { Write-Host "No ${exe}, so the tripwires would not cover it."; exit 1 }
           }
           python "$env:RUNNER_TEMP\tripwire_launchers.py" $scripts $env:PIPX_BIN_DIR $userScripts
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          # the tripwires work: each of the four, started on purpose, leaves its line
+          # the tripwires work: each of the three, started on purpose, leaves its line
+          # (a pipx environment has no pip.exe of its own: pipx keeps one pip for all its environments)
           $env:EUSTACE_TRIPPED = $tripped
-          foreach ($exe in "$scripts\eustace.exe", "$scripts\pip.exe", "$env:PIPX_BIN_DIR\eustace.exe", "$userScripts\pipx.exe") {
+          foreach ($exe in "$scripts\eustace.exe", "$env:PIPX_BIN_DIR\eustace.exe", "$userScripts\pipx.exe") {
             & $exe --version
             if ($LASTEXITCODE -ne 97) { Write-Host "$exe is not a tripwire (exit code $LASTEXITCODE)."; exit 1 }
           }
-          if (@(Get-Content $tripped).Count -ne 4) { Write-Host "Expected four lines:"; Get-Content $tripped; exit 1 }
+          if (@(Get-Content $tripped).Count -ne 3) { Write-Host "Expected three lines:"; Get-Content $tripped; exit 1 }
           Remove-Item $tripped
           # the folders pipx and pip would have a person put on the PATH are on it, so a typed word can reach them
           $mine = [Environment]::GetEnvironmentVariable("PATH", "User")
@@ -538,7 +539,7 @@ jobs:
             if ($out -notmatch $want) { Write-Host "Missing from what --fix said: $want"; exit 1 }
           }
           if (Test-Path $env:EUSTACE_TRIPPED) { Write-Host "A starter program was started:"; Get-Content $env:EUSTACE_TRIPPED; exit 1 }
-      - name: A command Eustace runs that says pip, eustace or python reaches each through Python
+      - name: A command Eustace runs that says eustace or python reaches each through Python
         shell: powershell
         working-directory: ${{ runner.temp }}
         run: |
@@ -547,14 +548,14 @@ jobs:
           sys.argv = ["x"]
           import cli
           from eustace import security, toolset
-          command = ("(Get-Command pip).Source; pip --version; (Get-Command eustace).Source; eustace --version; "
+          command = ("(Get-Command eustace).Source; eustace --version; python -m pip --version; "
                      "(Get-Command python).Source; python -c 'import openpyxl; print(7 * 6)'")
           done = subprocess.run([security.paths._trusted_powershell(), "-NoLogo", "-NoProfile", "-Command", command],
                                 env=toolset.textio._shell_env(), capture_output=True, text=True, timeout=300)
           print(done.stdout, done.stderr)
           said = done.stdout.lower()
           assert done.returncode == 0, done.returncode
-          assert "\\.eustace\\shell-bin\\pip.cmd" in said and "\npip " in said, "pip is not pip through Python"
+          assert "\npip " in said, "pip does not run through this Python"
           assert "\\.eustace\\shell-bin\\eustace.cmd" in said and "eustace v" in said, "eustace is not Eustace through Python"
           assert "\\eustace\\scripts\\python.exe" in said and "\n42" in said, "python is not Eustace's Python"
           '@ | Set-Content "$env:RUNNER_TEMP\shell_check.py" -Encoding ASCII
