@@ -251,14 +251,19 @@ def _shim_dir() -> str:
     return os.path.join(install.update._UPDATE_HOME, "bin")
 
 
+def _shim_bytes() -> bytes:
+    """What eustace.cmd holds, as cmd.exe reads it (in the console's code page). Raises UnicodeError or
+    LookupError when the path of Python cannot be spelled that way."""
+    text = '@echo off\r\n"%s" -P -m eustace %%*\r\n' % sys.executable.replace("%", "%%")
+    return text.encode("oem" if _on_windows() else "ascii")
+
+
 def _write_shim() -> str | None:
     """Writes eustace.cmd, which starts this install through Python. Returns its path, or None when it cannot be
-    written or the path of Python cannot be spelled in a .cmd file (cmd.exe reads those in the console's code
-    page)."""
+    written or the path of Python cannot be spelled in a .cmd file."""
     path = os.path.join(_shim_dir(), "eustace.cmd")
-    text = '@echo off\r\n"%s" -P -m eustace %%*\r\n' % sys.executable.replace("%", "%%")
     try:
-        data = text.encode("oem" if _on_windows() else "ascii")
+        data = _shim_bytes()
         os.makedirs(_shim_dir(), exist_ok=True)
         with open(path, "wb") as f:
             f.write(data)
@@ -549,7 +554,7 @@ def _fix_start(ask=None) -> dict:
                      f"       {_start_command_line()}\n"
                      f"     What was checked is in {os.path.join(install.update._UPDATE_HOME, _START_LOG)}")
     _write_start_record({"python": sys.executable, "version": core.base.VERSION, "kind": kind,
-                         "profiles": sorted(p for p in profiles if _has_start_block(p))})
+                         "checked": _today(), "profiles": sorted(p for p in profiles if _has_start_block(p))})
     try:
         os.makedirs(install.update._UPDATE_HOME, exist_ok=True)
         with open(os.path.join(install.update._UPDATE_HOME, _START_LOG), "w", encoding="utf-8") as log:
@@ -579,14 +584,47 @@ def _fix_start_command() -> int:
     return 0 if result["works"] else 1
 
 
+def _today() -> str:
+    return datetime.now().strftime("%Y-%m-%d")
+
+
+def _start_went_bad(record: dict) -> bool:
+    """Whether the way typing "eustace" was last seen to work has stopped working since. A PC's rules change
+    after an install: application control starts refusing eustace.exe, a profile is replaced, a folder is
+    cleaned out. Looked at without starting PowerShell: the file a .cmd start rests on, the lines a profile
+    start rests on, and for eustace.exe, once a day, whether it still runs."""
+    kind = record.get("kind")
+    try:
+        if kind == "cmd":
+            with open(os.path.join(_shim_dir(), "eustace.cmd"), "rb") as f:
+                return f.read() != _shim_bytes()
+        if kind == "function":
+            profiles = [p for p in record.get("profiles") or [] if isinstance(p, str)]
+            return not any(_start_block() in _read_profile(p)[0] for p in profiles)
+        if kind == "exe" and record.get("checked") != _today():
+            exes = _exe_candidates()
+            if exes and not any(_runs_this_version([exe]) for exe in exes):
+                return True
+            _write_start_record(dict(record, checked=_today()))
+    except (OSError, UnicodeError, LookupError):
+        return True
+    return False
+
+
 def _check_start_command() -> None:
-    """At a start that did not come through eustace.exe, once per install: makes sure the user has a short
-    command to type next time, and says what it is before the screen is taken over."""
+    """At a start that did not come through eustace.exe: makes sure the user has a short command to type next
+    time, and says what it is before the screen is taken over. The whole check runs once per install, and again
+    when the way that was set up has stopped working (_start_went_bad)."""
     if not _on_windows() or _STARTED_BY_EXE or not _is_installed():
         return
-    if install.font._same_path(_read_start_record().get("python"), sys.executable):
-        return
-    print('Checking that typing "eustace" will start Eustace on this PC (once; it can take a little while)...')
+    record = _read_start_record()
+    if install.font._same_path(record.get("python"), sys.executable):
+        if not _start_went_bad(record):
+            return
+        print('Typing "eustace" has stopped working on this PC since it was last checked. Setting it up again '
+              "(it can take a little while)...")
+    else:
+        print('Checking that typing "eustace" will start Eustace on this PC (once; it can take a little while)...')
     try:
         result = _fix_start(ask=_ask_yes_no if sys.stdin is not None and sys.stdin.isatty() else None)
     except Exception as e:  # never a reason not to start

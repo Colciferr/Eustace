@@ -202,6 +202,8 @@ def main():
     except BaseException:
         import traceback
         traceback.print_exc()
+        print(f"\nEustace stopped because of the error above. To check this install and write a report of it:  eustace --fix"
+              f"\n(or, if typing eustace does nothing:  {install.doctor._rescue_words()})", file=sys.stderr)
         _wait_before_closing()
         raise SystemExit(1)
 
@@ -219,6 +221,7 @@ def _main():
         raise SystemExit(program.support._write_support_file())
     if core.env.HEADLESS:
         raise SystemExit(_run_headless(core.flags._flag_value(core.flags._ARGS, *core.flags._PRINT_FLAGS)))
+    install.doctor._ensure_rescue()  # the way to "eustace --fix" that needs neither the PATH nor eustace.exe
     install.startcmd._check_start_command()  # before the screen is taken over: it may have something to say, once
     if not core.env.DEV_MODE:
         install.shortcut._ensure_shortcuts()  # the first start puts Eustace on the desktop and in the Start menu

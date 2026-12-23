@@ -4,7 +4,6 @@ import collections
 from datetime import datetime
 import json
 import os
-import re
 import sys
 from urllib.parse import urlsplit
 
@@ -15,27 +14,9 @@ from eustace import agent, core, install, security, ui
 # It says what is installed and how it is set, and carries the ends of the logs. It leaves out what a helper
 # does not need and the user should not have to think about: the API key, the account and PC names, the home
 # folder's path, email addresses, and everything typed or read (the audit log's arguments are not copied at all).
-SUPPORT_LOG_LINES = 80
+# eustace --fix (install.doctor) puts this file's text into its report, after what its own check found.
 _SUPPORT_SHOWN = {"star", "tips", "event_log", "protect_key", "keep_days", "update_min_days", "headless_auto",
                   "allow_network_instructions", "auto_compact_tokens", "compact_keep_tokens", "last_version", "skill_offers"}
-_SUPPORT_SECRET = re.compile(r"(?<![A-Za-z0-9+/_-])(?=[A-Za-z0-9+/_-]*\d)(?=[A-Za-z0-9+/_-]*[A-Za-z])[A-Za-z0-9+/_-]{28,}={0,2}")
-_SUPPORT_EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
-
-
-def _support_redact(text: str) -> str:
-    """The text with this account's folder, the account and PC names, email addresses and anything shaped like
-    a key or token replaced by a label."""
-    home = os.path.expanduser("~")
-    for value, label in ((home, "~"), (home.replace("\\", "/"), "~"), (home.replace("\\", "\\\\"), "~")):
-        if len(value) > 3:
-            text = re.sub(re.escape(value), lambda m: label, text, flags=re.I)
-    text = _SUPPORT_EMAIL.sub("<email>", text)
-    text = _SUPPORT_SECRET.sub("<redacted>", text)
-    for value, label in ((os.environ.get("USERNAME") or os.environ.get("USER") or "", "<user>"),
-                         (os.environ.get("COMPUTERNAME") or "", "<pc>")):
-        if len(value) > 2:
-            text = re.sub(rf"(?<![A-Za-z0-9]){re.escape(value)}(?![A-Za-z0-9])", lambda m: label, text, flags=re.I)
-    return text
 
 
 def _support_config() -> list[str]:
@@ -74,18 +55,11 @@ def _support_audit() -> list[str]:
         rows.append(" ".join(str(record.get(k, "")) for k in ("timestamp", "version", "mode")) + f" {what} "
                     + " ".join(str(record.get(k, "")) for k in ("decision", "status") if record.get(k)))
     summary = ", ".join(f"{what} {n}" for what, n in counts.most_common(25))
-    return [f"{len(lines)} record(s): {summary}", *rows[-SUPPORT_LOG_LINES:]]
+    return [f"{len(lines)} record(s): {summary}", *rows[-install.doctor.SUPPORT_LOG_LINES:]]
 
 
 def _support_report() -> str:
     """Everything in the support file, already redacted."""
-    def tail(path: str) -> list[str]:
-        try:
-            with open(path, encoding="utf-8", errors="replace") as f:
-                return [line.rstrip("\n")[:core.log.LOG_LINE_MAX] for line in f.readlines()[-SUPPORT_LOG_LINES:]] or ["(empty)"]
-        except OSError:
-            return ["(not there)"]
-
     import platform
     source, commit = install.update._install_source()
     sections = [
@@ -102,13 +76,12 @@ def _support_report() -> str:
                              f"saved rules that run without asking: {len(security.permissions.get_allow_rules())}"]),
         ("Audit log", _support_audit()),
     ]
-    sections += [(f"End of {name}", tail(os.path.join(folder, name)))
-                 for folder, name in ((core.env.EUSTACE_HOME, core.log.LOG_NAME), (install.update._UPDATE_HOME, install.startcmd._START_LOG), (install.update._UPDATE_HOME, "update.log"),
-                                      (install.update._UPDATE_HOME, "install.log"), (install.update._UPDATE_HOME, "uninstall.log"))]
+    sections += [(f"End of {core.log.LOG_NAME}", install.doctor._tail(os.path.join(core.env.EUSTACE_HOME, core.log.LOG_NAME)))]
+    sections += install.doctor._install_logs()
     body = "\n\n".join(f"== {title} ==\n" + "\n".join(rows) for title, rows in sections)
     return (f"Eustace support file, written {datetime.now():%Y-%m-%d %H:%M}\n"
             "Left out: the API key, account and PC names, email addresses, and everything typed or read.\n\n"
-            + _support_redact(body) + "\n")
+            + install.doctor._redact(body) + "\n")
 
 
 def _write_support_file() -> int:

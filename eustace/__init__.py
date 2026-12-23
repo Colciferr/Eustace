@@ -4,7 +4,7 @@ The program is started through cli.py, which lies beside this package ("eustace"
 and "python -m eustace" gets there through __main__.py). The code is in eight groups:
 
     core       the version, command-line flags, this PC's policy, settings, the log, the model, the API key
-    install    self-update, the star font, uninstall, the typed command, the shortcut, the install block
+    install    self-update, the star font, uninstall, the typed command, the shortcut, the install block, the check
     service    the HTTPS client, the key's status, what the service says about its limits
     security   protected paths, the audit log, the approval prompt, permissions, checkpoints for /undo
     toolset    the tools the model can call, one module for each kind of work
@@ -35,7 +35,7 @@ Python's module path.
 # Every module, in the order they load (rule 1). tests/test_layout.py checks the modules against this list.
 MODULES = (
     "core.base", "install.update", "install.font", "install.wtfont", "install.uninstall", "install.startcmd",
-    "install.shortcut", "install.handover", "core.flags", "core.policy", "core.env", "core.log", "core.backend", "core.config",
+    "install.shortcut", "install.handover", "install.doctor", "core.flags", "core.policy", "core.env", "core.log", "core.backend", "core.config",
     "core.models", "core.term", "core.key", "service.client", "service.keystatus", "service.limits",
     "security.guard", "security.paths", "security.permissions", "security.checkpoints", "toolset.registry",
     "toolset.files", "toolset.textio", "toolset.desktop", "toolset.office", "toolset.tracker",

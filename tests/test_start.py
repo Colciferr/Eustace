@@ -530,7 +530,8 @@ class FixStartTests(unittest.TestCase):
             self.assertEqual(pc.probes, 1)  # one look, no more
             self.assertIn("Nothing needed changing", result["notes"][-1])
             self.assertNotIn("From now on", "\n".join(result["notes"]))
-            self.assertEqual(pc.record(), {"python": PYTHON, "version": core.base.VERSION, "kind": "exe", "profiles": []})
+            self.assertEqual(pc.record(), {"python": PYTHON, "version": core.base.VERSION, "kind": "exe", "profiles": [],
+                                           "checked": install.startcmd._today()})
 
     def test_an_exe_that_runs_but_is_not_on_the_path_gets_its_folder_added_at_the_end(self):
         with self._pc(exe_on_path=False) as pc:

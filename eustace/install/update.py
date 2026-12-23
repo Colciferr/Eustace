@@ -20,6 +20,10 @@ from eustace import core, install
 # Defined and handled before anything below is configured, so an update still works when the config, the API key
 # or a dependency is broken. Nothing here is a model tool.
 UPDATE_REPO_URL = "https://github.com/Colciferr/eustace.git"
+# The same repository as plain downloads, for a PC with no git or no route to GitHub: GitHub's own archive, then
+# the GitLab copy (.github/workflows/mirror.yml pushes every branch and tag there). {ref} is a branch, tag or commit.
+UPDATE_ARCHIVES = (("GitHub", "https://github.com/Colciferr/eustace/archive/{ref}.zip"),
+                   ("GitLab", "https://gitlab.com/Colciferr/eustace/-/archive/{ref}/archive.zip"))
 _DIST_NAME = "eustace"  # the name in pyproject.toml, and on the package index
 # "eustace --update 2.4.0" names a release on the package index; any other name is a branch, tag or commit in git
 _RELEASE_RE = re.compile(r"\d+\.\d+\.\d+")
@@ -78,8 +82,9 @@ print("Installing", spec)
 pip = [sys.executable, "-m", "pip", "install", "--disable-pip-version-check"]
 if sys.argv[5:6] == ["user"]:
     pip.append("--user")  # without it pip would put a second copy in Python's own folder, behind the old one
-if "==" in spec:
-    # a release from the index: pip's remembered list of releases may be older than the one being asked for
+if "==" in spec or " @ " in spec:
+    # a release from the index: pip's remembered list of releases may be older than the one being asked for.
+    # A download of a branch: the copy pip remembers may be the branch as it was
     pip.append("--no-cache-dir")
 # 1. anything this version newly depends on, while the working install is still in place
 # 2. Eustace itself. pip leaves a package alone when its version number is unchanged, even for a newer commit,
@@ -105,6 +110,7 @@ else:
     print("[!!] The update did not install. Eustace v%s is still in place." % old_version)
     print("     Close every other Eustace window and run  eustace --update  again.")
     print("     If the error above is a timeout, run it again: finished downloads are cached.")
+    print("     For a check of this PC and a report to send to whoever helps you:  eustace --fix")
 if not os.environ.get("EUSTACE_UPDATE_NO_PAUSE"):
     try:
         input("\nPress Enter to close this window.")
@@ -202,11 +208,15 @@ def _git_exe() -> str | None:
     return None
 
 
+class _NoSuchRef(RuntimeError):
+    """The repository was asked and has no such branch or tag, or the name could never be one."""
+
+
 def _resolve_update_ref(ref: str) -> tuple[str, str]:
     """(commit, description) for a branch, tag or full commit hash in the Eustace repository; RuntimeError
-    with a message for the user otherwise."""
+    with a message for the user otherwise (_NoSuchRef when asking somewhere else would not help)."""
     if not _UPDATE_REF_RE.fullmatch(ref) or ".." in ref:
-        raise RuntimeError(f"'{ref}' is not a branch, tag or commit name.")
+        raise _NoSuchRef(f"'{ref}' is not a branch, tag or commit name.")
     git = _git_exe()
     if not git:
         raise RuntimeError("git was not found on PATH. Install Git for Windows, or update by downloading the "
@@ -233,7 +243,7 @@ def _resolve_update_ref(ref: str) -> tuple[str, str]:
             return found[name], f"{kind} {ref}"
     if re.fullmatch(r"[0-9a-f]{40}", ref):
         return ref, "commit"
-    raise RuntimeError(f"there is no branch or tag named '{ref}' in {UPDATE_REPO_URL}.")
+    raise _NoSuchRef(f"there is no branch or tag named '{ref}' in {UPDATE_REPO_URL}.")
 
 
 def _persona_text(path: str) -> str | None:
@@ -357,19 +367,76 @@ def _update_from_index(release: str) -> int:
     return _start_update_window(f"{_DIST_NAME}=={target}")
 
 
+def _url_answers(url: str, method: str = "HEAD", timeout: int = 20) -> str:
+    """"" when the address answers this PC with the thing asked for, else why not, in a few words. A redirect is
+    followed; Windows' own proxy settings and certificate store are used, as pip uses them."""
+    import socket
+    import ssl
+    import urllib.error
+    try:
+        request = urllib.request.Request(url, method=method, headers={"User-Agent": "eustace"})
+        with urllib.request.urlopen(request, timeout=timeout) as answer:
+            answer.read(1)
+        return ""
+    except urllib.error.HTTPError as e:
+        return {404: "it is not there (404)", 407: "the proxy on this network asks for a sign-in (407)",
+                429: "the site says it was asked too often; try again in a minute (429)"}.get(e.code, f"the site answered {e.code}")
+    except Exception as e:
+        reason = getattr(e, "reason", e)
+        if isinstance(reason, ssl.SSLCertVerificationError):
+            return "this network checks secure connections with a certificate Python here does not trust"
+        if isinstance(reason, (TimeoutError, socket.timeout)):
+            return f"no answer within {timeout} seconds"
+        if isinstance(reason, socket.gaierror):
+            return "this PC could not find the site's address (DNS)"
+        if isinstance(reason, ConnectionError):
+            return "the connection was refused or cut off"
+        return " ".join(f"{type(reason).__name__}: {reason}".split())[:200]
+
+
+def _archive_spec(ref: str) -> tuple[str, str, list[str]]:
+    """(pip requirement, where it comes from, what was tried) for a branch, tag or commit as a plain download:
+    the first of UPDATE_ARCHIVES that answers this PC. The requirement is "" when none does. Asked before pip is,
+    because pip waits minutes on an address that never answers."""
+    tried = []
+    for name, pattern in UPDATE_ARCHIVES:
+        url = pattern.format(ref=ref)
+        why = _url_answers(url)
+        if not why:
+            return f"{_DIST_NAME} @ {url}", name, tried
+        tried.append(f"{name}: {why}")
+    return "", "", tried
+
+
 def _self_update(args: list[str]) -> int:
     """eustace --update [X.Y.Z | branch | tag | commit]: with no name or a release number, a release from the
-    package index; with any other name, that commit of the repository (needs git). Returns the exit code."""
+    package index; with any other name, that commit of the repository. With git and a route to GitHub the exact
+    commit is installed; without either, the same branch is downloaded as an archive from GitHub or, when GitHub
+    does not answer, from the GitLab copy. Returns the exit code."""
     ref = args[0] if args else ""
     if not ref or ref == "latest" or _RELEASE_RE.fullmatch(ref):
         return _update_from_index(ref)
+    have = _installed_commit()
+    installed = "Installed: " + _describe_install(*(("git", have) if have else (_install_source()[0], "")))
     try:
         commit, what = _resolve_update_ref(ref)
-    except RuntimeError as e:
+    except _NoSuchRef as e:
         print(f"Update failed: {e}")
         return 1
-    have = _installed_commit()
-    print("Installed: " + _describe_install(*(("git", have) if have else (_install_source()[0], ""))))
+    except RuntimeError as e:
+        print(f"Could not look {ref} up with git: {e}\nTrying a plain download instead...")
+        spec, name, tried = _archive_spec(ref)
+        for line in tried:
+            print(f"  {line}")
+        if not spec:
+            print("Update failed: the repository does not answer this PC from either place.\n"
+                  "The newest release on the package index needs neither:  eustace --update latest\n"
+                  "For a check of this PC and a report to send to whoever helps you:  eustace --fix")
+            return 1
+        print(installed)
+        print(f"Available: {ref}, as a download from {name}")
+        return _start_update_window(spec)
+    print(installed)
     print(f"Available: {what} at commit {commit[:7]}" if what != "commit" else f"Available: commit {commit[:7]}")
     if have == commit:
         print("Already up to date.")

@@ -3,13 +3,13 @@
 import difflib
 import sys
 
-import eustace.install.handover  # noqa: F401  (the module before this one: see eustace/__init__.py)
+import eustace.install.doctor  # noqa: F401  (the module before this one: see eustace/__init__.py)
 from eustace import core, install
 
 # --- Command-line flags (read before any path or client is derived from them) ---
 _ARGS = sys.argv[1:]
 _FLAGS = ("--auto", "--devmode", "--version", "--update", "--install-font", "--remove-font",
-          "--fix-start", "--shortcut", "--remove-shortcut", "--window", "--edge", "--terminal", "--handover", "--support", "--uninstall", "--yes", "--help", "-h", "-p", "--print", "--allow")
+          "--fix", "--fix-start", "--shortcut", "--remove-shortcut", "--window", "--edge", "--terminal", "--handover", "--support", "--uninstall", "--yes", "--help", "-h", "-p", "--print", "--allow")
 _PRINT_FLAGS = ("-p", "--print")
 # What "--allow" may name for a run with -p, and the kinds of request (see PERMISSIONS) each word lets through.
 # Changes to Outlook's own setup and to Eustace's instruction files are not on the list: those always ask a person.
@@ -57,7 +57,7 @@ if "--help" in _ARGS or "-h" in _ARGS:
     print(
         "usage: eustace [--auto] [--devmode] [--version] [--update [latest|RELEASE|BRANCH|TAG|COMMIT]]\n"
         "               [--install-font | --remove-font] [--fix-start] [--shortcut | --remove-shortcut]\n"
-        "               [--terminal | --edge] [--handover] [--support]\n"
+        "               [--terminal | --edge] [--handover] [--fix] [--support]\n"
         "               [--uninstall [--yes]]\n"
         "       eustace -p \"REQUEST\" [--auto] [--allow outlook,web,clipboard,open]\n"
         "       python -m eustace [the same flags]   starts Eustace on a PC that will not run eustace.exe\n\n"
@@ -92,6 +92,12 @@ if "--help" in _ARGS or "-h" in _ARGS:
         "              already do this unless config.json has \"star\": \"off\"). With it as the\n"
         "              window's font, a star spins and bounces in front of \"Thinking...\" while Eustace works.\n"
         "  --remove-font   Remove that font again.\n"
+        "  --fix           Check this PC's Eustace and repair what can be repaired without admin rights: the typed\n"
+        "              command, whether all of Eustace loads, which kinds of work this PC lets through, and what\n"
+        "              answers on the network. It says what is left in plain words and writes a report with the\n"
+        "              API key, your name and what you typed left out; with something still wrong, it offers the\n"
+        "              report as an email for you to read and send. When typing eustace does nothing, the same\n"
+        "              check is  ~\\.eustace\\fix  in PowerShell, and \"Fix Eustace\" in the Start menu.\n"
         "  --fix-start     Check what typing \"eustace\" does in a new PowerShell window, and when that does not\n"
         "              start this install (eustace.exe is blocked on this PC, its folder is not on the PATH, or\n"
         "              something older has the name), set up a way that does. No admin rights. A start through\n"
@@ -126,6 +132,8 @@ if "--install-font" in _ARGS:  # "--install-font auto" is how setup.ps1 calls it
     raise SystemExit(install.font._install_star_font(brief=_ARGS[_ARGS.index("--install-font") + 1:][:1] == ["auto"]))
 if "--remove-font" in _ARGS:
     raise SystemExit(install.font._remove_star_font())
+if "--fix" in _ARGS:
+    raise SystemExit(install.doctor._fix_command(_ARGS))
 if "--fix-start" in _ARGS:
     raise SystemExit(install.startcmd._fix_start_command())
 if "--shortcut" in _ARGS:

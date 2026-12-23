@@ -334,6 +334,44 @@ jobs:
           Set-Content $profile51 "`$mine = 'kept'" -Encoding ASCII
           & $env:EUSTACE_PY -P -m eustace --fix-start
           if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: eustace --fix, reached with no eustace.exe, puts the typed command right again and writes a report that names nobody
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          # what a PC's rules changing under a working install looks like: the lines the start rested on are gone
+          $docs = [Environment]::GetFolderPath("MyDocuments")
+          $profile51 = "$docs\WindowsPowerShell\Microsoft.PowerShell_profile.ps1"
+          Set-Content $profile51 "`$mine = 'kept'" -Encoding ASCII
+          $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
+          $says = (powershell -NoLogo -Command "try { eustace --version } catch { 'refused' }") -join ""
+          if ($says -eq $env:EUSTACE_WANT) { Write-Host "Typing eustace still works; this step would test nothing."; exit 1 }
+          Remove-Item "$env:USERPROFILE\.eustace\eustace-report-*" -ErrorAction SilentlyContinue
+          # The exit code is not looked at: the AI service does not answer a GitHub runner, and the check is right to call that wrong
+          $out = (& $env:EUSTACE_PY -P -m eustace --fix) -join "`n"
+          $out
+          foreach ($want in 'added a function named "eustace"', "eustace\.exe does not run on this PC", "All of Eustace v", "The package index[^\n]* answers", "~\\\.eustace\\fix") {
+            if ($out -notmatch $want) { Write-Host "Missing from what --fix said: $want"; exit 1 }
+          }
+          $says = (powershell -NoLogo -Command "eustace --version") -join ""
+          if ($says -ne $env:EUSTACE_WANT) { Write-Host "Typing eustace does not work after --fix: $says"; exit 1 }
+          if ((Get-Content $profile51 -TotalCount 1) -ne "`$mine = 'kept'") { Write-Host "The user's own profile line is gone."; exit 1 }
+          $report = Get-ChildItem "$env:USERPROFILE\.eustace\eustace-report-*.txt" | Select-Object -First 1
+          if (-not $report) { Write-Host "No report was written."; exit 1 }
+          $text = Get-Content $report.FullName -Raw
+          foreach ($want in "Eustace problem report", "What the check found", "Eustace support file", "End of start\.log") {
+            if ($text -notmatch $want) { Write-Host "Missing from the report: $want"; exit 1 }
+          }
+          foreach ($private in $env:USERNAME, $env:COMPUTERNAME, $env:USERPROFILE) {
+            if ($text -match [regex]::Escape($private)) { Write-Host "The report names $private."; exit 1 }
+          }
+          if (Get-ChildItem "$env:USERPROFILE\.eustace\eustace-report-*.eml" -ErrorAction SilentlyContinue) { Write-Host "An email was written with nobody there to ask."; exit 1 }
+          # the rescue file: this install's Python by its full path, and it runs from cmd and from PowerShell
+          $fix = "$env:USERPROFILE\.eustace\fix.cmd"
+          if (-not (Select-String -Path $fix -SimpleMatch $env:EUSTACE_PY -Quiet)) { Write-Host "fix.cmd does not name this install's Python:"; Get-Content $fix; exit 1 }
+          $says = (cmd /d /c "`"$fix`" --version") -join ""
+          if ($says -ne $env:EUSTACE_WANT) { Write-Host "fix.cmd from cmd.exe: $says"; exit 1 }
+          $says = (powershell -NoLogo -NoProfile -Command "~\.eustace\fix --version") -join ""
+          if ($says -ne $env:EUSTACE_WANT) { Write-Host "~\.eustace\fix from PowerShell: $says"; exit 1 }
       - name: eustace --uninstall, typed, removes the program and every trace of the start command
         shell: powershell
         working-directory: ${{ runner.temp }}
@@ -352,6 +390,7 @@ jobs:
           if ((Get-Content $profile51 -Raw).Trim() -ne "`$mine = 'kept'") { Write-Host "Windows PowerShell's profile is not back to the user's own line:"; Get-Content $profile51; exit 1 }
           if (Test-Path $profile7) { Write-Host "PowerShell 7's profile held only our lines and should be gone:"; Get-Content $profile7; exit 1 }
           if (Test-Path "$env:USERPROFILE\.eustace\start.json") { Write-Host "start.json is still there."; exit 1 }
+          if (Test-Path "$env:USERPROFILE\.eustace\fix.cmd") { Write-Host "fix.cmd is still there."; exit 1 }
           if (Test-Path $env:EUSTACE_PY) { Write-Host "The pipx environment is still there."; exit 1 }
           if (Test-Path "$env:USERPROFILE\.local\bin\eustace.exe") { Write-Host "eustace.exe is still there."; exit 1 }
       - name: Installed again and started through eustace.cmd, eustace --uninstall removes the .cmd file it is running from
