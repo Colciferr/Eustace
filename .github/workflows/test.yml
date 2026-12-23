@@ -492,6 +492,7 @@ jobs:
           # the folders pipx and pip would have a person put on the PATH are on it, so a typed word can reach them
           $mine = [Environment]::GetEnvironmentVariable("PATH", "User")
           [Environment]::SetEnvironmentVariable("PATH", "$mine;$env:PIPX_BIN_DIR;$userScripts", "User")
+          exit 0   # the step would otherwise end with the last tripwire's exit code
       - name: The typed command is set up and typed, in PowerShell and in cmd
         shell: powershell
         working-directory: ${{ runner.temp }}
