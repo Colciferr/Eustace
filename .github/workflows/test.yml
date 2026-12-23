@@ -72,6 +72,9 @@ jobs:
       - name: Remove pipx so the installer's bootstrap path is the one tested
         shell: pwsh
         run: |
+          # pipx's usual folders for a person's account, whatever this runner's image has preset
+          "PIPX_HOME=$env:USERPROFILE\pipx" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "PIPX_BIN_DIR=$env:USERPROFILE\.local\bin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           python -m pip uninstall -y pipx
           python -c "import importlib.util, sys; sys.exit(importlib.util.find_spec('pipx') is not None)"
       - name: Run setup.ps1
@@ -80,15 +83,26 @@ jobs:
       - name: Installed command works
         shell: powershell
         run: |
-          $env:PATH = "$env:USERPROFILE\.local\bin;$env:PATH"
+          # the PATH a newly opened window gets
+          $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
+          (Get-Command eustace).Source
           eustace --version
-      - name: setup.ps1 checked the typed command, found it working, and changed nothing
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: setup.ps1 set the typed command up through Python, with eustace.exe able to run and left unused
         shell: powershell
         run: |
           $record = Get-Content "$env:USERPROFILE\.eustace\start.json" -Raw | ConvertFrom-Json
           $record
-          if ($record.kind -ne "exe") { Write-Host "Expected the typed command to be eustace.exe."; Get-Content "$env:USERPROFILE\.eustace\start.log"; exit 1 }
-          if (Test-Path "$env:USERPROFILE\.eustace\bin") { Write-Host "An eustace.cmd was made on a PC that did not need one."; exit 1 }
+          Get-Content "$env:USERPROFILE\.eustace\start.log"
+          if ($record.kind -ne "cmd") { Write-Host "Expected the typed command to be eustace.cmd."; exit 1 }
+          $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
+          $source = (Get-Command eustace).Source
+          if ($source -notlike "*\.eustace\bin\eustace.cmd") { Write-Host "Typing eustace leads to $source"; exit 1 }
+          # typing pipx goes through Python too
+          $pipx = "$env:USERPROFILE\.eustace\bin\pipx.cmd"
+          if (-not (Test-Path $pipx)) { Write-Host "No pipx.cmd beside eustace.cmd."; exit 1 }
+          $says = (cmd /d /c "`"$pipx`" --version") -join ""
+          if ($LASTEXITCODE -ne 0 -or $says -notmatch "^\d+\.\d+") { Write-Host "pipx.cmd: $says"; exit 1 }
       - name: setup.ps1 installed the star font for this user
         shell: powershell
         run: |
@@ -98,7 +112,7 @@ jobs:
           $key = "HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Fonts"
           if ((Get-ItemProperty $key)."Eustace Mono (TrueType)" -ne $files[0].FullName) { exit 1 }
           # remove it, so the update below has to put it back
-          $env:PATH = "$env:USERPROFILE\.local\bin;$env:PATH"
+          $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
           eustace --remove-font
           if (Test-Path "$env:LOCALAPPDATA\Microsoft\Windows\Fonts\EustaceMono-Regular*.ttf") { Write-Host "The font file is still there."; exit 1 }
       - name: eustace --update replaces the folder install with this commit
@@ -106,7 +120,7 @@ jobs:
         env:
           EUSTACE_UPDATE_NO_PAUSE: "1"   # the update window normally waits for Enter before closing
         run: |
-          $env:PATH = "$env:USERPROFILE\.local\bin;$env:PATH"
+          $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
           eustace --update $env:GITHUB_SHA
           if ($LASTEXITCODE -ne 0) { exit 1 }
           $log = "$env:USERPROFILE\.eustace\update.log"
@@ -126,7 +140,7 @@ jobs:
       - name: eustace --install-font installs the shipped font for this user, and --remove-font removes it
         shell: powershell
         run: |
-          $env:PATH = "$env:USERPROFILE\.local\bin;$env:PATH"
+          $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
           eustace --install-font
           if ($LASTEXITCODE -ne 0) { exit 1 }
           $files = @(Get-ChildItem "$env:LOCALAPPDATA\Microsoft\Windows\Fonts\EustaceMono-Regular*.ttf" -ErrorAction SilentlyContinue)
@@ -153,7 +167,7 @@ jobs:
         env:
           EUSTACE_UPDATE_NO_PAUSE: "1"
         run: |
-          $env:PATH = "$env:USERPROFILE\.local\bin;$env:PATH"
+          $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
           eustace --install-font
           $exe = (Get-Command eustace).Source
           $font = "$env:LOCALAPPDATA\Microsoft\Windows\Fonts\EustaceMono-Regular*.ttf"
@@ -179,8 +193,8 @@ jobs:
   no-exe:
     # A PC that refuses to run eustace.exe (what application control does on some work PCs). Windows itself
     # refuses here: the account is denied the right to execute the file. Eustace has to start through Python,
-    # and has to make the typed word "eustace" work again by itself: first with eustace.cmd, then, with that
-    # ruled out too, with a function in the PowerShell profile. Every check of the typed command runs in a new
+    # and the typed word "eustace" must not notice: it is set up through eustace.cmd while the .exe still runs,
+    # and, with eustace.cmd ruled out too, with a function in the PowerShell profile. Every check of the typed command runs in a new
     # PowerShell process with the PATH a newly opened window would get.
     runs-on: windows-latest
     env:
@@ -215,7 +229,7 @@ jobs:
           "source=" + $c.Definition
           try { "says=" + ((& eustace --version 2>&1) -join " ") } catch { "says=FAILED: $_" }
           '@ | Set-Content "$env:RUNNER_TEMP\typed.ps1" -Encoding ASCII
-      - name: With eustace.exe able to run and only the PATH missing, --fix-start adds pipx's folder and nothing else
+      - name: With eustace.exe able to run, --fix-start sets up eustace.cmd all the same and leaves pipx's folder off the PATH
         shell: powershell
         working-directory: ${{ runner.temp }}
         run: |
@@ -223,17 +237,23 @@ jobs:
           # start from an account PATH without pipx's folder, whatever the runner's image put there
           $before = (@([Environment]::GetEnvironmentVariable("PATH", "User") -split ";" | Where-Object { $_ -and $_.TrimEnd("\") -ne $bin }) -join ";")
           [Environment]::SetEnvironmentVariable("PATH", $before, "User")
-          $before = [Environment]::GetEnvironmentVariable("PATH", "User")
           if (";$env:PATH;" -like "*;$bin;*") { $env:PATH = (@($env:PATH -split ";" | Where-Object { $_ -ne $bin }) -join ";") }
           & $env:EUSTACE_PY -P -m eustace --fix-start
           if ($LASTEXITCODE -ne 0) { Get-Content "$env:USERPROFILE\.eustace\start.log"; exit 1 }
           $after = [Environment]::GetEnvironmentVariable("PATH", "User")
-          if ($after -ne $bin -and $after -ne ("$before".TrimEnd(";") + ";$bin")) { Write-Host "PATH before: $before`nPATH after:  $after"; exit 1 }
+          if (";$after;" -like "*;$bin;*") { Write-Host "The folder of eustace.exe was put on the PATH: $after"; exit 1 }
+          if ($after -notlike "$env:USERPROFILE\.eustace\bin*") { Write-Host "The folder of eustace.cmd is not first: $after"; exit 1 }
           $typed = (powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -File "$env:RUNNER_TEMP\typed.ps1") -join "`n"
           $typed
-          if ($typed -notmatch "kind=Application" -or $typed -notmatch "eustace\.exe" -or $typed -notmatch [regex]::Escape("says=$env:EUSTACE_WANT")) { exit 1 }
-          if ((Get-Content "$env:USERPROFILE\.eustace\start.json" -Raw | ConvertFrom-Json).kind -ne "exe") { exit 1 }
-          if (Test-Path "$env:USERPROFILE\.eustace\bin") { Write-Host "An eustace.cmd was made where none was needed."; exit 1 }
+          if ($typed -notmatch "kind=Application" -or $typed -notmatch "\.eustace\\bin\\eustace\.cmd" -or $typed -notmatch [regex]::Escape("says=$env:EUSTACE_WANT")) { exit 1 }
+          if ((Get-Content "$env:USERPROFILE\.eustace\start.json" -Raw | ConvertFrom-Json).kind -ne "cmd") { exit 1 }
+          # with the folder of eustace.exe on the PATH as well (what "pipx ensurepath" leaves), eustace.cmd still wins
+          [Environment]::SetEnvironmentVariable("PATH", "$after;$bin", "User")
+          $again = (& $env:EUSTACE_PY -P -m eustace --fix-start) -join "`n"
+          $again
+          if ($LASTEXITCODE -ne 0 -or $again -notmatch "Nothing needed changing") { exit 1 }
+          $typed = (powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -File "$env:RUNNER_TEMP\typed.ps1") -join "`n"
+          if ($typed -notmatch "\.eustace\\bin\\eustace\.cmd") { $typed; exit 1 }
       - name: Deny this account the right to run eustace.exe, and see that Windows now refuses
         shell: powershell
         run: |
@@ -246,9 +266,10 @@ jobs:
             try { & $exe --version; $ran = ($LASTEXITCODE -eq 0) } catch { Write-Host "Refused, as intended: $_" }
             if ($ran) { Write-Host "$exe still runs; the rest of this job would test nothing."; exit 1 }
           }
+          # the day a PC's rules change under a working install: typing eustace does not notice
           $typed = (powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -File "$env:RUNNER_TEMP\typed.ps1") -join "`n"
           $typed
-          if ($typed -match [regex]::Escape("says=$env:EUSTACE_WANT")) { Write-Host "Typing eustace still works."; exit 1 }
+          if ($typed -notmatch [regex]::Escape("says=$env:EUSTACE_WANT")) { Write-Host "Typing eustace stopped working when eustace.exe was refused."; exit 1 }
       - name: python -m eustace starts it all the same, from a folder with a cli.py of its own in it
         shell: powershell
         run: |
@@ -261,7 +282,7 @@ jobs:
             "$flags : $says"
             if ($says -ne $env:EUSTACE_WANT) { exit 1 }
           }
-      - name: --fix-start makes eustace.cmd, and typing eustace works again in PowerShell and in cmd
+      - name: --fix-start finds eustace.cmd in place, and typing eustace works in PowerShell and in cmd
         shell: powershell
         working-directory: ${{ runner.temp }}
         run: |
@@ -349,7 +370,7 @@ jobs:
           # The exit code is not looked at: the AI service does not answer a GitHub runner, and the check is right to call that wrong
           $out = (& $env:EUSTACE_PY -P -m eustace --fix) -join "`n"
           $out
-          foreach ($want in 'added a function named "eustace"', "eustace\.exe does not run on this PC", "All of Eustace v", "The package index[^\n]* answers", "~\\\.eustace\\fix") {
+          foreach ($want in 'added a function named "eustace"', "eustace\.exe is not used", "All of Eustace v", "The package index[^\n]* answers", "~\\\.eustace\\fix") {
             if ($out -notmatch $want) { Write-Host "Missing from what --fix said: $want"; exit 1 }
           }
           $says = (powershell -NoLogo -Command "eustace --version") -join ""
@@ -418,6 +439,165 @@ jobs:
           if ([Environment]::GetEnvironmentVariable("PATH", "User") -like "*\.eustace\bin*") { Write-Host "The .cmd folder is still on the PATH."; exit 1 }
           if (Test-Path $env:EUSTACE_PY) { Write-Host "The pipx environment is still there."; exit 1 }
 
+  nothing-starts-a-launcher:
+    # eustace.exe, pipx.exe, pip.exe and every other starter program pip made are turned into tripwires: each
+    # still runs, and writes its name into a file when it does (tests/tripwire_launchers.py). Then everything a
+    # person does with an install is done: the typed command is set up and typed, the check is run, a command
+    # runs pip from inside Eustace, pipx is typed, Eustace updates itself and uninstalls itself. The file must
+    # never appear: a PC that refuses those programs would have shown an error at each place it did.
+    runs-on: windows-latest
+    env:
+      EUSTACE_UPDATE_NO_PAUSE: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065   # v5
+        with:
+          python-version: '3.14'
+      - name: Install with pipx from this commit, and arm every starter program
+        shell: powershell
+        run: |
+          $env:PIPX_HOME = "$env:USERPROFILE\pipx"
+          $env:PIPX_BIN_DIR = "$env:USERPROFILE\.local\bin"
+          "PIPX_HOME=$env:PIPX_HOME" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "PIPX_BIN_DIR=$env:PIPX_BIN_DIR" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          python -m pip install --user --force-reinstall pipx
+          python -m pipx install .
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $venvs = (python -m pipx environment --value PIPX_LOCAL_VENVS | Select-Object -Last 1).Trim()
+          $scripts = "$venvs\eustace\Scripts"
+          $userScripts = (python -c "import sysconfig; print(sysconfig.get_path('scripts', 'nt_user'))").Trim()
+          $want = (Select-String -Path eustace\core\base.py -Pattern '^VERSION = "(.+)"').Matches[0].Groups[1].Value
+          $tripped = "$env:RUNNER_TEMP\tripped.txt"
+          "EUSTACE_PY=$scripts\python.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "EUSTACE_SCRIPTS=$scripts" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "USER_SCRIPTS=$userScripts" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "EUSTACE_WANT=Eustace v$want" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "EUSTACE_TRIPPED=$tripped" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          # the script outlives the uninstall and is not read from a folder Python would import from
+          Copy-Item tests\tripwire_launchers.py "$env:RUNNER_TEMP\tripwire_launchers.py"
+          foreach ($exe in "$scripts\eustace.exe", "$scripts\pip.exe", "$env:PIPX_BIN_DIR\eustace.exe", "$userScripts\pipx.exe") {
+            if (-not (Test-Path $exe)) { Write-Host "No $exe: the tripwires would not cover it."; exit 1 }
+          }
+          python "$env:RUNNER_TEMP\tripwire_launchers.py" $scripts $env:PIPX_BIN_DIR $userScripts
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          # the tripwires work: each of the four, started on purpose, leaves its line
+          $env:EUSTACE_TRIPPED = $tripped
+          foreach ($exe in "$scripts\eustace.exe", "$scripts\pip.exe", "$env:PIPX_BIN_DIR\eustace.exe", "$userScripts\pipx.exe") {
+            & $exe --version
+            if ($LASTEXITCODE -ne 97) { Write-Host "$exe is not a tripwire (exit code $LASTEXITCODE)."; exit 1 }
+          }
+          if (@(Get-Content $tripped).Count -ne 4) { Write-Host "Expected four lines:"; Get-Content $tripped; exit 1 }
+          Remove-Item $tripped
+          # the folders pipx and pip would have a person put on the PATH are on it, so a typed word can reach them
+          $mine = [Environment]::GetEnvironmentVariable("PATH", "User")
+          [Environment]::SetEnvironmentVariable("PATH", "$mine;$env:PIPX_BIN_DIR;$userScripts", "User")
+      - name: The typed command is set up and typed, in PowerShell and in cmd
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          & $env:EUSTACE_PY -P -m eustace --fix-start
+          $code = $LASTEXITCODE
+          Get-Content "$env:USERPROFILE\.eustace\start.log"
+          if ($code -ne 0) { exit 1 }
+          $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
+          foreach ($shell in "powershell", "pwsh") {
+            $says = (& $shell -NoLogo -Command "eustace --version") -join ""
+            if ($says -ne $env:EUSTACE_WANT) { Write-Host "${shell}: $says"; exit 1 }
+          }
+          $says = (cmd /d /c "eustace --version") -join ""
+          if ($says -ne $env:EUSTACE_WANT) { Write-Host "cmd.exe: $says"; exit 1 }
+          # pipx, typed, is pipx through Python
+          # (run by its path: this runner's image has a pipx of its own earlier on the machine's PATH)
+          $listed = (cmd /d /c "`"$env:USERPROFILE\.eustace\bin\pipx.cmd`" list --short") -join "`n"
+          $listed
+          if ($listed -notmatch "eustace") { exit 1 }
+          if (Test-Path $env:EUSTACE_TRIPPED) { Write-Host "A starter program was started:"; Get-Content $env:EUSTACE_TRIPPED; exit 1 }
+      - name: The first start of an install checks the typed command without starting one
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          $ErrorActionPreference = "Continue"
+          # as an install that an older version left resting on eustace.exe
+          $record = Get-Content "$env:USERPROFILE\.eustace\start.json" -Raw | ConvertFrom-Json
+          $record.kind = "exe"
+          $record | ConvertTo-Json | Set-Content "$env:USERPROFILE\.eustace\start.json" -Encoding ASCII
+          # nobody answers the question for the AI service's address, so Eustace ends there, after the check
+          $out = ("" | & $env:EUSTACE_PY -P -m eustace 2>&1 | ForEach-Object { "$_" }) -join "`n"
+          $out
+          if ($out -notmatch 'Checking that typing "eustace" still starts Eustace') { Write-Host "The start did not check the typed command."; exit 1 }
+          if ((Get-Content "$env:USERPROFILE\.eustace\start.json" -Raw | ConvertFrom-Json).kind -ne "cmd") { exit 1 }
+          if (Test-Path $env:EUSTACE_TRIPPED) { Write-Host "A starter program was started:"; Get-Content $env:EUSTACE_TRIPPED; exit 1 }
+      - name: eustace --fix looks at everything without starting one
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          # The exit code is not looked at: the AI service does not answer a GitHub runner, and the check is right to call that wrong
+          $out = (& $env:EUSTACE_PY -P -m eustace --fix) -join "`n"
+          $out
+          foreach ($want in "eustace\.exe is not used", "All of Eustace v") {
+            if ($out -notmatch $want) { Write-Host "Missing from what --fix said: $want"; exit 1 }
+          }
+          if (Test-Path $env:EUSTACE_TRIPPED) { Write-Host "A starter program was started:"; Get-Content $env:EUSTACE_TRIPPED; exit 1 }
+      - name: A command Eustace runs that says pip, eustace or python reaches each through Python
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          @'
+          import subprocess, sys
+          sys.argv = ["x"]
+          import cli
+          from eustace import security, toolset
+          command = ("(Get-Command pip).Source; pip --version; (Get-Command eustace).Source; eustace --version; "
+                     "(Get-Command python).Source; python -c 'import openpyxl; print(7 * 6)'")
+          done = subprocess.run([security.paths._trusted_powershell(), "-NoLogo", "-NoProfile", "-Command", command],
+                                env=toolset.textio._shell_env(), capture_output=True, text=True, timeout=300)
+          print(done.stdout, done.stderr)
+          said = done.stdout.lower()
+          assert done.returncode == 0, done.returncode
+          assert "\\.eustace\\shell-bin\\pip.cmd" in said and "\npip " in said, "pip is not pip through Python"
+          assert "\\.eustace\\shell-bin\\eustace.cmd" in said and "eustace v" in said, "eustace is not Eustace through Python"
+          assert "\\eustace\\scripts\\python.exe" in said and "\n42" in said, "python is not Eustace's Python"
+          '@ | Set-Content "$env:RUNNER_TEMP\shell_check.py" -Encoding ASCII
+          & $env:EUSTACE_PY -P "$env:RUNNER_TEMP\shell_check.py"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if (Test-Path $env:EUSTACE_TRIPPED) { Write-Host "A starter program was started:"; Get-Content $env:EUSTACE_TRIPPED; exit 1 }
+      - name: eustace --update, typed, installs this commit without starting one
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
+          eustace --update $env:GITHUB_SHA
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $log = "$env:USERPROFILE\.eustace\update.log"
+          for ($i = 0; $i -lt 120 -and -not (Test-Path $log); $i++) { Start-Sleep -Seconds 5 }
+          if (-not (Test-Path $log)) { Write-Host "The update window never finished."; exit 1 }
+          Get-Content $log
+          if (-not (Select-String -Path $log -Pattern "exit=0" -Quiet)) { exit 1 }
+          Start-Sleep -Seconds 10
+          $again = (eustace --update $env:GITHUB_SHA) -join "`n"
+          $again
+          if ($again -notmatch "Already up to date") { exit 1 }
+          if (Test-Path $env:EUSTACE_TRIPPED) { Write-Host "A starter program was started:"; Get-Content $env:EUSTACE_TRIPPED; exit 1 }
+          # pip made the environment's starter programs anew; they are tripwires again for what follows
+          python "$env:RUNNER_TEMP\tripwire_launchers.py" $env:EUSTACE_SCRIPTS
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: eustace --uninstall, typed, removes the install without starting one
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
+          eustace --uninstall --yes
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $log = "$env:USERPROFILE\.eustace\uninstall.log"
+          for ($i = 0; $i -lt 60 -and -not (Test-Path $log); $i++) { Start-Sleep -Seconds 5 }
+          if (-not (Test-Path $log)) { Write-Host "The uninstall window never finished."; exit 1 }
+          Get-Content $log
+          if (-not (Select-String -Path $log -Pattern "exit=0" -Quiet)) { exit 1 }
+          if (Test-Path $env:EUSTACE_PY) { Write-Host "The pipx environment is still there."; exit 1 }
+          foreach ($left in "bin", "shell-bin", "fix.cmd", "start.json") {
+            if (Test-Path "$env:USERPROFILE\.eustace\$left") { Write-Host "$left is still in the settings folder."; exit 1 }
+          }
+          if (Test-Path $env:EUSTACE_TRIPPED) { Write-Host "A starter program was started:"; Get-Content $env:EUSTACE_TRIPPED; exit 1 }
   user-install:
     # "py -m pip install --user eustace; py -P -m eustace": no pipx and no environment of Eustace's own. The data
     # files, the typed command, an update and the uninstall all have to work from the account's own Python folders.
@@ -447,7 +627,7 @@ jobs:
           python -P -m eustace --install-font
           if ($LASTEXITCODE -ne 0) { exit 1 }
           python -P -m eustace --remove-font
-      - name: --fix-start puts Python's Scripts folder for this account on the PATH, and typing eustace works
+      - name: --fix-start sets up eustace.cmd, and typing eustace works
         shell: powershell
         working-directory: ${{ runner.temp }}
         run: |
@@ -455,7 +635,7 @@ jobs:
           $code = $LASTEXITCODE
           Get-Content "$env:USERPROFILE\.eustace\start.log"
           if ($code -ne 0) { exit 1 }
-          if ((Get-Content "$env:USERPROFILE\.eustace\start.json" -Raw | ConvertFrom-Json).kind -ne "exe") { exit 1 }
+          if ((Get-Content "$env:USERPROFILE\.eustace\start.json" -Raw | ConvertFrom-Json).kind -ne "cmd") { exit 1 }
           $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
           (Get-Command eustace).Source
           $says = (powershell -NoLogo -Command "eustace --version") -join ""
@@ -541,7 +721,7 @@ jobs:
           if ($out -notmatch "needs the address of your AI service") { Write-Host "Eustace itself did not start."; exit 1 }
           # the first start, through Python, set up the typed command
           "---- start.log"; Get-Content "$env:USERPROFILE\.eustace\start.log"
-          if ((Get-Content "$env:USERPROFILE\.eustace\start.json" -Raw | ConvertFrom-Json).kind -ne "exe") { exit 1 }
+          if ((Get-Content "$env:USERPROFILE\.eustace\start.json" -Raw | ConvertFrom-Json).kind -ne "cmd") { exit 1 }
           $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
           $says = (powershell -NoLogo -Command "eustace --version") -join ""
           if ($says -ne $env:EUSTACE_WANT) { Write-Host "Typed in a new window: $says"; exit 1 }

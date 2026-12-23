@@ -1,8 +1,9 @@
 """python -m eustace: starts Eustace with nothing but Python.
 
-pip also makes eustace.exe, a small program that starts Python with this same code. Some PCs refuse to run it
-(application control blocks programs it does not know), while Python itself runs. This module is the way in
-that needs no eustace.exe; "eustace --fix-start" points the typed word "eustace" at it when the .exe is blocked.
+pip also makes eustace.exe, a small program that starts Python with this same code. Nobody has signed it, and
+some PCs refuse to run such a program (application control), while Python itself runs. This module is the way in
+that needs no eustace.exe, and the only one Eustace sets up: the typed word "eustace", the shortcuts and the fix
+file all come through here (see eustace/install/startcmd.py).
 
 The program is started through cli.py. Importing it handles flags such as --version and --update, as it does for
 the .exe.

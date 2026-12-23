@@ -403,7 +403,8 @@ class ShimTests(unittest.TestCase):
 
 class _PC:
     """A model of the parts of a PC that decide what typing "eustace" does: the account's PATH, which programs
-    are allowed to run, whether PowerShell loads the profile, and what the profile defines. PowerShell's own
+    are allowed to run, whether PowerShell loads the profile, and what the profile defines. eustace.exe is a
+    tripwire: nothing may start it, whether the PC would let it run (exe_runs) or not, so both must end the same. PowerShell's own
     order is followed: an alias, then a function (the one defined last), then the PATH (folder by folder, and
     .exe before .cmd inside a folder)."""
 
@@ -426,6 +427,7 @@ class _PC:
                 with open(path, "w", newline="") as f:
                     f.write(profile)
         self.probes = 0
+        self.launched = []   # every start of an .exe that pip made; it has to stay empty
         self.path_seen = [list(self.path)]   # every state the PATH went through
 
     # --- what the code under test is given in place of the real machine ---
@@ -442,11 +444,12 @@ class _PC:
     def runs(self, argv):
         if argv[-1].endswith("eustace.cmd"):
             return self.cmd_runs and os.path.isfile(argv[-1])
-        return self.exe_runs and argv == [self.exe]
+        self.launched.append(argv)
+        raise AssertionError(f"started {argv}: a starter program is never started, not even to see whether it runs")
 
     def probe(self, shell):
         self.probes += 1
-        found = {"kind": "", "source": "", "file": "", "out": [], "error": "", "exit": "", "works": False}
+        found = {"kind": "", "source": "", "file": "", "out": [], "error": "", "exit": "", "launcher": False, "works": False}
         if not self.powershell_runs:
             found["error"] = "OSError: PowerShell is blocked"
             return found
@@ -466,14 +469,10 @@ class _PC:
         else:
             for folder in self.path:
                 if folder == os.path.dirname(self.exe):
-                    found.update(kind="Application", source=self.exe)
-                    if self.exe_runs:
-                        found["out"] = [OURS]
-                    else:
-                        found["error"] = "Program 'eustace.exe' failed to run: This program is blocked by group policy."
+                    found.update(kind="Application", source=self.exe, launcher=True)   # named, not started
                     break
                 if self.stale_exe and folder == os.path.dirname(self.stale_exe):
-                    found.update(kind="Application", source=self.stale_exe, out=["Eustace v1.2.0"])
+                    found.update(kind="Application", source=self.stale_exe, launcher=True)
                     break
                 shim = os.path.join(folder, "eustace.cmd")
                 if os.path.isfile(shim):
@@ -520,28 +519,38 @@ class FixStartTests(unittest.TestCase):
         with open(path, newline="") as f:
             return f.read()
 
-    def test_a_pc_where_the_command_works_is_left_exactly_as_it_is(self):
+    def test_an_exe_that_would_run_is_not_started_and_the_cmd_file_is_set_up_all_the_same(self):
         with self._pc() as pc:
             result = install.startcmd._fix_start()
-            self.assertEqual((result["works"], result["changed"], result["kind"]), (True, False, "exe"))
-            self.assertEqual(pc.path, [os.path.dirname(pc.exe)])
-            self.assertFalse(os.path.exists(pc.shim_dir))
+            self.assertEqual((result["works"], result["changed"], result["kind"]), (True, True, "cmd"))
+            self.assertEqual(pc.path, [pc.shim_dir, os.path.dirname(pc.exe)])
             self.assertFalse(os.path.exists(pc.profile))
-            self.assertEqual(pc.probes, 1)  # one look, no more
-            self.assertIn("Nothing needed changing", result["notes"][-1])
-            self.assertNotIn("From now on", "\n".join(result["notes"]))
-            self.assertEqual(pc.record(), {"python": PYTHON, "version": core.base.VERSION, "kind": "exe", "profiles": [],
-                                           "checked": install.startcmd._today()})
+            self.assertIn("Eustace does not use it", result["notes"][0])
+            self.assertEqual(pc.launched, [])
+            self.assertEqual(pc.record(), {"python": PYTHON, "version": core.base.VERSION, "kind": "cmd", "profiles": []})
+            again = install.startcmd._fix_start()
+            self.assertEqual((again["works"], again["changed"], again["kind"]), (True, False, "cmd"))
+            self.assertEqual(pc.probes, 3)  # before, after, and one look the second time
+            self.assertIn("Nothing needed changing", again["notes"][-1])
+            self.assertNotIn("From now on", "\n".join(again["notes"]))
 
-    def test_an_exe_that_runs_but_is_not_on_the_path_gets_its_folder_added_at_the_end(self):
+    def test_an_exe_that_is_not_on_the_path_is_left_off_it(self):
         with self._pc(exe_on_path=False) as pc:
             pc.path = ["C:\\other"]
             result = install.startcmd._fix_start()
-            self.assertEqual((result["works"], result["changed"], result["kind"]), (True, True, "exe"))
-            self.assertEqual(pc.path, ["C:\\other", os.path.dirname(pc.exe)])
-            self.assertFalse(os.path.exists(pc.shim_dir))
+            self.assertEqual((result["works"], result["changed"], result["kind"]), (True, True, "cmd"))
+            self.assertEqual(pc.path, [pc.shim_dir, "C:\\other"])
             self.assertFalse(os.path.exists(pc.profile))
             self.assertIn("open a new PowerShell window and type  eustace", result["notes"][-1])
+            self.assertEqual(pc.launched, [])
+
+    def test_what_is_set_up_does_not_depend_on_whether_this_pc_would_run_the_exe(self):
+        ends = []
+        for exe_runs in (True, False):
+            with self._pc(exe_runs=exe_runs) as pc:
+                result = install.startcmd._fix_start()
+                ends.append((result["works"], result["changed"], result["kind"], [n.replace(pc.home, "~") for n in result["notes"]]))
+        self.assertEqual(ends[0], ends[1])
 
     def test_a_blocked_exe_is_passed_over_for_the_cmd_file_at_the_front_of_the_path(self):
         for on_path in (True, False):
@@ -555,7 +564,8 @@ class FixStartTests(unittest.TestCase):
                 if not on_path:  # a program that will not run is no reason to put its folder on the PATH
                     self.assertNotIn(os.path.dirname(pc.exe), pc.path)
                 if on_path:
-                    self.assertIn("blocked by group policy", result["notes"][0])
+                    self.assertIn("Eustace does not use it", result["notes"][0])
+                self.assertEqual(pc.launched, [])
 
     def test_when_cmd_files_are_blocked_too_a_profile_function_is_used_and_the_cmd_file_is_taken_back(self):
         with self._pc(exe_runs=False, cmd_runs=False) as pc:
@@ -595,7 +605,7 @@ class FixStartTests(unittest.TestCase):
             self.assertIn(f"& '{PYTHON}' -P -m eustace", result["notes"][-1])
             self.assertTrue(result["notes"][-1].startswith("[!!]"))
             log = self._text(os.path.join(pc.settings, "start.log"))
-            self.assertIn("blocked by group policy", log)
+            self.assertIn("Eustace does not use it", log)
             self.assertIn(PYTHON, log)
 
     OLD = "function eustace { python C:\\old\\cli.py @args }\r\n"
@@ -670,7 +680,7 @@ class FixStartTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as old:
             with self._pc(stale_exe=os.path.join(old, "eustace.exe")) as pc:
                 result = install.startcmd._fix_start()
-                self.assertIn("another copy of Eustace (v1.2.0), not this one", result["notes"][0])
+                self.assertIn("eustace.exe, a starter program", result["notes"][0])
                 self.assertEqual((result["works"], result["kind"]), (True, "cmd"))
                 self.assertEqual(pc.path[0], pc.shim_dir)
 
@@ -684,7 +694,7 @@ class FixStartTests(unittest.TestCase):
             with open(pc.shells[1][2], "w", newline="") as f:
                 f.write(self.OLD)
             result = install.startcmd._fix_start(ask=None)
-            self.assertEqual((result["works"], result["changed"]), (True, False))
+            self.assertEqual((result["works"], result["changed"]), (True, True))
             self.assertIn("PowerShell 7 is not set up", "\n".join(result["notes"]))
         with self._pc(shells=("Windows PowerShell", "PowerShell 7")) as pc:
             os.makedirs(os.path.dirname(pc.profile), exist_ok=True)
@@ -735,7 +745,7 @@ class FixStartTests(unittest.TestCase):
 
 
 class FirstStartTests(unittest.TestCase):
-    """main() runs the check once, and only for a start that did not come through eustace.exe."""
+    """main() runs the check once per install, however Eustace was started."""
 
     @contextlib.contextmanager
     def _start(self, by_exe=False, installed=True, windows=True, record=None, result=None, error=None, enter=""):
@@ -749,7 +759,7 @@ class FirstStartTests(unittest.TestCase):
                 calls.append(ask)
                 if error:
                     raise error
-                return result or {"works": True, "changed": False, "kind": "exe", "notes": ["[ok] fine"]}
+                return result or {"works": True, "changed": False, "kind": "cmd", "notes": ["[ok] fine"]}
 
             def fake_input(prompt=""):
                 waits.append(prompt)
@@ -767,11 +777,20 @@ class FirstStartTests(unittest.TestCase):
     def test_the_real_check_is_what_the_harness_switched_off(self):
         self.assertEqual(install.startcmd._check_start_command.__name__, "_check_start_command")
 
-    def test_a_start_through_the_exe_a_source_folder_or_another_system_checks_nothing(self):
-        for kwargs in ({"by_exe": True}, {"installed": False}, {"windows": False}):
+    def test_a_source_folder_or_another_system_checks_nothing(self):
+        for kwargs in ({"installed": False}, {"windows": False}):
             with self._start(**kwargs) as s:
                 install.startcmd._check_start_command()
                 self.assertEqual((s.calls, s.waits, s.out.getvalue()), ([], [], ""), kwargs)
+
+    def test_a_start_through_the_exe_is_checked_like_any_other_so_the_typed_word_stops_resting_on_it(self):
+        with self._start(by_exe=True) as s:
+            install.startcmd._check_start_command()
+            self.assertEqual(len(s.calls), 1)
+        # an install from before 3.10.0 whose typed word was left on eustace.exe is moved off it at its next start
+        with self._start(by_exe=True, record={"python": PYTHON, "kind": "exe", "checked": "2026-12-01"}) as s:
+            install.startcmd._check_start_command()
+            self.assertEqual(len(s.calls), 1)
 
     def test_a_python_already_checked_is_not_checked_again_and_another_python_is(self):
         with self._start(record={"python": PYTHON, "kind": "none"}) as s:
@@ -872,7 +891,7 @@ class FixStartCommandTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(install.startcmd, "_is_installed", lambda: installed))
             stack.enter_context(mock.patch.object(install.startcmd, "_on_windows", lambda: windows))
             fix = stack.enter_context(mock.patch.object(
-                install.startcmd, "_fix_start", return_value={"works": works, "changed": False, "kind": "exe", "notes": ["[ok] the note"]}))
+                install.startcmd, "_fix_start", return_value={"works": works, "changed": False, "kind": "cmd", "notes": ["[ok] the note"]}))
             out = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
             code = install.startcmd._fix_start_command()
         return code, out.getvalue(), fix

@@ -70,7 +70,7 @@ def _uninstall_command() -> tuple[list[str], str]:
         base = getattr(sys, "_base_executable", None) or sys.executable
         venv = os.path.basename(os.path.normpath(sys.prefix)) or install.update._DIST_NAME
         return ([base, "-m", "pipx", "uninstall", venv],
-                f"Close every Eustace window and run:  pipx uninstall {venv}")
+                f"Close every Eustace window and run:  & '{base}' -m pipx uninstall {venv}")
     return ([sys.executable, "-m", "pip", "uninstall", "-y", install.update._DIST_NAME],
             f"Close every Eustace window and run:  python -m pip uninstall {install.update._DIST_NAME}")
 
