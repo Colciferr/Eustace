@@ -476,7 +476,7 @@ jobs:
           # the script outlives the uninstall and is not read from a folder Python would import from
           Copy-Item tests\tripwire_launchers.py "$env:RUNNER_TEMP\tripwire_launchers.py"
           foreach ($exe in "$scripts\eustace.exe", "$scripts\pip.exe", "$env:PIPX_BIN_DIR\eustace.exe", "$userScripts\pipx.exe") {
-            if (-not (Test-Path $exe)) { Write-Host "No $exe: the tripwires would not cover it."; exit 1 }
+            if (-not (Test-Path $exe)) { Write-Host "No ${exe}, so the tripwires would not cover it."; exit 1 }
           }
           python "$env:RUNNER_TEMP\tripwire_launchers.py" $scripts $env:PIPX_BIN_DIR $userScripts
           if ($LASTEXITCODE -ne 0) { exit 1 }
