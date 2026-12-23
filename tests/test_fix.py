@@ -3,7 +3,6 @@ typed command and the update finding another way by themselves."""
 import ast
 import codecs
 import contextlib
-import email
 import io
 import json
 import os
@@ -499,16 +498,14 @@ class ReportTests(unittest.TestCase):
         self.assertLess(report.index("What the check found"), report.index("the support file"))
         self.assertNotIn("End of install.log", report)   # the support file carries the logs
 
-    def test_only_the_newest_few_reports_are_kept_with_their_drafts(self):
+    def test_only_the_newest_few_reports_are_kept(self):
         with _home() as home:
             for stamp in range(20260101, 20260109):
-                for ending in (".txt", ".eml"):
-                    open(os.path.join(home, f"eustace-report-{stamp}-080000{ending}"), "w").close()
+                open(os.path.join(home, f"eustace-report-{stamp}-080000.txt"), "w").close()
             open(os.path.join(home, "config.json"), "w").close()
             path = install.doctor._write_report("the report")
             kept = sorted(os.listdir(home))
             self.assertEqual(len([n for n in kept if n.endswith(".txt")]), install.doctor.REPORTS_KEPT)
-            self.assertEqual(len([n for n in kept if n.endswith(".eml")]), install.doctor.REPORTS_KEPT - 1)
             self.assertIn(os.path.basename(path), kept)
             self.assertIn("config.json", kept)
             self.assertNotIn("eustace-report-20260101-080000.txt", kept)
@@ -518,35 +515,11 @@ class ReportTests(unittest.TestCase):
             open(os.path.join(home, "a file"), "w").close()
             self.assertEqual(install.doctor._write_report("x"), "")
 
-    def _draft(self, config):
-        with _home() as home:
-            if config is not None:
-                with open(os.path.join(home, "config.json"), "w", encoding="utf-8") as f:
-                    f.write(config)
-            path = install.doctor._write_draft(os.path.join(home, "eustace-report-1.txt"), "the report\nsecond line \u2026", 2)
-            with open(path, "rb") as f:
-                return path, email.message_from_bytes(f.read())
-
-    def test_the_draft_is_an_unsent_email_holding_the_report(self):
-        path, message = self._draft(None)
-        self.assertTrue(path.endswith("eustace-report-1.eml"))
-        self.assertEqual(message["X-Unsent"], "1")    # what makes Outlook open it as a new message, not a received one
-        self.assertIsNone(message["To"])               # with no address set, the person fills it in
-        self.assertIn(f"v{core.base.VERSION}", message["Subject"])
-        self.assertIn("2 thing(s) wrong", message["Subject"])
-        self.assertIn("the report\nsecond line \u2026", message.get_payload(decode=True).decode("utf-8"))
-
-    def test_the_address_comes_from_the_settings_and_only_when_it_is_one(self):
-        self.assertEqual(self._draft('{"support_email": " help@example.org "}')[1]["To"], "help@example.org")
-        for config in ('{"support_email": "not an address"}', '{"support_email": "a@b.org\\nBcc: x@y.org"}',
-                       '{"support_email": 7}', "not json", '["a list"]'):
-            self.assertIsNone(self._draft(config)[1]["To"], config)
-
 
 class FixCommandTests(unittest.TestCase):
     @contextlib.contextmanager
-    def _run(self, found, tty=True, answers=(), support="", opens=True):
-        opened, copied, asked = [], [], []
+    def _run(self, found, tty=True, answers=(), support="", copies=True, home_writable=True):
+        copied, asked = [], []
         answers = list(answers)
 
         def fake_input(prompt=""):
@@ -555,51 +528,60 @@ class FixCommandTests(unittest.TestCase):
                 raise EOFError
             return answers.pop(0)
         stdin = NS(isatty=lambda: tty)
+        replaced = {} if home_writable else {"_write_report": lambda text: ""}
         with _home(_examine=lambda ask=None, say=print: (say("looking") or found, support),
-                   _open_file=lambda path: opened.append(path) or opens,
-                   _to_clipboard=lambda text: copied.append(text) or True) as home, \
+                   _to_clipboard=lambda text: copied.append(text) or copies, **replaced) as home, \
                 mock.patch.object(sys, "stdin", stdin), mock.patch("builtins.input", fake_input), \
+                mock.patch.object(os, "startfile", lambda *a: self.fail("nothing is opened"), create=True), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
-            yield NS(home=home, opened=opened, copied=copied, asked=asked, out=out)
+            yield NS(home=home, copied=copied, asked=asked, out=out)
 
     WRONG = [("The program", "!!", "Eustace does not start: ImportError"), ("The network", "ok", "pypi.org answers.")]
     FINE = [("The program", "ok", "All of Eustace loads."), ("The network", "..", "GitHub does not answer this PC.")]
 
-    def test_with_nothing_wrong_it_says_so_writes_the_report_and_offers_no_email(self):
+    def test_with_nothing_wrong_it_says_so_writes_the_report_and_leaves_the_clipboard_alone(self):
         with self._run(self.FINE) as r:
             self.assertEqual(install.doctor._fix_command(["--fix"]), 0)
             said = r.out.getvalue()
             self.assertIn("Nothing is wrong that this check knows of", said)
             self.assertIn("[..] GitHub does not answer this PC.", said)
-            self.assertEqual((r.asked, r.opened, r.copied), ([], [], []))   # the clipboard is left as the person had it
-            self.assertEqual(len([n for n in os.listdir(r.home) if n.endswith(".txt")]), 1)
-            self.assertEqual([n for n in os.listdir(r.home) if n.endswith(".eml")], [])
+            self.assertEqual((r.asked, r.copied), ([], []))   # the clipboard is left as the person had it
+            self.assertEqual([n[-4:] for n in os.listdir(r.home)], [".txt"])
 
-    def test_with_something_wrong_and_a_yes_the_report_opens_as_an_email_and_nothing_is_sent(self):
-        with self._run(self.WRONG, answers=[""]) as r:   # Enter alone is yes
+    def test_with_something_wrong_the_report_is_a_file_and_on_the_clipboard_and_nothing_else_happens(self):
+        for tty in (True, False):
+            with self._run(self.WRONG, tty=tty) as r:
+                self.assertEqual(install.doctor._fix_command(["--fix"]), 1)
+                said = r.out.getvalue()
+                self.assertIn("1 thing(s) are still wrong", said)
+                self.assertIn("and on your clipboard", said)
+                self.assertIn("Nothing was sent. To send it, paste it into a message", said)
+                self.assertEqual(r.asked, [])                    # no question: nothing is offered beyond the two
+                self.assertEqual(len(r.copied), 1)
+                self.assertIn("Eustace problem report", r.copied[0])
+                self.assertIn("\r\n", r.copied[0])
+                self.assertEqual([n[-4:] for n in os.listdir(r.home)], [".txt"])
+
+    def test_the_check_has_no_way_to_send_or_to_open_another_program(self):
+        with open(os.path.join(REPO, "eustace", "install", "doctor.py"), encoding="utf-8") as f:
+            source = f.read()
+        for word in ("startfile", "smtplib", "email.message", "mailto", "webbrowser", "X-Unsent"):
+            self.assertNotIn(word, source, word)
+
+    def test_a_clipboard_that_cannot_be_written_leaves_the_file_and_says_to_attach_it(self):
+        with self._run(self.WRONG, copies=False) as r:
             self.assertEqual(install.doctor._fix_command(["--fix"]), 1)
             said = r.out.getvalue()
-            self.assertIn("1 thing(s) are still wrong", said)
-            self.assertIn("and on your clipboard", said)
-            self.assertEqual(len(r.copied), 1)
-            self.assertIn("Nothing was sent: read it, fill in who it goes to, and press Send", said)
-            self.assertEqual(len(r.opened), 1)
-            self.assertTrue(r.opened[0].endswith(".eml"))
-            self.assertIn("Eustace problem report", r.copied[0])
-            self.assertIn("\r\n", r.copied[0])
+            self.assertNotIn("on your clipboard", said)
+            self.assertIn("attach that file or paste its text", said)
 
-    def test_a_no_or_an_email_that_will_not_open_leaves_the_clipboard_and_the_file(self):
-        for kwargs in ({"answers": ["n"]}, {"answers": ["y"], "opens": False}):
-            with self._run(self.WRONG, **kwargs) as r:
-                self.assertEqual(install.doctor._fix_command(["--fix"]), 1)
-                self.assertIn("paste it into a message", r.out.getvalue())
-                self.assertEqual(len(r.opened), 0 if kwargs.get("opens", True) else 1)
-
-    def test_with_nobody_at_the_keyboard_nothing_is_asked_or_opened(self):
-        with self._run(self.WRONG, tty=False) as r:
-            self.assertEqual(install.doctor._fix_command(["--fix"]), 1)
-            self.assertEqual((r.asked, r.opened), ([], []))
-            self.assertEqual([n for n in os.listdir(r.home) if n.endswith(".eml")], [])
+    def test_a_report_that_cannot_be_written_still_reaches_the_clipboard_or_the_screen(self):
+        with self._run(self.WRONG, home_writable=False) as r:
+            install.doctor._fix_command(["--fix"])
+            self.assertIn("The report is on your clipboard.", r.out.getvalue())
+        with self._run(self.WRONG, home_writable=False, copies=False) as r:
+            install.doctor._fix_command(["--fix"])
+            self.assertIn("send what is shown above", r.out.getvalue())
 
     def test_from_the_start_menu_the_window_waits_to_be_read(self):
         with self._run(self.FINE, answers=[""]) as r:

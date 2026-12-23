@@ -364,7 +364,6 @@ jobs:
           foreach ($private in $env:USERNAME, $env:COMPUTERNAME, $env:USERPROFILE) {
             if ($text -match [regex]::Escape($private)) { Write-Host "The report names $private."; exit 1 }
           }
-          if (Get-ChildItem "$env:USERPROFILE\.eustace\eustace-report-*.eml" -ErrorAction SilentlyContinue) { Write-Host "An email was written with nobody there to ask."; exit 1 }
           # the rescue file: this install's Python by its full path, and it runs from cmd and from PowerShell
           $fix = "$env:USERPROFILE\.eustace\fix.cmd"
           if (-not (Select-String -Path $fix -SimpleMatch $env:EUSTACE_PY -Quiet)) { Write-Host "fix.cmd does not name this install's Python:"; Get-Content $fix; exit 1 }

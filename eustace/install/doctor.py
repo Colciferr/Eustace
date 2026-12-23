@@ -17,7 +17,8 @@ from eustace import core, install
 # stops answering, a part's compiled code is no longer let through. The person at that PC is rarely the one who
 # can read a traceback, and the one who can is somewhere else. So one command looks at everything an install
 # rests on, repairs what an account without admin rights can repair, says the rest in plain words, and leaves a
-# report with nothing private in it to send on.
+# report with nothing private in it. The report stays on the PC: a file, and the clipboard when something is
+# wrong. Sending it is the person's own act, through whatever they use to reach whoever helps them.
 # It has to be reachable when "eustace" is not. Three ways lead to it, none through eustace.exe:
 #   eustace --fix             when typing "eustace" still works
 #   ~\.eustace\fix            a file every start keeps current (fix.cmd); short enough to type from a phone call
@@ -31,7 +32,6 @@ SUPPORT_LOG_LINES = 80
 _LOG_LINE_MAX = 2000
 _SECRET = re.compile(r"(?<![A-Za-z0-9+/_-])(?=[A-Za-z0-9+/_-]*\d)(?=[A-Za-z0-9+/_-]*[A-Za-z])[A-Za-z0-9+/_-]{28,}={0,2}")
 _EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
-_ADDRESS = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+\Z")
 _MARK = "EUSTACE-CHECK "
 # The libraries a kind of work rests on. Each is imported only when a tool needs it (toolset.files._need), so one
 # that will not load takes that kind of work away and nothing else; the check says which.
@@ -361,59 +361,11 @@ def _write_report(text: str) -> str:
     return path
 
 
-def _support_address() -> str:
-    """Who a report goes to: "support_email" in config.json, or "" (the person fills the address in themselves).
-    Read straight from the file: this runs before the settings are loaded, and when they cannot be."""
-    try:
-        with open(os.path.join(install.update._UPDATE_HOME, "config.json"), encoding="utf-8") as f:
-            value = json.load(f).get("support_email")
-    except (OSError, ValueError, AttributeError):
-        return ""
-    return value.strip() if isinstance(value, str) and _ADDRESS.match(value.strip()) else ""
-
-
-def _write_draft(report_path: str, report: str, wrong: int) -> str:
-    """Writes the report as an email that has not been sent (a .eml file marked X-Unsent, which Outlook opens as a
-    new message, ready to edit) beside the report. Returns its path, or "" when it could not be written. Nothing
-    is sent: the person reads it and presses Send, or closes it."""
-    from email.message import EmailMessage
-    message = EmailMessage()
-    message["Subject"] = f"Eustace problem report (v{core.base.VERSION}, {wrong} thing(s) wrong)"
-    if _support_address():
-        message["To"] = _support_address()
-    message["X-Unsent"] = "1"
-    message.set_content("Eustace's check of this PC wrote the report below. Add anything you saw yourself above this line.\n\n" + report)
-    path = os.path.splitext(report_path)[0] + ".eml"
-    try:
-        with open(path, "wb") as f:
-            f.write(message.as_bytes())
-    except OSError:
-        return ""
-    return path
-
-
-def _open_file(path: str) -> bool:
-    """Opens a file with whatever this account opens that kind of file with. True when Windows took it."""
-    try:
-        os.startfile(path)  # noqa: S606  (a file this function's caller just wrote)
-        return True
-    except (OSError, AttributeError):
-        return False
-
-
-def _ask_yes(question: str) -> bool:
-    """A question whose usual answer is yes: Enter alone says yes."""
-    try:
-        return input(question + " [Y/n] ").strip().lower() in ("", "y", "yes")
-    except EOFError:
-        return False
-
-
 def _fix_command(args: list[str]) -> int:
     """eustace --fix: checks this install, repairs what it can, says what is left, and writes the report. With
-    someone at the keyboard and something still wrong, it offers the report as an email draft. --window (the Start
-    menu's "Fix Eustace") waits for Enter at the end, so the window can be read. Returns 0 when nothing is wrong
-    any more."""
+    something still wrong the report also goes on the clipboard, for the person to paste into a message to
+    whoever helps them. Nothing is sent, and no other program is opened. --window (the Start menu's "Fix
+    Eustace") waits for Enter at the end, so the window can be read. Returns 0 when nothing is wrong any more."""
     someone = sys.stdin is not None and sys.stdin.isatty()
     print(f"Checking Eustace v{core.base.VERSION} on this PC. This takes a minute or two.\n")
     found, support = _examine(ask=install.startcmd._ask_yes_no if someone else None, say=lambda line: print(f"  {line}", flush=True))
@@ -421,22 +373,20 @@ def _fix_command(args: list[str]) -> int:
     print("\n" + _findings_text(found) + "\n")
     report = _report_text(found, support)
     path = _write_report(report)
-    # the clipboard is the person's own: it is taken only when there is something for them to send
-    copied = bool(path) and bool(wrong) and install.handover._to_clipboard(report.replace("\n", "\r\n"))
     if not wrong:
         print("Nothing is wrong that this check knows of." + (f" What it found is in {path}, should someone ask for it." if path else ""))
     else:
+        # the clipboard is the person's own: it is taken only when there is something for them to send
+        copied = install.handover._to_clipboard(report.replace("\n", "\r\n"))
         print(f"{wrong} thing(s) are still wrong (the lines marked [!!]).")
-        if path:
-            print(f"The report is in {path}" + (" and on your clipboard." if copied else ".")
-                  + "\nIt leaves out the API key, your name, this PC's name and everything you typed or Eustace read.")
-            draft = _write_draft(path, report, wrong) if someone and install.startcmd._on_windows() else ""
-            if draft and _ask_yes("Open it as an email, ready for you to read and send to whoever helps you with Eustace?") and _open_file(draft):
-                print("The email is open. Nothing was sent: read it, fill in who it goes to, and press Send.")
-            else:
-                print("Nothing was sent. To send it, paste it into a message to whoever helps you with Eustace.")
+        where = " and ".join(([f"in {path}"] if path else []) + (["on your clipboard"] if copied else []))
+        if where:
+            print(f"The report is {where}.\n"
+                  "It leaves out the API key, your name, this PC's name and everything you typed or Eustace read.\n"
+                  "Nothing was sent. To send it, " + ("paste it" if copied else "attach that file or paste its text")
+                  + " into a message to whoever helps you with Eustace.")
         else:
-            print("The report could not be written to the settings folder; send what is shown above.")
+            print("The report could not be written or copied; send what is shown above.")
     if "--window" in args:
         try:
             input("\nPress Enter to close this window.")
