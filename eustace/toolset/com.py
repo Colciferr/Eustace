@@ -175,10 +175,12 @@ def _query(pointer, iid: _Guid):
 
 
 def _windows_words(hresult: int) -> str:
+    plain = f"error 0x{hresult & 0xFFFFFFFF:08X}"
     try:
-        return ctypes.FormatError(hresult).strip() or f"error 0x{hresult & 0xFFFFFFFF:08X}"
+        words = ctypes.FormatError(hresult).strip()
     except Exception:
-        return f"error 0x{hresult & 0xFFFFFFFF:08X}"
+        return plain
+    return words if words and words != "<no description>" else plain
 
 
 def _take_text(bstr) -> str:
@@ -456,7 +458,8 @@ class _Object:
                 source, said = _take_text(problem.bstrSource), _take_text(problem.bstrDescription).strip()
                 _take_text(problem.bstrHelpFile)
                 inner = problem.scode or problem.wCode or code
-                raise ComError(inner, said or f"{source or 'The other program'} refused ({_windows_words(inner)})")
+                why = _windows_words(inner) if problem.scode or not problem.wCode else f"its error {problem.wCode}"
+                raise ComError(inner, said or f"{source or 'The other program'} refused ({why})")
             if code != _S_OK:
                 raise ComError(code, _windows_words(code))
             if raw:

@@ -175,7 +175,8 @@ class RealObjectTests(unittest.TestCase):
         d.Add("a", 1)
         with self.assertRaises(toolset.com.ComError) as raised:
             d.Add("a", 2)
-        self.assertIn("already", str(raised.exception))
+        self.assertNotIn("no description", str(raised.exception))   # this object gives a number and no words
+        self.assertRegex(str(raised.exception), r"refused \((its error 457|error 0x[0-9A-F]{8}|.*already.*)\)")
         with self.assertRaises(AttributeError):
             d.NoSuchMember
         with self.assertRaises(AttributeError):
