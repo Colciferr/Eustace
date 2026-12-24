@@ -222,14 +222,16 @@ class RealObjectTests(unittest.TestCase):
             import win32print
         except ImportError as e:
             self.skipTest(f"pywin32 does not load here: {e}")
+        with mock.patch.dict(os.environ, {"EUSTACE_COM": "builtin"}):
+            ours = toolset.com.default_printer()
+        self.assertIsInstance(ours, str)
         try:
             want = str(win32print.GetDefaultPrinter() or "")
-        except Exception:
-            want = ""
-        with mock.patch.dict(os.environ, {"EUSTACE_COM": "builtin"}):
-            self.assertEqual(toolset.com.default_printer(), want)
+        except Exception as e:
+            self.skipTest(f"pywin32 could not read it here ({e}); without pywin32 it reads {ours!r}")
+        self.assertEqual(ours, want)
         with mock.patch.dict(os.environ, {"EUSTACE_COM": ""}):
-            self.assertEqual(toolset.com.default_printer() if want else want, want)
+            self.assertEqual(toolset.com.default_printer(), want)
 
 
 if __name__ == "__main__":
