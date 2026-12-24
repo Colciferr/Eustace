@@ -2069,7 +2069,7 @@ class _TextualView(ui.view.View):
 
     def _worker(self) -> None:
         try:
-            toolset.files._need("pythoncom", "Outlook support").CoInitialize()   # Outlook's COM objects live on this thread
+            toolset.com.co_initialize()   # Outlook's COM objects live on this thread
         except Exception:
             pass
         try:

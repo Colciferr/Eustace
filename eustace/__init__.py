@@ -38,7 +38,7 @@ MODULES = (
     "install.shortcut", "install.handover", "install.doctor", "core.flags", "core.policy", "core.env", "core.log", "core.backend", "core.config",
     "core.models", "core.term", "core.key", "service.client", "service.keystatus", "service.limits",
     "security.guard", "security.paths", "security.permissions", "security.checkpoints", "toolset.registry",
-    "toolset.files", "toolset.textio", "toolset.desktop", "toolset.office", "toolset.tracker",
+    "toolset.files", "toolset.com", "toolset.textio", "toolset.desktop", "toolset.office", "toolset.tracker",
     "toolset.project", "toolset.slides", "toolset.search", "toolset.outlook", "toolset.mailsetup",
     "toolset.emailpdf", "toolset.skilltool", "toolset.plan", "toolset.notes", "toolset.charts", "toolset.todo",
     "toolset.web", "toolset.report", "agent.prompt", "agent.groups", "agent.cost", "agent.trim", "agent.skills",

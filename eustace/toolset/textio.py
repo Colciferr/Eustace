@@ -8,7 +8,7 @@ import subprocess
 import sys
 from rich.markup import escape
 
-import eustace.toolset.files  # noqa: F401  (the module before this one: see eustace/__init__.py)
+import eustace.toolset.com  # noqa: F401  (the module before this one: see eustace/__init__.py)
 from eustace import core, install, security, toolset, ui
 
 # ---------------------------------------------------------------------
