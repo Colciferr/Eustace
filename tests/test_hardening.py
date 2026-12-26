@@ -1034,6 +1034,21 @@ class ReleaseDisciplineTests(unittest.TestCase):
                     self.assertRegex(used.group(1), r"^[\w.-]+/[\w./-]+@[0-9a-f]{40}$", f"{name}: {line.strip()}")
                     self.assertRegex(line, r"#\s*\S+", f"{name}: say which release the commit is: {line.strip()}")
 
+    def test_one_check_stands_for_every_test_job(self):
+        """A rule for main requires the check all-tests alone, so it has to wait for every other job, run even
+        when one of them failed (GitHub counts a skipped required check as passed), and pass only on success."""
+        workflow = self.read(".github", "workflows", "test.yml")
+        jobs = re.findall(r"^  ([\w-]+):$", workflow[workflow.index("\njobs:\n"):], re.M)
+        self.assertEqual(jobs[-1], "all-tests")
+        self.assertGreater(len(jobs), 5)
+        last = workflow[workflow.index("\n  all-tests:\n"):]
+        needs = re.search(r"^    needs: \[(.*)\]$", last, re.M).group(1).split(", ")
+        self.assertEqual(needs, jobs[:-1], "a test job that all-tests does not wait for can fail without blocking a merge")
+        self.assertIn("\n    if: ${{ always() }}\n", last)
+        self.assertIn("RESULTS: ${{ toJSON(needs) }}", last)
+        self.assertIn("""jq -e 'length > 0 and all(.[]; .result == "success")'""", last)
+        self.assertNotIn("continue-on-error", workflow)   # a job that may fail would report success to all-tests
+
     def test_the_locked_list_matches_what_eustace_depends_on(self):
         wanted = re.search(r"^dependencies = \[(.*?)^\]", self.read("pyproject.toml"), re.S | re.M).group(1)
         names = {re.split(r"[<>=!~ ]", d, maxsplit=1)[0].lower().replace("_", "-")

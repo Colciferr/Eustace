@@ -181,7 +181,7 @@ def _font_removed_mark(write: bool | None = None) -> bool:
 def _install_star_font(brief: bool = False) -> int:
     """eustace --install-font: puts this version's font into the user's own font folder, registers it under HKCU
     and loads it. An earlier build of the font is unloaded and deleted; it is never written over. Returns the
-    exit code. brief is how setup.ps1, an update and every start call it: nothing happens when the user switched
+    exit code. brief is how an update and every start call it: nothing happens when the user switched
     the star off, and nothing is printed when the font was already in place."""
     if brief and _star_opted_out():
         return 0
@@ -286,8 +286,8 @@ def _remove_star_font() -> int:
 
 def _ensure_star_font() -> None:
     """Every start: checks that this version's font is in the user's font folder, registered, the only build
-    there, and loaded, and puts right whatever is not. An install from the package index never runs setup.ps1,
-    so this is also what installs the font the first time. Left alone when config.json has "star": "off" or the
+    there, and loaded, and puts right whatever is not. No installer puts the font in, so
+    this is also what installs it the first time. Left alone when config.json has "star": "off" or the
     user removed the font with --remove-font. Silent, and never stops Eustace from starting; what went wrong is
     written to the log."""
     try:

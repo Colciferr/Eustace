@@ -74,15 +74,14 @@ class EverythingEustaceStartsTests(unittest.TestCase):
                 if re.search(r"(?i)\b(?:eustace|pipx)\.exe\b", line) and "subprocess" in line:
                     self.fail(f"{name}: {line.strip()}")
 
-    def test_the_install_scripts_reach_pipx_and_eustace_through_python_only(self):
-        for script in ("install-block.ps1", "setup.ps1"):
-            with open(os.path.join(REPO, script), encoding="utf-8") as f:
-                lines = [line for line in f.read().splitlines() if not line.lstrip().startswith("#")]
-            for line in lines:
-                code = re.sub(r"\s#\s.*$", "", line)
-                self.assertNotRegex(code, r"(?i)\b(?:pipx|pip|pip3|eustace)\.exe\b", f"{script}: {line.strip()}")
-                self.assertNotRegex(code, r"(?i)(?:^|[;{(|&])\s*(?:pipx|pip|pip3|eustace)\s", f"{script}: {line.strip()}")
-                self.assertNotIn("ensurepath", code, f"{script}: it puts the folders of pipx.exe and eustace.exe on the PATH")
+    def test_the_install_block_reaches_pipx_and_eustace_through_python_only(self):
+        with open(os.path.join(REPO, "install-block.ps1"), encoding="utf-8") as f:
+            lines = [line for line in f.read().splitlines() if not line.lstrip().startswith("#")]
+        for line in lines:
+            code = re.sub(r"\s#\s.*$", "", line)
+            self.assertNotRegex(code, r"(?i)\b(?:pipx|pip|pip3|eustace)\.exe\b", line.strip())
+            self.assertNotRegex(code, r"(?i)(?:^|[;{(|&])\s*(?:pipx|pip|pip3|eustace)\s", line.strip())
+            self.assertNotIn("ensurepath", code, "it puts the folders of pipx.exe and eustace.exe on the PATH")
 
     def test_nothing_the_user_is_told_to_type_is_bare_pipx(self):
         for name, text in _sources():

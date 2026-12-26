@@ -48,20 +48,16 @@ class BlockTextTests(unittest.TestCase):
 
     def test_it_uses_nothing_constrained_language_mode_refuses(self):
         # Managed PCs run pasted PowerShell in Constrained Language Mode: cmdlets, core types and property reads
-        # only. The CI job constrained-language runs both scripts there; this names the usual offenders early.
-        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        with open(os.path.join(here, "setup.ps1"), encoding="utf-8") as f:
-            setup = "\n".join(line.split("#")[0] for line in f.read().splitlines())
-        for name, code in (("install-block.ps1", self.code), ("setup.ps1", setup)):
-            for refused in ("[pscustomobject]", "New-Object", "Add-Type", "[Environment]::", "[IO.", "[System.",
-                            ".WaitForExit(", ".Kill(", "::new("):
-                self.assertNotIn(refused.lower(), code.lower(), f"{name}: {refused}")
-            # the one .NET call left sets TLS 1.2 for old Windows, inside try/catch: refused there, harmlessly
-            calls = [c for c in re.findall(r"\[([A-Za-z.]+)\]::", code) if c.lower() not in ("regex", "version")]
-            self.assertEqual(set(calls), {"Net.ServicePointManager"}, name)
-            for line in code.splitlines():
-                if "ServicePointManager" in line:
-                    self.assertRegex(line, r"try \{ \[Net\.ServicePointManager\].*\} catch \{ \}", name)
+        # only. The CI job constrained-language runs the block there; this names the usual offenders early.
+        for refused in ("[pscustomobject]", "New-Object", "Add-Type", "[Environment]::", "[IO.", "[System.",
+                        ".WaitForExit(", ".Kill(", "::new("):
+            self.assertNotIn(refused.lower(), self.code.lower(), refused)
+        # the one .NET call left sets TLS 1.2 for old Windows, inside try/catch: refused there, harmlessly
+        calls = [c for c in re.findall(r"\[([A-Za-z.]+)\]::", self.code) if c.lower() not in ("regex", "version")]
+        self.assertEqual(set(calls), {"Net.ServicePointManager"})
+        for line in self.code.splitlines():
+            if "ServicePointManager" in line:
+                self.assertRegex(line, r"try \{ \[Net\.ServicePointManager\].*\} catch \{ \}")
 
     def test_the_one_change_to_the_windows_environment_is_the_path_after_installing_python(self):
         assigned = re.findall(r"\$env:(\w+)\s*=", self.code)
@@ -121,8 +117,6 @@ class BlockTextTests(unittest.TestCase):
         self.assertIn("foreach ($try in 2, 3, 4)", self.text)
         # what a stopped install leaves behind is cleared before the next try, or pipx refuses to install over it
         self.assertLess(self.text.index('-not (Test-Path (Join-Path $half "pipx_metadata.json"))'), self.text.index("$install 30"))
-        with open(os.path.join(REPO, "setup.ps1"), encoding="utf-8") as f:
-            self.assertNotIn("--quiet", f.read())
 
     def test_it_installs_for_the_python_it_found_and_with_no_admin_rights(self):
         self.assertIn('pipx install --force --python `"$py`"', self.text)
@@ -142,33 +136,24 @@ class BlockTextTests(unittest.TestCase):
         self.assertIn("& $run -P -m cli --version", self.text)
         self.assertIn("is still installed and unchanged", self.text)
 
-    def test_any_python_from_3_11_counts_as_in_setup_ps1(self):
+    def test_any_python_from_3_11_counts(self):
         self.assertIn('[version]"3.11"', self.text)
-        with open(os.path.join(REPO, "setup.ps1"), encoding="utf-8") as f:
-            setup = f.read()
-        installs = re.search(r'\$InstallPython = "([\d.]+)"', setup).group(1)
-        self.assertIn(f"Python.Python.{installs} ", self.text)
 
-    def test_python_is_unpacked_before_any_installer_is_tried_and_both_scripts_agree(self):
+    def test_python_is_unpacked_before_any_installer_is_tried_and_one_series_is_named_throughout(self):
         # locked-down PCs refuse the python.org installer ("Bad Image ... 0xc0e90002") but run a signed python.exe
         self.assertLess(self.text.index("if (Unpack-Python)"), self.text.index('$wargs = "install -e --id Python.Python.'))
         self.assertIn("-not $state.blocked -and (Get-Command winget", self.text)  # a refused Python is not installed twice
         self.assertIn('-notmatch "O=Python Software Foundation"', self.text)
-        with open(os.path.join(REPO, "setup.ps1"), encoding="utf-8") as f:
-            setup = f.read()
-        self.assertLess(setup.index("$python = Install-UnpackedPython"), setup.index("winget install"))
-        series = re.search(r'\$InstallPython = "([\d.]+)"', setup).group(1)
-        pinned = re.search(r'\$InstallPythonRelease = "([\d.]+)"', setup).group(1)
+        # the series winget is asked for is the one that is unpacked, pinned, and looked for in the list of releases
+        series = re.search(r"--id Python\.Python\.([\d.]+) ", self.text).group(1)
+        pinned = re.search(r'\$release = "([\d.]+)"', self.text).group(1)
         self.assertTrue(pinned.startswith(series + "."))
-        for mine in (f'$release = "{pinned}"', f'Python{series.replace(".", "")}-eustace', "^" + series.replace(".", r"\.") + r"\.\d+$",
-                     "https://api.nuget.org/v3-flatcontainer", "$env:EUSTACE_PYTHON_FEED"):
+        for mine in (f'Python{series.replace(".", "")}-eustace', "^" + series.replace(".", r"\.") + r"\.\d+$",
+                     "https://api.nuget.org/v3-flatcontainer", "$env:EUSTACE_PYTHON_FEED", '"NotSigned", "HashMismatch"',
+                     'AMD64 = "python"; ARM64 = "pythonarm64"', "Open the Software Center (Start menu)"):
             self.assertIn(mine, self.text)
-        for shared in ("https://api.nuget.org/v3-flatcontainer", "$env:EUSTACE_PYTHON_FEED", '"NotSigned", "HashMismatch"',
-                       'AMD64 = "python"; ARM64 = "pythonarm64"', "Open the Software Center (Start menu)"):
-            self.assertIn(shared, setup)
-        # the folder is one both scripts already search, so a second run finds the Python and downloads nothing
+        # the folder is one the block already searches, so a second run finds the Python and downloads nothing
         self.assertIn(r"Programs\Python\Python3*\python.exe", self.text)
-        self.assertIn(r"Programs\Python\Python3*\python.exe", setup)
 
     def test_the_failures_it_can_name(self):
         for cause in ("CERTIFICATE_VERIFY_FAILED", "timed out", "No matching distribution", "Access is denied"):

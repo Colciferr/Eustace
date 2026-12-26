@@ -10,8 +10,8 @@ from eustace import core, install
 # SYSTEM PROMPT AND AGENT STREAMING LOOP
 # =====================================================================
 
-# The persona lives in system_prompt.md: the user's copy in the Eustace home (setup.ps1 puts it there and it is
-# theirs to edit), else the one shipped beside this file when running from a source checkout.
+# The persona lives in system_prompt.md: the user's copy in the Eustace home (it is theirs to write and
+# to edit), else the one shipped beside this file when running from a source checkout.
 GLOBAL_PROMPT_PATH = os.path.join(core.env.EUSTACE_HOME, "system_prompt.md")
 BUNDLED_PROMPT_PATH = os.path.join(os.path.dirname(os.path.abspath(core.base.CLI_FILE)), "system_prompt.md")
 FALLBACK_SYSTEM_PROMPT = (

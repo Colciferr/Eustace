@@ -129,7 +129,7 @@ if "--post-update" in _ARGS:  # run by the update window, with the version it ju
 if "--update" in _ARGS:
     _rest = _ARGS[_ARGS.index("--update") + 1:]
     raise SystemExit(install.update._self_update(_rest[:1] if _rest and not _rest[0].startswith("-") else []))
-if "--install-font" in _ARGS:  # "--install-font auto" is how setup.ps1 calls it
+if "--install-font" in _ARGS:  # "--install-font auto": say nothing when the font is already in place
     raise SystemExit(install.font._install_star_font(brief=_ARGS[_ARGS.index("--install-font") + 1:][:1] == ["auto"]))
 if "--remove-font" in _ARGS:
     raise SystemExit(install.font._remove_star_font())

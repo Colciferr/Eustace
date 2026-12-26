@@ -56,140 +56,6 @@ jobs:
       - name: Unit tests
         run: python -m unittest discover -s tests -v
 
-  setup-script:
-    # Runs the real installer under Windows PowerShell 5.1 on a Python that has no pipx yet.
-    # Whatever Python 3.11+ is on PATH is the one the install should use, oldest and newest supported alike.
-    runs-on: windows-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        path-python: ['3.11', '3.14', '3.15']
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065   # v5
-        with:
-          python-version: ${{ matrix.path-python }}
-      - name: Remove pipx so the installer's bootstrap path is the one tested
-        shell: pwsh
-        run: |
-          # pipx's usual folders for a person's account, whatever this runner's image has preset
-          "PIPX_HOME=$env:USERPROFILE\pipx" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "PIPX_BIN_DIR=$env:USERPROFILE\.local\bin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          python -m pip uninstall -y pipx
-          python -c "import importlib.util, sys; sys.exit(importlib.util.find_spec('pipx') is not None)"
-      - name: Run setup.ps1
-        shell: powershell
-        run: powershell -ExecutionPolicy Bypass -File .\setup.ps1
-      - name: Installed command works
-        shell: powershell
-        run: |
-          # the PATH a newly opened window gets
-          $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
-          (Get-Command eustace).Source
-          eustace --version
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-      - name: setup.ps1 set the typed command up through Python, with eustace.exe able to run and left unused
-        shell: powershell
-        run: |
-          $record = Get-Content "$env:USERPROFILE\.eustace\start.json" -Raw | ConvertFrom-Json
-          $record
-          Get-Content "$env:USERPROFILE\.eustace\start.log"
-          if ($record.kind -ne "cmd") { Write-Host "Expected the typed command to be eustace.cmd."; exit 1 }
-          $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
-          $source = (Get-Command eustace).Source
-          if ($source -notlike "*\.eustace\bin\eustace.cmd") { Write-Host "Typing eustace leads to $source"; exit 1 }
-          # typing pipx goes through Python too
-          $pipx = "$env:USERPROFILE\.eustace\bin\pipx.cmd"
-          if (-not (Test-Path $pipx)) { Write-Host "No pipx.cmd beside eustace.cmd."; exit 1 }
-          $says = (cmd /d /c "`"$pipx`" --version") -join ""
-          if ($LASTEXITCODE -ne 0 -or $says -notmatch "^\d+\.\d+") { Write-Host "pipx.cmd: $says"; exit 1 }
-      - name: setup.ps1 installed the star font for this user
-        shell: powershell
-        run: |
-          # the installed file's name carries the font's hash: EustaceMono-Regular-<8 hex digits>.ttf
-          $files = @(Get-ChildItem "$env:LOCALAPPDATA\Microsoft\Windows\Fonts\EustaceMono-Regular*.ttf" -ErrorAction SilentlyContinue)
-          if ($files.Count -ne 1 -or $files[0].Name -notmatch '^EustaceMono-Regular-[0-9a-f]{8}\.ttf$') { Write-Host "setup.ps1 did not install the font: $files"; exit 1 }
-          $key = "HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Fonts"
-          if ((Get-ItemProperty $key)."Eustace Mono (TrueType)" -ne $files[0].FullName) { exit 1 }
-          # remove it, so the update below has to put it back
-          $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
-          eustace --remove-font
-          if (Test-Path "$env:LOCALAPPDATA\Microsoft\Windows\Fonts\EustaceMono-Regular*.ttf") { Write-Host "The font file is still there."; exit 1 }
-      - name: eustace --update replaces the folder install with this commit
-        shell: powershell
-        env:
-          EUSTACE_UPDATE_NO_PAUSE: "1"   # the update window normally waits for Enter before closing
-        run: |
-          $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
-          eustace --update $env:GITHUB_SHA
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          $log = "$env:USERPROFILE\.eustace\update.log"
-          for ($i = 0; $i -lt 120 -and -not (Test-Path $log); $i++) { Start-Sleep -Seconds 5 }
-          if (-not (Test-Path $log)) { Write-Host "The update window never finished."; exit 1 }
-          Get-Content $log
-          if (-not (Select-String -Path $log -Pattern "exit=0" -Quiet)) { exit 1 }
-          Start-Sleep -Seconds 10
-          eustace --version
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          # the update put the star font back
-          if (-not (Test-Path "$env:LOCALAPPDATA\Microsoft\Windows\Fonts\EustaceMono-Regular-*.ttf")) { Write-Host "The update did not install the font."; exit 1 }
-          # the install now knows which commit it came from, so asking again installs nothing
-          $again = (eustace --update $env:GITHUB_SHA) -join "`n"
-          $again
-          if ($again -notmatch "Already up to date") { exit 1 }
-      - name: eustace --install-font installs the shipped font for this user, and --remove-font removes it
-        shell: powershell
-        run: |
-          $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
-          eustace --install-font
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          $files = @(Get-ChildItem "$env:LOCALAPPDATA\Microsoft\Windows\Fonts\EustaceMono-Regular*.ttf" -ErrorAction SilentlyContinue)
-          if ($files.Count -ne 1) { Write-Host "Expected one font file, found: $files"; exit 1 }
-          $key = "HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Fonts"
-          $registered = (Get-ItemProperty $key)."Eustace Mono (TrueType)"
-          if ($registered -ne $files[0].FullName) { Write-Host "Registered as '$registered'"; exit 1 }
-          Add-Type -AssemblyName System.Drawing
-          $families = (New-Object System.Drawing.Text.InstalledFontCollection).Families | ForEach-Object { $_.Name }
-          if ($families -notcontains "Eustace Mono") { Write-Host "Windows does not list the font."; exit 1 }
-          eustace --remove-font
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          if ((Get-ItemProperty $key).PSObject.Properties.Name -contains "Eustace Mono (TrueType)") { exit 1 }
-      - name: The install used the Python on PATH
-        shell: powershell
-        run: |
-          $venvs = (python -m pipx environment --value PIPX_LOCAL_VENVS | Select-Object -Last 1).Trim()
-          $cfg = Get-Content (Join-Path $venvs "eustace\pyvenv.cfg")
-          $cfg
-          $want = [regex]::Escape("${{ matrix.path-python }}.")
-          if (-not ($cfg | Where-Object { $_ -match "^version(_info)?\s*=\s*$want" })) { Write-Host "Expected Python ${{ matrix.path-python }}."; exit 1 }
-      - name: eustace --uninstall removes the program and the font, and keeps the settings folder
-        shell: powershell
-        env:
-          EUSTACE_UPDATE_NO_PAUSE: "1"
-        run: |
-          $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
-          eustace --install-font
-          $exe = (Get-Command eustace).Source
-          $font = "$env:LOCALAPPDATA\Microsoft\Windows\Fonts\EustaceMono-Regular*.ttf"
-          $settings = "$env:USERPROFILE\.eustace"
-          # anything but yes changes nothing
-          "n" | eustace --uninstall
-          if (-not (Test-Path $exe) -or -not (Test-Path $font)) { Write-Host "Answering no still uninstalled."; exit 1 }
-          eustace --uninstall --yes
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          $log = "$settings\uninstall.log"
-          for ($i = 0; $i -lt 60 -and -not (Test-Path $log); $i++) { Start-Sleep -Seconds 5 }
-          if (-not (Test-Path $log)) { Write-Host "The uninstall window never finished."; exit 1 }
-          Get-Content $log
-          if (-not (Select-String -Path $log -Pattern "exit=0" -Quiet)) { exit 1 }
-          if (Test-Path $exe) { Write-Host "eustace.exe is still there: $exe"; exit 1 }
-          if (Test-Path $font) { Write-Host "The font file is still there."; exit 1 }
-          $key = "HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Fonts"
-          if ((Get-ItemProperty $key).PSObject.Properties.Name -contains "Eustace Mono (TrueType)") { Write-Host "The font is still registered."; exit 1 }
-          $venvs = Get-ChildItem "$env:USERPROFILE\pipx\venvs", "$env:LOCALAPPDATA\pipx\pipx\venvs" -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq "eustace" }
-          if ($venvs) { Write-Host "The pipx environment is still there."; exit 1 }
-          if (-not (Test-Path "$settings\system_prompt.md")) { Write-Host "The settings folder was touched."; exit 1 }
-
   no-exe:
     # A PC that refuses to run eustace.exe (what application control does on some work PCs). Windows itself
     # refuses here: the account is denied the right to execute the file. Eustace has to start through Python,
@@ -602,6 +468,7 @@ jobs:
             if (Test-Path "$env:USERPROFILE\.eustace\$left") { Write-Host "$left is still in the settings folder."; exit 1 }
           }
           if (Test-Path $env:EUSTACE_TRIPPED) { Write-Host "A starter program was started:"; Get-Content $env:EUSTACE_TRIPPED; exit 1 }
+
   user-install:
     # "py -m pip install --user eustace; py -P -m eustace": no pipx and no environment of Eustace's own. The data
     # files, the typed command, an update and the uninstall all have to work from the account's own Python folders.
@@ -630,7 +497,19 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           python -P -m eustace --install-font
           if ($LASTEXITCODE -ne 0) { exit 1 }
+          $files = @(Get-ChildItem "$env:LOCALAPPDATA\Microsoft\Windows\Fonts\EustaceMono-Regular*.ttf" -ErrorAction SilentlyContinue)
+          if ($files.Count -ne 1) { Write-Host "Expected one font file, found: $files"; exit 1 }
+          $key = "HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Fonts"
+          $registered = (Get-ItemProperty $key)."Eustace Mono (TrueType)"
+          if ($registered -ne $files[0].FullName) { Write-Host "Registered as '$registered'"; exit 1 }
+          Add-Type -AssemblyName System.Drawing
+          $families = (New-Object System.Drawing.Text.InstalledFontCollection).Families | ForEach-Object { $_.Name }
+          if ($families -notcontains "Eustace Mono") { Write-Host "Windows does not list the font."; exit 1 }
+          # removed, so the update below has to put it back
           python -P -m eustace --remove-font
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if (Test-Path "$env:LOCALAPPDATA\Microsoft\Windows\Fonts\EustaceMono-Regular*.ttf") { Write-Host "The font file is still there."; exit 1 }
+          if ((Get-ItemProperty $key).PSObject.Properties.Name -contains "Eustace Mono (TrueType)") { Write-Host "The font is still registered."; exit 1 }
       - name: --fix-start sets up eustace.cmd, and typing eustace works
         shell: powershell
         working-directory: ${{ runner.temp }}
@@ -661,17 +540,28 @@ jobs:
           Start-Sleep -Seconds 10
           & $python -P -c "import sys, sysconfig, os; sys.argv = ['x']; import cli, eustace; print(cli.__file__); assert eustace.install.update._in_user_site(); assert not os.path.exists(os.path.join(sysconfig.get_path('purelib'), 'cli.py')), 'a second copy is in the main site-packages'"
           if ($LASTEXITCODE -ne 0) { exit 1 }
+          # the update put the star font back
+          if (-not (Test-Path "$env:LOCALAPPDATA\Microsoft\Windows\Fonts\EustaceMono-Regular-*.ttf")) { Write-Host "The update did not install the font."; exit 1 }
           $again = (eustace --update $env:GITHUB_SHA) -join "`n"
           $again
           if ($again -notmatch "Already up to date") { exit 1 }
-      - name: eustace --uninstall removes it
+      - name: eustace --uninstall removes the program and the font, and keeps the settings folder
         shell: powershell
         working-directory: ${{ runner.temp }}
         run: |
           $python = "$env:pythonLocation\python.exe"
-          & $python -P -c "import importlib.util, sys; sys.exit(importlib.util.find_spec('cli') is None)"
+          $importable = "import importlib.util, sys; sys.exit(importlib.util.find_spec('cli') is None)"
+          & $python -P -c $importable
           if ($LASTEXITCODE -ne 0) { Write-Host "Eustace is not importable before the uninstall; the check after it would prove nothing."; exit 1 }
           $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
+          $font = "$env:LOCALAPPDATA\Microsoft\Windows\Fonts\EustaceMono-Regular*.ttf"
+          $settings = "$env:USERPROFILE\.eustace"
+          if (-not (Test-Path $font)) { Write-Host "No font is installed; its removal would not be tested."; exit 1 }
+          Set-Content "$settings\mine.txt" "the settings folder is the user's" -Encoding ASCII
+          # anything but yes changes nothing
+          "n" | eustace --uninstall
+          & $python -P -c $importable
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $font)) { Write-Host "Answering no still uninstalled."; exit 1 }
           eustace --uninstall --yes
           if ($LASTEXITCODE -ne 0) { exit 1 }
           $log = "$env:USERPROFILE\.eustace\uninstall.log"
@@ -681,6 +571,9 @@ jobs:
           if (-not (Select-String -Path $log -Pattern "exit=0" -Quiet)) { exit 1 }
           & $python -P -c "import importlib.util, sys; sys.exit(importlib.util.find_spec('cli') is not None or importlib.util.find_spec('eustace') is not None)"
           if ($LASTEXITCODE -ne 0) { Write-Host "Eustace is still importable."; exit 1 }
+          if (Test-Path $font) { Write-Host "The font file is still there."; exit 1 }
+          if ((Get-ItemProperty "HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Fonts").PSObject.Properties.Name -contains "Eustace Mono (TrueType)") { Write-Host "The font is still registered."; exit 1 }
+          if (-not (Test-Path "$settings\mine.txt")) { Write-Host "The settings folder was touched."; exit 1 }
 
   handover:
     # The install block (install-block.ps1), given to PowerShell the way pasted text arrives: on standard input,
@@ -729,6 +622,10 @@ jobs:
           $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
           $says = (powershell -NoLogo -Command "eustace --version") -join ""
           if ($says -ne $env:EUSTACE_WANT) { Write-Host "Typed in a new window: $says"; exit 1 }
+          # and installed the star font for this account; its file's name carries the font's hash
+          $files = @(Get-ChildItem "$env:LOCALAPPDATA\Microsoft\Windows\Fonts\EustaceMono-Regular*.ttf" -ErrorAction SilentlyContinue)
+          if ($files.Count -ne 1 -or $files[0].Name -notmatch '^EustaceMono-Regular-[0-9a-f]{8}\.ttf$') { Write-Host "The first start did not install the font: $files"; exit 1 }
+          if ((Get-ItemProperty "HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Fonts")."Eustace Mono (TrueType)" -ne $files[0].FullName) { Write-Host "The font is not registered."; exit 1 }
       - name: The installed copy hands out the same block
         shell: powershell
         working-directory: ${{ runner.temp }}
@@ -966,59 +863,8 @@ jobs:
           & $env:EUSTACE_PY -m unittest -v test_com
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
-  setup-script-no-python:
-    # setup.ps1 on a PC with no Python and no winget: it unpacks a signed Python into the account's folder (the
-    # route that needs no installer, for PCs that refuse the python.org one) and installs Eustace with it.
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4
-      - name: Run setup.ps1 where no Python can be found
-        shell: powershell
-        run: |
-          $ErrorActionPreference = "Continue"
-          $nothing = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\nothing"
-          $local = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\local"
-          $shell = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
-          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
-          $env:LOCALAPPDATA = "$local"
-          $env:ProgramFiles = "$nothing"
-          # the runner comes with a pipx home; a new PC has none, and pipx must set up its own pip there
-          $env:PIPX_HOME = "$env:RUNNER_TEMP\pipx-new"
-          $out = (& $shell -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1 2>&1 | ForEach-Object { "$_" }) -join "`n"
-          $code = $LASTEXITCODE
-          $out
-          if ($code -ne 0) { Write-Host "setup.ps1 ended with $code."; exit 1 }
-          $exe = "$local\Programs\Python\Python314-eustace\python.exe"
-          if ($out -notmatch [regex]::Escape("[ok] Python 3.14 at $exe")) { Write-Host "The unpacked Python was not the one used."; exit 1 }
-          if ((Get-AuthenticodeSignature $exe).Status -ne "Valid") { exit 1 }
-          if (Test-Path "$local\Programs\Python\eustace-download") { Write-Host "The download folder was left behind."; exit 1 }
-          if ($out -match "through winget") { Write-Host "The installer was tried as well."; exit 1 }
-          # pipx set up its own pip from the copy inside Python: no second download of pip to be refused
-          if ($out -notmatch "creating shared libraries" -or $out -match "upgrading shared libraries|Trying once more") { Write-Host "pipx downloaded pip again."; exit 1 }
-          $want = (Select-String -Path eustace\core\base.py -Pattern '^VERSION = "(.+)"').Matches[0].Groups[1].Value
-          $venvs = "$(& $exe -m pipx environment --value PIPX_LOCAL_VENVS | Select-Object -Last 1)".Trim()
-          $says = "$(& "$venvs\eustace\Scripts\python.exe" -P -m eustace --version | Select-Object -Last 1)"
-          if ($says -ne "Eustace v$want") { Write-Host "The install says: $says"; exit 1 }
-      - name: An archive that cannot be reached is said plainly, with the Software Center as the way on
-        shell: powershell
-        run: |
-          $ErrorActionPreference = "Continue"
-          $nothing = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\nothing"
-          $shell = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
-          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
-          $env:LOCALAPPDATA = "$nothing"
-          $env:ProgramFiles = "$nothing"
-          $env:EUSTACE_PYTHON_FEED = "http://127.0.0.1:9"
-          $out = (& $shell -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1 2>&1 | ForEach-Object { "$_" }) -join "`n"
-          $code = $LASTEXITCODE
-          $out
-          if ($code -ne 1) { Write-Host "setup.ps1 ended with $code."; exit 1 }
-          if ($out -notmatch "The download did not get through" -or $out -notmatch "Open the Software Center") { exit 1 }
-          if (Test-Path "$nothing\Programs\Python") { if (Get-ChildItem "$nothing\Programs\Python") { Write-Host "Something was left behind."; exit 1 } }
-          exit 0  # setup.ps1's own exit code, 1, is the expected one and not this step's
-
   constrained-language:
-    # Both install scripts in PowerShell's Constrained Language Mode, which managed PCs with an application
+    # The install block in PowerShell's Constrained Language Mode, which managed PCs with an application
     # control policy put every unsigned script in: cmdlets and core types only, no [pscustomobject], no
     # New-Object, no .NET method calls. The machine-wide __PSLockdownPolicy=4 switch makes Windows PowerShell
     # start that way, for pasted text and for script files alike. Each step switches it on only around the
@@ -1101,35 +947,16 @@ jobs:
           if ($out -notmatch [regex]::Escape("[ok] Python 3.14")) { Write-Host "The unpacked Python was not used."; exit 1 }
           if ($out -notmatch [regex]::Escape("[ok] $env:EUSTACE_WANT is installed. Starting it...")) { Write-Host "The block did not report the install."; exit 1 }
           if ($out -notmatch "needs the address of your AI service") { Write-Host "Eustace itself did not start."; exit 1 }
-      - name: setup.ps1 where there is no Python does the same
-        shell: powershell
-        run: |
-          $ErrorActionPreference = "Continue"
-          $nothing = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\nothing"
-          $local = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\local-setup"
-          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
-          $env:LOCALAPPDATA = "$local"
-          $env:ProgramFiles = "$nothing"
-          $env:PIPX_HOME = "$env:RUNNER_TEMP\pipx-setup"
-          $env:PIPX_BIN_DIR = "$env:RUNNER_TEMP\pipx-setup-bin"
-          [Environment]::SetEnvironmentVariable("__PSLockdownPolicy", "4", "Machine")   # for the PowerShell started below; this one keeps full language
-          $out = (& $env:PS51 -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1 2>&1 | ForEach-Object { "$_" }) -join "`n"
-          $code = $LASTEXITCODE
-          [Environment]::SetEnvironmentVariable("__PSLockdownPolicy", $null, "Machine")
-          $out
-          if ($code -ne 0) { Write-Host "setup.ps1 ended with $code."; exit 1 }
-          if ($out -match "language mode|core types|Could not unpack") { Write-Host "Something was refused."; exit 1 }
-          $exe = "$local\Programs\Python\Python314-eustace\python.exe"
-          if ($out -notmatch [regex]::Escape("[ok] Python 3.14 at $exe")) { Write-Host "The unpacked Python was not the one used."; exit 1 }
-          $venvs = "$(& $exe -m pipx environment --value PIPX_LOCAL_VENVS | Select-Object -Last 1)".Trim()
-          $says = "$(& "$venvs\eustace\Scripts\python.exe" -P -m eustace --version | Select-Object -Last 1)"
-          if ($says -ne $env:EUSTACE_WANT) { Write-Host "The install says: $says"; exit 1 }
+          # a pipx home that did not exist: pipx set up its own pip from the copy inside Python, on the first try,
+          # with no second download of pip for a filtered network to refuse
+          $log = Get-Content "$env:USERPROFILE\.eustace\install.log" -Raw
+          if ($log -notmatch "creating shared libraries" -or $log -match "upgrading shared libraries" -or $out -match "Trying again") { Write-Host "pipx downloaded pip again."; exit 1 }
 
   old-bundled-pip:
     # A Python whose own pip is older than pipx accepts, and a pipx home that does not exist yet. The first try,
     # which has pipx set up its pip from the copy inside Python, is refused ("must be at least version"), and
-    # pipx would refuse every later try the same way. Both install scripts say so, clear pipx's shared folder,
-    # and let pipx download its pip: the install then goes through. Seen on a real PC with pip 25.3.
+    # pipx would refuse every later try the same way. The install block says so, clears pipx's shared folder,
+    # and lets pipx download its pip: the install then goes through. Seen on a real PC with pip 25.3.
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4
@@ -1186,20 +1013,19 @@ jobs:
           $out
           if ($out -notmatch "older than pipx accepts") { exit 1 }
           if ($out -notmatch [regex]::Escape("[ok] $env:EUSTACE_WANT is installed. Starting it...")) { Write-Host "The block did not report the install."; exit 1 }
-      - name: setup.ps1 does the same
-        shell: powershell
+
+  all-tests:
+    # The one check a rule for main has to require. It passes only when every job above passed, so jobs can be
+    # added, renamed and removed without the rule being touched (a unit test keeps its list of them whole).
+    # always(): a job whose needs fail is otherwise skipped, and GitHub counts a skipped required check as passed.
+    if: ${{ always() }}
+    needs: [locked-dependencies, unit, no-exe, nothing-starts-a-launcher, user-install, handover, signed-code-only, constrained-language, old-bundled-pip]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every test job passed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
         run: |
-          $ErrorActionPreference = "Continue"
-          # this Python alone: the runner has newer ones, and the install takes the newest it finds
-          $env:PATH = "$(Split-Path (Get-Command python).Source);$env:SystemRoot\System32;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
-          $env:LOCALAPPDATA = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\local-old"
-          $env:ProgramFiles = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\nothing"
-          $env:PIPX_HOME = "$env:RUNNER_TEMP\pipx-old-setup"
-          $env:PIPX_BIN_DIR = "$env:RUNNER_TEMP\pipx-old-setup-bin"
-          $out = (powershell -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1 2>&1 | ForEach-Object { "$_" }) -join "`n"
-          $code = $LASTEXITCODE
-          $out
-          if ($code -ne 0) { Write-Host "setup.ps1 ended with $code."; exit 1 }
-          if ($out -notmatch "older than pipx accepts") { Write-Host "This Python's pip was new enough; the case was not tested."; exit 1 }
-          $says = "$(& "$env:PIPX_HOME\venvs\eustace\Scripts\python.exe" -P -m eustace --version | Select-Object -Last 1)"
-          if ($says -ne $env:EUSTACE_WANT) { Write-Host "The install says: $says"; exit 1 }
+          echo "$RESULTS" | jq -r 'to_entries[] | "\(.value.result)  \(.key)"'
+          echo "$RESULTS" | jq -e 'length > 0 and all(.[]; .result == "success")' > /dev/null \
+            || { echo "::error::Not every test job passed (a failed, cancelled or skipped job counts as not passed)."; exit 1; }

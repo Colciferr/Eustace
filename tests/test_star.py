@@ -711,7 +711,7 @@ class InstallTests(unittest.TestCase):
             self.assertIn("font folder is read-only", printed.getvalue())
 
     def test_a_start_installs_the_font_when_it_is_missing_and_says_nothing(self):
-        # an install from the package index never runs setup.ps1, which is where the font used to come from
+        # no installer puts the font in: the first start does
         with self.machine() as (dest, registry, announced, printed):
             REAL_ENSURE()
             self.assertTrue(install.font._same_file_bytes(FONT, dest))
@@ -796,12 +796,6 @@ class InstallTests(unittest.TestCase):
         body = source[source.index("def main():"):]
         self.assertLess(body.index("_ensure_star_font()"), body.index("_adopt_star_font()"))
         self.assertLess(body.index("_setup_logging()"), body.index("_ensure_star_font()"))
-
-    def test_setup_installs_the_font_through_the_installed_command(self):
-        with open(os.path.join(ROOT, "setup.ps1"), encoding="utf-8") as f:
-            setup = f.read()
-        self.assertIn("--install-font auto", setup)
-        self.assertLess(setup.index("pipx install"), setup.index("--install-font auto"))
 
     def test_the_badges_use_only_plain_characters(self):
         for badge, word in ((ui.widgets.AUTO_BADGE, "AUTO"), (ui.widgets.ADMIN_BADGE, "ADMIN")):

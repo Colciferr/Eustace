@@ -63,8 +63,8 @@ sys.exit(code)
 
 
 def _uninstall_command() -> tuple[list[str], str]:
-    """(the command that removes this install, what to tell the user if it fails). An install made by setup.ps1
-    is a pipx environment and is removed whole, with its eustace.exe; any other install is removed with pip.
+    """(the command that removes this install, what to tell the user if it fails). An install made by the install
+    block is a pipx environment and is removed whole, with its eustace.exe; any other install is removed with pip.
     pipx finds an environment by its folder's name, so that name is the one passed."""
     if os.path.isfile(os.path.join(sys.prefix, "pipx_metadata.json")):
         base = getattr(sys, "_base_executable", None) or sys.executable

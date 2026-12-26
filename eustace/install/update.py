@@ -27,8 +27,8 @@ UPDATE_ARCHIVES = (("GitHub", "https://github.com/Colciferr/eustace/archive/{ref
 _DIST_NAME = "eustace"  # the name in pyproject.toml, and on the package index
 # "eustace --update 2.4.0" names a release on the package index; any other name is a branch, tag or commit in git
 _RELEASE_RE = re.compile(r"\d+\.\d+\.\d+")
-# system_prompt.md as installed with this version (pyproject.toml data-files). setup.ps1 copies the persona to
-# ~/.eustace once; this copy is what a later update compares that one against.
+# system_prompt.md as installed with this version (pyproject.toml data-files). A persona the user keeps in
+# ~/.eustace is theirs; this copy is what a later update compares that one against.
 
 
 def _in_user_site() -> bool:
@@ -75,7 +75,7 @@ try:
 except Exception:
     pass
 time.sleep(1)
-os.environ.setdefault("PIP_DEFAULT_TIMEOUT", "180")  # the same patience setup.ps1 gives slow, scanned networks
+os.environ.setdefault("PIP_DEFAULT_TIMEOUT", "180")  # the same patience the install block gives slow, scanned networks
 os.environ.setdefault("PIP_RETRIES", "10")
 print("== Eustace update ==")
 print("Installing", spec)
@@ -122,7 +122,7 @@ sys.exit(code)
 
 def _install_source() -> tuple[str, str]:
     """Where this install came from: ("index", "") for a release from the package index, ("git", commit) for a
-    commit of the repository, ("folder", "") for a folder (setup.ps1) or a source checkout. pip records a direct
+    commit of the repository, ("folder", "") for a folder ("pipx install .") or a source checkout. pip records a direct
     install's origin in direct_url.json; a release from the index has none."""
     import importlib.metadata
     here = os.path.normcase(os.path.realpath(core.base.CLI_FILE))
@@ -219,8 +219,7 @@ def _resolve_update_ref(ref: str) -> tuple[str, str]:
         raise _NoSuchRef(f"'{ref}' is not a branch, tag or commit name.")
     git = _git_exe()
     if not git:
-        raise RuntimeError("git was not found on PATH. Install Git for Windows, or update by downloading the "
-                           "repository and running setup.ps1.")
+        raise RuntimeError("git was not found on PATH.")
     try:
         out = subprocess.run([git, "ls-remote", UPDATE_REPO_URL, f"refs/heads/{ref}", f"refs/tags/{ref}",
                               f"refs/tags/{ref}^{{}}"], capture_output=True, text=True, timeout=60,
