@@ -183,8 +183,9 @@ if (Test-Quiet { & $py -m pipx --version }) {
         Write-Host "[!!] Could not install pipx. See output above." -ForegroundColor Red
         exit 1
     }
-    Test-Quiet { & $py -m pipx ensurepath } | Out-Null
-    Refresh-Path
+    # No "pipx ensurepath": it would put the folders of pipx.exe and eustace.exe on the PATH, two starter programs
+    # nobody has signed, which some PCs refuse to run. Step 4 sets up "eustace" and "pipx" as typed commands that
+    # go through Python instead.
     Write-Host "[ok] pipx installed"
 }
 

@@ -6,6 +6,7 @@ from datetime import datetime
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import winreg
@@ -14,14 +15,16 @@ import eustace.install.uninstall  # noqa: F401  (the module before this one: see
 from eustace import core, install
 
 # --- The start command (eustace --fix-start, and "python -m eustace") ---
-# pip makes eustace.exe, a small unsigned program that starts Python with this code. Application control on some
-# PCs refuses to run it while Python itself runs, and a PC can also hold something older that answers to the same
-# name (a function in a PowerShell profile from an earlier install). "python -m eustace" (eustace.py) starts
-# Eustace with no eustace.exe involved. The code here makes the typed word "eustace" reach this install, trying
-# the least intrusive way first and keeping a way only after a new PowerShell process has shown that it works:
-#   1. eustace.exe runs but its folder is not on the PATH: the folder is added to the account's PATH
-#   2. eustace.cmd in <settings folder>\bin, which runs "python -P -m eustace"; that folder goes first on the PATH
-#   3. a function named eustace in the account's PowerShell profile, which runs "python -P -m eustace"
+# pip makes eustace.exe, a small program nobody has signed that starts Python with this code, and pipx.exe is
+# made the same way. Application control on some PCs refuses to run such a program while Python itself, which its
+# makers sign, runs; a PC that ran it yesterday can refuse it today; and every refusal is an error on the screen
+# and a line in the PC's security log. So Eustace never starts one, not even to see whether it would run, and the
+# typed word "eustace" never rests on one. A PC can also hold something older that answers to the same name (a
+# function in a PowerShell profile from an earlier install). The code here makes the typed word reach this
+# install through Python on every PC, keeping a way only after a new PowerShell process has shown that it works:
+#   1. eustace.cmd in <settings folder>\bin, which runs "python -P -m eustace"; that folder goes first on the
+#      PATH, ahead of the folder eustace.exe is in. A pipx install gets pipx.cmd beside it ("python -m pipx").
+#   2. a function named eustace in the account's PowerShell profile, which runs "python -P -m eustace"
 # Nothing here needs admin rights, and "eustace --uninstall" takes all of it away again.
 _START_RECORD = "start.json"   # in the settings folder: what was set up, and for which Python
 _START_LOG = "start.log"       # what the last check found and did, for sending to whoever helps with Eustace
@@ -29,16 +32,18 @@ _START_BLOCK_BEGIN = "# >>> eustace >>>"
 _START_BLOCK_END = "# <<< eustace <<<"
 _PROBE_TAG = "EUSTACE-PROBE "
 # Run by a new PowerShell process, profile loaded as in a window the user opens. One line and no double quotes,
-# so it survives being passed as a command-line argument. It says what "eustace" is there, then runs it.
+# so it survives being passed as a command-line argument. It says what "eustace" is there, then runs it, unless
+# it is an .exe: that is a starter program pip made (see above), which is named and never started.
 _START_PROBE = (
     "$c = Get-Command eustace -ErrorAction SilentlyContinue | Select-Object -First 1; "
     "if (-not $c) { 'EUSTACE-PROBE kind=none' } else { "
     "'EUSTACE-PROBE kind=' + $c.CommandType; "
     "'EUSTACE-PROBE source=' + ($c.Definition -replace '\\s+', ' '); "
     "if ($c.ScriptBlock) { 'EUSTACE-PROBE file=' + $c.ScriptBlock.File }; "
+    "if ($c.CommandType -eq 'Application' -and $c.Definition -like '*.exe') { 'EUSTACE-PROBE launcher=yes' } else { "
     "try { & eustace --version 2>&1 | ForEach-Object { 'EUSTACE-PROBE out=' + $_ } } "
     "catch { 'EUSTACE-PROBE error=' + ($_.Exception.Message -replace '\\s+', ' ') }; "
-    "'EUSTACE-PROBE exit=' + $LASTEXITCODE }"
+    "'EUSTACE-PROBE exit=' + $LASTEXITCODE } }"
 )
 _PATH_KINDS = ("none", "Application", "ExternalScript")  # what a change to the PATH can fix
 # Windows PowerShell ends an error's message with where in the script it happened ("At line:1 char:310 ..."),
@@ -171,8 +176,9 @@ def _runs_this_version(argv: list[str]) -> bool:
 def _probe_start(shell: str) -> dict:
     """What typing "eustace" does in a new window of the given PowerShell: kind is PowerShell's own word for what
     answers to the name (Application, Function, Alias, ExternalScript), "none" when nothing does, or "" when the
-    check itself could not run. works is True only when it printed this install's version."""
-    found = {"kind": "", "source": "", "file": "", "out": [], "error": "", "exit": "", "works": False}
+    check itself could not run. launcher is True when the name leads to an .exe, which is then not started.
+    works is True only when it printed this install's version."""
+    found = {"kind": "", "source": "", "file": "", "out": [], "error": "", "exit": "", "launcher": False, "works": False}
     env = dict(os.environ)
     path = _new_window_path()
     if path:
@@ -190,6 +196,8 @@ def _probe_start(shell: str) -> dict:
         key, _, value = line[len(_PROBE_TAG):].partition("=")
         if key == "out":
             found["out"].append(value.strip())
+        elif key == "launcher":
+            found["launcher"] = True
         elif key in ("kind", "source", "file", "error", "exit"):
             found[key] = _PS_POSITION_RE.sub("", value).strip() if key == "error" else value.strip()
     if not found["kind"]:
@@ -226,9 +234,9 @@ def _start_shells() -> list[tuple[str, str, str]]:
 
 
 def _exe_candidates() -> list[str]:
-    """The eustace.exe files this install may have, in folders that are meant to be on a PATH: pipx's folder of
-    commands for a pipx install; Python's own Scripts folders otherwise. An environment's own Scripts folder is
-    left out, because putting it on the PATH would put that environment's python.exe and pip.exe there too."""
+    """The eustace.exe files this install may have in folders that are meant to be on a PATH: pipx's folder of
+    commands for a pipx install; Python's own Scripts folders otherwise. Only named, for the report of
+    "eustace --fix"; never started (see the top of this file)."""
     import sysconfig
     folders = []
     if os.path.isfile(os.path.join(sys.prefix, "pipx_metadata.json")):
@@ -258,9 +266,31 @@ def _shim_bytes() -> bytes:
     return text.encode("oem" if _on_windows() else "ascii")
 
 
+def _pipx_python() -> str:
+    """The Python that pipx runs under, when this install is a pipx environment and that Python can load pipx;
+    else "". It is the Python the environment was made from, which is where the install scripts put pipx."""
+    if not os.path.isfile(os.path.join(sys.prefix, "pipx_metadata.json")):
+        return ""
+    base = getattr(sys, "_base_executable", None) or ""
+    if not base or install.font._same_path(base, sys.executable) or not os.path.isfile(base):
+        return ""
+    try:
+        done = subprocess.run([base, "-c", "import pipx"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=60, cwd=install.update._quiet_cwd(), creationflags=_NO_WINDOW)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return base if done.returncode == 0 else ""
+
+
+def _pipx_shim_bytes(python: str) -> bytes:
+    """What pipx.cmd holds: pipx through the Python it runs under, in place of pipx.exe (see the top of this file)."""
+    return ('@echo off\r\n"%s" -m pipx %%*\r\n' % python.replace("%", "%%")).encode("oem" if _on_windows() else "ascii")
+
+
 def _write_shim() -> str | None:
-    """Writes eustace.cmd, which starts this install through Python. Returns its path, or None when it cannot be
-    written or the path of Python cannot be spelled in a .cmd file."""
+    """Writes eustace.cmd, which starts this install through Python, and for a pipx install pipx.cmd beside it,
+    which is not essential. Returns the path of eustace.cmd, or None when it cannot be written or the path of
+    Python cannot be spelled in a .cmd file."""
     path = os.path.join(_shim_dir(), "eustace.cmd")
     try:
         data = _shim_bytes()
@@ -269,12 +299,19 @@ def _write_shim() -> str | None:
             f.write(data)
     except (OSError, UnicodeError, LookupError):
         return None
+    try:
+        pipx = _pipx_python()
+        if pipx:
+            with open(os.path.join(_shim_dir(), "pipx.cmd"), "wb") as f:
+                f.write(_pipx_shim_bytes(pipx))
+    except (OSError, UnicodeError, LookupError) as e:
+        install.font._LOG.warning("could not write pipx.cmd: %s", e)
     return path
 
 
 def _remove_shim(later: list | None = None) -> bool:
-    """Deletes eustace.cmd, its folder when that leaves it empty, and the folder's PATH entry. True if any of
-    it was there. Given a list, the file is left where it is and its path is added to the list instead: cmd.exe
+    """Deletes eustace.cmd and pipx.cmd, their folder when that leaves it empty, and the folder's PATH entry.
+    True if any of it was there. Given a list, the file is left where it is and its path is added to the list instead: cmd.exe
     goes back to a .cmd file after each line of it, and complains when the file it is running has gone."""
     was = False
     shim = os.path.join(_shim_dir(), "eustace.cmd")
@@ -286,15 +323,85 @@ def _remove_shim(later: list | None = None) -> bool:
         was = True
     except OSError:
         pass
-    try:
-        os.rmdir(_shim_dir())
-    except OSError:
-        pass
+    for path, remove in ((os.path.join(_shim_dir(), "pipx.cmd"), os.remove), (_shim_dir(), os.rmdir)):
+        try:
+            remove(path)
+        except OSError:
+            pass
     try:
         was = _user_path_set(_shim_dir(), "gone") or was
     except OSError as e:
         install.font._LOG.warning("could not take %s off the PATH: %s", _shim_dir(), e)
     return was
+
+
+# --- Commands that Eustace's own shell commands start ---
+# A command Eustace runs gets this Python's folder first on its PATH, so that "python" is this Python
+# (toolset.textio._shell_env). In an environment that folder also holds a starter .exe for every command a package
+# brings: pip.exe (where the environment has its own pip), eustace.exe and more, made on this PC and signed by nobody. A folder of .cmd files with the same
+# names goes ahead of it, each reaching the same command through Python, so a command that says "pip" never
+# starts pip.exe.
+_SHELL_SHIMS = {"done": False}
+_SHIM_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def _shell_shim_dir() -> str:
+    return os.path.join(install.update._UPDATE_HOME, "shell-bin")
+
+
+def _shell_shim_bytes(name: str) -> bytes:
+    """A .cmd file that runs one of this Python's packaged commands, by name, with no .exe. -P: the folder the
+    command runs in is the user's project, and nothing in it may be imported in place of the real thing."""
+    code = ("import sys, importlib.metadata as m; sys.argv[0] = '%s'; "
+            "found = [e for g in ('console_scripts', 'gui_scripts') for e in m.entry_points(group=g, name='%s')]; "
+            "sys.exit(found[0].load()())" % (name, name))
+    text = '@echo off\r\n"%s" -P -c "%s" %%*\r\n' % (sys.executable.replace("%", "%%"), code)
+    return text.encode("oem" if _on_windows() else "ascii")
+
+
+def _launcher_names(folder: str) -> list[str]:
+    """The packaged commands of this Python that have a starter .exe in the folder."""
+    import importlib.metadata
+    names = set()
+    for group in ("console_scripts", "gui_scripts"):
+        for entry in importlib.metadata.entry_points(group=group):
+            if _SHIM_NAME_RE.fullmatch(entry.name) and os.path.isfile(os.path.join(folder, entry.name + ".exe")):
+                names.add(entry.name)
+    return sorted(names, key=str.lower)
+
+
+def _ensure_shell_shims() -> str:
+    """The folder to put ahead of this Python's folder on the PATH of a command Eustace runs, or "" when there
+    is nothing to put there (no environment, or the folder cannot be written). Made once per start; a file that
+    is already right is left alone, and one for a command that is gone is deleted."""
+    if sys.prefix == sys.base_prefix:
+        return ""   # not an environment: Python's own folder holds no starter programs
+    folder = _shell_shim_dir()
+    if _SHELL_SHIMS["done"]:
+        return folder if os.path.isdir(folder) else ""
+    _SHELL_SHIMS["done"] = True
+    try:
+        wanted = {name + ".cmd": _shell_shim_bytes(name) for name in _launcher_names(os.path.dirname(sys.executable))}
+        if not wanted:
+            return ""
+        os.makedirs(folder, exist_ok=True)
+        for stale in os.listdir(folder):
+            if stale.lower().endswith(".cmd") and stale not in wanted:
+                os.remove(os.path.join(folder, stale))
+        for name, data in wanted.items():
+            path = os.path.join(folder, name)
+            try:
+                with open(path, "rb") as f:
+                    if f.read() == data:
+                        continue
+            except OSError:
+                pass
+            with open(path, "wb") as f:
+                f.write(data)
+    except Exception as e:   # never a reason for a command not to run
+        install.font._LOG.warning("could not write %s: %s: %s", folder, type(e).__name__, e)
+        return ""
+    return folder
 
 
 def _start_block() -> str:
@@ -418,6 +525,9 @@ def _describe_probe(name: str, state: dict) -> str:
         return f"[!!] {name}: could not check what \"eustace\" does there ({state['error'] or 'no answer'})."
     if kind == "none":
         return f'[..] {name}: "eustace" is not a command in a new window.'
+    if state.get("launcher"):
+        return (f'[..] {name}: typing "eustace" leads to {source}, a starter program that the install made and nobody '
+                "has signed. Some PCs refuse to run such a program, so Eustace does not use it.")
     what = {"Function": "a function" + (f" defined in {state['file']}" if state["file"] else "") + f": {source}",
             "Alias": f"an alias for {source}"}.get(kind, source or kind)
     other = next((line for line in state["out"] if line.startswith("Eustace v")), "")
@@ -457,22 +567,7 @@ def _fix_start(ask=None) -> dict:
     if not shells:
         notes.append("[!!] No PowerShell was found on this PC, so the typed command could not be checked.")
 
-    # 1. eustace.exe runs, and only its folder is missing from the PATH
-    if failing(("none",)):
-        for exe in _exe_candidates():
-            if not _runs_this_version([exe]):
-                notes.append(f"[..] {exe} does not run on this PC.")
-                continue
-            try:
-                if _user_path_set(os.path.dirname(exe), "end"):
-                    changed = True
-                    notes.append(f"[ok] Added {os.path.dirname(exe)} to your PATH.")
-                    states = probe()
-            except OSError as e:
-                notes.append(f"[..] Could not add {os.path.dirname(exe)} to your PATH ({e}).")
-            break
-
-    # 2. eustace.cmd, in a folder of its own at the front of the PATH (ahead of an eustace.exe that is blocked)
+    # 1. eustace.cmd, in a folder of its own at the front of the PATH (ahead of the folder eustace.exe is in)
     if failing(_PATH_KINDS):
         shim = _write_shim()
         helped = False
@@ -493,7 +588,7 @@ def _fix_start(ask=None) -> dict:
             if _remove_shim():
                 states = probe()
 
-    # 3. a function in the PowerShell profile
+    # 2. a function in the PowerShell profile
     wrote = []
     for name, _, profile in failing():
         state = states[name]
@@ -540,8 +635,9 @@ def _fix_start(ask=None) -> dict:
     kind = "none"
     if works:
         first = states[shells[0][0]]
+        # "other": something of the user's own that starts this install (an alias, a script)
         kind = ("function" if first["kind"] == "Function" else
-                "cmd" if first["source"].lower().endswith((".cmd", ".bat")) else "exe")
+                "cmd" if first["source"].lower().endswith((".cmd", ".bat")) else "other")
     for name, _, _ in shells[1:]:
         if works and not states[name]["works"]:
             notes.append(f"[..] {name} is not set up; Windows PowerShell is.")
@@ -554,7 +650,7 @@ def _fix_start(ask=None) -> dict:
                      f"       {_start_command_line()}\n"
                      f"     What was checked is in {os.path.join(install.update._UPDATE_HOME, _START_LOG)}")
     _write_start_record({"python": sys.executable, "version": core.base.VERSION, "kind": kind,
-                         "checked": _today(), "profiles": sorted(p for p in profiles if _has_start_block(p))})
+                         "profiles": sorted(p for p in profiles if _has_start_block(p))})
     try:
         os.makedirs(install.update._UPDATE_HOME, exist_ok=True)
         with open(os.path.join(install.update._UPDATE_HOME, _START_LOG), "w", encoding="utf-8") as log:
@@ -589,17 +685,13 @@ def _without_comments(text: str) -> str:
     return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
 
 
-def _today() -> str:
-    return datetime.now().strftime("%Y-%m-%d")
-
-
 def _start_went_bad(record: dict) -> bool:
-    """Whether the way typing "eustace" was last seen to work has stopped working since. A PC's rules change
-    after an install: application control starts refusing eustace.exe, a profile is replaced, a folder is
-    cleaned out. Looked at without starting PowerShell: the file a .cmd start rests on, the lines a profile
-    start rests on, and for eustace.exe, once a day, whether it still runs. Only that this install's Python is
-    still named is asked of a file: one a person tidied by hand still works, and is not a reason to check at
-    every start."""
+    """Whether the way typing "eustace" was last seen to work has stopped working since, or rests on eustace.exe.
+    A PC changes after an install: a profile is replaced, a folder is cleaned out. Looked at without starting
+    anything: the file a .cmd start rests on, the lines a profile start rests on. Only that this install's
+    Python is still named is asked of a file: one a person tidied by hand still works, and is not a reason to
+    check at every start. A record of kind "exe" was written by a version before 3.10.0, which let the typed
+    word rest on eustace.exe where that ran; a PC's rules can start refusing it any day, so it is moved off it."""
     kind = record.get("kind")
     try:
         if kind == "cmd":
@@ -608,28 +700,25 @@ def _start_went_bad(record: dict) -> bool:
         if kind == "function":
             profiles = [p for p in record.get("profiles") or [] if isinstance(p, str)]
             return not any(_start_command_line() in _without_comments(_read_profile(p)[0]) for p in profiles)
-        if kind == "exe" and record.get("checked") != _today():
-            exes = _exe_candidates()
-            if exes and not any(_runs_this_version([exe]) for exe in exes):
-                return True
-            _write_start_record(dict(record, checked=_today()))
+        if kind == "exe":
+            return True
     except (OSError, UnicodeError, LookupError):
         return True
     return False
 
 
 def _check_start_command() -> None:
-    """At a start that did not come through eustace.exe: makes sure the user has a short command to type next
-    time, and says what it is before the screen is taken over. The whole check runs once per install, and again
-    when the way that was set up has stopped working (_start_went_bad)."""
-    if not _on_windows() or _STARTED_BY_EXE or not _is_installed():
+    """At every start of an install, however it was started: makes sure the short command the user types next
+    time does not rest on eustace.exe, and says what it is before the screen is taken over. The whole check runs
+    once per install, and again when the way that was set up has stopped working (_start_went_bad)."""
+    if not _on_windows() or not _is_installed():
         return
     record = _read_start_record()
     if install.font._same_path(record.get("python"), sys.executable):
         if not _start_went_bad(record):
             return
-        print('Typing "eustace" may have stopped working on this PC since it was set up. Checking, and setting it up '
-              "again if so (it can take a little while)...")
+        print('Checking that typing "eustace" still starts Eustace on this PC, and setting it up again if not (it can '
+              "take a little while)...")
     else:
         print('Checking that typing "eustace" will start Eustace on this PC (once; it can take a little while)...')
     try:
@@ -664,6 +753,7 @@ def _remove_start_command(later: list | None = None) -> list[str]:
                            f"between {_START_BLOCK_BEGIN} and {_START_BLOCK_END} yourself.")
     if _remove_shim(later):
         removed.append(f"[ok] Removed {os.path.join(_shim_dir(), 'eustace.cmd')} and its PATH entry")
+    shutil.rmtree(_shell_shim_dir(), ignore_errors=True)
     try:
         os.remove(os.path.join(install.update._UPDATE_HOME, _START_RECORD))
     except OSError:

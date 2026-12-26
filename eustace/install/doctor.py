@@ -149,32 +149,6 @@ def _rescue_words() -> str:
 
 # --- What is looked at ---
 
-def _program_runs(exe: str) -> str:
-    """"" when the program starts and answers --version, else why not, in Windows' or the program's own words."""
-    try:
-        done = subprocess.run([exe, "--version"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              timeout=120, cwd=install.update._quiet_cwd(), creationflags=install.startcmd._NO_WINDOW)
-    except (OSError, subprocess.SubprocessError) as e:
-        return " ".join(f"{type(e).__name__}: {e}".split())[:300]
-    if done.returncode == 0:
-        return ""
-    said = [line.strip() for line in install.startcmd._decode_console(done.stdout or b"").splitlines() if line.strip()]
-    return (said[-1] if said else f"exit code {done.returncode}")[:300]
-
-
-def _pipx_exe() -> str:
-    """pipx.exe where pipx puts its own command for a pipx install, or "" (another kind of install, or none there)."""
-    if not os.path.isfile(os.path.join(sys.prefix, "pipx_metadata.json")):
-        return ""
-    import sysconfig
-    for folder in (os.environ.get("PIPX_BIN_DIR") or os.path.join(os.path.expanduser("~"), ".local", "bin"),
-                   sysconfig.get_path("scripts", "nt_user") if os.name == "nt" else ""):
-        exe = os.path.join(folder or "", "pipx.exe")
-        if folder and os.path.isfile(exe):
-            return exe
-    return ""
-
-
 def _why_in_plain_words(error: str) -> str:
     """What a failure to load or start means for the person at the PC, and what, if anything, puts it right."""
     if re.search(r"Application Control|blocked this file|DLL load failed|WinError 4551|0xc0e90002", error, re.I):
@@ -266,13 +240,10 @@ def _examine(ask=None, say=print) -> tuple[list[tuple[str, str, str]], str]:
                 note("The typed command", mark.strip("[") if mark.strip("[") in ("ok", "..", "!!") else "..", text or line)
         except Exception as e:
             note("The typed command", "!!", f"The check of the typed command broke ({type(e).__name__}: {e}).")
-        for exe, needed in [(exe, True) for exe in install.startcmd._exe_candidates()] + [(_pipx_exe(), False)]:
-            why = _program_runs(exe) if exe else ""
-            if why and needed:
-                note("The typed command", "..", f"{exe} does not run on this PC ({why}). Eustace is started through Python instead.")
-            elif why:
-                note("The typed command", "..", f"{exe} does not run on this PC ({why}). Eustace does not need it: "
-                                                "eustace --update  updates without pipx.")
+        # named for whoever reads the report, and never started: starting one a PC refuses is an error of its own
+        for exe in install.startcmd._exe_candidates():
+            note("The typed command", "ok", f"{exe} is not used: nobody has signed it, and some PCs refuse to run such a "
+                                            "program. Eustace is started through Python, which is signed.")
         try:   # shortcuts that are still there follow the install, as at every start
             for line in install.shortcut._make_shortcuts(only_existing=True)[1] if install.shortcut._mark() else []:
                 note("The typed command", "..", f"Shortcut: {line}")

@@ -243,7 +243,9 @@ def _shell_env() -> dict[str, str]:
     was installed into and so has none of its libraries (openpyxl, python-docx, python-pptx, pypdf): a script
     that imports one fails with "No module named ...". The folder of this Python goes first on the PATH, so
     "python" is this one; VIRTUAL_ENV makes the "py" launcher pick it too; EUSTACE_PYTHON names it outright for
-    a script or skill that wants to be sure."""
+    a script or skill that wants to be sure. That folder also holds pip.exe and other starter programs nobody
+    has signed, which some PCs refuse to run, so a folder of .cmd files that reach the same commands through
+    Python goes ahead of it (install.startcmd._ensure_shell_shims)."""
     env = {k: v for k, v in os.environ.items() if k not in ("STARK_API_KEY", "GEMINI_API_KEY")}
     python = sys.executable or ""
     if not os.path.isfile(python):
@@ -251,8 +253,10 @@ def _shell_env() -> dict[str, str]:
     env["EUSTACE_PYTHON"] = python
     key = next((k for k in env if k.upper() == "PATH"), "PATH")
     folder = os.path.dirname(python)
-    rest = [f for f in env.get(key, "").split(os.pathsep) if f and not install.font._same_path(f, folder)]
-    env[key] = os.pathsep.join([folder] + rest)
+    shims = install.startcmd._ensure_shell_shims()
+    rest = [f for f in env.get(key, "").split(os.pathsep)
+            if f and not install.font._same_path(f, folder) and not (shims and install.font._same_path(f, shims))]
+    env[key] = os.pathsep.join(([shims] if shims else []) + [folder] + rest)
     if sys.prefix != sys.base_prefix:
         env["VIRTUAL_ENV"] = sys.prefix
     else:

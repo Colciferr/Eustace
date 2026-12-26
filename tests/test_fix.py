@@ -115,22 +115,16 @@ class StartWentBadTests(unittest.TestCase):
                 json.dump(record, f)
             yield NS(home=home, ran=ran, record=install.startcmd._read_start_record)
 
-    def test_an_exe_that_still_runs_is_asked_once_a_day_and_no_more(self):
-        with self._pc({"python": PYTHON, "kind": "exe", "checked": "2000-01-01"}) as pc:
-            self.assertFalse(install.startcmd._start_went_bad(pc.record()))
-            self.assertEqual(pc.ran, [["C:\\bin\\eustace.exe"]])
-            self.assertEqual(pc.record()["checked"], install.startcmd._today())
-            self.assertFalse(install.startcmd._start_went_bad(pc.record()))
-            self.assertEqual(len(pc.ran), 1)
+    def test_a_typed_word_left_on_the_exe_by_an_older_version_has_gone_bad_and_the_exe_is_not_asked(self):
+        for exe_runs in (True, False):
+            with self._pc({"python": PYTHON, "kind": "exe", "checked": "2000-01-01"}, exe_runs=exe_runs) as pc:
+                self.assertTrue(install.startcmd._start_went_bad(pc.record()))
+                self.assertEqual(pc.ran, [])
 
-    def test_an_exe_this_pc_now_refuses_has_gone_bad(self):
-        with self._pc({"python": PYTHON, "kind": "exe"}, exe_runs=False) as pc:
-            self.assertTrue(install.startcmd._start_went_bad(pc.record()))
-            self.assertNotIn("checked", pc.record())    # asked again at the next start, until it is put right
-
-    def test_no_exe_to_ask_is_not_a_reason_to_start_powershell(self):
-        with self._pc({"python": PYTHON, "kind": "exe"}, exes=()) as pc:
+    def test_a_command_of_the_users_own_that_starts_this_install_is_left_alone(self):
+        with self._pc({"python": PYTHON, "kind": "other"}) as pc:
             self.assertFalse(install.startcmd._start_went_bad(pc.record()))
+            self.assertEqual(pc.ran, [])
 
     def test_a_cmd_file_that_is_gone_or_names_another_python_has_gone_bad(self):
         with self._pc({"python": PYTHON, "kind": "cmd"}) as pc:
@@ -173,15 +167,15 @@ class StartWentBadTests(unittest.TestCase):
             return {"works": True, "changed": True, "kind": "cmd", "notes": ["[..] eustace.exe does not run on this PC.",
                                                                               "[ok] Made eustace.cmd"]}
         with self._pc({"python": PYTHON, "kind": "exe"}, exe_runs=False), \
-                mock.patch.object(install.startcmd, "_STARTED_BY_EXE", False), mock.patch.object(install.startcmd, "_fix_start", fix), \
+                mock.patch.object(install.startcmd, "_STARTED_BY_EXE", True), mock.patch.object(install.startcmd, "_fix_start", fix), \
                 mock.patch("builtins.input", lambda *a: ""), contextlib.redirect_stdout(io.StringIO()) as out:
             install.startcmd._check_start_command()
         self.assertEqual(fixed, [1])
-        self.assertIn("may have stopped working on this PC since it was set up", out.getvalue())
+        self.assertIn('Checking that typing "eustace" still starts Eustace on this PC', out.getvalue())
         self.assertIn("Made eustace.cmd", out.getvalue())
 
     def test_a_start_that_finds_everything_as_it_was_says_nothing(self):
-        with self._pc({"python": PYTHON, "kind": "exe"}), mock.patch.object(install.startcmd, "_STARTED_BY_EXE", False), \
+        with self._pc({"python": PYTHON, "kind": "other"}), mock.patch.object(install.startcmd, "_STARTED_BY_EXE", False), \
                 mock.patch.object(install.startcmd, "_fix_start", lambda ask=None: self.fail("nothing went bad")), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
             install.startcmd._check_start_command()
@@ -350,12 +344,12 @@ class ExamineTests(unittest.TestCase):
     """What the check concludes on a PC in some state. Each part it looks at is stood in for."""
 
     @contextlib.contextmanager
-    def _pc(self, whole=None, network=None, start=None, exe_why="", pipx_why="", newest="9.9.9", update_log=None, **replaced):
+    def _pc(self, whole=None, network=None, start=None, newest="9.9.9", update_log=None, **replaced):
         network = network or {}
-        programs = {"C:\\bin\\eustace.exe": exe_why, "C:\\bin\\pipx.exe": pipx_why}
-        names = {"_fix_start": lambda ask=None: start or {"works": True, "changed": False, "kind": "exe", "notes": ["[ok] Typing  eustace  starts it."]},
-                 "_exe_candidates": lambda: ["C:\\bin\\eustace.exe"], "_pipx_exe": lambda: "C:\\bin\\pipx.exe",
-                 "_program_runs": lambda exe: programs[exe], "_whole_program": lambda: whole or _whole(),
+        names = {"_fix_start": lambda ask=None: start or {"works": True, "changed": False, "kind": "cmd", "notes": ["[ok] Typing  eustace  starts it."]},
+                 "_exe_candidates": lambda: ["C:\\bin\\eustace.exe"],
+                 "_runs_this_version": lambda argv: self.fail(f"the check started {argv}"),
+                 "_whole_program": lambda: whole or _whole(),
                  "_url_answers": lambda url, method="HEAD", timeout=20: network.get(url.split("/")[2], ""),
                  "_newest_release": lambda: newest, "_mark": lambda write=False: False, **replaced}
         with _home(**names) as home:
@@ -379,18 +373,15 @@ class ExamineTests(unittest.TestCase):
         self.assertIn("nothing newer to get", text)
         self.assertEqual(support, "== Eustace ==\nthe support file")
 
-    def test_this_mornings_pc_blocked_programs_are_named_and_called_not_needed(self):
-        blocked = "OSError: [WinError 4551] An Application Control policy has blocked this file"
+    def test_this_mornings_pc_the_starter_program_is_named_as_not_used_and_never_started(self):
         start = {"works": True, "changed": True, "kind": "cmd",
-                 "notes": ["[..] Windows PowerShell: typing \"eustace\" runs eustace.exe. It does not start this install: blocked",
+                 "notes": ["[..] Windows PowerShell: typing \"eustace\" leads to eustace.exe, a starter program. Eustace does not use it.",
                            "[ok] Made eustace.cmd, which starts Eustace through Python, and put its folder first on your PATH."]}
-        found, text, _ = self._found(start=start, exe_why=blocked, pipx_why=blocked, network={"github.com": "no answer within 15 seconds"})
+        found, text, _ = self._found(start=start, network={"github.com": "no answer within 15 seconds"})
         self.assertEqual([f for f in found if f[1] == "!!"], [])   # all of it was repaired or is not needed
         self.assertIn("Made eustace.cmd", text)
-        self.assertIn("C:\\bin\\eustace.exe does not run on this PC", text)
-        self.assertIn("Eustace is started through Python instead", text)
-        self.assertIn("C:\\bin\\pipx.exe does not run on this PC", text)
-        self.assertIn("Eustace does not need it", text)
+        self.assertIn("[ok] C:\\bin\\eustace.exe is not used", text)
+        self.assertIn("Eustace is started through Python, which is signed", text)
         self.assertIn("[..] GitHub, where the newest code is (github.com) does not answer this PC: no answer within 15 seconds.", text)
         self.assertIn("v9.9.9 is the newest release", text)
         self.assertIn("eustace --update latest", text)
