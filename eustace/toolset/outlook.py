@@ -41,7 +41,7 @@ def _dev_mode_gate(what: str) -> str | None:
 def _get_outlook_ns():
     """Returns (Outlook.Application, MAPI Namespace) or raises RuntimeError."""
     try:
-        app = toolset.files._need("win32com.client", "Outlook support").Dispatch("Outlook.Application")
+        app = toolset.com.client("Outlook support").Dispatch("Outlook.Application")
         ns = app.GetNamespace("MAPI")
         return app, ns
     except Exception as e:

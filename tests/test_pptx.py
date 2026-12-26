@@ -435,9 +435,10 @@ class BlockedLibraryTests(unittest.TestCase):
                                   lambda: toolset.tracker.insert_tracker_row("book.xlsx", "", [{"a": "b"}]),
                                   lambda: toolset.tracker.update_tracker_row("book.xlsx", "", [{"find": {"a": "b"}, "set": {"a": "c"}}]),
                                   lambda: toolset.files.read_file("book.xlsx")],
-                "Outlook support": [toolset.outlook.list_inbox, toolset.outlook.get_calendar, toolset.outlook.list_calendars,
-                                    lambda: toolset.outlook.get_calendar(calendar="all")],
             }
+            if os.name != "nt":   # on Windows, Outlook is reached without pywin32 where pywin32 is refused (toolset.com)
+                calls["Outlook support"] = [toolset.outlook.list_inbox, toolset.outlook.get_calendar, toolset.outlook.list_calendars,
+                                            lambda: toolset.outlook.get_calendar(calendar="all")]
             for feature, tools in calls.items():
                 for i, run in enumerate(tools):
                     with self.subTest(feature=feature, call=i):

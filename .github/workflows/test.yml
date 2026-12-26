@@ -957,6 +957,14 @@ jobs:
         run: |
           & $env:EUSTACE_PY -m unittest -v test_client
           if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Other programs' objects are reached without pywin32, which this account cannot load (3.11.0)
+        shell: powershell
+        working-directory: tests
+        run: |
+          & $env:EUSTACE_PY -P blocked_pywin32_check.py
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          & $env:EUSTACE_PY -m unittest -v test_com
+          if ($LASTEXITCODE -ne 0) { exit 1 }
 
   setup-script-no-python:
     # setup.ps1 on a PC with no Python and no winget: it unpacks a signed Python into the account's folder (the

@@ -264,7 +264,11 @@ def _examine(ask=None, say=print) -> tuple[list[tuple[str, str, str]], str]:
         note("The program", "ok", f"All of Eustace v{core.base.VERSION} loads.")
         for module, feature in _PARTS:
             why = whole["parts"].get(module, "")
-            if why:
+            if why and module == "win32com.client" and install.startcmd._on_windows():
+                # the one library with a way round it: Windows' own interface, through the signed Python (toolset.com)
+                note("The program", "..", f"{module} does not load on this PC ({why[:300]}). {feature[:1].upper() + feature[1:]} "
+                                          "go through Windows itself instead, which needs no such library.")
+            elif why:
                 advice = _why_in_plain_words(why)
                 note("The program", "!!", f"{feature[:1].upper() + feature[1:]} will not work: {module} does not load ({why[:300]})."
                      + (f"\n{advice}" if advice else ""))

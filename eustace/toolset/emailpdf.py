@@ -518,7 +518,7 @@ def _signed_parts(data: bytes) -> dict | None:
 # --- 4. Word does the page-to-PDF step. A separate, hidden Word is started so the user's open documents are untouched. ---
 
 def _start_word():
-    word = toolset.files._need("win32com.client", PDF_FEATURE).DispatchEx("Word.Application")
+    word = toolset.com.client(PDF_FEATURE).DispatchEx("Word.Application")
     for name, value in (("Visible", False), ("DisplayAlerts", 0), ("AutomationSecurity", _MSO_SECURITY_FORCE_DISABLE)):
         try:
             setattr(word, name, value)
@@ -691,7 +691,7 @@ def emails_to_pdf(source: str, output_folder: str = "", save_attachments: bool =
     .msg files are left where they are. Needs Word. The result lists the files made, never the emails' text."""
     try:
         toolset.files._need("olefile", PDF_FEATURE)
-        toolset.files._need("win32com.client", PDF_FEATURE)  # before any prompt: do not ask for what cannot be done
+        toolset.com.client(PDF_FEATURE)  # before any prompt: do not ask for what cannot be done
         src, err = security.paths._resolve_model_path(source)
         if err:
             return err
@@ -834,7 +834,7 @@ PDF_PRINTER_HELP = (
 
 
 def _default_printer() -> str:
-    return str(toolset.files._need("win32print", PDF_FEATURE).GetDefaultPrinter() or "")
+    return toolset.com.default_printer()
 
 
 @toolset.registry.tool(

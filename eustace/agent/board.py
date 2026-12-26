@@ -194,7 +194,7 @@ def meetings_today() -> list[str] | None:
     if core.env.DEV_MODE or core.env.HEADLESS:
         return None
     try:
-        client = toolset.files._need("win32com.client", "Outlook support")
+        client = toolset.com.client("Outlook support")
         app = client.GetActiveObject("Outlook.Application")
         folder = app.GetNamespace("MAPI").GetDefaultFolder(toolset.outlook._OL_FOLDER_CALENDAR)
         now = datetime.now()

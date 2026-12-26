@@ -409,9 +409,13 @@ class ExamineTests(unittest.TestCase):
     def test_a_part_this_pc_refuses_to_load_names_the_work_that_is_lost(self):
         why = "ImportError: DLL load failed while importing _win32sysloader: An Application Control policy has blocked this file."
         _, text, _ = self._found(whole=_whole(parts={"win32com.client": why, "openpyxl": ""}))
-        self.assertIn("[!!] Outlook, and saving emails and documents as PDF will not work: win32com.client does not load", text)
-        self.assertIn("This PC's security rules refuse to load it", text)
+        self.assertIn("[..] win32com.client does not load on this PC", text)
+        self.assertIn("Outlook, and saving emails and documents as PDF go through Windows itself instead", text)
+        self.assertNotIn("Outlook, and saving emails and documents as PDF will not work", text)
         self.assertNotIn("Excel files will not work", text)
+        _, text, _ = self._found(whole=_whole(parts={"docx": why}))   # a library with no way round it
+        self.assertIn("[!!] Word files will not work: docx does not load", text)
+        self.assertIn("This PC's security rules refuse to load it", text)
 
     def test_an_ai_service_that_does_not_answer_is_wrong_and_a_refusal_from_it_is_an_answer(self):
         _, text, _ = self._found(network={"ai.example.com": "this PC could not find the site's address (DNS)"})
