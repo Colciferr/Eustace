@@ -203,7 +203,7 @@
 
   # slow networks that scan downloads need more patience than pip has by itself
   $net = "--timeout 180 --retries 10"
-  if ($env:PIP_DEFAULT_TIMEOUT -or $env:PIP_RETRIES) { $net = "" }  # the person's own pip settings stand, as in setup.ps1
+  if ($env:PIP_DEFAULT_TIMEOUT -or $env:PIP_RETRIES) { $net = "" }  # the person's own pip settings stand
   & $py -m pipx --version *> $null
   if ($LASTEXITCODE -ne 0) {
     if (-not (Step "Getting pipx, the installer Eustace uses (10 minutes at most)..." "-m pip install --user --disable-pip-version-check $net pipx" 10)) {

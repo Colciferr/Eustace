@@ -1112,14 +1112,12 @@ class PackagingTests(unittest.TestCase):
         self.assertEqual(done.returncode, 1)
         self.assertIn("not an install", done.stdout)
 
-    def test_setup_finishes_through_python_and_never_through_the_exe(self):
-        with open(os.path.join(REPO, "setup.ps1"), encoding="utf-8") as f:
+    def test_the_install_block_starts_eustace_through_python_and_never_through_the_exe(self):
+        with open(os.path.join(REPO, "install-block.ps1"), encoding="utf-8") as f:
             script = f.read()
-        self.assertNotIn("eustace.exe --", script)
-        self.assertNotIn("& $exe", script)
-        self.assertIn("-P -m eustace --install-font auto", script)  # -P: setup runs in a folder with its own cli.py
-        self.assertIn("-P -m eustace --fix-start", script)
-        self.assertTrue(script.isascii())  # Windows PowerShell reads a file with no mark in the ANSI code page
+        self.assertNotIn("eustace.exe", script)
+        self.assertTrue(script.rstrip().endswith("& $run -P -m eustace\n}"))  # the first start sets the typed command up
+        self.assertTrue(script.isascii())  # Windows PowerShell reads pasted text with no mark in the ANSI code page
 
 
 class UninstallRemovesStartTests(unittest.TestCase):

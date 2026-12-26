@@ -360,7 +360,7 @@ class EndpointSettingTests(unittest.TestCase):
         self.assertEqual(core.backend.API_URL_ENV, "EUSTACE_API_URL")
         self.assertFalse(any(hasattr(module, "DEFAULT_API_URL") for module in MODULES))
         here = os.path.dirname(os.path.abspath(__file__))
-        for path in program_files() + [os.path.join(here, "..", name) for name in ("setup.ps1", "system_prompt.md", "pyproject.toml")]:
+        for path in program_files() + [os.path.join(here, "..", name) for name in ("install-block.ps1", "system_prompt.md", "pyproject.toml")]:
             with open(path, encoding="utf-8") as f:
                 self.assertIsNone(re.search(r"https?://[\w.-]*genai\.mil", f.read(), re.I), path)
 
