@@ -98,6 +98,7 @@ def _uninstall(args: list[str]) -> int:
         if install.startcmd._on_windows():
             for line in install.startcmd._remove_start_command(leftovers):
                 print(line)
+            install.doctor._remove_rescue()
     except Exception as e:
         print(f"[!!] Could not remove the start command ({e}); carrying on with the program.")
     try:

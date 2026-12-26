@@ -610,7 +610,9 @@ class ShortcutTests(unittest.TestCase):
 
             def work():
                 install.shortcut._ensure_shortcuts()
-                self.assertEqual(sorted(links), sorted([desk, start]))
+                fix = os.path.join(folder, "start", "Fix Eustace.lnk")
+                self.assertEqual(sorted(links), sorted([desk, start, fix]))   # the check goes beside the Start menu's Eustace
+                self.assertEqual(links[fix]["arguments"], "-P -m eustace --fix --window")
                 self.assertEqual(links[desk], {"program": os.sys.executable, "arguments": "-P -m eustace --window", "folder": home})
                 self.assertIn("on your desktop and in the Start menu", install.shortcut.NOTICE["text"])
                 install.shortcut.NOTICE["text"] = ""

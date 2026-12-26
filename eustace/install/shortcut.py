@@ -18,6 +18,11 @@ from eustace import core, install
 SHORTCUT_NAME = "Eustace.lnk"
 SHORTCUT_ARGUMENTS = "-P -m eustace --window"
 SHORTCUT_ABOUT = "Eustace: an AI agent for office work"
+# Beside the Start menu's Eustace goes "Fix Eustace": the check of this install (eustace --fix), for the day typing
+# "eustace" or the shortcut itself stops working. It runs the same Python, so no rule against eustace.exe stops it.
+FIX_SHORTCUT_NAME = "Fix Eustace.lnk"
+FIX_SHORTCUT_ARGUMENTS = "-P -m eustace --fix --window"
+FIX_SHORTCUT_ABOUT = "Check this PC's Eustace, fix what can be fixed, and write a report"
 ICON_FILE = "eustace.ico"
 _SHORTCUT_MARK = "shortcut-made"    # in the settings folder: a shortcut was made (or taken away) on purpose once
 _CSIDL_PROGRAMS, _CSIDL_DESKTOP = 0x0002, 0x0010   # the account's Start menu programs, the account's desktop
@@ -149,7 +154,7 @@ def _is_ours(path: str) -> bool:
     """Whether the shortcut file at path is one Eustace made: a file of the same name that starts something else
     is the user's own and is left alone."""
     try:
-        return _read_link(path)["arguments"].strip() == SHORTCUT_ARGUMENTS
+        return _read_link(path)["arguments"].strip() in (SHORTCUT_ARGUMENTS, FIX_SHORTCUT_ARGUMENTS)
     except Exception:
         return False
 
@@ -184,7 +189,31 @@ def _make_shortcuts(only_existing: bool = False) -> tuple[list[str], list[str]]:
             made.append(where)
         except Exception as e:
             problems.append(f"Could not write {path} ({type(e).__name__}: {e}).")
+    problems.extend(_make_fix_shortcut())
     return made, problems
+
+
+def _fix_shortcut_path() -> str:
+    """Where "Fix Eustace" goes: the Start menu, beside Eustace's own shortcut. "" when Windows won't say where."""
+    folder = _known_folder(_CSIDL_PROGRAMS)
+    return os.path.join(folder, FIX_SHORTCUT_NAME) if folder and os.path.isdir(folder) else ""
+
+
+def _make_fix_shortcut() -> list[str]:
+    """Keeps "Fix Eustace" in the Start menu for as long as Eustace's own shortcut is there, pointed at this
+    install. Someone who took Eustace out of their Start menu does not get this one either. Returns what went
+    wrong."""
+    path = _fix_shortcut_path()
+    if not path or not _is_ours(os.path.join(os.path.dirname(path), SHORTCUT_NAME)):
+        return []
+    try:
+        if os.path.lexists(path):
+            if not _is_ours(path) or install.font._same_path(_read_link(path)["program"], sys.executable):
+                return []   # the user's own file of that name, or ours and current
+        _write_link(path, sys.executable, FIX_SHORTCUT_ARGUMENTS, os.path.expanduser("~"), _icon_path(), FIX_SHORTCUT_ABOUT)
+    except Exception as e:
+        return [f"Could not write {path} ({type(e).__name__}: {e})."]
+    return []
 
 
 def _shortcut_command() -> int:
@@ -198,7 +227,8 @@ def _shortcut_command() -> int:
         print(f"[!!] {line}")
     if made:
         print(f"[ok] Eustace is now on {' and in '.join(made)}. A double click starts it in your Documents folder.\n"
-              "     eustace --remove-shortcut takes it away again.")
+              '     "Fix Eustace" in the Start menu checks this install when something is wrong.\n'
+              "     eustace --remove-shortcut takes both away again.")
     elif not problems:
         print("[!!] Windows did not say where your desktop or Start menu is, so no shortcut was made.")
     return 0 if made else 1
@@ -215,6 +245,12 @@ def _remove_shortcuts() -> list[str]:
                 removed.append(f"[ok] Removed the Eustace shortcut from {where}")
             except OSError as e:
                 removed.append(f"[!!] Could not remove {path} ({e}); delete it yourself.")
+    fix = _fix_shortcut_path()
+    if fix and os.path.lexists(fix) and _is_ours(fix):
+        try:
+            os.remove(fix)
+        except OSError as e:
+            removed.append(f"[!!] Could not remove {fix} ({e}); delete it yourself.")
     return removed
 
 

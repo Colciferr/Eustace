@@ -1890,6 +1890,7 @@ function drawSettings(d) {
     line("What Eustace can do", "Examples of each kind of work", "Show", "/tips"),
     line("Commands and keys", "Everything that can be typed or pressed", "Show", "/help"),
     line("Version " + d.version, "To update, close Eustace and run: eustace --update"),
+    line("When something is wrong", "Close Eustace and run: eustace --fix  (or open Fix Eustace from the Start menu). It checks this PC, repairs what it can, and writes a report you can send."),
     (() => { const r = line("Colors", "Light or dark, kept for this PC", "Use light colors"); const b = r.querySelector("button"); delete b.dataset.command; b.dataset.themeSwitch = "1";
              b.textContent = document.documentElement.dataset.theme === "light" ? "Use dark colors" : "Use light colors"; return r; })(),
     line("Where Eustace opens", d.view === "window" ? "In this window. eustace --terminal opens it in the terminal for one run." : "In this window for this run. Your settings name another view for the next start.")]));
