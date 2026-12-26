@@ -63,6 +63,7 @@ def _print_start_screen() -> None:
         core.term.console.print("  " + last, no_wrap=True, overflow="ellipsis")
     if _standing_rules_line():
         core.term.console.print("  " + _standing_rules_line(), no_wrap=True, overflow="ellipsis")
+    ui.commands.say_update("  ")
     core.term.console.print(Padding(f"{ui.tips.START_POINTERS}\n[dim]{ui.tips.AI_NOTICE}[/dim]", (0, 2)))   # a narrow window wraps it inside the margin
     core.term.console.print()
     if ui.view.SCREEN is not None:
@@ -106,6 +107,7 @@ def _print_where_things_stand() -> None:
         core.term.console.print(f"[dim]Your list has {toolset.todo.todo_open()} to do:[/dim] [cyan]/todo[/cyan] [dim]shows it[/dim]")
     if _standing_rules_line():
         core.term.console.print(_standing_rules_line(), no_wrap=True, overflow="ellipsis")
+    ui.commands.say_update()
 
 
 def _check_saved_model() -> None:

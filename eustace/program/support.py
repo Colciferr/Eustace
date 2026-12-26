@@ -15,7 +15,7 @@ from eustace import agent, core, install, security, ui
 # does not need and the user should not have to think about: the API key, the account and PC names, the home
 # folder's path, email addresses, and everything typed or read (the audit log's arguments are not copied at all).
 # eustace --fix (install.doctor) puts this file's text into its report, after what its own check found.
-_SUPPORT_SHOWN = {"star", "tips", "event_log", "protect_key", "keep_days", "update_min_days", "headless_auto",
+_SUPPORT_SHOWN = {"star", "tips", "event_log", "protect_key", "keep_days", "update_min_days", "update_check", "headless_auto",
                   "allow_network_instructions", "auto_compact_tokens", "compact_keep_tokens", "last_version", "skill_offers"}
 
 

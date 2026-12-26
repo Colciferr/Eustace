@@ -179,6 +179,7 @@ def sandbox(client=None, approval=None):
     ui.star._STAR.update(on=False, plain=False)
     agent.skills.AGENTS_SKILLS_HOME = os.path.join(home, ".agents", "skills")
     service.keystatus.API_STATUS.update(state="unknown", detail="")
+    install.update.NOTICE.update(version="", said=False)   # a release an earlier test found
     service.limits.SERVICE.clear()      # what a service said about credits and the key in an earlier test
     core.models.MODEL_INFO.clear()
     agent.skills.BUILTIN_SKILLS_DIRS = []  # the starter skills beside cli.py would otherwise load in every test

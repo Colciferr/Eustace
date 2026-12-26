@@ -15,7 +15,7 @@ from rich.table import Table
 from rich.text import Text
 
 import eustace.ui.preview  # noqa: F401  (the module before this one: see eustace/__init__.py)
-from eustace import agent, core, security, service, toolset, ui
+from eustace import agent, core, install, security, service, toolset, ui
 
 
 class _UserMessage:
@@ -1367,6 +1367,59 @@ def _cmd_model(state: dict, arg: str) -> None:
 
 def _cmd_exit(state: dict, arg: str) -> None:
     raise _Quit
+
+
+def update_line() -> str:
+    """The row that says a newer release is there, for a view with no bar of its own for it; "" when none is."""
+    version = install.update.NOTICE["version"]
+    return f"[green]Eustace {escape(version)} is available.[/green] [cyan]/update[/cyan] [dim]installs it · /update off stops this notice[/dim]" if version else ""
+
+
+def say_update(indent: str = "") -> None:
+    """Says once in a run that a newer release is there. The window says it in a bar instead (its update_bar)."""
+    if update_line() and not install.update.NOTICE["said"] and not getattr(ui.view.SCREEN, "update_bar", False):
+        install.update.NOTICE["said"] = True
+        core.term.console.print(indent + update_line())
+
+
+def _cmd_update(state: dict, arg: str) -> None:
+    """/update: what "eustace --update" does, from inside Eustace. The index is asked again, so a release that
+    was taken back since the notice is not installed. /update off and /update on switch the daily look and its
+    notice; /update later puts the release on offer aside."""
+    word = arg.strip().lower()
+    if word in ("off", "on"):
+        core.config._update_config(update_check=word == "on")
+        if word == "off":
+            install.update.NOTICE["version"] = ""
+        else:
+            install.update.start_update_check(_update_changed)
+        core.term.console.print("  [dim]Eustace looks for a new release once a day and says when there is one.[/dim]" if word == "on" else
+                      "  [dim]Eustace no longer looks for new releases. /update still installs the newest; /update on brings the notice back.[/dim]")
+    elif word == "later":
+        install.update._put_off_update()
+    elif word:
+        core.term.console.print("[dim yellow]Usage: /update, /update later, /update off, or /update on[/dim yellow]")
+        return
+    else:
+        ui.status._show_status_line("Looking for the newest release...")
+        try:
+            newest = install.update._look_for_update()
+        finally:
+            ui.status._clear_status_line()
+        say = lambda line: core.term.console.print("  " + line, markup=False, highlight=False)
+        if newest is None:
+            say("Could not read the list of releases just now. Try again in a few minutes, or close Eustace and run: eustace --update")
+        elif install.update._release_key(newest) <= install.update._release_key(core.base.VERSION):
+            install.update.NOTICE["version"] = ""
+            say(f"Eustace v{core.base.VERSION} is the newest release.")
+        elif install.update._start_update_window(f"{install.update._DIST_NAME}=={newest}", say) == 0:
+            raise _Quit   # the installer waits for this Eustace to end: Windows will not replace a running program
+    _update_changed()
+
+
+def _update_changed() -> None:
+    if ui.view.SCREEN is not None:
+        ui.view.SCREEN.invalidate()
 
 
 AUTO_MODE_SUMMARY = (
