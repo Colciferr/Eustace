@@ -45,7 +45,7 @@ from rich.markdown import Markdown
 from rich.padding import Padding
 from rich.text import Text
 
-from eustace import agent, core, security, service, toolset, ui
+from eustace import agent, core, install, security, service, toolset, ui
 
 WINDOW_SIZE = "1280,860"      # wide enough for the preview pane beside a conversation that still reads well
 POST_LIMIT = 256 * 1024          # bytes of one message from the page
@@ -229,7 +229,8 @@ def settings_data() -> dict:
             "auto": security.permissions.PERMISSION_MODE == "auto", "elevated": bool(security.permissions.ELEVATED),
             "session": sorted(clean(str(t)) for t in getattr(security.paths.APPROVAL_HANDLER, "approved_tools", ())),
             "rules": [{"n": n, "rule": clean(rule), "valid": bool(security.permissions._RULE_RE.match(rule))} for n, rule in enumerate(rules, start=1)],
-            "config": core.env.CONFIG_PATH, "view": ui.view._view_asked() or "window"}
+            "config": core.env.CONFIG_PATH, "view": ui.view._view_asked() or "window",
+            "update": install.update.NOTICE["version"], "update_check": install.update._update_check_wanted()}
 
 
 ACTIVITY_SHOWN = 40             # requests on the Activity screen
@@ -687,6 +688,7 @@ class _WindowView(ui.view.View):
 
     mouse = False        # the console's mouse is not this view's to take
     preview = True
+    update_bar = True    # a newer release is said in a bar with Update and Later, not in a printed line
     help_keys = (("Shift+Enter", "Add a line"),
                  ("Panel, at the top", "The same as Ctrl+B: what is beside the conversation (the plan, Eustace's notes, the files, your list, the preview)"),
                  ("Click in the side panel", "An item of your list ticks it; a workbook, deck or document among the files shows it in the preview"),
@@ -903,6 +905,7 @@ class _WindowView(ui.view.View):
                     "api": service.limits.api_label(),
                     # the authorization line, under the console views' rule: only on GenAI.mil's API itself (core.backend)
                     "il5": core.backend.il5_banner(len(core.backend.IL5_BANNER)).strip(),
+                    "update": install.update.NOTICE["version"],   # the newer release to offer, "" for none
                     "api_state": {"ok": "warn" if service.limits.key_expiry() else "ok", "locked": "bad", "unreachable": "warn"}.get(state, ""),
                     "badges": [badge for badge, on in (("DEV", core.env.DEV_MODE), (ui.widgets.ADMIN_BADGE.strip(), security.permissions.ELEVATED),
                                                        (ui.widgets.AUTO_BADGE.strip(), security.permissions.PERMISSION_MODE == "auto")) if on]}
@@ -1065,6 +1068,10 @@ class _WindowView(ui.view.View):
                 if made:
                     toolset.todo._show_todo_change(said, undoable=True)
             self._look()
+        elif what == "later":   # the bar's Later: that release is not offered again
+            if data.get("version") == install.update.NOTICE["version"]:
+                install.update._put_off_update()
+            self.invalidate()
         elif what == "bye":
             with self.hub.lock:
                 self.hub.said_bye = True
@@ -1209,6 +1216,12 @@ a{color:var(--blue)}
 #il5{display:none;flex:none;text-align:center;font-weight:700;letter-spacing:.04em;padding:2px 12px;white-space:nowrap;overflow:hidden;
 color:#ffffff;background:#007a33}
 #il5.on{display:block}
+#update{display:none;flex:none;align-items:center;justify-content:center;gap:10px;padding:5px 12px;white-space:nowrap;
+background:color-mix(in srgb,var(--green) 16%,var(--panel));border-bottom:1px solid color-mix(in srgb,var(--green) 45%,transparent);color:var(--strong)}
+#update.on{display:flex}
+#update button{padding:2px 12px}
+#update .main{background:var(--green);border-color:var(--green);color:var(--ground);font-weight:600}
+#update button:disabled{opacity:.5;cursor:default}
 #top{display:flex;align-items:center;gap:3px;padding:8px 12px;background:var(--panel);border-bottom:1px solid var(--line);white-space:nowrap}
 #top .name{font-weight:700;color:var(--strong);margin-right:8px}
 #top .name b{color:var(--blue);margin-right:6px}
@@ -1501,6 +1514,7 @@ max-height:260px;overflow-y:auto;box-shadow:0 6px 24px rgba(0,0,0,.35);z-index:5
 </style></head>
 <body>
 <div id="il5"></div>
+<div id="update"><span id="updatesays"></span><button id="updatenow" class="main" title="Closes Eustace and installs the new release in a window of its own">Update</button><button id="updatelater" title="Hides this until the next release">Later</button></div>
 <div id="top">
   <span class="name"><b>&#10022;</b>Eustace</span>
   <span id="tabs"><button id="tab-home">Home</button><button id="tab-talk" class="on">Conversation</button><button id="tab-mail">Inbox</button><button id="tab-map">Connections</button><button id="tab-log">Activity</button><button id="tab-skills">Skills</button><button id="tab-set">Settings</button></span>
@@ -1600,6 +1614,7 @@ function drawPreview() { $("preview").innerHTML = S.preview || ""; }
 function drawBar() {
   const b = S.bar || {};
   $("il5").textContent = b.il5 || ""; $("il5").classList.toggle("on", !!b.il5);
+  $("updatesays").textContent = b.update ? "Eustace " + b.update + " is available" : ""; $("update").classList.toggle("on", !!b.update);
   const where = $("where"); where.textContent = "";
   if (b.project) { where.appendChild(el("b", "", b.project)); where.appendChild(document.createTextNode("  \u00b7  ")); }
   where.appendChild(document.createTextNode(b.folder || ""));
@@ -1654,6 +1669,7 @@ function drawState() {
     : mode === "busy" ? "Eustace is working. What you send now joins at its next step" : "Ask Eustace, or type / for commands";
   for (const b of document.querySelectorAll("#top [data-send]")) b.disabled = mode !== "input";
   $("paneopen").disabled = mode !== "input";
+  $("updatenow").disabled = mode !== "input";
   if ((menu || line) && document.body.classList.contains("home")) show("talk");
   $("homehint").textContent = mode === "input" ? "" : "Eustace is working: the buttons here wait until it is done.";
   $("homehint").classList.toggle("on", mode !== "input");
@@ -1762,6 +1778,8 @@ $("talk").addEventListener("click", e => {
   const first = e.target.closest(".item.tool pre:first-child");
   if (first && !String(getSelection())) first.parentNode.classList.toggle("open");
 });
+$("updatenow").addEventListener("click", () => { if (S.mode === "input") send("/update"); });
+$("updatelater").addEventListener("click", () => post("later", {version: (S.bar || {}).update}));
 $("details").addEventListener("click", () => { $("details").classList.toggle("on", document.body.classList.toggle("details")); });
 function theme(light) {
   if (light) document.documentElement.dataset.theme = "light"; else delete document.documentElement.dataset.theme;
@@ -1889,7 +1907,10 @@ function drawSettings(d) {
   left.appendChild(group("Eustace", null, [
     line("What Eustace can do", "Examples of each kind of work", "Show", "/tips"),
     line("Commands and keys", "Everything that can be typed or pressed", "Show", "/help"),
-    line("Version " + d.version, "To update, close Eustace and run: eustace --update"),
+    d.update ? line("Version " + d.version, "Eustace " + d.update + " is available. Updating closes Eustace and installs it in a window of its own.", "Update", "/update")
+             : line("Version " + d.version, "Look for a newer release now, and install it when there is one", "Check now", "/update"),
+    line("Update notice", d.update_check ? "On: Eustace looks for a new release once a day and says when there is one" : "Off: Eustace does not look for new releases",
+         d.update_check ? "Turn off" : "Turn on", d.update_check ? "/update off" : "/update on"),
     line("When something is wrong", "Close Eustace and run: eustace --fix  (or open Fix Eustace from the Start menu). It checks this PC, repairs what it can, and writes a report you can send."),
     (() => { const r = line("Colors", "Light or dark, kept for this PC", "Use light colors"); const b = r.querySelector("button"); delete b.dataset.command; b.dataset.themeSwitch = "1";
              b.textContent = document.documentElement.dataset.theme === "light" ? "Use dark colors" : "Use light colors"; return r; })(),

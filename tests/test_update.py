@@ -440,8 +440,9 @@ class IndexUpdateTests(unittest.TestCase):
 
 
 class SettledReleaseTests(unittest.TestCase):
-    """A plain --update takes the newest release that has been out for a few days (2.18.0): a release that turns
-    out to be bad is found by the people who asked for it by name, before it reaches everyone else."""
+    """With "update_min_days" set, a plain --update takes the newest release that has been out that long (2.18.0;
+    since 3.12.0 only when it is set): a release that turns out to be bad is found by the people who asked for it
+    by name, before it reaches everyone else."""
     AGES = {"2.10.0": 1, "2.4.0": 5, "2.3.0": 30, "2.2.0": 60}
 
     def test_a_release_that_just_came_out_waits_and_the_one_before_is_installed(self):
@@ -520,13 +521,14 @@ class SettledReleaseTests(unittest.TestCase):
     def test_the_setting(self):
         with tempfile.TemporaryDirectory() as home, mock.patch.object(install.update, "_UPDATE_HOME", home):
             self.assertEqual(install.update._update_min_days(), install.update.UPDATE_MIN_DAYS)
-            for value, days in ((0, 0), (10, 10), (-1, 3), ("5", 3), (True, 3), (9999, 3)):
+            self.assertEqual(install.update.UPDATE_MIN_DAYS, 0)   # 3.12.0: no wait unless one is set
+            for value, days in ((0, 0), (10, 10), (-1, 0), ("5", 0), (True, 0), (9999, 0)):
                 with open(os.path.join(home, "config.json"), "w", encoding="utf-8") as f:
                     json.dump({"update_min_days": value}, f)
                 self.assertEqual(install.update._update_min_days(), days, value)
             with open(os.path.join(home, "config.json"), "w", encoding="utf-8") as f:
                 f.write("[1, 2")
-            self.assertEqual(install.update._update_min_days(), 3)
+            self.assertEqual(install.update._update_min_days(), 0)
 
     def test_release_dates_come_from_pypis_record_and_yanked_files_do_not_count(self):
         record = {"releases": {

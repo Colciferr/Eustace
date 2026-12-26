@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 
@@ -264,8 +265,8 @@ def _describe_install(source: str, commit: str) -> str:
         source, f"Eustace v{core.base.VERSION} (installed from a folder; commit unknown)")
 
 
-def _start_update_window(spec: str) -> int:
-    """Opens the installer window for a pip requirement. Returns the exit code."""
+def _start_update_window(spec: str, say=print) -> int:
+    """Opens the installer window for a pip requirement. Returns the exit code. say(line) tells the user."""
     os.makedirs(_UPDATE_HOME, exist_ok=True)
     try:
         subprocess.Popen(
@@ -274,19 +275,21 @@ def _start_update_window(spec: str) -> int:
             cwd=_UPDATE_HOME,  # not the project folder: pip starts git by bare name (see _git_exe)
             creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0), close_fds=True)
     except OSError as e:
-        print(f"Update failed: the installer could not be started ({e}).")
+        say(f"Update failed: the installer could not be started ({e}).")
         return 1
-    print("Updating in a new window. Close any other Eustace windows, and start Eustace again when it finishes.")
+    say("Updating in a new window. Close any other Eustace windows, and start Eustace again when it finishes.")
     return 0
 
 
-UPDATE_MIN_DAYS = 3   # a plain "eustace --update" takes the newest release that has been out this long
+# A plain "eustace --update", and the notice that an update is there, take the newest release as soon as the index
+# lists it. "update_min_days" in config.json makes both wait until a release has been out that many days.
+UPDATE_MIN_DAYS = 0
 _RELEASE_FACTS_URL = f"https://pypi.org/pypi/{_DIST_NAME}/json"
 
 
 def _update_min_days() -> int:
     """How many days a release has to have been out before a plain --update takes it: config.json's
-    "update_min_days" (0 takes every release at once), else UPDATE_MIN_DAYS."""
+    "update_min_days", else UPDATE_MIN_DAYS."""
     try:
         with open(os.path.join(_UPDATE_HOME, "config.json"), encoding="utf-8") as f:
             value = json.load(f).get("update_min_days")
@@ -322,9 +325,20 @@ def _settled_release(releases: list[str], days: int, dates: dict[str, float], no
     return ""
 
 
+def _offered_release(releases: list[str]) -> tuple[str, bool]:
+    """(what a plain "eustace --update" takes of these releases, newest first; whether that could be worked out).
+    The newest, or with "update_min_days" set, the newest that has been out that long ("" when none has). When
+    pypi.org cannot say when each came out, the newest is taken as it is and the second part is False."""
+    days = _update_min_days()
+    dates = _release_dates() if days else {}
+    if not dates:
+        return releases[0], not days
+    return _settled_release(releases, days, dates, time.time()), True
+
+
 def _update_from_index(release: str) -> int:
-    """eustace --update [X.Y.Z | latest]: installs the newest release on the package index that has been out for
-    _update_min_days() days, the newest of all ("latest"), or the one named."""
+    """eustace --update [X.Y.Z | latest]: installs the newest release on the package index (with "update_min_days"
+    set, the newest that has been out that long), the newest of all ("latest"), or the one named."""
     source, commit = _install_source()
     newest_wanted, release = release == "latest", "" if release == "latest" else release
     try:
@@ -341,10 +355,9 @@ def _update_from_index(release: str) -> int:
     target, which = release or releases[0], "" if release else " (the newest release)"
     days = 0 if release or newest_wanted else _update_min_days()
     if days and target != core.base.VERSION:
-        dates = _release_dates()
-        settled = _settled_release(releases, days, dates, time.time())
+        settled, known = _offered_release(releases)
         waited = f"out for {days} day{'s' if days != 1 else ''}"
-        if not dates:
+        if not known:
             print("Could not read from pypi.org when each release came out, so the newest is taken as it is.")
         elif settled != target:
             print(f"Newest:    v{target}, which has not been {waited} yet. To take it now:  eustace --update latest")
@@ -364,6 +377,98 @@ def _update_from_index(release: str) -> int:
         return 0
     # a commit or folder install at the same version number is still replaced: the release is what was asked for
     return _start_update_window(f"{_DIST_NAME}=={target}")
+
+
+# --- The notice that an update is there ---
+# Once a day a start of Eustace asks the index, in the background, what a plain "eustace --update" would install,
+# and keeps the answer in update-check.json. Only the list of releases is asked for, the way --update asks.
+# Nothing is installed from here: the notice names the release, and /update (or the window's button) installs it.
+_CHECK_EVERY, _CHECK_AGAIN_AFTER_FAILURE = 86400, 3600
+NOTICE = {"version": "", "said": False}   # the release this run offers ("" for none); whether a console view has said so
+
+
+def _check_path() -> str:
+    return os.path.join(_UPDATE_HOME, "update-check.json")
+
+
+def _read_check() -> dict:
+    """update-check.json: {"checked": when the index was last asked, "newest": what it offered, "later": the
+    release the user put off}. {} when it is missing or is not that."""
+    try:
+        with open(_check_path(), encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_check(**changes) -> None:
+    try:
+        core.config._write_json_atomic(_check_path(), {**_read_check(), **changes})
+    except Exception:
+        pass   # a folder that cannot be written: the next start asks again
+
+
+def _update_check_wanted() -> bool:
+    """config.json "update_check": false (or /update off) stops the daily look and the notice."""
+    return core.config._read_config().get("update_check", True) is not False
+
+
+def _offer(check: dict) -> str:
+    """The release to tell the user about from what the last look found: newer than this one, and not one they
+    put off with Later. "" for none."""
+    newest = check.get("newest")
+    if not isinstance(newest, str) or not _RELEASE_RE.fullmatch(newest) or newest == check.get("later"):
+        return ""
+    return newest if _release_key(newest) > _release_key(core.base.VERSION) else ""
+
+
+def _look_for_update() -> str | None:
+    """Asks the index now and records the answer. Returns the release a plain --update would install ("" when
+    "update_min_days" leaves none); None when the index could not be asked, after which the next look is an hour
+    away, not a day."""
+    now = time.time()
+    try:
+        newest = _offered_release(_index_releases())[0]
+    except Exception:
+        _write_check(checked=now - _CHECK_EVERY + _CHECK_AGAIN_AFTER_FAILURE)
+        return None
+    _write_check(checked=now, newest=newest)
+    return newest
+
+
+def start_update_check(changed=lambda: None) -> threading.Thread | None:
+    """Sets NOTICE from the last look at once, and looks again in the background when that was a day ago or more,
+    so a slow or blocked index never delays the first prompt and never shows an error. changed() is called when
+    the look changes what NOTICE says. None when the check is switched off or not due."""
+    if not _update_check_wanted():
+        return None
+    check = _read_check()
+    NOTICE["version"] = _offer(check)
+    checked = check.get("checked")
+    if isinstance(checked, (int, float)) and not isinstance(checked, bool) and 0 <= time.time() - checked < _CHECK_EVERY:
+        return None
+
+    def work():
+        try:
+            _look_for_update()
+            offer = _offer(_read_check()) if _update_check_wanted() else ""
+            if offer != NOTICE["version"]:
+                NOTICE.update(version=offer, said=False)
+                changed()
+        except Exception:   # never let the check take Eustace down
+            pass
+
+    thread = threading.Thread(target=work, name="eustace-update-check", daemon=True)
+    thread.start()
+    return thread
+
+
+def _put_off_update() -> None:
+    """Later: the release on offer is not mentioned again. The next release is."""
+    if NOTICE["version"]:
+        _write_check(later=NOTICE["version"])
+        NOTICE["version"] = ""
 
 
 def _url_answers(url: str, method: str = "HEAD", timeout: int = 20) -> str:

@@ -55,6 +55,7 @@ def _session() -> None:
                 # one line under a reply at most: a tip the request earned, or else the offer to keep the work as a skill
                 if not ui.tips.offer_tip(state, user_input) and not user_input.startswith("/"):
                     ui.skillify.offer_skill(state)
+            ui.commands.say_update()   # a release found after the start screen was drawn
         except ui.commands._Quit:
             core.term.console.print("[dim]Goodbye![/dim]")
             break
@@ -231,6 +232,7 @@ def _main():
     ui.status._refresh_star()     # the start screen is drawn before the first message is read
     service.client._init_client()
     service.keystatus.start_api_key_check()
+    install.update.start_update_check(ui.commands._update_changed)
     if not ui.widgets._ui_enabled():   # the plain typed prompt
         notice = ui.view._fallback_notice()   # it is here because no view could start: said once, with why
         if notice:
