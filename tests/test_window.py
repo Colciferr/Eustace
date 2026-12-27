@@ -2,10 +2,12 @@
 it may send, and when Eustace takes another view instead. The page is played here by a small client that speaks
 to the server as the page's script does."""
 
+import html
 import http.client
 import importlib
 import json
 import os
+import re
 import socket
 import threading
 import time
@@ -13,6 +15,7 @@ import unittest
 from unittest import mock
 
 from rich.markdown import Markdown
+from rich.panel import Panel
 from rich.table import Table
 
 from _harness import ScriptedClient, RecordingApproval, sandbox, text, call
@@ -210,6 +213,70 @@ class ConversationTests(WindowCase):
         self.assertEqual({len(line) for line in view.plain_text().splitlines()}, {50})
         page.post("send", {"text": "/exit"})
         self.ended()
+
+    def test_what_was_printed_is_drawn_again_when_the_conversation_gets_narrower(self):
+        # the preview pane opening beside the conversation, or the window dragged smaller: a frame made for 90
+        # columns would run past the edge of a conversation that now has 50
+        class Once:
+            """Something that can be drawn one time only."""
+            drawn = 0
+
+            def __rich_console__(self, console, options):
+                Once.drawn += 1
+                if Once.drawn > 1:
+                    raise RuntimeError("drawn twice")
+                yield "once only"
+
+        def work(view):
+            view.read_input()
+            view.console.print(Panel("word " * 40, title="Change this file?"))
+            view.console.print("[cyan]" + "x" * 70 + " " + "y" * 30 + "[/cyan]")
+            view.console.print(Markdown("A **reply** " + "that the page wraps itself " * 8))
+            view.console.print(Once())
+            view.read_input()
+
+        widths = lambda text: {len(line) for line in text.splitlines()}
+        with mock.patch.object(wv, "REDRAW_SECONDS", 0.05):
+            view, page = self.start(work)
+            page.until(lambda s: s["mode"] == "input")
+            page.post("size", {"columns": 90})
+            page.post("send", {"text": "go"})
+            state = page.until(lambda s: s["mode"] == "input" and len(s["items"]) >= 4)
+            reply = [i for i in state["items"] if i["kind"] == "reply"][0]
+            panel = view._items[0]
+            self.assertEqual(widths("".join(panel["plain"])), {90})
+            page.post("size", {"columns": 50})
+            page.until(lambda s: "\n".join(p["h"] for p in s["items"][0]["parts"]).count("\n") > 4 and max(widths(html.unescape(re.sub("<[^>]+>", "", s["items"][0]["parts"][0]["h"])))) == 50, "the frame at the new width")
+            self.assertEqual(widths("".join(panel["plain"])), {50})
+            self.assertLessEqual(max(widths(view.plain_text().split("A **reply**")[0])), 50)
+            self.assertIn("x" * 50, view.plain_text())                       # a word longer than the line is broken, not lost
+            self.assertEqual([i for i in page.state["items"] if i["kind"] == "reply"][0], reply)   # the page wraps a reply itself
+            self.assertIn("once only", view.plain_text())                    # what cannot be drawn again stays as it was
+            self.assertEqual([i["n"] for i in page.state["items"]], sorted(i["n"] for i in page.state["items"]))   # each in its place, none twice
+            self.assertEqual(len(page.state["items"]), len(view._items))
+            page.post("size", {"columns": 50})                               # the same width again draws nothing again
+            page.post("size", {"columns": 90})
+            page.until(lambda s: max(widths(html.unescape(re.sub("<[^>]+>", "", s["items"][0]["parts"][0]["h"])))) == 90, "the frame wide again")
+            late = self.page(view)                                           # a page that comes now gets what is drawn now
+            self.assertEqual(late.state["items"], page.state["items"])
+            page.post("send", {"text": "/exit"})
+            self.ended()
+
+    def test_the_top_row_gives_up_the_folder_then_the_model_then_the_count_and_never_the_key(self):
+        # at the width the window opens at, with a project open, the row has more to say than room: the end of
+        # it (the key's state, the credits) used to be cut off mid-word
+        rules = wv.PAGE.split("<style")[1].split("</style>")[0]
+        self.assertIn("#facts{display:flex;gap:12px;color:var(--dim);font-size:13px;align-items:center;flex:0 0 auto;", rules)   # never squeezed
+        self.assertIn("#where{margin-left:8px;overflow:hidden;text-overflow:ellipsis;color:var(--dim);flex:1 1 auto;min-width:4em}", rules)
+        fit = wv.PAGE.split("function fitBar()")[1].split("\n}\n")[0]
+        self.assertIn('for (const what of ["model", "tokens"])', fit)
+        self.assertNotIn("credits", fit.split("const top")[1])
+        self.assertNotIn("api", fit.split("const top")[1])
+        draw = wv.PAGE.split("function drawBar()")[1].split("function fitBar()")[0]
+        self.assertIn("fitBar();", draw)
+        self.assertIn("where.title =", draw)
+        self.assertNotIn("innerHTML", draw)
+        self.assertIn("fitBar();", wv.PAGE.split('addEventListener("resize"')[1].split("\n")[0])
 
     def test_a_new_conversation_empties_the_page_and_a_page_that_comes_late_gets_everything(self):
         def work(view):
