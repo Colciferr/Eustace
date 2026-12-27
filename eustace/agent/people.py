@@ -1,0 +1,804 @@
+"""People: who the user's projects involve, found in saved emails and trackers, and where each one sits."""
+
+import collections
+from datetime import date
+import json
+import os
+import re
+import threading
+
+import eustace.agent.connections  # noqa: F401  (the module before this one: see eustace/__init__.py)
+from eustace import agent, core, security, toolset
+
+# =====================================================================
+# PEOPLE
+#
+# A project is carried by people: the one who approves, the one who pays, the one who installs, the one who is
+# copied on everything. This module lists them, across all the user's projects, and places each in an
+# organization and an office. All of it is worked out on this PC, with no request made:
+#   - saved emails (.msg files in the project folders) give who wrote, who was written to and who was copied,
+#     with addresses, and how often and how lately. The sender's signature block, at the foot of what they
+#     wrote, gives a title, an office and a phone number. Outlook on a managed PC gives a program no senders,
+#     so the inbox itself is not looked at;
+#   - a project's record gives the contacts its tracker lists (organization, role), and the open actions that
+#     are waiting on someone;
+#   - the facts /connections read has kept give the days someone is away, and people a document names.
+# An email shows which office a person is in, not who they answer to. Who reports to whom is therefore a guess
+# from titles, marked as one, until the user says. What the user says is kept in PEOPLE_FILE, a table in the
+# folder their projects are kept in, which they can edit by hand: what is written there wins over what is found.
+# Names, titles and offices come from files other people wrote. They are shown to the user, and nothing here
+# puts them in front of the model.
+# =====================================================================
+
+PEOPLE_FILE = "PEOPLE.md"
+PEOPLE_TABLE, LEFT_OUT_TABLE = "People", "Left Out"
+PEOPLE_HEADERS = ("Name", "Title", "Office", "Organization", "Reports to", "Email", "Phone", "Notes")
+LEFT_OUT_HEADERS = ("Name", "Email", "Added")
+FIELDS = {"name": "Name", "title": "Title", "office": "Office", "organization": "Organization", "org": "Organization",
+          "reports": "Reports to", "email": "Email", "phone": "Phone", "notes": "Notes"}      # what /people <number> <field> sets
+SEEN_FILE = "people_seen.json"       # in Eustace's folder: {email file: {"stamp": [...], "mail": what was read from it}}
+ME_KEY = "me"                        # config.json: the user's own address or name, when the guess below is wrong
+MAX_MAIL = 3000                      # saved emails looked at, the newest first
+MAIL_DEPTH = 4                       # folders below a project's own that are looked in
+SIG_LINES = 14                       # lines at the foot of what the sender wrote that a signature is looked for in
+CELL = 80                            # the most characters of a title, an office or a phone number
+ME_SHARE = 0.5                       # the user is on at least this share of the saved emails, and on more than anyone else
+PUBLIC_MAIL = frozenset("gmail.com googlemail.com outlook.com hotmail.com live.com msn.com yahoo.com ymail.com aol.com icloud.com me.com mac.com "
+                        "proton.me protonmail.com gmx.com mail.com comcast.net verizon.net att.net".split())      # an address there says nothing of who someone works for
+NOT_PLACED, MAILBOXES = "Not placed yet", "Shared mailboxes"
+
+# The part someone plays in a project, from their title and what the tracker says of them. The first group whose
+# words appear decides; someone from another organization who fits none is a vendor or contractor.
+ROLES = (
+    ("Customer", ("customer", "requester", "requestor", "end user", "client")),
+    ("Funding and Procurement", ("budget", "financ", "funding", "resource advis", "contracting", "contracts", "buyer", "purchas", "procure", "accounts payable", "comptroller")),
+    ("Compliance and Permits", ("permit", "safety", "inspect", "compliance", "legal", "environment", "access control", "security")),
+    ("Facilities and Site", ("facility", "facilities", "building manager", "site manager", "property", "protocol", "schedules", "scheduling")),
+    ("Leadership and Approval", ("director", "commander", "chief", "president", "executive", "sponsor", "head of", "approves", "approval", "signs", "principal", "superintendent")),
+    ("Implementation", ("technic", "engineer", "install", "electric", "crew", "estimator", "lead", "shop", "developer", "analyst", "specialist", "cable", "network", "operations")),
+)
+VENDOR_ROLE, INFORMED_ROLE, OTHER_ROLE = "Vendors and Contractors", "Informed", "Other Contacts"
+ROLE_ORDER = ("Leadership and Approval", "Customer", "Funding and Procurement", "Implementation", VENDOR_ROLE, "Facilities and Site", "Compliance and Permits",
+              INFORMED_ROLE, OTHER_ROLE)
+_HEADS = (("director", "president", "chief", "head of", "commander", "owner", "principal", "superintendent"), ("manager", "supervisor", "lead", "foreman", "chair"))
+
+_MAIL_RE = re.compile(r"[A-Za-z0-9._%+'-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
+_PHONE_RE = re.compile(r"(?:\+?\d[\d ().-]{5,}\d)(?:\s*(?:x|ext\.?)\s*\d+)?", re.I)
+_QUOTED_RE = re.compile(r"\s*(?:-{2,}\s*(?:Original|Forwarded) Message|From:\s|Sent:\s|On .{5,80} wrote:\s*$|_{8,}|>)", re.I)
+_NAME_WORD_RE = re.compile(r"[A-Za-z][A-Za-z'’-]*\.?")
+_ORG_COLS = ("organization", "organisation", "org", "company", "office", "unit", "department", "dept", "agency", "firm", "employer")
+_ROLE_COLS = ("role", "notes", "title", "position", "responsibility", "remarks")
+_REACH_COLS = ("email", "mail", "phone", "contact", "reach")
+_LOCK = threading.RLock()
+_SEEN = {"loaded": False, "path": "", "entries": {}}
+
+
+def _cell(text) -> str:
+    """A piece of somebody else's text as one short line with nothing hidden in it."""
+    flat = agent.projects._cell(text)
+    return flat if len(flat) <= CELL else flat[:CELL - 4].rstrip() + " ..."
+
+
+def _cased(word: str) -> str:
+    return word.title() if word.isupper() and len(word) > 1 else word
+
+
+def name_parts(shown: str) -> dict:
+    """A name as it is written in an address book, a signature or a tracker cell, taken apart: {"given",
+    "surname", "rest", "person"}. "Greer, Tomas (Facilities)", "Mr. Tomas Greer" and "TOMAS GREER" are all
+    Tomas Greer; "rest" is what else the name carried (an office, in an address book that adds one). "person" is
+    False for what does not read as one person's name: a shared mailbox, an office, an address alone."""
+    rest = " ".join(re.findall(r"\(([^)]*)\)", shown))
+    text = re.sub(r"\(.*?\)|<.*?>|\S+@\S+|[\"“”]", " ", shown).strip(" ,;")
+    given, surname = "", ""
+    if "," in text:
+        last, _, after = text.partition(",")
+        words = after.replace(",", " ").split()
+        named = [w for w in words[:1] if _NAME_WORD_RE.fullmatch(w)]
+        for w in words[len(named):len(named) + 1]:
+            if named and re.fullmatch(r"[A-Z]\.?", w):       # a middle initial belongs to the name
+                named.append(w)
+        if named and 1 <= len(last.split()) <= 3 and all(_NAME_WORD_RE.fullmatch(w) for w in last.split()):
+            given, surname = " ".join(named), " ".join(last.split())
+            rest = " ".join(filter(None, [" ".join(words[len(named):]), rest]))
+    if not surname:
+        words = text.replace(",", " ").split()
+        if len(words) >= 2 and (words[0].lower().strip(".") in agent.filing._TITLES or (len(words[0]) <= 5 and words[0].isalpha() and not agent.filing._NAME_WORD_RE.fullmatch(words[0])
+                                                                                          and not words[0].isupper())):
+            words = words[1:]       # Mr., Dr., a rank
+        if 1 <= len(words) <= 4 and all(_NAME_WORD_RE.fullmatch(w) for w in words):
+            given, surname = " ".join(words[:-1]), words[-1]
+    low = surname.lower().split()[-1] if surname else ""
+    person = bool(surname) and len(low) >= 2 and low not in agent.filing._NOT_PEOPLE and low not in agent.filing._PLAIN \
+        and not any(w.lower() in agent.filing._NOT_PEOPLE for w in given.split())
+    if not person:
+        return {"given": "", "surname": "", "rest": "", "person": False}
+    return {"given": " ".join(_cased(w) for w in given.split()), "surname": " ".join(_cased(w) for w in surname.split()), "rest": _cell(rest), "person": True}
+
+
+def _from_address(mail: str) -> dict:
+    """A name read off an address that came with none: first.last@ gives First Last."""
+    words = [w for w in re.split(r"[._]", mail.partition("@")[0]) if w]
+    if len(words) in (2, 3) and all(w.isalpha() and len(w) >= 2 for w in (words[0], words[-1])):
+        return {"given": words[0].capitalize(), "surname": words[-1].capitalize(), "rest": "", "person": True}
+    return {"given": "", "surname": "", "rest": "", "person": False}
+
+
+def signature(text: str, given: str, surname: str) -> dict:
+    """What the sender's signature block says of them: {"title", "office", "phone"}, each "" when it is not
+    there. The block is looked for at the foot of what the sender wrote themselves (above any email quoted
+    below it): a short line with their own name, then a line or two before the phone number. The line after
+    the name is the title and the one after that the office, as most blocks have them; a line that is a phone
+    number, an address or a web link is neither, and nothing below the phone number is read (a notice, a banner)."""
+    out = {"title": "", "office": "", "phone": ""}
+    lines = []
+    for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if _QUOTED_RE.match(line):
+            break
+        if line.strip():
+            lines.append(" ".join(line.split()))
+    lines = lines[-SIG_LINES:]
+    sur, first = surname.lower(), given.lower().split()[:1]
+    at = None
+    for n in range(len(lines) - 1, -1, -1):
+        low = lines[n].lower()
+        words = re.findall(r"[a-z'’-]+", low)
+        if sur and all(w in words for w in sur.split()) and len(lines[n]) <= 70 and not low.endswith((".", "?", "!", ":")) \
+                and (not first or first[0] in words or first[0][:1] in words):
+            at = n
+            break
+    if at is None:
+        return out
+    pieces = [p.strip() for p in lines[at].split("|")][1:]       # "Jane Doe | Senior Buyer | Purchasing" is a whole block on one line
+    said = [p for p in pieces if p]
+    for line in lines[at + 1:at + 6]:
+        if len(line) > 90:
+            break
+        phone = _PHONE_RE.search(line)
+        if phone and sum(ch.isdigit() for ch in phone.group(0)) >= 7 and not _MAIL_RE.search(line):
+            out["phone"] = _cell(line if len(line) <= 40 else phone.group(0))
+            break
+        if _MAIL_RE.search(line) or re.search(r"https?://|www\.", line, re.I):
+            continue
+        said.append(line)
+    out["title"], out["office"] = (_cell(said[0]) if said else ""), (_cell(said[1]) if len(said) > 1 else "")
+    return out
+
+
+# ---- saved emails -------------------------------------------------------------------------------------
+
+def _seen_path() -> str:
+    return os.path.join(core.env.EUSTACE_HOME, SEEN_FILE)
+
+
+def _load_seen() -> dict:
+    if not _SEEN["loaded"] or _SEEN["path"] != _seen_path():
+        try:
+            with open(_seen_path(), "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            data = {}
+        _SEEN.update(loaded=True, path=_seen_path(), entries=data if isinstance(data, dict) else {})
+    return _SEEN["entries"]
+
+
+def _mail_files(folder: str) -> list[str]:
+    """The saved emails under a project folder, as full paths. Hidden folders and links are not looked in."""
+    found = []
+    for here, dirs, names in os.walk(folder):
+        rel = os.path.relpath(here, folder)
+        depth = 0 if rel == "." else rel.count(os.sep) + 1
+        dirs[:] = sorted(d for d in dirs if not d.startswith((".", "~")) and not security.paths._is_link_or_junction(os.path.join(here, d))) if depth < MAIL_DEPTH else []
+        found += [os.path.join(here, n) for n in sorted(names) if n.lower().endswith(".msg") and not n.startswith(("~", "."))]
+    return found
+
+
+def _pair(who) -> list[str]:
+    return [_cell(who[0]), who[1].strip().lower()[:254] if _MAIL_RE.fullmatch(who[1].strip()) else ""]
+
+
+def _read_mail(folder: str, path: str) -> dict | None:
+    """What one saved email says of people, or None when it is not to be read: it passes the checks read_file
+    makes (protected paths, links out of the folder, PHI by name and by content) or it is left."""
+    try:
+        target, err = security.paths._resolve_model_path(path)
+        if err or security.paths._is_sensitive_canon(target) or not security.guard._is_under(target, os.path.realpath(folder)) or security.paths._check_phi_guardrail(target):
+            return None
+        msg = toolset.emailpdf._read_msg_people(target)
+        if security.paths._check_phi_guardrail(target, msg["subject"] + "\n" + msg["text"]):
+            return None
+        sender = _pair(msg["from"])
+        parts = name_parts(sender[0]) if name_parts(sender[0])["person"] else _from_address(sender[1])
+        return {"subject": _cell(msg["subject"]), "sent": msg["sent"].date().isoformat() if msg["sent"] else "", "from": sender,
+                "to": [_pair(w) for w in msg["to"]], "cc": [_pair(w) for w in msg["cc"]],
+                "sig": signature(msg["text"], parts["given"], parts["surname"]) if parts["person"] else {"title": "", "office": "", "phone": ""}}
+    except Exception:       # a file anyone can save into the folder: whatever is wrong with it, it is one email left out
+        return None
+
+
+def _mail(projects: list[dict]) -> tuple[list[dict], int]:
+    """(what every saved email of the projects says of people, how many could not be read). Each has the
+    project's number and name, and its path. An email is read once and again only when the file changes; what
+    was read is kept in SEEN_FILE. Past MAX_MAIL files, the newest are the ones looked at."""
+    files = []
+    for p in projects:
+        for path in _mail_files(p["folder"]):
+            stamp = agent.board._stamp(path)
+            if stamp:
+                files.append((stamp, path, p))
+    files.sort(key=lambda f: -f[0][0])
+    seen, kept, out, unread, changed = _load_seen(), {}, [], 0, False
+    for stamp, path, p in files[:MAX_MAIL]:
+        key = os.path.normcase(os.path.abspath(path))
+        old = seen.get(key)
+        if isinstance(old, dict) and old.get("stamp") == stamp and (old.get("mail") is None or _is_mail(old.get("mail"))):
+            mail = old["mail"]
+        else:
+            mail, changed = _read_mail(p["folder"], path), True
+        kept[key] = {"stamp": stamp, "mail": mail}
+        if mail is None:
+            unread += 1
+        else:
+            out.append({**mail, "path": path, "project": p["number"], "project_name": p["name"]})
+    if changed or set(kept) != set(seen):
+        _SEEN["entries"] = kept
+        try:
+            core.config._write_json_atomic(_seen_path(), kept)
+        except OSError:
+            pass
+    return out, unread
+
+
+def _is_mail(mail) -> bool:
+    """Whether what SEEN_FILE holds for an email has the shape _read_mail gives (the file is one anyone can edit)."""
+    pair = lambda w: isinstance(w, list) and len(w) == 2 and all(isinstance(x, str) for x in w)
+    return isinstance(mail, dict) and isinstance(mail.get("subject"), str) and isinstance(mail.get("sent"), str) and pair(mail.get("from")) \
+        and all(isinstance(mail.get(k), list) and all(pair(w) for w in mail[k]) for k in ("to", "cc")) \
+        and isinstance(mail.get("sig"), dict) and all(isinstance(mail["sig"].get(k), str) for k in ("title", "office", "phone"))
+
+
+# ---- the file the user keeps --------------------------------------------------------------------------
+
+def people_file() -> str:
+    """Where PEOPLE_FILE is: in the first folder the user keeps projects in, or in Eustace's own folder when
+    they have named none."""
+    kept = agent.projects.projects_folders()
+    return os.path.join(kept[0] if kept else core.env.EUSTACE_HOME, PEOPLE_FILE)
+
+
+def _file_tables() -> tuple[dict, list, list] | str:
+    """(the facts at the top, the lines before the first table, the tables) of PEOPLE_FILE, empty when there is
+    no file yet; or why it cannot be read."""
+    path = people_file()
+    if not os.path.isfile(path):
+        return {}, [], []
+    raw = toolset.textio._read_bytes_or_none(path)
+    decoded = toolset.textio._decode_exact(raw) if raw is not None else None
+    if decoded is None:
+        return f"{PEOPLE_FILE} is not a text file"
+    try:
+        return toolset.project._pf_parse(decoded[0])
+    except ValueError as e:
+        return f"{PEOPLE_FILE} cannot be read: {e}"
+
+
+def _rows(tables: list, title: str, headers: tuple) -> list[dict]:
+    """The rows of one table of PEOPLE_FILE, each as {header: cell} for the headers it has."""
+    t = agent.memory._table(tables, title)
+    if t is None:
+        return []
+    cols = {h: t.col(h) for h in headers}
+    return [{h: _cell(row[i]) if i is not None else "" for h, i in cols.items()} for row in t.rows]
+
+
+def _edit_file(edit) -> str:
+    """Eustace's own write to PEOPLE_FILE, for something the user typed. edit(tables) changes its tables and
+    returns "" or why it will not. Returns "" when the file is saved (or already says it), else why not."""
+    path, err = security.paths._guard_write(people_file())
+    if err:
+        return err
+    before = toolset.textio._read_bytes_or_none(path) if os.path.isfile(path) else None
+    old_text, enc = "", "utf-8"
+    if before is not None:
+        decoded = toolset.textio._decode_exact(before)
+        if decoded is None:
+            return f"{PEOPLE_FILE} is not a text file"
+        old_text, enc = decoded
+    try:
+        meta, preamble, tables = toolset.project._pf_parse(old_text) if old_text else ({"kept_by": "you and Eustace"}, list(_FILE_HEAD), [])
+    except ValueError as e:
+        return f"{PEOPLE_FILE} cannot be read: {e}"
+    said = edit(tables)
+    if said:
+        return said
+    body = toolset.project._pf_render(meta, preamble, tables)
+    if body == old_text.lstrip("\ufeff").replace("\r\n", "\n"):
+        return ""
+    if security.paths._check_phi_guardrail(path, body):
+        return "the file would hold text that is not allowed in it"
+    if (toolset.textio._read_bytes_or_none(path) if os.path.isfile(path) else None) != before:
+        return f"{PEOPLE_FILE} was changed by someone else just now; nothing was saved"
+    try:
+        toolset.textio._swap_in(toolset.project._pf_bytes(old_text, body, enc), path)
+    except (OSError, UnicodeEncodeError) as e:
+        return f"{PEOPLE_FILE} could not be saved: {e}"
+    security.paths.log_event("people_file_changed", folder=os.path.dirname(path))
+    return ""
+
+
+_FILE_HEAD = ("# People", "",
+              "The people your projects involve, as you want them shown. Eustace finds people in the saved emails and trackers of",
+              "your projects; what is written in this file wins over what it finds. Change it here, or with /people in Eustace.",
+              "A blank cell leaves that detail to what Eustace finds.", "")
+
+
+def _table(tables: list, title: str, headers: tuple):
+    """The table of that name in PEOPLE_FILE, made when it is not there. A column it lacks is added at its end."""
+    t = agent.memory._table(tables, title)
+    if t is None:
+        t = toolset.project._PfTable(title, list(headers))
+        tables.append(t)
+    for h in headers:
+        if t.col(h) is None:
+            t.headers.append(h)
+            for row in t.rows:
+                row.append("")
+    return t
+
+
+def _row_of(t, person: dict):
+    """The row of PEOPLE_FILE's table that is this person: by address when the row has one, else by name."""
+    mail, name = t.col("Email"), t.col("Name")
+    for row in t.rows:
+        if person["mail"] and mail is not None and row[mail].strip().lower() == person["mail"]:
+            return row
+    for row in t.rows:
+        if name is not None and (mail is None or not row[mail].strip() or not person["mail"]) and _same_name(name_parts(row[name]), person):
+            return row
+    return None
+
+
+def _same_name(parts: dict, person: dict) -> bool:
+    if not parts["person"] or parts["surname"].lower() != person["surname"].lower():
+        return False
+    a, b = parts["given"].lower().rstrip("."), person["given"].lower().rstrip(".")
+    return not a or not b or a == b or (min(len(a), len(b)) == 1 and a[0] == b[0]) or a.split()[0] == b.split()[0]
+
+
+def set_field(person: dict, header: str, value: str) -> str:
+    """Keeps one detail of a person as the user gave it (header is one of PEOPLE_HEADERS; "" clears it), in
+    their row of PEOPLE_FILE, which is made with their name and address when they have none. Returns "" or why not."""
+    value = toolset.project._pf_text(" ".join(value.split()))[:160]
+
+    def edit(tables):
+        t = _table(tables, PEOPLE_TABLE, PEOPLE_HEADERS)
+        row = _row_of(t, person)
+        if row is None:
+            row = [""] * len(t.headers)
+            row[t.col("Name")], row[t.col("Email")] = toolset.project._pf_text(person["name"]), toolset.project._pf_text(person["mail"])
+            t.rows.append(row)
+        if header:
+            row[t.col(header)] = value
+        return ""
+    return _edit_file(edit)
+
+
+def confirm(person: dict) -> str:
+    """Keeps a person as they are shown now: their row of PEOPLE_FILE gets every detail it does not have yet,
+    so a later find changes none of them. Returns "" or why not."""
+    shown = {"Name": person["name"], "Title": person["title"], "Office": person["office"], "Organization": person["org"] if not person["inside"] else "",
+             "Reports to": person["reports_name"], "Email": person["mail"], "Phone": person["phone"]}
+
+    def edit(tables):
+        t = _table(tables, PEOPLE_TABLE, PEOPLE_HEADERS)
+        row = _row_of(t, person)
+        if row is None:
+            row = [""] * len(t.headers)
+            t.rows.append(row)
+        for header, value in shown.items():
+            if not row[t.col(header)].strip():
+                row[t.col(header)] = toolset.project._pf_text(value)
+        return ""
+    return _edit_file(edit)
+
+
+def leave_out(person: dict, back: bool = False) -> str:
+    """Stops listing someone (a newsletter's sender, a name that is not a person), by naming them in PEOPLE_FILE's
+    table of those left out; back=True lists them again. Returns "" or why not."""
+    def edit(tables):
+        t = _table(tables, LEFT_OUT_TABLE, LEFT_OUT_HEADERS)
+        row = _row_of(t, person)
+        if back:
+            if row is None:
+                return "they are not among those left out"
+            t.rows.remove(row)
+        elif row is None:
+            row = [""] * len(t.headers)
+            row[t.col("Name")], row[t.col("Email")], row[t.col("Added")] = toolset.project._pf_text(person["name"]), toolset.project._pf_text(person["mail"]), f"{toolset.project._pf_today():%Y-%m-%d}"
+            t.rows.append(row)
+        return ""
+    return _edit_file(edit)
+
+
+# ---- everyone -----------------------------------------------------------------------------------------
+
+def _new(parts: dict, mail: str, shown: str) -> dict:
+    name = " ".join(filter(None, [parts["given"], parts["surname"]])) if parts["person"] else _cell(shown or mail)
+    return {"name": name, "given": parts["given"], "surname": parts["surname"], "mail": mail, "box": not parts["person"], "rest": collections.Counter(),
+            "from": 0, "to": 0, "cc": 0, "last": "", "emails": [], "titles": collections.Counter(), "offices": collections.Counter(), "phones": collections.Counter(),
+            "orgs": collections.Counter(), "signed": 0, "roles": {}, "projects": {}, "contact": False, "named": [], "waiting": [], "yours": [], "away": [], "row": None}
+
+
+class _Found:
+    """The people found so far, and the way a new sighting is matched to one of them: by address first, then by
+    name when exactly one person found goes by it."""
+
+    def __init__(self):
+        self.all, self.by_mail = [], {}
+
+    def person(self, shown: str, mail: str = "", make: bool = True) -> dict | None:
+        mail = mail.strip().lower()
+        if mail and mail in self.by_mail:
+            return self.by_mail[mail]
+        parts = name_parts(shown)
+        if not parts["person"] and mail:
+            parts = _from_address(mail) if not shown.strip() or "@" in shown else parts
+        if parts["person"]:
+            same = [p for p in self.all if not p["box"] and _same_name(parts, p) and (not mail or not p["mail"])]
+            exact = [p for p in same if p["given"] and parts["given"] and p["given"].lower() == parts["given"].lower()] or same
+            if len(exact) == 1:
+                p = exact[0]
+                if mail:
+                    p["mail"] = mail
+                    self.by_mail[mail] = p
+                if len(parts["given"]) > len(p["given"]):
+                    p["given"], p["name"] = parts["given"], f"{parts['given']} {p['surname']}"
+                if parts["rest"]:
+                    p["rest"][parts["rest"]] += 1
+                return p
+            if same and not mail and not parts["given"]:
+                return None       # a surname two people share says nothing of which one
+        elif not mail:
+            flat = agent.filing._flat(shown)
+            for p in self.all:
+                if p["box"] and agent.filing._flat(p["name"]) == flat:
+                    return p
+        if not make or not (parts["person"] or mail or shown.strip()):
+            return None
+        p = _new(parts, mail, shown)
+        if parts["rest"]:
+            p["rest"][parts["rest"]] += 1
+        self.all.append(p)
+        if mail:
+            self.by_mail[mail] = p
+        return p
+
+
+def _best(counter: collections.Counter) -> str:
+    return max(counter, key=lambda k: (counter[k], len(k)), default="")
+
+
+def _domain(mail: str) -> str:
+    host = mail.rpartition("@")[2]
+    return "" if host in PUBLIC_MAIL else host
+
+
+def _rank(title: str) -> int:
+    low = title.lower()
+    return next((len(_HEADS) - n for n, words in enumerate(_HEADS) if any(re.search(rf"\b{re.escape(w)}\b", low) for w in words)), 0)
+
+
+def role_of(person: dict, project: int) -> str:
+    """The part a person plays in one project, as one of ROLE_ORDER."""
+    said = (person["roles"].get(project, "") + " " + person["title"]).lower()
+    for label, words in ROLES:
+        if any(w in said for w in words) and not (label == "Implementation" and not person["inside"] and person["org"]):
+            return label
+    if not person["inside"] and person["org"]:
+        return VENDOR_ROLE
+    return INFORMED_ROLE if person["cc"] > person["from"] + person["to"] else OTHER_ROLE
+
+
+def find(day: date | None = None) -> dict:
+    """Everyone the user's projects involve. {"people": each person, in the order chart() shows them, with their
+    number there; "me": the user's own entry or None; "home": the user's organization as its mail domain;
+    "file": where PEOPLE_FILE is; "problem": why that file could not be read, or ""; "mail": saved emails read;
+    "unread": saved emails that could not be; "left_out": how many people the user had left out, and "gone": those
+    people; "projects": the projects looked in}. One caller at a time: a view asks from its own threads while the session may be asking too."""
+    with _LOCK:
+        return _find(day or toolset.project._pf_today())
+
+
+def _find(day: date) -> dict:
+    projects = []
+    for number, p in enumerate(agent.projects.find_projects()[0], start=1):
+        projects.append({**p, "number": number})
+    names = {p["number"]: p["name"] for p in projects}
+    mail, unread = _mail(projects)
+    found = _Found()
+    sightings = []       # with an address first, so a bare name later meets the person it belongs to
+    for m in mail:
+        for how in ("from", "to", "cc"):
+            for shown, addr in ([m["from"]] if how == "from" else m[how]):
+                sightings.append((0 if addr else 1, how, shown, addr, m))
+    for _, how, shown, addr, m in sorted(sightings, key=lambda s: s[0]):
+        p = found.person(shown, addr)
+        if p is None:
+            continue
+        p[how] += 1
+        p["projects"].setdefault(m["project"], names[m["project"]])
+        p["last"] = max(p["last"], m["sent"])
+        p["emails"].append({"sent": m["sent"], "subject": m["subject"], "how": how, "path": m["path"], "project": m["project_name"]})
+        if how == "from":
+            p["signed"] += any(m["sig"].values())
+            for kind, key in (("titles", "title"), ("offices", "office"), ("phones", "phone")):
+                if m["sig"][key]:
+                    p[kind][m["sig"][key]] += 1
+
+    for proj in projects:
+        facts = agent.projects._facts(proj["folder"]) if proj["record"] else ""
+        if not isinstance(facts, dict):
+            continue
+        chats = toolset.tracker._xl_norm(toolset.project.PF_CHATS)
+        for t in facts["tables"]:
+            if toolset.tracker._xl_norm(t.title) == chats:
+                continue
+            words = lambda h: re.findall(r"[a-z0-9]+", h.lower())
+            if any(w in t.title.lower() for w in agent.filing._PEOPLE_TABLES):      # a table of contacts: a name, and what the tracker says of them
+                who = next((i for i, h in enumerate(t.headers) if any(w in words(h) for w in ("name", "contact", "poc", "who"))), None)
+                col = lambda group, not_col=who: next((i for i, h in enumerate(t.headers) if i != not_col and any(w in words(h) for w in group)), None)
+                org, role, reach = col(_ORG_COLS), col(_ROLE_COLS), col(_REACH_COLS)
+                for row in t.rows if who is not None else []:
+                    addr = _MAIL_RE.search(" ".join(row))
+                    p = found.person(row[who], addr.group(0) if addr else "")
+                    if p is None or p["box"] and not addr:
+                        continue
+                    p["contact"] = True
+                    p["projects"].setdefault(proj["number"], proj["name"])
+                    if org is not None and row[org].strip():
+                        p["orgs"][_cell(row[org])] += 1
+                    if role is not None and row[role].strip():
+                        p["roles"][proj["number"]] = _cell(row[role])
+                    phone = _PHONE_RE.search(_MAIL_RE.sub(" ", row[reach])) if reach is not None else None
+                    if phone and sum(ch.isdigit() for ch in phone.group(0)) >= 7:
+                        p["phones"][_cell(phone.group(0))] += 1
+            else:
+                for i in (i for i, h in enumerate(t.headers) if any(w in words(h) for w in agent.filing._PEOPLE_COLS)):
+                    for row in t.rows:
+                        p = found.person(row[i]) if agent.filing._surname(row[i]) else None
+                        if p is not None:
+                            p["projects"].setdefault(proj["number"], proj["name"])
+        for a in facts["actions"]:
+            p = found.person(a["who"], make=False) if agent.filing._surname(a["who"]) else None
+            if p is not None:
+                p["yours" if a["mine"] else "waiting"].append({"project": proj["name"], "id": _cell(a["id"]), "task": _cell(a["task"]), "due": _cell(a["due"]),
+                                                                "overdue": a["overdue"]})
+
+    for item in agent.connections.items():
+        for c in item["claims"]:
+            if c["k"] == "away" and agent.filing._surname(c["who"]) and c["to"] >= day.isoformat():
+                p = found.person(c["who"], make=False)
+                if p is not None:
+                    p["away"].append({"from": c["from"], "to": c["to"], "why": _cell(c["why"]), "project": item["project"], "title": _cell(item["title"])})
+    for proj in projects:
+        for doc, entry in sorted(agent.connections._kept(proj["folder"]).items()) if proj["record"] else []:
+            read = agent.connections.checked(json.dumps(entry["facts"]))
+            for shown in (read or {}).get("people", []):
+                parts = name_parts(shown)
+                if parts["person"] and parts["given"]:        # a document that names someone in full
+                    p = found.person(shown)
+                    if p is not None:
+                        p["projects"].setdefault(proj["number"], proj["name"])
+                        p["named"].append(_cell(read["title"] or os.path.basename(doc)))
+
+    # what the user has said
+    tables = _file_tables()
+    problem, tables = (tables, []) if isinstance(tables, str) else ("", tables[2])
+    rows = _rows(tables, PEOPLE_TABLE, PEOPLE_HEADERS)
+    for row in rows:
+        p = found.person(row["Name"], row["Email"] if _MAIL_RE.fullmatch(row["Email"]) else "")
+        if p is not None:
+            p["row"] = row
+    out_rows = _rows(tables, LEFT_OUT_TABLE, LEFT_OUT_HEADERS)
+    gone = [p for row in out_rows if (p := found.person(row["Name"], row["Email"] if _MAIL_RE.fullmatch(row["Email"]) else "", make=False)) is not None]
+    people = [p for p in found.all if not any(p is g for g in gone)]
+
+    me = _me(people, len(mail))
+    home = _domain(me["mail"]) if me and me["mail"] else _best(collections.Counter(_domain(p["mail"]) for p in people if p["mail"] and _domain(p["mail"])))
+    for p in people:
+        _settle(p, home, me)
+    offices = {agent.filing._flat(p["office"]) for p in people if p["inside"] and p["office"]}
+    for p in people:        # someone with no address is placed by what a tracker calls their organization
+        if p["inside"] is None:
+            said = (p["row"] or {}).get("Organization", "")
+            text = said or _best(p["orgs"])
+            if said and home and agent.filing._flat(said) == agent.filing._flat(home):
+                p["inside"], p["org"] = True, home
+            elif text and agent.filing._flat(text) in offices and not said:
+                p["inside"], p["office"], p["org"], p["office_from"] = True, p["office"] or text, home, "tracker"
+            elif text:
+                p["inside"], p["org"] = False, text
+    _reports(people)
+    for p in people:
+        p["check"] = _check(p)
+        p["roles_in"] = {number: role_of(p, number) for number in p["projects"]}
+        p["emails"].sort(key=lambda e: e["sent"], reverse=True)
+        p["away"].sort(key=lambda a: a["from"])
+        p["sources"] = _sources(p)
+    ordered = [p for group in chart(people, home) for office in group["offices"] for p in office["people"]]
+    for n, p in enumerate(ordered, start=1):
+        p["number"] = n
+    return {"people": ordered, "me": me, "home": home, "file": people_file(), "problem": problem, "mail": len(mail), "unread": unread,
+            "left_out": len(gone), "gone": gone, "projects": [{"number": p["number"], "name": p["name"]} for p in projects]}
+
+
+def _me(people: list[dict], emails: int) -> dict | None:
+    """Which of the people is the user: the one config.json names, else the one who is on at least ME_SHARE of
+    the saved emails and on more of them than anyone else (the emails are the user's own)."""
+    said = core.config._read_config().get(ME_KEY)
+    if isinstance(said, str) and said.strip():
+        said = said.strip().lower()
+        for p in people:
+            if p["mail"] == said or p["name"].lower() == said:
+                return p
+    counted = sorted(((p["from"] + p["to"] + p["cc"], n) for n, p in enumerate(people) if not p["box"]), reverse=True)
+    if counted and counted[0][0] >= max(2, emails * ME_SHARE) and (len(counted) == 1 or counted[0][0] > counted[1][0]):
+        return people[counted[0][1]]
+    return None
+
+
+def _settle(p: dict, home: str, me: dict | None) -> None:
+    """A person's details, each from the best place that has it: the user's own row, then the tracker, then the
+    signature, then what an address book added to the name. "office_from" says which."""
+    row = p["row"] or {}
+    p["me"] = p is me
+    if row.get("Name"):
+        parts = name_parts(row["Name"])
+        if parts["person"]:
+            p["name"], p["given"], p["surname"], p["box"] = " ".join(filter(None, [parts["given"], parts["surname"]])), parts["given"], parts["surname"], False
+    p["title"] = row.get("Title") or _best(p["titles"])
+    p["phone"] = row.get("Phone") or _best(p["phones"])
+    p["notes"] = row.get("Notes", "")
+    p["reports_said"] = row.get("Reports to", "")
+    domain = _domain(p["mail"])
+    p["inside"] = (domain == home) if domain and home else None
+    tracker, sig, book = _best(p["orgs"]), _best(p["offices"]), _best(p["rest"])
+    if p["inside"] is False:
+        p["org"] = row.get("Organization") or tracker or sig or domain
+        p["office"], p["office_from"] = row.get("Office", ""), "you" if row.get("Office") else ""
+    else:
+        p["org"] = row.get("Organization") or (home if p["inside"] else "")
+        p["office"], p["office_from"] = next(((text, how) for text, how in ((row.get("Office"), "you"), (tracker if p["inside"] else "", "tracker"), (sig, "signature"),
+                                                                           (book, "address book")) if text), ("", ""))
+        if row.get("Organization") and home and agent.filing._flat(row["Organization"]) != agent.filing._flat(home) and p["inside"] is None:
+            p["inside"] = False
+    head, comma, tail = p["title"].rpartition(",")
+    if comma and head.strip() and p["office"] and len(agent.filing._flat(tail)) >= 3 and agent.filing._flat(tail) in agent.filing._flat(p["office"]) and not row.get("Title"):
+        p["title"] = head.strip()       # "Buyer, Purchasing" in the Purchasing office is a Buyer
+    p["confirmed"] = bool(p["row"])
+
+
+def _reports(people: list[dict]) -> None:
+    """Who each person answers to: who the user said, else a guess, marked as one ("reports_sure" False): in an
+    office where one person's title outranks the others' (a director, a manager, a lead), the others answer to
+    them. Nothing is guessed from one office to another."""
+    for p in people:
+        p["reports_to"], p["reports_name"], p["reports_sure"] = None, "", False
+    for p in people:
+        if p["reports_said"]:
+            parts = name_parts(p["reports_said"])
+            boss = next((q for q in people if q is not p and parts["person"] and _same_name(parts, q)), None)
+            p["reports_to"], p["reports_name"], p["reports_sure"] = boss, boss["name"] if boss else p["reports_said"], True
+    groups = collections.defaultdict(list)
+    for p in people:
+        if not p["box"] and p["office"] and p["inside"] is not None:
+            groups[(agent.filing._flat(p["org"]), agent.filing._flat(p["office"]))].append(p)
+    for members in groups.values():
+        ranked = sorted(members, key=lambda p: -_rank(p["title"]))
+        if len(ranked) >= 2 and _rank(ranked[0]["title"]) > _rank(ranked[1]["title"]):
+            for p in ranked[1:]:
+                if not p["reports_sure"] and ranked[0]["reports_to"] is not p:
+                    p["reports_to"], p["reports_name"] = ranked[0], ranked[0]["name"]
+
+
+def _check(p: dict) -> str:
+    """Why a person's place is a guess worth a look, or "" when it stands on something."""
+    if p["confirmed"] or p["box"] or p["me"]:
+        return ""
+    if not p["mail"] and not p["contact"]:
+        return "named in " + p["named"][0] if p["named"] and not (p["from"] or p["to"] or p["cc"]) else "no address seen"
+    if p["inside"] is None:
+        return "organization not known"
+    if not p["from"] and not p["contact"]:
+        return "only ever a recipient, so no signature seen"
+    if p["inside"] and not p["office"]:
+        return "office not known"
+    if p["inside"] and p["office_from"] == "address book":
+        return "office taken from the address book name"
+    return ""
+
+
+def _sources(p: dict) -> list[str]:
+    plural = lambda n, word: f"{n} {word}{'' if n == 1 else 's'}"
+    out = []
+    if p["confirmed"]:
+        out.append(PEOPLE_FILE)
+    if p["signed"]:
+        out.append("signature in " + plural(p["signed"], "email"))
+    if p["contact"]:
+        out.append("contacts in " + plural(len(p["roles"]) or 1, "tracker"))
+    count = p["from"] + p["to"] + p["cc"]
+    if count:
+        out.append(plural(count, "saved email"))
+    if p["named"]:
+        out.append("named in " + plural(len(set(p["named"])), "document"))
+    return out
+
+
+def chart(people: list[dict], home: str) -> list[dict]:
+    """The people as an organization chart: [{"org", "inside", "offices": [{"office", "people"}]}], the user's
+    own organization first, then the others by how many people each has, then those not placed, then shared
+    mailboxes. In an office, someone others answer to comes first, each of those after them ("depth" 1)."""
+    groups = {}
+    for p in people:
+        if p["box"]:
+            key, org, inside, office = "~2", MAILBOXES, None, ""
+        elif p["inside"] is None:
+            key, org, inside, office = "~1", NOT_PLACED, None, ""
+        else:
+            org = p["org"] or home
+            key, inside, office = ("0" if p["inside"] else "1") + agent.filing._flat(org), p["inside"], p["office"]
+        g = groups.setdefault(key, {"org": org, "inside": inside, "offices": {}, "names": collections.Counter()})
+        g["names"][org] += 1
+        o = g["offices"].setdefault(agent.filing._flat(office), {"office": office, "people": [], "names": collections.Counter()})
+        o["names"][office] += 1
+        o["people"].append(p)
+    out = []
+    for key in sorted(groups, key=lambda k: (k[0], -sum(len(o["people"]) for o in groups[k]["offices"].values()), k)):
+        g = groups[key]
+        offices = []
+        for flat in sorted(g["offices"], key=lambda f: (not any(p["me"] for p in g["offices"][f]["people"]) if f else 2, f)):
+            o = g["offices"][flat]
+            members, placed = sorted(o["people"], key=lambda p: (-_rank(p["title"]), p["surname"].lower(), p["name"].lower())), []
+            for p in members:
+                p["depth"] = 0
+            for p in members:
+                if p in placed or (p["reports_to"] in members and p["reports_to"] is not p):
+                    continue
+                placed.append(p)
+                for q in members:
+                    if q["reports_to"] is p and q not in placed:
+                        q["depth"] = 1
+                        placed.append(q)
+            placed += [p for p in members if p not in placed]
+            offices.append({"office": _best(o["names"]), "people": placed})
+        out.append({"org": _best(g["names"]), "inside": g["inside"], "offices": offices})
+    return out
+
+
+def by_project(found: dict) -> list[dict]:
+    """The same people by project: [{"number", "name", "roles": [(one of ROLE_ORDER, its people)]}], each
+    project's roles in ROLE_ORDER. The user is not listed under their own projects."""
+    out = []
+    for proj in found["projects"]:
+        members = [p for p in found["people"] if proj["number"] in p["projects"] and not p["me"] and not p["box"]]
+        roles = [(label, [p for p in members if p["roles_in"][proj["number"]] == label]) for label in ROLE_ORDER]
+        if members:
+            out.append({**proj, "roles": [(label, who) for label, who in roles if who]})
+    return out
+
+
+def pick(found: dict, typed: str) -> dict | str:
+    """The person asked for, by their number in the list or by words of their name; or what to say."""
+    typed = typed.strip().strip("\"'").strip()
+    people = found["people"]
+    if typed.isdigit():
+        return people[int(typed) - 1] if 1 <= int(typed) <= len(people) else f"There is no person {typed} in the list. /people lists them."
+    words = typed.lower().split()
+    exact = [p for p in people if p["name"].lower() == typed.lower()]
+    close = exact or [p for p in people if words and all(w in p["name"].lower().split() for w in words)] or [p for p in people if words and all(w in p["name"].lower() for w in words)]
+    if len(close) == 1:
+        return close[0]
+    if not close:
+        return f"Nobody's name has '{typed}' in it. /people lists them."
+    return f"{len(close)} people match '{typed}': {', '.join(p['name'] for p in close[:6])}. Type more of the name, or the number."

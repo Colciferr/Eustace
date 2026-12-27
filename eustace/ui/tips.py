@@ -338,6 +338,7 @@ COMMANDS: dict[str, tuple[str, typing.Callable[[dict, str], str | None]]] = {
     "/drafts": ("The drafts waiting in Outlook: /drafts [number] opens one there", ui.commands._cmd_drafts),
     "/inbox": ("Your newest emails beside the project each belongs to: /inbox [number task|pdf|save]", ui.commands._cmd_inbox),
     "/connections": ("How your projects' facts connect: /connections [read | number]", ui.commands._cmd_connections),
+    "/people": ("The people your projects involve: /people [project | review | number | name]", ui.commands._cmd_people),
     "/new": ("Start a new conversation on a clean screen (this one stays saved)", ui.commands._cmd_new),
     "/save": ("Save this conversation under a name: /save [name]", ui.commands._cmd_save),
     "/resume": ("Go back to an earlier conversation: pick from the list, or /resume [name or number]", ui.commands._cmd_resume),

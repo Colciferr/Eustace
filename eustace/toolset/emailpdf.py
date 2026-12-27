@@ -31,6 +31,7 @@ PDF_PRINTER = "Microsoft Print to PDF"
 MAX_EMAILS_PER_CALL = 50
 MAX_MSG_BYTES = 50 * 1024 * 1024
 MAX_INLINE_IMAGES = 60
+MAX_RECIPIENTS = 200            # recipients of one email looked at when the people in it are listed
 _WD_EXPORT_PDF = 17             # WdExportFormat.wdExportFormatPDF
 _MSO_SECURITY_FORCE_DISABLE = 3  # MsoAutomationSecurity.msoAutomationSecurityForceDisable
 
@@ -273,6 +274,47 @@ def _decode_html(raw: bytes, codepage: int | None) -> str:
     return raw.decode("cp1252", "replace")
 
 
+def _msg_sender(top: _MsgStore) -> tuple[str, str]:
+    """(the sender's name, the sender's address) as a .msg file gives them. The address may be one of the mail
+    system's own names for a mailbox, which has no @ in it."""
+    return top.text(0x0C1A) or top.text(0x0042), top.text(0x5D01) or top.text(0x5D02) or top.text(0x0C1F)
+
+
+def _read_msg_people(path: str) -> dict:
+    """Who a saved Outlook email (.msg) is from and to, with its subject, the time it was sent and its text, and
+    nothing else of it: no attachment is read. "to" and "cc" are (name, address) pairs, the address "" where the
+    file holds none. Raises ValueError when the file is not an email Eustace can read."""
+    olefile = toolset.files._need("olefile", PDF_FEATURE)
+    if os.path.getsize(path) > MAX_MSG_BYTES:
+        raise ValueError(f"larger than {MAX_MSG_BYTES // (1024 * 1024)} MB")
+    if not olefile.isOleFile(path):
+        raise ValueError("not an Outlook .msg file")
+    with olefile.OleFileIO(path) as ole:
+        if not ole.exists("__properties_version1.0"):
+            raise ValueError("not an Outlook .msg file")
+        top = _MsgStore(ole, [], 32)
+        top.codec = _codec_for(top.number(0x3FFD) or 0)
+        sender, address = _msg_sender(top)
+        msg = {"subject": top.text(0x0037).strip(), "from": (sender.strip(), address.strip() if "@" in address else ""), "to": [], "cc": [],
+               "sent": top.time(0x0039) or top.time(0x0E06), "text": top.text(0x1000), "html": None}
+        if not msg["text"].strip():
+            raw_html = top.binary(0x1013)
+            msg["html"] = _decode_html(raw_html, top.number(0x3FDE)) if raw_html else top.text(0x1013) or None
+            msg["text"] = _email_body_text(msg)
+        folders = sorted({entry[0] for entry in ole.listdir(streams=True, storages=True) if entry and entry[0].startswith("__recip_version1.0_#")})
+        for folder in folders[:MAX_RECIPIENTS]:
+            who = _MsgStore(ole, [folder], 8, top.codec)
+            name, mail = who.text(0x3001).strip(), who.text(0x39FE).strip() or who.text(0x3003).strip()
+            kind = who.number(0x0C15)       # 1 To, 2 Cc, 3 Bcc
+            if (name or "@" in mail) and kind in (None, 1, 2):
+                msg["cc" if kind == 2 else "to"].append((name, mail if "@" in mail else ""))
+        if not folders:      # a file with no list of recipients still has the two lines Outlook shows
+            for field, prop in (("to", 0x0E04), ("cc", 0x0E03)):
+                msg[field] = [(name.strip(), "") for name in top.text(prop).split(";")[:MAX_RECIPIENTS] if name.strip()]
+    del msg["html"]
+    return msg
+
+
 def _read_msg(path: str) -> dict:
     """What a saved Outlook email (.msg) holds: subject, people, time sent, body, and attachments. Raises ValueError
     when the file is not an email Eustace can read."""
@@ -286,7 +328,7 @@ def _read_msg(path: str) -> dict:
             raise ValueError("not an Outlook .msg file")
         top = _MsgStore(ole, [], 32)
         top.codec = _codec_for(top.number(0x3FFD) or 0)   # PidTagMessageCodepage, for text not kept as Unicode
-        sender, address = top.text(0x0C1A) or top.text(0x0042), top.text(0x5D01) or top.text(0x5D02) or top.text(0x0C1F)
+        sender, address = _msg_sender(top)
         if "@" in address and address.casefold() != sender.casefold():
             sender = f"{sender} <{address}>" if sender else address
         html, raw_html = None, top.binary(0x1013)
