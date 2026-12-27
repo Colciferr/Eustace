@@ -1,5 +1,6 @@
 [build-system]
-requires = ["setuptools>=68"]
+# 77.0.3 is the first setuptools that takes the license as an SPDX name and puts the license files in the wheel
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -9,6 +10,9 @@ dynamic = ["version"]
 description = "Office-work AI agent for the Windows console: local files, Word, Excel, PowerPoint, PDF, and Outlook"
 readme = "README.md"
 requires-python = ">=3.11"
+# Apache License 2.0 (LICENSE). The star font alone is under the SIL Open Font License (fonts/OFL.txt).
+license = "Apache-2.0"
+license-files = ["LICENSE", "fonts/OFL.txt"]
 keywords = ["agent", "cli", "outlook", "office", "genai.mil", "openai-compatible"]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -62,8 +66,9 @@ include = ["eustace", "eustace.*"]
 # The star font ships the same way so "eustace --install-font" works on a PC with no access to the repository.
 # The shortcut's icon ships the same way (eustace --shortcut).
 # The starter skills ship the same way; Eustace loads them from there (see BUILTIN_SKILLS_DIRS).
+# The license ships the same way, so a folder the installer made has it where a person can find it.
 [tool.setuptools.data-files]
-"share/eustace" = ["system_prompt.md", "install-block.ps1", "requirements-locked.txt", "fonts/EustaceMono-Regular.ttf", "fonts/OFL.txt", "fonts/eustace.ico"]
+"share/eustace" = ["system_prompt.md", "install-block.ps1", "requirements-locked.txt", "fonts/EustaceMono-Regular.ttf", "fonts/OFL.txt", "fonts/eustace.ico", "LICENSE"]
 "share/eustace/skills/briefing" = ["skills/briefing/SKILL.md"]
 "share/eustace/skills/draft-email" = ["skills/draft-email/SKILL.md"]
 "share/eustace/skills/memo" = ["skills/memo/SKILL.md"]

@@ -2,6 +2,7 @@
 the audit trail, what is kept on the PC and for how long, and the support file. No new features:
 every test here is about something Eustace now refuses, asks about, records or deletes."""
 import base64
+import hashlib
 import json
 import os
 import re
@@ -1071,6 +1072,23 @@ class ReleaseDisciplineTests(unittest.TestCase):
         self.assertIn("Development Status :: 4 - Beta", project)
         self.assertNotIn("Production/Stable", project)
         self.assertIn("requirements-locked.txt", self.read(".github", "workflows", "publish.yml"))
+
+    def test_the_license_is_the_apache_text_unchanged_and_every_copy_carries_it(self):
+        # the Apache License 2.0 as apache.org and GitHub hand it out, appendix included, with nothing filled in
+        text = self.read("LICENSE").replace("\r\n", "\n")
+        self.assertEqual(hashlib.sha256(text.encode("ascii")).hexdigest(), "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4")
+        project = self.read("pyproject.toml")
+        self.assertIn('\nlicense = "Apache-2.0"\n', project)
+        self.assertIn('\nlicense-files = ["LICENSE", "fonts/OFL.txt"]\n', project)
+        self.assertNotIn("License ::", project)                            # setuptools refuses such a classifier beside the SPDX name
+        floor = re.search(r'^requires = \["setuptools>=(\d+)\.(\d+)\.(\d+)"\]$', project, re.M)
+        self.assertGreaterEqual(tuple(map(int, floor.groups())), (77, 0, 3))   # older ones do not know the two keys above
+        self.assertRegex(project, r'"share/eustace" = \[[^\]]*"LICENSE"\]')   # the installer's folder and a pip install
+        publish = self.read(".github", "workflows", "publish.yml")
+        for check in ("dist-info/licenses/LICENSE", "License-Expression: Apache-2.0", "/LICENSE\" || { echo \"::error::LICENSE is missing from the source archive"):
+            self.assertIn(check, publish)
+        self.assertIn("share\\eustace\\LICENSE", self.read(".github", "workflows", "test.yml"))
+        self.assertIn('"share", "eustace", "LICENSE"', self.read("installer", "build.py"))
 
     def test_only_a_commit_on_main_is_released_and_with_the_tools_named(self):
         workflow = self.read(".github", "workflows", "publish.yml")

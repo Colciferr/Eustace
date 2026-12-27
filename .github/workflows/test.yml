@@ -1073,6 +1073,7 @@ jobs:
             if ($link.WorkingDirectory.TrimEnd("\") -ne [Environment]::GetFolderPath("MyDocuments")) { Write-Host "The shortcut does not start in Documents."; exit 1 }
           }
           if (Get-ChildItem $env:EUSTACE_HOME -Recurse -Filter *.exe | Where-Object { $_.DirectoryName -like "*\Scripts" }) { Write-Host "A starter program was installed."; exit 1 }
+          if ((Get-FileHash "$env:EUSTACE_HOME\share\eustace\LICENSE").Hash -ne (Get-FileHash "$env:GITHUB_WORKSPACE\LICENSE").Hash) { Write-Host "The installed folder does not carry the license."; exit 1 }
       - name: Eustace there knows its shortcuts as its own, sets up the typed command and the font, and writes nothing into its folder
         shell: powershell
         working-directory: ${{ runner.temp }}

@@ -81,6 +81,8 @@ def fill(payload: str, wheel: str) -> None:
     run(*pip, "--require-hashes", "--only-binary", ":all:", "-r", os.path.join(REPO, "requirements-locked.txt"))
     run(*pip, "--no-deps", wheel)
     run(python, "-m", "pip", "check", "--disable-pip-version-check")
+    if not os.path.isfile(os.path.join(payload, "share", "eustace", "LICENSE")):
+        sys.exit("The wheel did not bring Eustace's license (share\\eustace\\LICENSE); every copy handed out must carry it.")
     for part in UNUSED + ("Scripts",):
         for path in glob.glob(os.path.join(payload, part)):
             if os.path.isdir(path):

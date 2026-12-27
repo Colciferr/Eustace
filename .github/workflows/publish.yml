@@ -60,10 +60,15 @@ jobs:
       - name: The wheel carries everything Eustace looks for under share/eustace
         run: |
           listing=$(unzip -Z1 "dist/eustace-${{ steps.version.outputs.version }}-py3-none-any.whl")
-          for f in system_prompt.md install-block.ps1 requirements-locked.txt EustaceMono-Regular.ttf OFL.txt skills/briefing/SKILL.md skills/draft-email/SKILL.md \
+          for f in system_prompt.md install-block.ps1 requirements-locked.txt EustaceMono-Regular.ttf OFL.txt LICENSE skills/briefing/SKILL.md skills/draft-email/SKILL.md \
                    skills/memo/SKILL.md skills/project-management/SKILL.md skills/summarize/SKILL.md; do
             grep -qx ".*\.data/data/share/eustace/$f" <<< "$listing" || { echo "::error::$f is missing from the wheel"; exit 1; }
           done
+          # the license: in the wheel's own record of itself and in the source archive, as the Apache License asks of every copy
+          grep -qx "eustace-${{ steps.version.outputs.version }}\.dist-info/licenses/LICENSE" <<< "$listing" || { echo "::error::LICENSE is missing from the wheel's dist-info"; exit 1; }
+          unzip -p "dist/eustace-${{ steps.version.outputs.version }}-py3-none-any.whl" "eustace-${{ steps.version.outputs.version }}.dist-info/METADATA" | grep -qx "License-Expression: Apache-2.0" \
+            || { echo "::error::the wheel does not name its license"; exit 1; }
+          tar -tzf "dist/eustace-${{ steps.version.outputs.version }}.tar.gz" | grep -qx "eustace-${{ steps.version.outputs.version }}/LICENSE" || { echo "::error::LICENSE is missing from the source archive"; exit 1; }
           grep -qx "cli.py" <<< "$listing" || { echo "::error::cli.py is missing from the wheel"; exit 1; }
           for part in __init__ __main__ core/base program/main ui/view ui/theme ui/textual_view ui/window_view; do
             grep -qx "eustace/$part.py" <<< "$listing" || { echo "::error::eustace/$part.py is missing from the wheel"; exit 1; }
