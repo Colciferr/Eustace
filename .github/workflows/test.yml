@@ -1062,9 +1062,9 @@ jobs:
           if ($done.ExitCode -ne 0) { Get-Content "$env:RUNNER_TEMP\install.log" -Tail 80; Write-Host "msiexec said $($done.ExitCode)"; exit 1 }
           $says = (& "$env:EUSTACE_HOME\python.exe" -P -m eustace --version) -join ""
           if ($says -ne "Eustace v$env:EUSTACE_VERSION") { Write-Host "It says: $says"; exit 1 }
-          $listed = @(Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*" | Where-Object { $_.DisplayName -eq "Eustace" })
-          if ($listed.Count -ne 1 -or $listed[0].DisplayVersion -ne $env:EUSTACE_VERSION) { Write-Host "Windows lists: $($listed | Out-String)"; exit 1 }
-          if (Get-ItemProperty "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*" | Where-Object { $_.DisplayName -eq "Eustace" }) { Write-Host "It was installed for every account."; exit 1 }
+          $listed = @(& "$env:GITHUB_WORKSPACE\installer\installed.ps1")
+          "Windows lists: $listed"
+          if ($listed.Count -ne 1 -or $listed[0] -notlike "$env:EUSTACE_VERSION|account|*") { Write-Host "Expected one Eustace $env:EUSTACE_VERSION, for this account only."; exit 1 }
           $shell = New-Object -ComObject WScript.Shell
           foreach ($place in [Environment]::GetFolderPath("Desktop"), [Environment]::GetFolderPath("Programs")) {
             $link = $shell.CreateShortcut("$place\Eustace.lnk")
@@ -1122,8 +1122,9 @@ jobs:
           Start-Sleep -Seconds 15   # --post-update runs after the line is written
           $says = (& $python -P -m eustace --version) -join ""
           if ($says -ne "Eustace v99.0.0") { Write-Host "After the update it says: $says"; exit 1 }
-          $listed = @(Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*" | Where-Object { $_.DisplayName -eq "Eustace" })
-          if ($listed.Count -ne 1 -or $listed[0].DisplayVersion -ne "99.0.0") { Write-Host "Windows lists: $($listed | Out-String)"; exit 1 }
+          $listed = @(& "$env:GITHUB_WORKSPACE\installer\installed.ps1")
+          "Windows lists: $listed"
+          if ($listed.Count -ne 1 -or $listed[0] -notlike "99.0.0|account|*") { Write-Host "Expected one Eustace 99.0.0."; exit 1 }
           # the update is not an uninstall: what Eustace set up outside its folder is still there
           foreach ($kept in "$env:USERPROFILE\.eustace\bin\eustace.cmd", "$env:USERPROFILE\.eustace\fix.cmd", "$([Environment]::GetFolderPath('Desktop'))\Eustace.lnk") {
             if (-not (Test-Path $kept)) { Write-Host "The update removed $kept"; exit 1 }
@@ -1149,7 +1150,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           for ($i = 0; $i -lt 60 -and ((Test-Path $env:EUSTACE_HOME) -or (Get-Process msiexec -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -ne 0 })); $i++) { Start-Sleep -Seconds 5 }
           if (Test-Path $env:EUSTACE_HOME) { Write-Host "The program folder is still there:"; Get-ChildItem $env:EUSTACE_HOME -Recurse | Select-Object -First 40 -ExpandProperty FullName; exit 1 }
-          if (Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*" | Where-Object { $_.DisplayName -eq "Eustace" }) { Write-Host "Windows still lists Eustace."; exit 1 }
+          if (@(& "$env:GITHUB_WORKSPACE\installer\installed.ps1").Count) { Write-Host "Windows still lists Eustace."; exit 1 }
           foreach ($left in "$([Environment]::GetFolderPath('Desktop'))\Eustace.lnk", "$([Environment]::GetFolderPath('Programs'))\Eustace.lnk", "$([Environment]::GetFolderPath('Programs'))\Fix Eustace.lnk", "$settings\bin", "$settings\fix.cmd", "$settings\start.json") {
             if (Test-Path $left) { Write-Host "$left is still there."; exit 1 }
           }
