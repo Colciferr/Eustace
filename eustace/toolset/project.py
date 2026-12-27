@@ -930,7 +930,7 @@ def _pf_facts(meta: dict, tables: list[_PfTable], today) -> dict:
     actions = []
     t = _pf_role(tables, ("court",)) or _pf_role(tables, ("owner", "poc", "who", "assigned"), ("suspense", "due", "target"))
     if t:
-        court, who, task = t.find("court"), t.find("poc", "owner", "who", "assigned"), t.find("task", "action item", "what", "description")
+        court, who, task = t.find("court"), t.find("poc", "contact", "owner", "who", "assigned"), t.find("task", "action item", "what", "description")
         opened, due, status = t.find(*_PF_OPENED), t.find("suspense", "due", "target"), t.find("status")
         for row in t.rows:
             if _PF_CLOSED_RE.search(cell(row, court) + " " + cell(row, status)):

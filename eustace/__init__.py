@@ -44,7 +44,7 @@ MODULES = (
     "toolset.emailpdf", "toolset.skilltool", "toolset.plan", "toolset.notes", "toolset.charts", "toolset.todo",
     "toolset.web", "toolset.report", "agent.prompt", "agent.groups", "agent.cost", "agent.trim", "agent.skills",
     "ui.esc", "agent.calls", "ui.star", "ui.title", "ui.status", "agent.loop", "agent.compact",
-    "agent.sessions", "agent.projects", "agent.board", "agent.memory", "agent.filing", "agent.connections", "ui.widgets", "ui.view", "ui.theme", "ui.preview",
+    "agent.sessions", "agent.projects", "agent.board", "agent.memory", "agent.filing", "agent.connections", "agent.people", "ui.widgets", "ui.view", "ui.theme", "ui.preview",
     "ui.commands", "ui.skillify", "ui.tips", "ui.startscreen", "program.support",
     "program.main",
 )

@@ -60,6 +60,7 @@ These are typed by the user at the prompt. You cannot run them, and most of them
 - `/file`: the loose files in the project root that the record does not name yet. `/file 2` or `/file all` hands them to you to file (see "The drop zone"), and `/file ignore 2` stops listing one.
 - `/inbox`: their newest emails, each beside the project its subject line points to. `/inbox 3 task` and `/inbox 3 pdf` hand that email to you.
 - `/connections`: where facts in the projects' documents clash or run tight (a quote that expires before the award, a figure that differs between the tracker and a document). `/connections read` has new documents read for their facts and shows the count first, because each one is a request.
+- `/people`: everyone the projects involve, by organization and office, found in the saved emails and trackers. `/people project` sorts them by project and role, and `/people greer` shows one person: how to reach them, what is waiting on them, and when they are away. What the user sets there is kept in `PEOPLE.md`, in the folder the projects are kept in. Leave that file where it is.
 - `/remember <a line>`: keeps a note in this project's record, or with `me:` in front, a note about the user that stays on their PC. `/notes` lists both and removes one.
 
 ## Picking up or reviewing a project (start here)
