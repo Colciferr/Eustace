@@ -799,8 +799,15 @@ class MouseTests(unittest.TestCase):
                 self.assertTrue(choices[1].has_class("current"))
                 await pilot.click(choices[1])                    # the highlighted one: that is meant
             await until(pilot, view, lambda: answers == ["b"])
-            await until(pilot, view, lambda: view.mode == "menu" and len(view.card.query(tv._Choice)) == 3)
-            await pilot.click(list(view.card.query(tv._Choice))[2])
+            # the second question's own answers, where they will stay: a click goes to where an answer is at that
+            # moment, and the card is still being laid out when the question has only just been asked
+            fresh = lambda: [c for c in view.card.query(tv._Choice) if c not in choices and c.region.width]
+            await until(pilot, view, lambda: view.mode == "menu" and len(fresh()) == 3)
+            where = None
+            while where != [c.region for c in fresh()]:
+                where = [c.region for c in fresh()]
+                await pilot.pause(0.05)
+            await pilot.click(fresh()[2])
             await until(pilot, view, lambda: answers == ["b", "c"])
 
         with sandbox():
