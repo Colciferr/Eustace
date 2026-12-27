@@ -1070,7 +1070,7 @@ jobs:
             $link = $shell.CreateShortcut("$place\Eustace.lnk")
             "$place\Eustace.lnk -> $($link.TargetPath) $($link.Arguments) in $($link.WorkingDirectory)"
             if ($link.TargetPath -ne "$env:EUSTACE_HOME\python.exe" -or $link.Arguments -ne "-P -m eustace --window") { Write-Host "The shortcut does not start Eustace."; exit 1 }
-            if ($link.WorkingDirectory -ne [Environment]::GetFolderPath("MyDocuments")) { Write-Host "The shortcut does not start in Documents."; exit 1 }
+            if ($link.WorkingDirectory.TrimEnd("\") -ne [Environment]::GetFolderPath("MyDocuments")) { Write-Host "The shortcut does not start in Documents."; exit 1 }
           }
           if (Get-ChildItem $env:EUSTACE_HOME -Recurse -Filter *.exe | Where-Object { $_.DirectoryName -like "*\Scripts" }) { Write-Host "A starter program was installed."; exit 1 }
       - name: Eustace there knows its shortcuts as its own, sets up the typed command and the font, and writes nothing into its folder
@@ -1158,6 +1158,57 @@ jobs:
           if ((Get-ItemProperty "HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Fonts").PSObject.Properties.Name -contains "Eustace Mono (TrueType)") { Write-Host "The font is still registered."; exit 1 }
           if (([Environment]::GetEnvironmentVariable("PATH", "User") -split ";") -contains "$settings\bin") { Write-Host "The typed command's folder is still on the PATH."; exit 1 }
           if (-not (Test-Path "$settings\mine.txt")) { Write-Host "The settings folder was touched."; exit 1 }
+      - name: A person can click through its pages, and the last one starts Eustace
+        # The steps above install with no pages shown. Here the installer runs as a double click runs it, and
+        # Enter is pressed on each page: Welcome, Ready, and Finished with "Start Eustace now" ticked.
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\pages" | Out-Null
+          function Shot($name) {
+            $all = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $picture = New-Object System.Drawing.Bitmap $all.Width, $all.Height
+            $pen = [System.Drawing.Graphics]::FromImage($picture)
+            $pen.CopyFromScreen($all.Location, [System.Drawing.Point]::Empty, $all.Size)
+            $picture.Save("$env:RUNNER_TEMP\pages\$name.png")
+            $pen.Dispose(); $picture.Dispose()
+          }
+          $keys = New-Object -ComObject WScript.Shell
+          function Press-Enter($page) {
+            for ($i = 0; $i -lt 60 -and -not $keys.AppActivate("Eustace Setup"); $i++) { Start-Sleep -Seconds 1 }
+            if (-not $keys.AppActivate("Eustace Setup")) { Shot "missing-$page"; Write-Host "The $page page never appeared."; exit 1 }
+            Start-Sleep -Seconds 2
+            Shot $page
+            $keys.SendKeys("{ENTER}")
+          }
+          $setup = Start-Process "$env:SystemRoot\System32\msiexec.exe" -ArgumentList "/i", "`"$env:RUNNER_TEMP\msi\Eustace-$env:EUSTACE_VERSION.msi`"", "/l*v", "`"$env:RUNNER_TEMP\pages\install.log`"" -PassThru
+          Press-Enter "1-welcome"
+          Press-Enter "2-ready"
+          for ($i = 0; $i -lt 120 -and -not @(& "$env:GITHUB_WORKSPACE\installer\installed.ps1").Count; $i++) { Start-Sleep -Seconds 2 }
+          Start-Sleep -Seconds 5
+          Press-Enter "3-finished"
+          Wait-Process -Id $setup.Id -Timeout 60 -ErrorAction SilentlyContinue
+          if (-not $setup.HasExited -or $setup.ExitCode -ne 0) { Shot "stuck"; Write-Host "The installer did not finish (exit code '$($setup.ExitCode)')."; exit 1 }
+          $started = $null
+          for ($i = 0; $i -lt 30 -and -not $started; $i++) {
+            Start-Sleep -Seconds 2
+            $started = Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" | Where-Object { $_.ExecutablePath -eq "$env:EUSTACE_HOME\python.exe" -and $_.CommandLine -like "*-P -m eustace --window*" }
+          }
+          Start-Sleep -Seconds 10
+          Shot "4-eustace-started"
+          if (-not $started) { Write-Host "Finish did not start Eustace."; exit 1 }
+          "Started: $($started.CommandLine)"
+          $started | ForEach-Object { & "$env:SystemRoot\System32\taskkill.exe" /T /F /PID $_.ProcessId } | Out-Null
+          Start-Sleep -Seconds 3
+          $code = (@(& "$env:GITHUB_WORKSPACE\installer\installed.ps1")[0] -split "\|")[2]
+          $gone = Start-Process "$env:SystemRoot\System32\msiexec.exe" -ArgumentList "/x", $code, "/qn", "/norestart" -Wait -PassThru
+          if ($gone.ExitCode -ne 0 -or (Test-Path $env:EUSTACE_HOME)) { Write-Host "Uninstalling by its product code failed ($($gone.ExitCode))."; exit 1 }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02   # v4
+        if: ${{ always() }}
+        with:
+          name: installer-pages
+          path: ${{ runner.temp }}\pages\
 
   all-tests:
     # The one check a rule for main has to require. It passes only when every job above passed, so jobs can be
