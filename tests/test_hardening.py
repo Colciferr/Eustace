@@ -1080,7 +1080,12 @@ class ReleaseDisciplineTests(unittest.TestCase):
         self.assertLess(build.index("merge-base --is-ancestor"), build.index("python -m build"))
         self.assertIn("needs: [tests, build]", workflow)                    # so a failed check uploads nothing
         self.assertRegex(workflow, r"(?m)^permissions:\n  contents: read$")
-        self.assertEqual(re.findall(r"(?m)^\s+([\w-]+): write", workflow), ["id-token"])
+        # two jobs may write, each one thing: publish proves this workflow's identity to PyPI, and release (3.13.0)
+        # attaches the installer to the GitHub release. Neither checks out or runs the repository's code.
+        self.assertEqual(re.findall(r"(?m)^\s+([\w-]+): write", workflow), ["id-token", "contents"])
+        release = workflow[workflow.index("\n  release:"):workflow.index("\n  installs-from-pypi:")]
+        self.assertIn("contents: write", release)
+        self.assertNotIn("actions/checkout", release)
         for line in re.findall(r"pip install (?!--user pipx)(.+)", build):
             for package in line.split():
                 self.assertRegex(package, r"^[a-z]+==\d+(\.\d+)+$", line)

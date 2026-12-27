@@ -288,6 +288,9 @@ def _examine(ask=None, say=print) -> tuple[list[tuple[str, str, str]], str]:
             note("Updates", "..", f"v{newest} is the newest release; this is v{core.base.VERSION}. To get it:  eustace --update latest")
         elif newest:
             note("Updates", "ok", f"This is v{core.base.VERSION}; the newest release is v{newest}, so there is nothing newer to get.")
+    elif source == "installer":
+        note("Updates", "..", "The list of releases cannot be reached from this PC, so Eustace cannot say whether there is a newer "
+                              f"one. The installers are at {install.update.INSTALLER_PAGE}")
     elif reached.get("GitHub") or reached.get("GitLab"):
         note("Updates", "..", "Releases cannot be reached from this PC, but the code can:  eustace --update main")
     else:

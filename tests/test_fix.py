@@ -91,7 +91,9 @@ class RescueFileTests(unittest.TestCase):
             self.assertFalse(install.doctor._remove_rescue())
             self.assertEqual(os.listdir(home), [])
         source = program_source()
-        self.assertIn("install.doctor._remove_rescue()", source[source.index("def _uninstall(args"):])
+        removal = source[source.index("def _remove_outside_the_program("):source.index("def _uninstall_by_installer(")]
+        self.assertIn("install.doctor._remove_rescue()", removal, "the uninstall no longer removes fix.cmd")
+        self.assertIn("_remove_outside_the_program(leftovers)", source[source.index("def _uninstall(args"):][:3000], "not called")
 
     def test_every_start_keeps_it_current_before_anything_can_go_wrong(self):
         source = program_source()
