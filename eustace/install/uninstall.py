@@ -75,25 +75,15 @@ def _uninstall_command() -> tuple[list[str], str]:
             f"Close every Eustace window and run:  python -m pip uninstall {install.update._DIST_NAME}")
 
 
-def _uninstall(args: list[str]) -> int:
-    """eustace --uninstall [--yes]: removes the star font and the program. The settings folder (API key, config,
-    saved sessions, audit log) is never deleted. Returns the exit code."""
-    if "--yes" not in args:
-        try:
-            answer = input(f"Uninstall Eustace v{core.base.VERSION} and its font? Your settings folder is kept\n"
-                           f"({install.update._UPDATE_HOME}: API key, config, saved sessions, audit log). [y/N] ")
-        except EOFError:
-            answer = ""
-        if answer.strip().lower() not in ("y", "yes"):
-            print("Nothing was changed.")
-            return 0
-    fonts = "|".join(install.font._installed_font_files())
+def _remove_outside_the_program(leftovers: list[str]) -> None:
+    """Takes away what Eustace put outside its own program folder: the star font, the typed command, fix.cmd and
+    the shortcuts. Says what it did. Files that may be in use by whatever started this process are added to
+    leftovers, for the caller to delete later. One part failing never stops the others."""
     try:
         install.font._remove_star_font()
     except Exception as e:
         print(f"[!!] Could not remove the font ({e}); carrying on with the program.")
     install.font._font_removed_mark(write=False)  # the font goes with the program; installing Eustace again brings both back
-    leftovers: list[str] = []  # deleted by the uninstall window, once this process is gone
     try:
         if install.startcmd._on_windows():
             for line in install.startcmd._remove_start_command(leftovers):
@@ -107,6 +97,55 @@ def _uninstall(args: list[str]) -> int:
                 print(line)
     except Exception as e:
         print(f"[!!] Could not remove the shortcut ({e}); carrying on with the program.")
+
+
+def _uninstall_by_installer(record: dict) -> int:
+    """The uninstall of an install the installer made: Windows Installer removes it, the same as "Uninstall" in
+    Windows' list of installed apps. It runs _installer_removal below before it deletes the program."""
+    msiexec = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "msiexec.exe")
+    try:
+        subprocess.Popen([msiexec, "/x", record["product"], "/qb", "/norestart"], cwd=install.update._quiet_cwd(), close_fds=True)
+    except OSError as e:
+        print(f"Uninstall failed: Windows Installer could not be started ({e}). "
+              "Remove Eustace from Windows' own list instead: Settings, Apps, Installed apps.")
+        return 1
+    print("Windows is uninstalling Eustace. Close any other Eustace windows.\n"
+          f"Your settings folder is kept: {install.update._UPDATE_HOME}")
+    return 0
+
+
+def _installer_removal() -> int:
+    """eustace --installer-removal: run by the installer, without a window, just before it deletes the program
+    (whether the uninstall was asked for here or in Windows' list of apps). Never run for an update."""
+    leftovers: list[str] = []
+    _remove_outside_the_program(leftovers)
+    for left in leftovers:   # nothing of this process is using them: the installer started it, not eustace.cmd
+        for remove, path in ((os.remove, left), (os.rmdir, os.path.dirname(left))):
+            try:
+                remove(path)
+            except OSError:
+                pass
+    return 0
+
+
+def _uninstall(args: list[str]) -> int:
+    """eustace --uninstall [--yes]: removes the star font and the program. The settings folder (API key, config,
+    saved sessions, audit log) is never deleted. Returns the exit code."""
+    if "--yes" not in args:
+        try:
+            answer = input(f"Uninstall Eustace v{core.base.VERSION} and its font? Your settings folder is kept\n"
+                           f"({install.update._UPDATE_HOME}: API key, config, saved sessions, audit log). [y/N] ")
+        except EOFError:
+            answer = ""
+        if answer.strip().lower() not in ("y", "yes"):
+            print("Nothing was changed.")
+            return 0
+    record = install.update._installer_record()
+    if record:
+        return _uninstall_by_installer(record)
+    fonts = "|".join(install.font._installed_font_files())
+    leftovers: list[str] = []  # deleted by the uninstall window, once this process is gone
+    _remove_outside_the_program(leftovers)
     command, hint = _uninstall_command()
     os.makedirs(install.update._UPDATE_HOME, exist_ok=True)
     try:

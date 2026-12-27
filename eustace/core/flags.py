@@ -9,7 +9,7 @@ from eustace import core, install
 # --- Command-line flags (read before any path or client is derived from them) ---
 _ARGS = sys.argv[1:]
 _FLAGS = ("--auto", "--devmode", "--version", "--update", "--install-font", "--remove-font",
-          "--fix", "--fix-start", "--shortcut", "--remove-shortcut", "--window", "--edge", "--terminal", "--handover", "--support", "--uninstall", "--yes", "--help", "-h", "-p", "--print", "--allow")
+          "--fix", "--fix-start", "--shortcut", "--remove-shortcut", "--window", "--edge", "--terminal", "--handover", "--support", "--uninstall", "--installer-removal", "--yes", "--help", "-h", "-p", "--print", "--allow")
 _PRINT_FLAGS = ("-p", "--print")
 # What "--allow" may name for a run with -p, and the kinds of request (see PERMISSIONS) each word lets through.
 # Changes to Outlook's own setup and to Eustace's instruction files are not on the list: those always ask a person.
@@ -145,5 +145,7 @@ if "--remove-shortcut" in _ARGS:
     raise SystemExit(install.shortcut._remove_shortcut_command())
 if "--handover" in _ARGS:
     raise SystemExit(install.handover._handover_command())
+if "--installer-removal" in _ARGS:   # the installer's own call, as it uninstalls
+    raise SystemExit(install.uninstall._installer_removal())
 if "--uninstall" in _ARGS:
     raise SystemExit(install.uninstall._uninstall(_ARGS))

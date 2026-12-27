@@ -425,18 +425,18 @@ class ReadingASkillsFilesTests(unittest.TestCase):
         with sandbox(approval=RecordingApproval(default=True)) as (ws, home), protected_home(home):
             folder = self._setup(home)
             with open(os.path.join(home, "config.json"), "w", encoding="utf-8") as f:
-                f.write('{"secret": "s3"}')
+                f.write('{"secret": "Not-A-Folder-Name"}')   # spelled as no temp folder's random name can be: the refusal names the path
             os.makedirs(os.path.join(home, "skills", "forms-notes"))
             with open(os.path.join(home, "skills", "forms-notes", "a.txt"), "w", encoding="utf-8") as f:
-                f.write("s3")
+                f.write("Not-A-Folder-Name")
             for path in (os.path.join(home, "config.json"), os.path.join(folder, "..", "..", "config.json"),
                          os.path.join(home, "skills", "forms-notes", "a.txt")):
                 out = toolset.files.read_file(path)
                 self.assertIn("Security Error", out, path)
-                self.assertNotIn("s3", out)
+                self.assertNotIn("Not-A-Folder-Name", out)
             self.assertIn("Security Error", toolset.files.list_directory(home))
             self.assertIn("Security Error", toolset.files.list_directory(os.path.join(home, "skills")))
-            self.assertIn("Security Error", toolset.search.search_files(query="s3", path=home))
+            self.assertIn("Security Error", toolset.search.search_files(query="Not-A-Folder-Name", path=home))
 
     def test_nothing_may_write_into_a_skill(self):
         approval = RecordingApproval(default=True)

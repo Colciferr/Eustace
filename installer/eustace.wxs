@@ -1,0 +1,114 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Eustace-X.Y.Z.msi: the installer. Built by installer/build.py with the WiX Toolset 3.14.
+
+  What it does, and nothing else:
+    - puts the program folder (python.org's signed Python with every library and Eustace already in it) under
+      %LOCALAPPDATA%\Programs\Eustace, for this account only, with no administrator prompt;
+    - puts "Eustace" on the desktop and in the Start menu, started through that Python;
+    - lists Eustace in Windows' installed apps, where Uninstall removes all of it.
+  It downloads nothing and runs no pip, no pipx and no PowerShell.
+
+  Rule for every change here: the installer carries no program of its own. Application control on some PCs
+  refuses to load a file nobody has signed, and an installer's helper DLL, unpacked into a temp folder, is
+  exactly such a file (what stopped python.org's own installer there). So there is no DLL custom action, and
+  none of the WiX dialogs that bring one (the license page, the folder chooser). The three custom actions below
+  start only programs that are already signed: the installed python.exe / pythonw.exe and Windows' cmd.exe.
+  installer/build.py fails the build when the finished file holds anything else.
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="$(var.ProductCode)" Name="Eustace" Language="1033" Version="$(var.Version)" Manufacturer="Eustace project"
+           UpgradeCode="6B321EFB-91CD-4454-8947-14E763258C4E">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser" InstallPrivileges="limited" Platform="x64"
+             Description="Eustace $(var.Version): an AI agent for office work" Comments="Installs for your account only. No administrator rights needed." />
+    <!-- Every release is a whole new install: the one before it is removed first. The same version again is
+         treated the same way, so running the installer twice never leaves two entries. -->
+    <MajorUpgrade Schedule="afterInstallValidate" AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer Eustace is already installed. To go back to this one, uninstall Eustace first (Settings, Apps, Installed apps)." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="eustace.ico" SourceFile="$(var.Icon)" />
+    <Property Id="ARPPRODUCTICON" Value="eustace.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/Colciferr/Eustace" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="ARPNOREPAIR" Value="1" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="ProgramsDir" Name="Programs">
+          <Directory Id="INSTALLDIR" Name="Eustace" />
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder" />
+      <Directory Id="DesktopFolder" />
+      <Directory Id="PersonalFolder" />
+    </Directory>
+
+    <!-- The same shortcuts Eustace makes for itself (eustace/install/shortcut.py): same names, same arguments,
+         so Eustace knows them as its own, and its uninstall finds them. -->
+    <DirectoryRef Id="INSTALLDIR">
+      <Component Id="Shortcuts" Guid="E8790FBD-E7A9-4FFB-BCFC-06074666237D">
+        <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="Eustace" Target="[INSTALLDIR]python.exe"
+                  Arguments="-P -m eustace --window" WorkingDirectory="PersonalFolder" Icon="eustace.ico"
+                  Description="Eustace: an AI agent for office work" />
+        <Shortcut Id="DesktopShortcut" Directory="DesktopFolder" Name="Eustace" Target="[INSTALLDIR]python.exe"
+                  Arguments="-P -m eustace --window" WorkingDirectory="PersonalFolder" Icon="eustace.ico"
+                  Description="Eustace: an AI agent for office work" />
+        <RegistryValue Root="HKCU" Key="Software\Eustace" Name="InstallDir" Type="string" Value="[INSTALLDIR]" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
+    <Feature Id="Main" Title="Eustace" Level="1">
+      <ComponentGroupRef Id="Payload" />
+      <ComponentRef Id="Shortcuts" />
+    </Feature>
+
+    <!-- 1. At the end of a first install or an update, when the box on the last page is ticked: start Eustace
+            in the Documents folder, as the shortcut does. Not waited for. -->
+    <CustomAction Id="LaunchEustace" Directory="PersonalFolder" ExeCommand="&quot;[INSTALLDIR]python.exe&quot; -P -m eustace --window" Return="asyncNoWait" />
+    <!-- 2. On an uninstall (not an update): Eustace takes away what it put outside its folder: the star font,
+            the typed command, fix.cmd, and shortcuts it made itself. Runs while the program is still there. -->
+    <CustomAction Id="RemoveOutside" Directory="INSTALLDIR" ExeCommand="&quot;[INSTALLDIR]pythonw.exe&quot; -P -m eustace --installer-removal" Return="ignore" />
+    <!-- 3. After the files Windows Installer put there are gone: whatever else was added to the program folder
+            since (a library someone installed into this Python with pip). Named folders only, and the folder
+            itself only when that left it empty, so a folder that is not Eustace's is never emptied. -->
+    <CustomAction Id="RemoveLeftovers" Directory="LocalAppDataFolder" Execute="deferred" Impersonate="yes" Return="ignore"
+                  ExeCommand="&quot;[System64Folder]cmd.exe&quot; /c rmdir /s /q &quot;[INSTALLDIR]Lib&quot; &quot;[INSTALLDIR]Scripts&quot; &quot;[INSTALLDIR]share&quot; &quot;[INSTALLDIR]Include&quot; &amp; rmdir &quot;[INSTALLDIR]&quot;" />
+    <InstallExecuteSequence>
+      <Custom Action="RemoveOutside" After="InstallInitialize">(REMOVE="ALL") AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="RemoveLeftovers" After="RemoveFiles">REMOVE="ALL"</Custom>
+    </InstallExecuteSequence>
+
+    <!-- The pages: Welcome, Ready, Progress, Finished. This is WiX's "Minimal" set without its license page. -->
+    <WixVariable Id="WixUIDialogBmp" Value="$(var.Art)\dialog.bmp" />
+    <WixVariable Id="WixUIBannerBmp" Value="$(var.Art)\banner.bmp" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Start Eustace now" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <UI Id="EustaceUI">
+      <TextStyle Id="WixUI_Font_Normal" FaceName="Tahoma" Size="8" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Tahoma" Size="12" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Tahoma" Size="9" Bold="yes" />
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+      <Property Id="WixUI_Mode" Value="Minimal" />
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="PrepareDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="ResumeDlg" />
+      <DialogRef Id="UserExit" />
+      <DialogRef Id="WelcomeDlg" />
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg">1</Publish>
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="1">NOT Installed</Publish>
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" Order="2">Installed</Publish>
+      <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg">1</Publish>
+      <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg">1</Publish>
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg">1</Publish>
+      <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg">1</Publish>
+      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="LaunchEustace" Order="1">WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND NOT Installed</Publish>
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999">1</Publish>
+    </UI>
+    <UIRef Id="WixUI_Common" />
+  </Product>
+</Wix>

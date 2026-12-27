@@ -817,6 +817,19 @@ class FirstStartTests(unittest.TestCase):
                 self.assertNotIn("does not run", shown)  # when it ends well, the detours are not the user's concern
                 self.assertEqual(len(s.waits), 1)
 
+    def test_a_start_from_the_shortcut_or_the_installer_does_not_wait_for_enter_when_it_ended_well(self):
+        notes = ["[ok] Made eustace.cmd", "[ok] From now on: type eustace"]
+        with self._start(result={"works": True, "changed": True, "kind": "cmd", "notes": notes}) as s, \
+                mock.patch.object(sys, "argv", ["cli", "--window"]):
+            install.startcmd._check_start_command()
+            self.assertIn("From now on", s.out.getvalue())
+            self.assertEqual(s.waits, [])
+        # what could not be set up is still held on the screen until it is read
+        with self._start(result={"works": False, "changed": False, "kind": "none", "notes": ["[!!] no way worked"]}) as s, \
+                mock.patch.object(sys, "argv", ["cli", "--window"]):
+            install.startcmd._check_start_command()
+            self.assertEqual(len(s.waits), 1)
+
     def test_a_failure_shows_everything_that_was_found(self):
         notes = ["[..] eustace.exe does not run on this PC.", "[!!] This line always does: & python -m eustace"]
         with self._start(result={"works": False, "changed": False, "kind": "none", "notes": notes}) as s:

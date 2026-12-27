@@ -88,6 +88,29 @@ jobs:
           path: dist/
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086   # release/v1
 
+  release:
+    # The installer for this version, as the tests above built it and used it, goes on the GitHub release beside
+    # its hash. "eustace --update" in an install the installer made downloads both from there.
+    needs: [tests, build, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # to make the release and attach the two files
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093   # v4
+        with:
+          name: installer
+          path: installer/
+      - name: Attach Eustace-${{ needs.build.outputs.version }}.msi and Eustace-${{ needs.build.outputs.version }}.msi.sha256 to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          cd installer
+          sha256sum --check "Eustace-$VERSION.msi.sha256"
+          gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1 \
+            || gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Eustace $VERSION" --generate-notes
+          gh release upload "v$VERSION" --repo "$GITHUB_REPOSITORY" --clobber "Eustace-$VERSION.msi" "Eustace-$VERSION.msi.sha256"
+
   installs-from-pypi:
     # What a new user does: install with pipx from the index, start it, and ask for an update.
     needs: [build, publish]
