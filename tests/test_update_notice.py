@@ -313,7 +313,7 @@ class WindowBarTests(WindowCase):
             self.ended()
 
     def test_the_page_has_the_bar_and_draws_the_release_as_text(self):
-        for part in ('id="updatenow"', 'id="updatelater"', '$("updatesays").textContent = b.update', 'send("/update")', 'post("later"'):
+        for part in ('id="updatenow"', 'id="updatelater"', '$("updatesays").textContent = b.update', 'run("/update")', 'post("later"'):
             self.assertIn(part, wv.PAGE, part)
 
 

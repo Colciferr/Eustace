@@ -225,28 +225,31 @@ def today(day: date | None = None, meetings: bool = True) -> dict:
         if d.get("error"):
             out["problems"].append((p["name"], d["error"]))
             continue
-        item = lambda what, who, mine, when, days, kind: {"project": p["name"], "number": p["number"], "folder": p["folder"], "what": what,
-                                                           "who": who, "mine": mine, "date": when, "days": days, "kind": kind}
+        def item(what, who, mine, when, days, kind, code="", task=""):
+            # "code" and "task" are the two halves of "what": an action's number or a step's, and what is to be done
+            return {"project": p["name"], "number": p["number"], "folder": p["folder"], "what": what, "code": code, "task": task or what,
+                    "who": who, "mine": mine, "date": when, "days": days, "kind": kind}
+
         for a in d["actions"]:
             what, due = f"{a['id']} {a['task']}".strip(), _day(a["due"])
             if a["overdue"]:
-                out["overdue"].append(item(what, a["who"], a["mine"], due, a["overdue"], "action"))
+                out["overdue"].append(item(what, a["who"], a["mine"], due, a["overdue"], "action", a["id"], a["task"]))
             elif due == day:
-                out["due_today"].append(item(what, a["who"], a["mine"], due, 0, "action"))
+                out["due_today"].append(item(what, a["who"], a["mine"], due, 0, "action", a["id"], a["task"]))
             elif due and day < due <= day + timedelta(days=WEEK_DAYS):
-                out["week"].append(item(what, a["who"], a["mine"], due, (due - day).days, "action"))
+                out["week"].append(item(what, a["who"], a["mine"], due, (due - day).days, "action", a["id"], a["task"]))
             if not a["mine"] and not a["overdue"] and (a["waiting"] or 0) >= STALE_WAIT_DAYS:
-                out["waiting"].append(item(what, a["who"], False, due, a["waiting"], "action"))
+                out["waiting"].append(item(what, a["who"], False, due, a["waiting"], "action", a["id"], a["task"]))
         for s in d["steps"]:
             what, end = f"Step {s['n']}, {s['name']}", _day(s["end"])
             if s["done"] or not end:
                 continue
             if s["late"]:
-                out["overdue"].append(item(what, s["owner"], False, end, s["late"], "step"))
+                out["overdue"].append(item(what, s["owner"], False, end, s["late"], "step", f"Step {s['n']}", s["name"]))
             elif end == day:
-                out["due_today"].append(item(what, s["owner"], False, end, 0, "step"))
+                out["due_today"].append(item(what, s["owner"], False, end, 0, "step", f"Step {s['n']}", s["name"]))
             elif day < end <= day + timedelta(days=WEEK_DAYS):
-                out["week"].append(item(what, s["owner"], False, end, (end - day).days, "step"))
+                out["week"].append(item(what, s["owner"], False, end, (end - day).days, "step", f"Step {s['n']}", s["name"]))
         if d["unfiled"]:
             out["unfiled"].append((p["name"], len(d["unfiled"])))
     out["overdue"].sort(key=lambda i: -i["days"])

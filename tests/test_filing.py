@@ -177,7 +177,7 @@ class FileCommandTests(FilingCase):
         for line in ("/file 3", "/file 0", "/file ignore 9"):
             result, lines = self.said(line)
             self.assertIsNone(result)
-            self.assertIn("There is no unfiled file", lines[0])
+            self.assertIn("There is no file to file named", lines[0])
         self.assertIn("File these 2 loose files", self.said("/file 2 1 2")[0])
         self.assertIn("`phone note greer.txt`, `RE Work Request.msg`", self.said("/file 2 1 2")[0])
         for line in ("/file help", "/file nonsense", "/file ignore", "/file 1 7", "/file ignore 1 2"):
@@ -215,7 +215,7 @@ class FileCommandTests(FilingCase):
     def test_outside_a_project_it_says_where_files_wait(self):
         result, lines = self.said("/file")
         self.assertIsNone(result)
-        self.assertEqual(lines[0], "1. Cabling Upgrade 2 unfiled files")
+        self.assertEqual(lines[0], "1. Cabling Upgrade 2 files to file")
         self.assertIn("This folder is in no project", lines[1])
 
 

@@ -380,7 +380,7 @@ class MainLoopSmokeTests(unittest.TestCase):
             self.assertIn(description, out)
         self.assertIn("Session:", out)
         self.assertIn("Unknown command /nope", out)
-        self.assertIn("No saved sessions yet", out)
+        self.assertIn("No saved conversations yet", out)
         self.assertIn("Hello!", out)
         self.assertIn("Context compacted", out)
         self.assertIn("Select AI Model", out)

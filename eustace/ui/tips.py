@@ -38,19 +38,19 @@ FEATURES = (
     Feature("draft_email", "Email and calendar", "draft an email for you to send from Outlook",
             "Draft a reply to the email I copied: Tuesday works", _MAIL_WORDS, ("create_draft_email", "/draft-email")),
     Feature("mail_rules", "Email and calendar", "sort arriving mail with Outlook rules",
-            "Make a rule that files DTS emails under Travel", _MAIL_WORDS, ("manage_outlook_rules", "manage_outlook_categories")),
+            "Make a rule that files travel receipts under Travel", _MAIL_WORDS, ("manage_outlook_rules", "manage_outlook_categories")),
     Feature("calendars", "Email and calendar", "check shared calendars, not only yours",
             "What's on the Plans calendar next week?", r"calendars?|meetings?|appointments?|schedules?", ("list_calendars",)),
     Feature("summarize", "Documents", "summarize documents and cite each point",
             "/summarize the PDFs in my Downloads folder", r"summar\w+|pdfs?", ("/summarize",), "summarize"),
-    Feature("memo", "Documents", "write an official memo or talking paper",
+    Feature("memo", "Documents", "write a memo or a one-page summary",
             "/memo request two more laptops", r"memos?|memorand(um|a)|talking papers?|background papers?|letters?",
             ("/memo",), "memo"),
     Feature("briefing", "Documents", "build a PowerPoint briefing from your notes",
             "/briefing from notes.docx, five slides", r"pptx?|powerpoint|slides?|decks?|briefings?|presentations?",
             ("/briefing", "write_pptx"), "briefing"),
     Feature("template", "Documents", "fill in a Word template, formatting kept",
-            "Fill in leave_template.docx for next week", r"templates?|forms?", ("fill_docx_template",)),
+            "Fill in a Word template", r"templates?|forms?", ("fill_docx_template",)),
     Feature("excel", "Documents", "change a spreadsheet or tracker in place",
             "Mark row 4 complete in status.xlsx", r"xlsx?|excel|spreadsheets?|workbooks?",
             ("update_excel", "insert_tracker_row", "update_tracker_row")),
@@ -170,7 +170,8 @@ def offer_tip(state: dict, request: str) -> bool:
     _TIPS["given"] = True
     _learn_features([feature.key], "told")
     more = "\nA tip like this shows once, when it fits. /tips lists them all; /tips off stops them." if first else ""
-    core.term.console.print(Padding(f"[dim]Tip: {escape(_tip_line(feature))}{more}[/dim]", (0, 2)))
+    if not (ui.view.SCREEN is not None and ui.view.SCREEN.show_card("tip", {"text": _tip_line(feature)})):   # the window: one line, with a link that stops tips
+        core.term.console.print(Padding(f"[dim]Tip: {escape(_tip_line(feature))}{more}[/dim]", (0, 2)))
     # The model did not write the tip, and "yes, do that" must still mean something to it
     told = f'Under your last reply the user was shown this tip: "{_tip_line(feature)}"'
     state["pending_note"] = (state.get("pending_note", "") + "\n" + told).strip()
@@ -402,6 +403,16 @@ AI_NOTICE = "Eustace is an AI. AI can make mistakes. Double check any important 
 START_POINTERS = "[cyan]/tips[/cyan] [dim]shows what Eustace can do ·[/dim] [cyan]/help[/cyan] [dim]lists commands and keys[/dim]"
 
 
+def _buttons() -> bool:
+    """Whether the view has buttons for what the other views type a command for (Eustace's own window)."""
+    return bool(getattr(ui.view.SCREEN, "cards", False))
+
+
+def start_pointers() -> str:
+    """Where to look next, under the greeting: the commands in a view that is typed into, the buttons in the window."""
+    return "[dim]Help, under More, shows what Eustace can do[/dim]" if _buttons() else START_POINTERS
+
+
 def _print_opening() -> None:
     """What an empty conversation shows: the start screen, or the plain prompt's few lines."""
     ui.startscreen._print_where_things_stand() if ui.view.SCREEN is None else ui.startscreen._print_start_screen()
@@ -412,6 +423,9 @@ def _last_conversation_line() -> str:
     sessions = agent.sessions.resumable_sessions()
     if not sessions:
         return ""
+    if _buttons():
+        return (f"[dim]Last conversation:[/dim] {escape(ui.startscreen._session_title(sessions[0]))} "
+                f"[dim]({escape(ui.startscreen._session_when(sessions[0]))}). Earlier conversations, above, picks it up.[/dim]")
     # the command first: a narrow window cuts the row short at its end
     return (f"[cyan]/resume[/cyan] [dim]goes back to[/dim] {escape(ui.startscreen._session_title(sessions[0]))} "
             f"[dim]({escape(ui.startscreen._session_when(sessions[0]))})[/dim]")

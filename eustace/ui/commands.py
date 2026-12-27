@@ -92,7 +92,8 @@ def _read_user_input(messages: list[dict], prefill: str = "") -> str:
     security.checkpoints._TURN["tokens"] = _estimate_tokens(messages)   # the top row's size; every change to the conversation ends here
     if ui.view.SCREEN is not None:
         text = ui.view.SCREEN.read_input(prefill)
-        _show_user_message(text, f"{datetime.now():%H:%M}")
+        if not ui.view.SCREEN.take_unshown():   # a button's command was not typed, so it is not shown as typed
+            _show_user_message(text, f"{datetime.now():%H:%M}")
         return text
     badge = ("[bold red]ADMIN[/bold red] " if security.permissions.ELEVATED else "") + ("[bold yellow]AUTO[/bold yellow] " if security.permissions.PERMISSION_MODE == "auto" else "")
     core.term.console.print(f"\n{badge}[bold cyan]>[/bold cyan] ", end="")
@@ -382,6 +383,7 @@ PROJECT_USAGE = (
     "/project 2                 work in project 2 (a few words of its name do too): Eustace moves to its folder\n"
     "/project folder            the folders your projects are kept in\n"
     "/project folder <folder>   add one: each folder inside it that has a project record is a project\n"
+    "/project folder choose     add one by pointing at it in Windows' folder box\n"
     "/project folder remove 1   stop looking in one\n"
     "/project setup             have Eustace make this folder's record from its tracker workbook\n"
     "/project rename            rename records still called _project.md to PROJECT.md"
@@ -389,10 +391,57 @@ PROJECT_USAGE = (
 OLD_NAMES_KEY = "old_record_names"   # config.json: "keep" once the user has said no to renaming old records
 
 
+def _choose_folder(title: str) -> str | None:
+    """Windows' own "Browse For Folder" box, for a folder chosen by pointing instead of typing its path. Shown
+    through the Windows library itself (shell32, by ctypes): no PowerShell, which a managed PC may hold to its
+    constrained mode, and nothing that is not part of Windows. The folder's full path, "" when the box was
+    closed without a choice, None when the box could not be shown at all (the caller then asks for the path)."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class BrowseInfo(ctypes.Structure):
+            _fields_ = [("hwndOwner", wintypes.HWND), ("pidlRoot", ctypes.c_void_p), ("pszDisplayName", wintypes.LPWSTR),
+                        ("lpszTitle", wintypes.LPCWSTR), ("ulFlags", wintypes.UINT), ("lpfn", ctypes.c_void_p),
+                        ("lParam", wintypes.LPARAM), ("iImage", ctypes.c_int)]
+
+        shell32, ole32, user32 = ctypes.WinDLL("shell32"), ctypes.WinDLL("ole32"), ctypes.WinDLL("user32")
+        shell32.SHBrowseForFolderW.restype = ctypes.c_void_p
+        shell32.SHBrowseForFolderW.argtypes = [ctypes.POINTER(BrowseInfo)]
+        shell32.SHGetPathFromIDListW.argtypes = [ctypes.c_void_p, wintypes.LPWSTR]
+        ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        name = ctypes.create_unicode_buffer(260)
+        # BIF_RETURNONLYFSDIRS: folders on a disk only. The box belongs to the window in front (Eustace's own, whose
+        # button was just clicked), so it opens over it and not behind.
+        info = BrowseInfo(user32.GetForegroundWindow(), None, ctypes.cast(name, wintypes.LPWSTR), title, 0x0001, None, 0, 0)
+        chosen = shell32.SHBrowseForFolderW(ctypes.byref(info))
+        if not chosen:
+            return ""
+        try:
+            path = ctypes.create_unicode_buffer(32768)
+            return path.value if shell32.SHGetPathFromIDListW(chosen, path) else ""
+        finally:
+            ole32.CoTaskMemFree(chosen)
+    except Exception as e:
+        security.paths.log_event("folder_box_failed", error=f"{type(e).__name__}: {e}"[:200])
+        return None
+
+
 def _project_folders(arg: str) -> None:
-    """/project folder: lists, adds to or takes from the folders the user's projects are kept in."""
+    """/project folder: lists, adds to or takes from the folders the user's projects are kept in. /project folder
+    choose shows Windows' folder box to point at one (the window's "Choose your projects folder" button)."""
     kept = agent.projects.projects_folders()
     word, _, rest = arg.strip().partition(" ")
+    if word.lower() == "choose" and not rest.strip():
+        picked = _choose_folder("Choose the folder your project folders are in")
+        if picked is None:
+            core.term.console.print("  [yellow]Windows could not show its folder box here.[/yellow] [dim]Type the folder instead, in the conversation: /project folder <folder>[/dim]")
+            return
+        if not picked:
+            core.term.console.print("  [dim]No folder chosen. Nothing was changed.[/dim]")
+            return
+        arg = f'"{picked}"'
     if word.lower() == "remove":
         if not rest.strip().isdigit() or not 1 <= int(rest) <= len(kept):
             core.term.console.print("  [dim yellow]Usage: /project folder remove <number> (/project folder lists them)[/dim yellow]")
@@ -551,7 +600,7 @@ def _cmd_projects(state: dict, arg: str) -> None:
         return None
     if rows:
         wide = core.term.console.width >= BOARD_WIDE      # a narrow window keeps the columns that say what to do
-        titles = (" #", "Project", "Status", *("Open",) * wide, "Look at", "Next date", *("Unfiled", "Chats") * wide)
+        titles = (" #", "Project", "Status", *("Open",) * wide, "Look at", "Next date", *("To file", "Chats") * wide)
         cells = []
         for r in rows:
             name = _shown(r["name"]) + (" [cyan](here)[/cyan]" if r["here"] else "")
@@ -625,7 +674,7 @@ def _cmd_today(state: dict, arg: str) -> None:
         for line in found["meetings"]:
             core.term.console.print(f"    {escape(line)}", no_wrap=True, overflow="ellipsis")
     if found["unfiled"]:
-        core.term.console.print("  [bold]Unfiled[/bold] [dim]" + ", ".join(f"{_plural(n, 'file')} in {_shown(name)}" for name, n in found["unfiled"]) + "[/dim]",
+        core.term.console.print("  [bold]To file[/bold] [dim]" + ", ".join(f"{_plural(n, 'file')} in {_shown(name)}" for name, n in found["unfiled"]) + "[/dim]",
                                 no_wrap=True, overflow="ellipsis")
     for name, why in found["problems"]:
         core.term.console.print(f"  [yellow]{_shown(name)}:[/yellow] [dim]{escape(why)}[/dim]", no_wrap=True, overflow="ellipsis")
@@ -677,7 +726,7 @@ def _project_page(folder: str) -> bool:
                 rows.append((when, escape(f"Step {s['n']}, {s['name']}"), f"[dim]{escape(s['owner'])}[/dim]"))
             core.term.console.print(_fitted(rows, 1, right=(0,), caps={2: quarter}, indent=6))
         if d["unfiled"]:
-            core.term.console.print(f"    [bold]Unfiled[/bold] [dim]({len(d['unfiled'])}, /file files them) " + escape(", ".join(d["unfiled"][:5]))
+            core.term.console.print(f"    [bold]To file[/bold] [dim]({len(d['unfiled'])}, /file files them) " + escape(", ".join(d["unfiled"][:5]))
                                     + (f", and {len(d['unfiled']) - 5} more" if len(d["unfiled"]) > 5 else "") + "[/dim]", no_wrap=True, overflow="ellipsis")
         if d["notes"]:
             core.term.console.print(f"    [bold]Notes[/bold] [dim]({len(d['notes'])}; /notes lists them, /notes remove <number> drops one)[/dim]")
@@ -807,8 +856,8 @@ def _cmd_file(state: dict, arg: str) -> str | None:
     if not folder:
         waiting = [(r["number"], r["name"], r["unfiled"]) for r in agent.board.board()["rows"] if r.get("unfiled")]
         for number, name, count in waiting:
-            core.term.console.print(f"  [bold]{number or '-'}.[/bold] {_shown(name)}  [dim]{_plural(count, 'unfiled file')}[/dim]")
-        core.term.console.print("  [dim]This folder is in no project. /project and a number works in one; /file then lists its unfiled files.[/dim]"
+            core.term.console.print(f"  [bold]{number or '-'}.[/bold] {_shown(name)}  [dim]{_plural(count, 'file') + ' to file'}[/dim]")
+        core.term.console.print("  [dim]This folder is in no project. /project and a number works in one; /file then lists its files to file.[/dim]"
                                 if waiting or agent.projects.projects_folders() else "  [dim]This folder is in no project. /project help says how projects are found.[/dim]")
         return None
     names = agent.filing.unfiled(folder)
@@ -820,7 +869,7 @@ def _cmd_file(state: dict, arg: str) -> str | None:
         if not names:
             core.term.console.print(f"  [dim]Nothing to file in {project}: its record mentions every loose file in the folder.[/dim]")
             return None
-        core.term.console.print(f"[bold cyan]Unfiled in {project}[/bold cyan] [dim]({len(names)}; /file and a number has Eustace file one, /file help has the rest)[/dim]")
+        core.term.console.print(f"[bold cyan]To file in {project}[/bold cyan] [dim]({len(names)}; /file and a number has Eustace file one, /file help has the rest)[/dim]")
         for n, name in enumerate(names, start=1):
             core.term.console.print(f"  [bold]{n}.[/bold] {_shown(name)}", no_wrap=True, overflow="ellipsis")
         return None
@@ -841,7 +890,7 @@ def _cmd_file(state: dict, arg: str) -> str | None:
                                 f"  [green]✓[/green] No longer listed: [dim]{_shown(names[number - 1])}[/dim]. [dim]Its row in the record's "
                                 f"{toolset.project.PF_IGNORED} table says so; delete the row to list it again.[/dim]")
         return None
-    core.term.console.print(f"  [dim yellow]There is no unfiled file {_shown(picked)} here.[/dim yellow]" if all(w.isdigit() for w in words[-1:]) and words[:-1] in ([], ["ignore"])
+    core.term.console.print(f"  [dim yellow]There is no file to file named {_shown(picked)} here.[/dim yellow]" if all(w.isdigit() for w in words[-1:]) and words[:-1] in ([], ["ignore"])
                             else "  [dim yellow]Nothing is unfiled here.[/dim yellow]" if words == ["all"] else escape(FILE_USAGE))
     return None
 
@@ -1390,8 +1439,8 @@ def _pick_session() -> dict | None:
     not in it. Returns the chosen one, or None."""
     saved = agent.sessions.resumable_sessions()
     if not saved:
-        core.term.console.print("[dim yellow]No saved sessions yet.[/dim yellow]" if not agent.sessions.list_saved_sessions() else
-                      "[dim yellow]No earlier session to resume.[/dim yellow]")
+        core.term.console.print("[dim yellow]No saved conversations yet.[/dim yellow]" if not agent.sessions.list_saved_sessions() else
+                      "[dim yellow]No earlier conversation to pick up.[/dim yellow]")
         return None
     picked = ui.widgets._ask_menu("Resume which conversation?", [(str(n), _session_line(item)) for n, item in enumerate(saved)],
                        index=0, notes={str(n): _session_note(item) for n, item in enumerate(saved)})
@@ -1496,7 +1545,7 @@ def _cmd_sessions(state: dict, arg: str) -> None:
         return _cmd_resume(state, "")
     saved = agent.sessions.resumable_sessions()
     if not saved:
-        core.term.console.print("[dim yellow]No saved sessions yet.[/dim yellow]")
+        core.term.console.print("[dim yellow]No saved conversations yet.[/dim yellow]")
         return
     core.term.console.print("[bold cyan]Saved conversations[/bold cyan] [dim](type /resume and a number)[/dim]")
     for idx, item in enumerate(saved, start=1):
@@ -1577,7 +1626,7 @@ def _cmd_new(state: dict, arg: str) -> None:
     _open_conversation(state, [{"role": "system", "content": agent.trim.build_system_prompt()}])
     _clear_view(started=False)
     ui.tips._print_opening()
-    core.term.console.print("  [dim cyan]✓ New conversation." + (" The one before is saved: type /resume to go back to it." if had else "")
+    core.term.console.print("  [dim cyan]✓ New conversation." + ((" The one before is saved: Earlier conversations, above, lists it." if ui.tips._buttons() else " The one before is saved: type /resume to go back to it.") if had else "")
                   + "[/dim cyan]")
 
 
