@@ -77,17 +77,39 @@ class GridTests(unittest.TestCase):
                 self.assertEqual({len(row) for row in rows}, {len(rows[0])})
                 self.assertLessEqual(set("".join(rows)), set("#og."))
 
-    def test_each_icon_size_is_its_own_drawing_and_the_largest_is_the_cat_four_times(self):
+    def test_every_size_windows_asks_for_has_its_own_picture_and_none_is_scaled_by_a_fraction(self):
+        self.assertEqual(logo.ICON_SIZES, (16, 20, 24, 30, 32, 36, 40, 48, 60, 64, 72, 96, 256))
         for size in logo.ICON_SIZES:
             rows = logo.icon(size)
             self.assertEqual((len(rows), len(rows[0])), (size, size))
             self.assertEqual({rows[0][0], rows[0][-1], rows[-1][0], rows[-1][-1]}, {"."}, "a tile's corners are cut")
         self.assertEqual(logo.icon(256), logo.scaled(logo.icon(64), 4))
+        self.assertEqual(logo.icon(96), logo.scaled(logo.icon(48), 2))
         self.assertEqual(logo.scaled(("#o", ".g"), 2), ["##oo", "##oo", "..gg", "..gg"])
-        for small, large in ((16, 24), (24, 32), (32, 48), (48, 64)):   # none is another one made bigger
-            self.assertNotEqual(logo.scaled(logo.icon(small), 2)[:large], logo.icon(large)[:large])
-        self.assertIn("g", "".join(logo.icon(16)), "the 16 pixel bow tie makes its step with a grey pixel")
-        self.assertNotIn("g", "".join("".join(logo.icon(size)) for size in logo.ICON_SIZES[1:]))
+        for small, large in ((16, 24), (24, 32), (32, 48)):   # no head is another one made bigger
+            self.assertNotEqual(logo.scaled(logo.head(small), 2)[:large], logo.head(large)[:large])
+        self.assertIn("g", "".join(logo.head(16)), "the 16 pixel bow tie makes its step with a grey pixel")
+        self.assertNotIn("g", "".join("".join(logo.icon(size)) for size in logo.ICON_SIZES if size >= 24))
+        self.assertRaises(ValueError, logo.head, 12)
+
+    def test_the_icon_is_the_head_below_48_pixels_and_the_sitting_cat_from_there_up(self):
+        # 48 pixels is the desktop's size at 100 percent, and the desktop shows the cat
+        inside = lambda art, rows, k=1: any(
+            all(rows[top + y][left + x] == ch for y, row in enumerate(logo.scaled(art, k)) for x, ch in enumerate(row) if ch != ".")
+            for top in range(len(rows) - len(art) * k + 1) for left in range(len(rows[0]) - len(art[0]) * k + 1))
+        for size in logo.ICON_SIZES:
+            with self.subTest(size=size):
+                cat = inside(logo.CAT, logo.icon(size), 4 if size == 256 else 2 if size == 96 else 1) if size >= 48 else False
+                self.assertEqual(cat, size >= 48)
+                if size < 48:
+                    self.assertEqual(logo.icon(size), logo.head(size))
+        framed = lambda rows: set(rows[0].strip(".")) == {"#"} and set(rows[-1].strip(".")) == {"#"}
+        self.assertEqual({size: framed(logo.icon(size)) for size in logo.ICON_SIZES if size != 256},
+                         {16: False, 20: True, 24: True, 30: True, 32: True, 36: True, 40: True, 48: False, 60: True, 64: True, 72: True, 96: False})
+        # a size between two drawings is the smaller drawing with more room, never a resized one
+        for size, drawn in ((20, 16), (30, 24), (36, 32), (40, 32)):
+            self.assertEqual(sum(row.count("#") for row in logo.head(size)) - sum(row.count("#") for row in logo.tile(size)),
+                             sum(row.count("#") for row in logo.head(drawn)) - sum(row.count("#") for row in logo.tile(drawn, drawn >= 20)), (size, drawn))
 
     def test_the_name_is_seven_letters_one_pixel_apart(self):
         self.assertEqual((len(logo.NAME[0]), len(logo.NAME)), (33, 7))
@@ -138,7 +160,7 @@ class IconFileTests(unittest.TestCase):
             if picture.getpixel((x + len(rows[0]) // 2, y)) == rows[0][len(rows[0]) // 2] and picture.getpixel((x + 2, y + len(rows) // 2)) == rows[len(rows) // 2][2])
         self.assertTrue(found(page.crop((0, 0, art["PANEL"], 312)), on_white(logo.icon(64), 2)), "the cat, each pixel two by two")
         self.assertTrue(found(page.crop((0, 0, art["PANEL"], 312)), on_white(logo.NAME, 4)), "the name, each pixel four by four")
-        self.assertTrue(found(strip.crop((400, 0, 493, 58)), on_white(logo.icon(48), 1)), "the head as drawn for 48 pixels")
+        self.assertTrue(found(strip.crop((400, 0, 493, 58)), on_white(logo.head(48), 1)), "the head as drawn for 48 pixels")
         self.assertEqual({page.getpixel((x, y)) for x in range(art["PANEL"] + 1, 493, 7) for y in range(0, 312, 7)}, {white})
 
 
@@ -230,7 +252,7 @@ class StartTests(unittest.TestCase):
 class PageTests(unittest.TestCase):
     def test_the_page_draws_from_the_grids(self):
         held = json.loads(re.search(r"^const LOGO = (\{.*\});$", wv.PAGE, re.M).group(1))
-        self.assertEqual(held["icons"], {str(size): logo.icon(size) for size in (16, 24, 32, 48)})
+        self.assertEqual(held["icons"], {str(size): logo.head(size) for size in (16, 24, 32, 48)})
         self.assertEqual(held["poses"], logo.poses())
         self.assertEqual(held["name"], list(logo.NAME))
         self.assertEqual([tuple(step) for step in held["cat"]], list(logo.CAT_STEPS))

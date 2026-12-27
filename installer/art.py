@@ -5,7 +5,7 @@ the others (the head). Run by installer/build.py with the Python it has just fil
     python installer/art.py out_folder
 
 The logo is pixel art, so nothing here is resized except by a whole number: the panel takes the icon's 64 pixel
-drawing at twice its size and the strip takes the 48 pixel one as it is. A smooth resize of the largest picture,
+drawing at twice its size and the strip takes the head as drawn for 48 pixels. A smooth resize of the largest picture,
 which is what a photograph would get, turns the cat's pixels to a blur.
 
 The sizes are the ones Windows Installer's pages are drawn for; text is laid over the white part in black."""
@@ -35,7 +35,7 @@ def main(out: str) -> None:
     page.save(os.path.join(out, "dialog.bmp"))
 
     strip = Image.new("RGB", STRIP, "white")
-    head = picture(logo["icon"](HEAD), 1)
+    head = picture(logo["head"](HEAD), 1)
     strip.paste(head, (STRIP[0] - HEAD - 8, (STRIP[1] - HEAD) // 2), head)
     strip.save(os.path.join(out, "banner.bmp"))
 

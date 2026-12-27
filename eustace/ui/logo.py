@@ -5,8 +5,9 @@ bow tie that turns while Eustace works, and the short animation when Eustace sta
 
 A grid is a tuple of rows, one character to a pixel: '#' black, 'o' white, 'g' grey, '.' nothing. Pixel art
 survives only when a pixel of the drawing is a whole number of pixels on the screen, so nothing here is ever
-scaled by anything but a whole number, and each icon size has its own drawing instead of a shrunk copy of the
-largest: the sitting cat needs 64 pixels, and below that the head alone is shown.
+scaled by anything but a whole number, and each icon size has its own picture instead of a shrunk copy of the
+largest: the sitting cat is 48 pixels high, so it is the icon from 48 pixels up (the desktop's sizes), and below
+that the head alone is shown (the taskbar's and the title bar's sizes).
 
 This module is loaded with the window (eustace.LAZY_MODULES) and by the two build scripts, which run it as a
 file. It uses nothing of Eustace and nothing outside the standard library.
@@ -152,7 +153,10 @@ LETTERS = {
 }
 NAME = tuple(".".join(LETTERS[ch][y] for ch in "eustace") for y in range(7))   # 33 by 7
 
-ICON_SIZES = (16, 24, 32, 48, 64, 256)
+# The sizes Windows asks an icon file for at 100, 125, 150 and 200 percent: 16, 20, 24 and 32 for a title bar,
+# 24, 30, 36 and 48 for the taskbar, 32, 40, 48 and 64 for Start, 48, 60, 72 and 96 for the desktop. A size
+# that is missing is made by Windows from a larger one with smoothing, which blurs pixel art.
+ICON_SIZES = (16, 20, 24, 30, 32, 36, 40, 48, 60, 64, 72, 96, 256)
 
 
 def scaled(rows, k: int) -> list:
@@ -191,19 +195,31 @@ def on_tile(art, n: int, frame: bool = True) -> list:
     return ["".join(row) for row in rows]
 
 
-def icon(size: int) -> list:
-    """The picture for one size of the icon, size by size. 256 is the 64 drawing with each pixel four times."""
-    if size == 16:
-        return on_tile(stacked(HEAD, 1, BOW_16), 16, frame=False)   # a frame would take two of sixteen columns
-    if size == 24:
-        return on_tile(stacked(HEAD_WHISKERS, 1, BOW_24), 24)
-    if size == 32:
-        return on_tile(stacked(scaled(HEAD, 2), 1, BOW_32), 32)
-    if size == 48:
-        return on_tile(stacked(scaled(HEAD, 3), 2, BOW_48), 48)
-    if size % 64:
+def head(size: int) -> list:
+    """The head on its tile, for a place `size` pixels square: drawn for 16, 24, 32 and 48, and for a size
+    between two of those the smaller one's drawing with more room around it."""
+    if size < 16:
         raise ValueError(f"no drawing for {size} pixels")
-    return scaled(on_tile(CAT, 64), size // 64)
+    if size < 24:
+        return on_tile(stacked(HEAD, 1, BOW_16), size, frame=size >= 20)   # at 16 a frame would take two of sixteen columns
+    if size < 32:
+        return on_tile(stacked(HEAD_WHISKERS, 1, BOW_24), size)
+    if size < 48:
+        return on_tile(stacked(scaled(HEAD, 2), 1, BOW_32), size)
+    return on_tile(stacked(scaled(HEAD, 3), 2, BOW_48), size)
+
+
+def icon(size: int) -> list:
+    """The picture for one size of the icon: the head below 48 pixels, the sitting cat from there up. At 48 (and
+    at 96, the same with each pixel twice) the cat is as high as the tile, so the tile has no line around it;
+    256 is the 64 picture with each pixel four times."""
+    if size < 48:
+        return head(size)
+    if size % 64 == 0:
+        return scaled(on_tile(CAT, 64), size // 64)
+    if size % 48 == 0:
+        return scaled(on_tile(CAT, 48, frame=False), size // 48)
+    return on_tile(CAT, size)
 
 
 # ---- the animation when Eustace starts: the cat lifts a front paw, licks it, and winks -----------------
@@ -275,7 +291,7 @@ FRAME_SECONDS = 0.05
 # (pose, frames): the cat sits, lifts the paw, licks twice, puts it down, winks.
 CAT_STEPS = (("sit", 2), ("lift", 1), ("lick_a", 2), ("lick_b", 2), ("lick_a", 2), ("lick_b", 2), ("lift", 1), ("sit", 2), ("wink", 4), ("sit", 1))
 # Then the tile shrinks on its way to the top row's corner, a frame each: the cat at 2 and at 1 times, then the
-# head's own drawings (drawing size, times). The last one is the size that stays in the top row.
+# head's own drawings, head() (drawing size, times). The last one is the size that stays in the top row.
 SHRINK_STEPS = ((64, 2), (64, 1), (48, 1), (32, 1), (24, 1))
 NAME_STEPS = (6, 13, 20, 27, 33)   # columns of the name shown, a frame each
 SECONDS = (sum(n for _, n in CAT_STEPS) + len(SHRINK_STEPS) + len(NAME_STEPS)) * FRAME_SECONDS

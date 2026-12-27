@@ -288,7 +288,7 @@ def _bow_frames() -> list:
 def _page_logo() -> str:
     """The pictures the page draws, as its LOGO constant."""
     logo = ui.logo
-    return json.dumps({"icons": {size: logo.icon(size) for size in (16, 24, 32, 48)}, "name": logo.NAME, "poses": logo.poses(),
+    return json.dumps({"icons": {size: logo.head(size) for size in (16, 24, 32, 48)}, "name": logo.NAME, "poses": logo.poses(),
                        "cat": logo.CAT_STEPS, "shrink": logo.SHRINK_STEPS, "typed": logo.NAME_STEPS, "seconds": logo.FRAME_SECONDS,
                        "bow": _bow_frames(), "bow_seconds": ui.star.STAR_FRAME_SECONDS}, separators=(",", ":"))
 
