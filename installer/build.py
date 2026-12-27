@@ -138,13 +138,15 @@ def wix(payload: str, out: str, version: str, product: str) -> str:
     # every file of the folder becomes a part of the installer: -ag lets WiX number them, the same from build to build
     run(os.path.join(tools, "heat.exe"), "dir", payload, "-nologo", "-cg", "Payload", "-dr", "INSTALLDIR", "-srd", "-ag",
         "-sfrag", "-sreg", "-scom", "-var", "var.Payload", "-out", harvest)
-    defines = [f"-dPayload={payload}", f"-dVersion={version}", f"-dProductCode={product}",
-               f"-dIcon={os.path.join(REPO, 'fonts', 'eustace.ico')}"]
+    icon = os.path.join(REPO, "fonts", "eustace.ico")
+    # the pictures on the pages, drawn from the icon by the Python just filled (it has Pillow). -B: it writes nothing there
+    run(os.path.join(payload, "python.exe"), "-B", "-P", os.path.join(HERE, "art.py"), icon, work)
+    defines = [f"-dPayload={payload}", f"-dVersion={version}", f"-dProductCode={product}", f"-dIcon={icon}", f"-dArt={work}"]
     run(os.path.join(tools, "candle.exe"), "-nologo", "-arch", "x64", *defines, "-ext", "WixUIExtension",
         "-out", work + os.sep, os.path.join(HERE, "eustace.wxs"), harvest)
     # ICE38, ICE64, ICE91: advice for a per-machine install that puts files in a user's profile. This one is for
     # one account only (InstallScope perUser), where the profile is the right place and those do not apply.
-    run(os.path.join(tools, "light.exe"), "-nologo", "-ext", "WixUIExtension", "-cultures:en-us",
+    run(os.path.join(tools, "light.exe"), "-nologo", "-ext", "WixUIExtension", "-cultures:en-us", "-loc", os.path.join(HERE, "en-us.wxl"),
         "-sice:ICE38", "-sice:ICE64", "-sice:ICE91", "-out", msi,
         os.path.join(work, "eustace.wixobj"), os.path.join(work, "payload.wixobj"))
     return msi

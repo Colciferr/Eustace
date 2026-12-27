@@ -80,6 +80,8 @@
     </InstallExecuteSequence>
 
     <!-- The pages: Welcome, Ready, Progress, Finished. This is WiX's "Minimal" set without its license page. -->
+    <WixVariable Id="WixUIDialogBmp" Value="$(var.Art)\dialog.bmp" />
+    <WixVariable Id="WixUIBannerBmp" Value="$(var.Art)\banner.bmp" />
     <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Start Eustace now" />
     <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
     <UI Id="EustaceUI">
