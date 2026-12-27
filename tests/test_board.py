@@ -22,7 +22,7 @@ tracker: {name} Tracker.xlsx
 | Sponsor | Facilities |
 
 ## Action Tracker
-| ID | Task | Ball In Whose Court? | POC | Suspense | Status | Opened |
+| ID | Task | Action Owner | POC | Suspense | Status | Opened |
 | --- | --- | --- | --- | --- | --- | --- |
 | A-01 | Get the quote | Vendor | J. Doe | 2026-11-16 | Open | 2026-11-02 |
 | A-02 | Sign the scope | Me | | 2026-12-07 | Open | 2026-12-01 |
@@ -198,7 +198,7 @@ class TodayTests(BoardCase):
 
     def test_the_edges_of_the_week(self):
         rows = "".join(f"| B-{n:02d} | Day {n} | Me | | {DAY + dt.timedelta(days=n)} | Open | 2026-12-01 |\n" for n in (-1, 0, 1, 7, 8))
-        make_project(self.kept, "Alpha", text="---\nproject: {name}\n---\n\n## Action Tracker\n| ID | Task | Ball In Whose Court? | POC | Suspense | Status | Opened |\n"
+        make_project(self.kept, "Alpha", text="---\nproject: {name}\n---\n\n## Action Tracker\n| ID | Task | Action Owner | POC | Suspense | Status | Opened |\n"
                                               "| --- | --- | --- | --- | --- | --- | --- |\n" + rows)
         found = agent.board.today(DAY, meetings=False)
         self.assertEqual(what(found["overdue"]), ["B--1 Day -1"])

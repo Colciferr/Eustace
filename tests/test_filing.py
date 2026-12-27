@@ -23,7 +23,7 @@ project: {name}
 | Work order | WO 88123 |
 
 ## Action Tracker
-| ID | Task | Ball In Whose Court? | POC | Suspense | Status |
+| ID | Task | Action Owner | POC | Suspense | Status |
 | --- | --- | --- | --- | --- | --- |
 | A-01 | Install the circuit | CE | Mr. Greer (CE shop) | 2026-12-01 | Open |
 | A-02 | Sign the scope | Me | | 2026-12-20 | Open |

@@ -18,7 +18,7 @@ project: {name}
 ---
 
 ## Action Tracker
-| ID | Task | Ball In Whose Court? | POC | Suspense | Status |
+| ID | Task | Action Owner | POC | Suspense | Status |
 | --- | --- | --- | --- | --- | --- |
 | A-01 | Get the quote | Vendor | J. Doe | 2026-12-01 | Open |
 | A-02 | Sign the scope | Me | | 2026-12-20 | Open |

@@ -212,7 +212,7 @@ class ChangeTests(ProjectCase):
     def test_one_call_changes_the_record_and_the_tracker_together(self):
         self.start()
         result = toolset.project.update_project("proj", [
-            {"table": "Action Tracker", "values": {"Action ID": "A-02", "Status": "Closed", "Ball In Whose Court?": "CLOSED"}},
+            {"table": "Action Tracker", "values": {"Action ID": "A-02", "Status": "Closed", "Action Owner": "CLOSED"}},
             {"table": "Action Tracker", "values": {"Action ID": "A-04", "Task": "Book outage window", "Target/Suspense": "2026-12-15"}},
             {"table": "Timeline & History", "values": {"Date": "15 Nov 2026", "Milestone / Event": "CE meeting", "Details / Impact": "Permit | agreed"}},
             {"table": "Overview", "find": {"Field": "Latest Update (2026-11-20)"}, "values": {"Field": "Latest Update (2026-12-07)", "Value": "Permit agreed"}},
@@ -247,7 +247,7 @@ class ChangeTests(ProjectCase):
         before = (record(), book_bytes())
         for wanted, call in {
             "no table named 'Risks'. Tables: Overview; Action Tracker": lambda: toolset.project.update_project("proj", [{"table": "Risks", "values": {"Risk": "x"}}]),
-            "'Action Tracker' has no column 'Owner'. Its columns: Action ID | Ball In Whose Court?": lambda: toolset.project.update_project("proj", [{"table": "Action Tracker", "values": {"Action ID": "A-01", "Owner": "me"}}]),
+            "'Action Tracker' has no column 'Owner'. Its columns: Action ID | Action Owner": lambda: toolset.project.update_project("proj", [{"table": "Action Tracker", "values": {"Action ID": "A-01", "Owner": "me"}}]),
             "no row of 'Action Tracker' has 'Action ID' = 'A-09'. 'Action ID' holds: A-01; A-02; A-03": lambda: toolset.project.update_project("proj", [{"table": "Action Tracker", "find": {"Action ID": "A-09"}, "values": {"Status": "x"}}]),
             "2 rows of 'Action Tracker' have 'Status' = 'Open'": lambda: toolset.project.update_project("proj", [{"table": "Action Tracker", "find": {"Status": "Open"}, "values": {"Priority": "Low"}}]),
             "2 tables are named like 'Specs & Contacts'": lambda: toolset.project.update_project("proj", [{"table": "Specs & Contacts", "values": {"Item": "x"}}]),
@@ -286,7 +286,7 @@ class ChangeTests(ProjectCase):
         before = book_bytes()
         self.assertEqual({row[-1] for row in section("Action Tracker").values()}, {""})
         self.assertIn("| Status | Opened |", record())
-        toolset.project.update_project("proj", [{"table": "Action Tracker", "values": {"Action ID": "A-04", "Ball In Whose Court?": "WAITING ON INTERNAL", "Task": "Dig permit"}},
+        toolset.project.update_project("proj", [{"table": "Action Tracker", "values": {"Action ID": "A-04", "Action Owner": "WAITING ON INTERNAL", "Task": "Dig permit"}},
                                     {"table": "Action Tracker", "values": {"Action ID": "A-05", "Task": "Old ask", "Opened": "2026-11-02"}},
                                     {"table": "Action Tracker", "values": {"Action ID": "A-02", "Status": "Chased"}}])
         self.assertEqual([section("Action Tracker")[k][-1] for k in ("A-04", "A-05", "A-02")], ["2026-12-07", "2026-11-02", ""])
@@ -651,7 +651,7 @@ ACTIONS = [["A-04", "WAITING ON INTERNAL", "Confirm funding line", "Ms. Okafor",
 def write_record(folder, name, actions=ACTIONS, log_day="2026-12-03", schedule=SCHEDULE):
     os.makedirs(folder, exist_ok=True)
     tables = [toolset.project._PfTable("Overview", ["Field", "Value"], [["Status", "Waiting on funding"], ["Empty", ""]]),
-              toolset.project._PfTable("Action Tracker", ["Action ID", "Ball In Whose Court?", "Task", "Specific POC", "Opened", "Target/Suspense", "Status"], [list(r) for r in actions]),
+              toolset.project._PfTable("Action Tracker", ["Action ID", "Action Owner", "Task", "Specific POC", "Opened", "Target/Suspense", "Status"], [list(r) for r in actions]),
               toolset.project._PfTable("Timeline & History", ["Date", "Milestone / Event"], [["2026-09-08", "Requirement received"], [log_day, "Customer added six drops"], ["2027-01-01", "Planned, not yet"]])]
     if schedule:
         tables.append(toolset.project._PfTable("Schedule", ["Step", "Name", "Phase", "Owner", "Start", "End", "Done"], [list(r) for r in schedule]))
@@ -735,7 +735,7 @@ class StatusTests(unittest.TestCase):
     def test_the_record_is_checked_against_the_folder(self):
         os.makedirs(os.path.join("p", "01_Key_Docs"))
         tables = [toolset.project._PfTable("Specs", ["Item", "Detail"], [["Quote amount", "$46,750.00"], ["CE estimate", "about $1,800"], ["Ceiling", "$250K"], ["Fee", "$75.00"]]),
-                  toolset.project._PfTable("Action Tracker", ["Action ID", "Ball In Whose Court?", "Task", "Opened", "Target/Suspense", "Status", "Source"],
+                  toolset.project._PfTable("Action Tracker", ["Action ID", "Action Owner", "Task", "Opened", "Target/Suspense", "Status", "Source"],
                                [["A-1", "WAITING ON INTERNAL", "Circuit", "", "2026-12-20", "Open", "Email 2026-11-05"],
                                 ["A-2", "MY ACTION", "SOW", "2026-11-03", "2026-12-20", "Open", "logged call.txt"], ["A-3", "CLOSED", "Survey", "", "", "Done", ""]]),
                   toolset.project._PfTable("Timeline & History", ["Date", "Milestone / Event"], [["2026-09-14", "Kickoff"]]),
@@ -849,9 +849,34 @@ class StatusTests(unittest.TestCase):
         self.assertIn("The tracker workbook was saved after this record. Call update_project", toolset.project.project_status("proj"))
 
     def test_columns_are_found_by_their_words(self):
-        t = toolset.project._PfTable("x", ["Action ID", "Ball In Whose Court?", "Vendor", "Specific POC", "Target/Suspense", "Updated", "Start Date", "End"])
-        self.assertEqual([t.find("poc", "owner", "who"), t.find("who"), t.find("end", "finish"), t.find("date"), t.find("suspense", "due"), t.find("nope")],
+        t = toolset.project._PfTable("x", ["Action ID", "Action Owner", "Vendor", "Specific POC", "Target/Suspense", "Updated", "Start Date", "End"])
+        self.assertEqual([t.find("poc", "owner", "who"), t.find("owner"), t.find("end", "finish"), t.find("date"), t.find("suspense", "due"), t.find("nope")],
                          [3, 1, 7, 6, 4, None])
+
+    def test_the_action_owner_column_is_found_under_each_heading_it_has_had(self):
+        """A record written before the heading changed still says whose each action is, and which are closed."""
+        today = dt.date(2026, 12, 7)
+        for heading in ("Action Owner", "Awaiting Action From", "awaiting  action from", "Ball In Whose Court?"):
+            with self.subTest(heading):
+                actions = toolset.project._PfTable("Action Tracker", ["Action ID", heading, "Task", "Specific POC", "Opened", "Target/Suspense", "Status"],
+                                                   [list(r) for r in ACTIONS])
+                self.assertIs(toolset.project._pf_role([actions], toolset.project._PF_HOLDER), actions)
+                found = toolset.project._pf_facts({"project": "Alpha"}, [actions], today)["actions"]
+                self.assertEqual([(a["id"], a["mine"], a["holder"]) for a in found],
+                                 [("A-04", False, "WAITING ON INTERNAL"), ("A-05", True, "MY ACTION (PM)"), ("A-06", False, "WAITING ON INTERNAL")])
+        # a schedule's Owner column is not the action owner
+        schedule = toolset.project._PfTable("Schedule", ["Step", "Name", "Phase", "Owner", "Start", "End", "Done"], [list(r) for r in SCHEDULE])
+        self.assertIsNone(toolset.project._pf_role([schedule], toolset.project._PF_HOLDER))
+
+    def test_no_view_or_instruction_uses_the_old_heading(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        for folder, kinds in (("eustace", (".py",)), ("skills", (".md",))):
+            for where, _, names in os.walk(os.path.join(root, folder)):
+                for name in (n for n in names if n.endswith(kinds)):
+                    with open(os.path.join(where, name), encoding="utf-8") as f:
+                        for line in f:
+                            if "whose court" in line.lower() and "_PF_HOLDER" not in line and not line.lstrip().startswith("#"):
+                                self.fail(f"{name}: {line.strip()[:120]}")
 
 
 if __name__ == "__main__":

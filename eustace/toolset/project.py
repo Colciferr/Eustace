@@ -53,6 +53,9 @@ PF_CHECK_EXTS = (".msg", ".pdf", ".docx", ".txt", ".md", ".eml")   # the documen
 PF_CHECK_MAX_FILES, PF_CHECK_MAX_BYTES, PF_CHECK_DEPTH = 200, 20 * 1024 * 1024, 3
 _PF_NOT_DONE = ("", "-", "no", "n")                # what an unfinished step's Done cell holds
 _PF_OPENED = ("opened", "asked", "since", "requested")
+# The column that says who an action is awaiting action from. "court" is the heading older records gave it
+# ("Ball In Whose Court?"); those are read as they always were.
+_PF_HOLDER = ("action owner", "awaiting action", "court")
 _PF_OWN_TABLE_RE = re.compile(r"\b(critical path|dependenc(?:y|ies)|gantt)\b", re.I)   # tables a model invents for what Schedule holds
 _PF_MONEY_RE = re.compile(r"\$\s?(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{2})(?!\d))?")
 _PF_MONEY_NOT_RE = re.compile(r"\.?\d|\s?(?:[kmb]\b|thousand|million|billion)", re.I)   # $1.5M, $40K: not an exact figure
@@ -352,7 +355,7 @@ def _pf_apply(tables: list[_PfTable], changes: list[dict], create: bool, marks: 
                 added = table.col(PF_NOTES_HEADERS[1])
                 if added is not None and not row[added]:
                     row[added] = f"{_pf_today():%Y-%m-%d}"
-            opened = table.find(*_PF_OPENED) if table.find("court") is not None else None
+            opened = table.find(*_PF_OPENED) if table.find(*_PF_HOLDER) is not None else None
             if opened is not None and not row[opened]:          # waiting time is counted from the day an action is opened
                 row[opened] = f"{_pf_today():%Y-%m-%d}"
             days = [_pf_day(r[0]) for r in table.rows]
@@ -685,7 +688,7 @@ def update_project(path: str, changes: list[dict] | None = None, tracker: str = 
                 old, grids = toolset.tracker._xl_snapshot(wb), {ws.title: toolset.tracker._xl_rows(ws) for ws in wb.worksheets}
                 newer = before is not None and os.path.getmtime(source) >= os.path.getmtime(book_target)
                 file_changed, book_changed, fresh, added = _pf_take_in(wb, grids, tables, stamp, notes)
-                actions = _pf_role(tables, ("court",)) if before is None else None
+                actions = _pf_role(tables, _PF_HOLDER) if before is None else None
                 if actions and actions.find(*_PF_OPENED) is None:      # kept in the record only; waiting time is counted from it
                     actions.headers.append("Opened")
                     for row in actions.rows:
@@ -928,15 +931,15 @@ def _pf_facts(meta: dict, tables: list[_PfTable], today) -> dict:
     ago = lambda text: (today - _pf_day(text).date()).days if _pf_day(text) else None
 
     actions = []
-    t = _pf_role(tables, ("court",)) or _pf_role(tables, ("owner", "poc", "who", "assigned"), ("suspense", "due", "target"))
+    t = _pf_role(tables, _PF_HOLDER) or _pf_role(tables, ("owner", "poc", "who", "assigned"), ("suspense", "due", "target"))
     if t:
-        court, who, task = t.find("court"), t.find("poc", "contact", "owner", "who", "assigned"), t.find("task", "action item", "what", "description")
+        holder, who, task = t.find(*_PF_HOLDER), t.find("poc", "contact", "owner", "who", "assigned"), t.find("task", "action item", "what", "description")
         opened, due, status = t.find(*_PF_OPENED), t.find("suspense", "due", "target"), t.find("status")
         for row in t.rows:
-            if _PF_CLOSED_RE.search(cell(row, court) + " " + cell(row, status)):
+            if _PF_CLOSED_RE.search(cell(row, holder) + " " + cell(row, status)):
                 continue
             late = ago(cell(row, due))
-            actions.append({"id": row[0], "mine": bool(_PF_MINE_RE.search(cell(row, court))), "court": cell(row, court),
+            actions.append({"id": row[0], "mine": bool(_PF_MINE_RE.search(cell(row, holder))), "holder": cell(row, holder),
                             "who": cell(row, who), "task": cell(row, task if task is not None else (1 if len(row) > 1 else 0)),
                             "due": cell(row, due), "waiting": ago(cell(row, opened)), "overdue": max(late or 0, 0)})
 
@@ -1008,7 +1011,7 @@ def _pf_show_summary(f: dict) -> list[str]:
         text = f"{len(acts)} open: {mine} yours, {len(acts) - mine} with others, {late} overdue"
         longest = max((a for a in acts if not a["mine"] and a["waiting"] is not None), key=lambda a: a["waiting"], default=None)
         if longest:
-            text += f". Longest wait: {longest['who'] or longest['court']}, {_pf_days(longest['waiting'])} ({longest['id']})"
+            text += f". Longest wait: {longest['who'] or longest['holder']}, {_pf_days(longest['waiting'])} ({longest['id']})"
         line("Actions", text)
     if f["last"]:
         line("Last log", f"{f['last'][0]:%Y-%m-%d} ({_pf_days(f['idle'])} ago): {f['last'][1]}")
@@ -1020,19 +1023,19 @@ def _pf_show_summary(f: dict) -> list[str]:
 
 
 def _pf_show_actions(f: dict) -> list[str]:
-    """Prints the open actions by whose court they are in, longest wait first, and returns them as plain lines."""
+    """Prints the open actions by action owner, longest wait first, and returns them as plain lines."""
     acts = sorted(f["actions"], key=lambda a: (not a["mine"], -(a["waiting"] if a["waiting"] is not None else a["overdue"]), a["id"]))
     if not acts:
         core.term.console.print(f"[dim]{escape(f['name'])}: no open actions.[/dim]")
         return [f"{f['name']}: no open actions."]
     grid = Table(box=box.SIMPLE_HEAD, title=f"{f['name']}: open actions", title_justify="left", title_style="bold cyan")
-    for head in ("ID", "Whose court", "Who", "What", "Waiting", "Suspense"):
+    for head in ("ID", "Action owner", "Who", "What", "Waiting", "Suspense"):
         grid.add_column(head, overflow="fold")
-    lines = ["ID | Whose court | Who | What | Waiting | Suspense"]
+    lines = ["ID | Action owner | Who | What | Waiting | Suspense"]
     for n, a in enumerate(acts):
         if n and a["mine"] != acts[n - 1]["mine"]:
             grid.add_section()
-        cells = [a["id"], a["court"], a["who"], a["task"], _pf_wait(a), _pf_due(a)]
+        cells = [a["id"], a["holder"], a["who"], a["task"], _pf_wait(a), _pf_due(a)]
         grid.add_row(*map(escape, cells), style="red" if a["overdue"] else "")
         lines.append(" | ".join(cells))
     mine, late = sum(a["mine"] for a in acts), sum(bool(a["overdue"]) for a in acts)
@@ -1210,7 +1213,7 @@ def _pf_show_check(folder: str, f: dict, tracker: str) -> list[str]:
         found.append(f"Not logged: {len(unlogged)} file(s) in the project root are not named anywhere in the record: {'; '.join(unlogged[:20])}"
                      + (" ..." if len(unlogged) > 20 else "") + ". Read each, log what it changes with update_project (name the file in the "
                      "source column), then offer to file it.")
-    actions = _pf_role(tables, ("court",))
+    actions = _pf_role(tables, _PF_HOLDER)
     blind = [a["id"] for a in f["actions"] if a["waiting"] is None]
     if actions and blind:
         found.append(f"No opened date: {len(blind)} open action(s) have no date in '{actions.headers[actions.find(*_PF_OPENED)] if actions.find(*_PF_OPENED) is not None else 'Opened'}', "
@@ -1282,7 +1285,7 @@ def _pf_show_portfolio(folder: str, records: list[dict], missing: list[str]) -> 
         worst = max((a["overdue"] for a in acts), default=0)
         oldest = max(acts, key=lambda a: (a["overdue"], a["waiting"] or 0), default=None)
         cells = [f["name"], f"{_pf_days(f['idle'])} ago" if f["idle"] is not None else "", _pf_days(worst) if worst else "none", str(len(acts)),
-                 ("you" if oldest["mine"] else oldest["who"] or oldest["court"]) if oldest else "", f["why"]]
+                 ("you" if oldest["mine"] else oldest["who"] or oldest["holder"]) if oldest else "", f["why"]]
         lines.append(" | ".join([f["flag"], *cells]))
         rows.append([f["flag"], *cells[:4], " ".join(_PF_ASIDE_RE.sub(" ", cells[4]).split()) or cells[4], cells[5]])   # "(374 CS/SCX)" is for the record
     need = sum(f["flag"] != "GREEN" for f in records)
@@ -1324,7 +1327,7 @@ def _pf_read(folder: str, today) -> dict | str:
 @toolset.registry.tool(
     "Checking project status",
     path=f"A project folder (or the {PF_NAME} in it) for one project, or the folder that holds the project folders for all of them at once.",
-    view="For one project: 'summary' (default: where it stands), 'actions' (open actions by whose court they are in, with days "
+    view="For one project: 'summary' (default: where it stands), 'actions' (open actions by action owner, with days "
          "waiting and overdue), 'schedule' (a bar per step, with the steps each one waits on) or 'check' (what to correct: dollar "
          "figures in the record that no document in the folder states, loose files not yet logged, actions with no opened date, "
          "schedule dates that cannot be right). Ignored for a folder of projects, which always gets one row per project.",
