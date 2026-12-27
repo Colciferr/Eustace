@@ -283,14 +283,15 @@ def items() -> list[dict]:
 
 # ---- the links ----------------------------------------------------------------------------------------
 
-def _of_key(item: dict, of: str) -> str:
+def _of_key(item: dict, of: str, own_words: bool = False) -> str:
     """What two claims are about, as compared: one of the project's action IDs when it names one (within that
-    project), else a reference number in it, else its words run together."""
+    project), else a reference number in it, else its words run together. With own_words, words alone mean
+    something within their own project only: every tracker has a "Quote amount" and a "Latest update"."""
     for found in _ID_RE.findall(of):
         if found.lower() in item["ids"]:
             return f"{item['number']}:{found.lower()}"
     refs = agent.filing.keys_of("", [toolset.project._PfTable("", ["x"], [[of]])])["refs"]
-    return next(iter(refs)) if refs else agent.filing._flat(of)
+    return next(iter(refs)) if refs else (f"{item['number']}:" if own_words else "") + agent.filing._flat(of)
 
 
 def _who_key(who: str) -> str:
@@ -333,7 +334,7 @@ def links(found: list[dict] | None = None, today: date | None = None) -> list[di
     # Two amounts for one thing
     groups: dict[str, list] = {}
     for c, it in every("amount"):
-        groups.setdefault(_of_key(it, c["of"]), []).append((c, it))
+        groups.setdefault(_of_key(it, c["of"], own_words=True), []).append((c, it))
     for cs in groups.values():
         values = sorted({c["v"] for c, _ in cs})
         if len(values) < 2:

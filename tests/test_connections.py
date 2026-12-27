@@ -255,6 +255,9 @@ class LinkTests(ConnectionsCase):
         self.assertEqual(self.titles([self.item(1, amount("PO 4471", 10)), self.item(2, amount("po-4471", 10.0))]), [])
         self.assertEqual(self.titles([self.item(1, amount("PO 4471", 10)), self.item(2, amount("po-4471", 12))]), [("clash", "Two different amounts for PO 4471")])
         self.assertEqual(self.titles([self.item(1, amount("PO 4471", 10)), self.item(2, amount("PO 4472", 12))]), [])
+        words = [self.item(1, amount("Latest update (2026-12-11)", 48750)), self.item(2, amount("Latest Update (2026-12-11)", 31840))]
+        self.assertEqual(self.titles(words), [])                # a row every tracker has: two projects' figures are not one thing
+        self.assertEqual(self.titles([words[0], self.item(1, amount("latest update (2026-12-11)", 500))]), [("clash", "Two different amounts for latest update (2026-12-11)")])
         need = lambda who, a, b: {"k": "need", "who": who, "from": a, "to": b, "why": "work"}
         away = lambda who, a, b: {"k": "away", "who": who, "from": a, "to": b, "why": "leave"}
         self.assertEqual(self.titles([self.item(1, need("Ann Lee", "2026-12-07", "2026-12-08"), away("A. Lee", "2026-12-09", "2026-12-10"))]), [])
