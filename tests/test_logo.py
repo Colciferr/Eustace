@@ -262,6 +262,16 @@ class PageTests(unittest.TestCase):
         entries = icon_entries(base64.b64decode(held))
         self.assertEqual({size: pixels(data) for size, data in entries.items()}, {size: painted(logo.icon(size)) for size in logo.ICON_SIZES})
 
+    def test_the_names_letters_give_way_last_when_the_top_row_is_full(self):
+        # the head stays; the letters go only when the row would otherwise cut the credits or the key's state
+        fit = wv.PAGE.split("function fitBar()")[1].split("\n}\n")[0]
+        self.assertLess(fit.index('for (const what of ["model", "tokens"])'), fit.index('if (top.scrollWidth > top.clientWidth) $("word").classList.add("off");'))
+        self.assertLess(fit.index('$("word").classList.remove("off");'), fit.index('for (const what of ["model", "tokens"])'))
+        self.assertNotIn('$("mark")', fit)
+        self.assertIn("#facts .off,#word.off{display:none}", wv.PAGE)
+        resize = wv.PAGE.split('addEventListener("resize"')[1].split("\n")[0]
+        self.assertLess(resize.index("redraw();"), resize.index("fitBar();"), "the name is measured at its new size")
+
     def test_the_animation_keeps_its_limits_in_the_page(self):
         script = wv.PAGE.split("<script", 1)[1]
         cat = script[script.index("// ---- the cat"):script.index("function drawItem")]

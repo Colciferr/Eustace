@@ -60,6 +60,7 @@ GONE_SECONDS = 6.0               # a page gone this long was closed, not reloade
 BYE_SECONDS = 1.5                # the same, once the page has said it is going
 PREVIEW_SECONDS = 0.1            # a reply being streamed is sent again at most this often
 DEFAULT_COLUMNS = 96             # how wide prints are made until the page has said how wide it is
+REDRAW_SECONDS = 0.2             # a width that changes (the preview opens, the window is dragged) settles before prints are drawn again
 COLUMN_RANGE = (40, 160)
 SIDE_MIN_PIXELS = 1000          # how wide the window must be for the side column, in the page's own pixels
 ROW_PIXELS = 22                  # about the height of a row of the side panel
@@ -789,7 +790,8 @@ class _WindowView(ui.view.View):
         self.error: BaseException | None = None
         self.queued: collections.deque[str] = collections.deque()
         self._lock = threading.RLock()
-        self._items: list[dict] = []          # as the page has them; each also keeps its plain text and whether it is finished
+        self._items: list[dict] = []          # as the page has them; each also keeps its plain text, what was printed, and whether it is finished
+        self._redraw_timer: threading.Timer | None = None
         self._count = 0
         self._abort = False
         self._asked = 0                       # the number of the question that is open
@@ -895,12 +897,47 @@ class _WindowView(ui.view.View):
                 item = self._new_item("detail" if detail else "plain")
             item["parts"].append({"h": drawn, "d": bool(detail)})
             item["plain"].append(plain)
+            # what was printed and how wide it was drawn, for _redraw; a reply is HTML that the page wraps itself
+            item["printed"].append(None if reply is not None else (objects, kwargs, self.columns))
             item["open"] = not whole and reply is None
             self._tell_item(item)
 
+    def _redraw_soon(self) -> None:
+        """The conversation got wider or narrower: once the width has settled, what was printed is drawn again."""
+        with self._lock:
+            if self._redraw_timer is not None:
+                self._redraw_timer.cancel()
+            self._redraw_timer = threading.Timer(REDRAW_SECONDS, self._redraw)
+            self._redraw_timer.daemon = True
+            self._redraw_timer.start()
+
+    def _redraw(self) -> None:
+        """Draws every print again at the width the conversation has now. A print is made for one width (a panel's
+        frame, a table's columns, where a long line breaks), so what was printed before the preview pane opened
+        would otherwise run past the edge of a conversation that is now narrower."""
+        with self._lock:
+            if self.closed:
+                return
+            for item in self._items:
+                changed = False
+                for at, printed in enumerate(item["printed"]):
+                    if printed is None or printed[2] == self.columns:
+                        continue
+                    try:
+                        drawn, plain = self._drawn(printed[0], printed[1])
+                    except Exception:   # it was drawn once; it stays as it was
+                        continue
+                    item["printed"][at] = (printed[0], printed[1], self.columns)
+                    if drawn != item["parts"][at]["h"]:
+                        item["parts"][at] = {**item["parts"][at], "h": drawn}
+                        item["plain"][at] = plain
+                        changed = True
+                if changed:
+                    self._tell_item(item)
+
     def _new_item(self, kind: str, fill: str = "") -> dict:
         self._count += 1
-        item = {"n": self._count, "kind": kind, "parts": [], "plain": [], "open": False, "fill": fill}
+        item = {"n": self._count, "kind": kind, "parts": [], "plain": [], "printed": [], "open": False, "fill": fill}
         self._items.append(item)
         return item
 
@@ -908,10 +945,11 @@ class _WindowView(ui.view.View):
         shown = {"n": item["n"], "kind": item["kind"], "parts": list(item["parts"]), "fill": item["fill"]}
         with self.hub.lock:
             items = self.hub.state["items"]
-            if items and items[-1]["n"] == shown["n"]:
-                items[-1] = shown
-            else:
+            at = next((i for i in range(len(items) - 1, -1, -1) if items[i]["n"] == shown["n"]), None)   # nearly always the last
+            if at is None:
                 items.append(shown)
+            else:
+                items[at] = shown
             self.hub.tell({"t": "item", "item": shown})
 
     def print_detail(self, markup: str) -> None:
@@ -935,6 +973,7 @@ class _WindowView(ui.view.View):
                 label = request.rstrip() + (" ..." if request != request.rstrip() else "")
                 item = self._new_item("starter", fill=request)
                 item["parts"].append({"h": html.escape(label), "d": False})
+                item["printed"].append(None)
                 self._tell_item(item)
 
     def greet(self) -> bool:
@@ -1121,7 +1160,9 @@ class _WindowView(ui.view.View):
             number = lambda value: isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value < 100_000
             columns = data.get("columns")
             if number(columns):
-                self.columns = int(min(max(columns, COLUMN_RANGE[0]), COLUMN_RANGE[1]))
+                before, self.columns = self.columns, int(min(max(columns, COLUMN_RANGE[0]), COLUMN_RANGE[1]))
+                if self.columns != before:
+                    self._redraw_soon()
             if number(data.get("width")) and number(data.get("height")):
                 self.pixels = (int(data["width"]), int(data["height"]))
             if isinstance(data.get("side"), bool):
@@ -1301,9 +1342,10 @@ canvas{image-rendering:pixelated}
 #top button{border-color:transparent;padding:4px 8px;color:var(--text)}
 #top button:hover{border-color:var(--line)}
 #top button.on{color:var(--strong);background:var(--raised);border-color:var(--line)}
-#where{margin-left:8px;overflow:hidden;text-overflow:ellipsis;color:var(--dim);flex:1 1 auto;min-width:140px}
+#where{margin-left:8px;overflow:hidden;text-overflow:ellipsis;color:var(--dim);flex:1 1 auto;min-width:4em}
 #where b{color:var(--strong);font-weight:600}
-#facts{display:flex;gap:12px;color:var(--dim);font-size:13px;align-items:center;flex:0 1 auto;overflow:hidden}
+#facts{display:flex;gap:12px;color:var(--dim);font-size:13px;align-items:center;flex:0 0 auto;margin-left:8px}
+#facts .off,#word.off{display:none}
 #facts .ok{color:var(--green)}#facts .warn{color:var(--yellow)}#facts .bad{color:var(--red)}
 #facts .badge{color:var(--yellow);font-weight:700}
 
@@ -1761,10 +1803,26 @@ function drawBar() {
   const where = $("where"); where.textContent = "";
   if (b.project) { where.appendChild(el("b", "", b.project)); where.appendChild(document.createTextNode("  \u00b7  ")); }
   where.appendChild(document.createTextNode(b.folder || ""));
+  where.title = (b.project ? b.project + "  \u00b7  " : "") + (b.folder || "");   // the whole of it, when the row has room for part
   const facts = $("facts"); facts.textContent = "";
   for (const badge of b.badges || []) facts.appendChild(el("span", "badge", badge));
-  for (const [text, cls] of [[b.model, ""], [b.tokens, ""], [b.credits, b.credits_state], [b.api, b.api_state]])
-    if (text) facts.appendChild(el("span", cls || "", text));
+  for (const [text, cls, what] of [[b.model, "", "model"], [b.tokens, "", "tokens"], [b.credits, b.credits_state, ""], [b.api, b.api_state, ""]])
+    if (text) { const fact = el("span", cls || "", text); if (what) fact.dataset.fact = what; facts.appendChild(fact); }
+  fitBar();
+}
+function fitBar() {
+  // A top row with more to say than it has room for: the folder gives way first (the row's rules), then the
+  // model's name, then the size of the conversation, and last the letters of Eustace's own name beside the
+  // head. The credits, the key and the badges stay whole: they are what the row is there to warn with.
+  const top = $("top"), facts = $("facts");
+  for (const fact of facts.children) fact.classList.remove("off");
+  $("word").classList.remove("off");
+  for (const what of ["model", "tokens"]) {
+    if (top.scrollWidth <= top.clientWidth) break;
+    const fact = facts.querySelector('[data-fact="' + what + '"]');
+    if (fact) fact.classList.add("off");
+  }
+  if (top.scrollWidth > top.clientWidth) $("word").classList.add("off");
 }
 function drawState() {
   const mode = S.ended ? "ended" : S.mode;
@@ -2509,7 +2567,7 @@ function measure() {
   if (told) size.columns = told;
   post("size", size);
 }
-addEventListener("resize", () => { redraw(); measure(); grow(); drawSide(); if (screen === "map" && M.data) frame(null, false); });
+addEventListener("resize", () => { redraw(); measure(); grow(); drawSide(); fitBar(); if (screen === "map" && M.data) frame(null, false); });
 new ResizeObserver(() => { measure(); if (P.data && P.data.kind === "slides") fitSlide(); }).observe($("talk"));
 new ResizeObserver(() => { if (P.data && P.data.kind === "slides") fitSlide(); }).observe($("panebody"));
 

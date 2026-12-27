@@ -1,107 +1,99 @@
-# Electronic Utility for Scripting, Tasks, and Automated Command Execution (EUSTACE)
-My AI harness with built-in tools for local files, PowerShell, Microsoft Office (Word, Excel, PowerPoint), PDF and Classic Outlook.
+# Eustace: an AI project assistant for Windows
+Eustace helps project managers and office staff keep projects moving. It tracks what's due and who owes what, updates Excel trackers, reads the emails you save, and drafts Word documents, PowerPoint slides, and Outlook replies. Everything it works on stays in ordinary files on your PC, and it asks before it changes anything.
 
-## Prerequisites
-* **Windows Workstation** (No administrator rights required)
-* **Python 3.11 or later** (check with `py --version`; if it's missing, the install block below gets it for you)
-* **An API Key and API address** (Eustace will prompt you for both)
+It installs without administrator rights and works with any OpenAI-compatible AI service.
+
+*EUSTACE stands for Electronic Utility for Scripting, Tasks, and Automated Command Execution.*
+
+![Eustace's Home screen, showing what is due today and the project board](https://raw.githubusercontent.com/Colciferr/eustace/main/docs/images/home.png)
+
+![Eustace updating a project tracker, with the changed cells highlighted in the preview](https://raw.githubusercontent.com/Colciferr/eustace/main/docs/images/tracker-update.png)
+
+## What Eustace Can Do
+* **Projects:** See what's overdue, due soon, or waiting on someone else across all your projects.
+* **Office documents and PDFs:** Read PDFs, and read, create, and edit Word, Excel, and PowerPoint files. Eustace can update a tracker in place, fill in a Word template without losing its formatting, build a slide deck, and draw charts.
+* **Classic Outlook:** Check your inbox list and calendars (shared ones too), open drafts for you to review and send, and set up categories and mail rules. Eustace **can't send email** or read the body of an email straight from Outlook.
+* **Saved emails:** Drag emails out of Outlook into a folder, and Eustace can read them, search them, or turn them into PDFs.
+* **Files and folders:** Find, read, create, and edit files in your working folder.
+* **PowerShell, clipboard, and web:** Run commands, use the clipboard, and search the web, asking first.
+
+**A few things to try:**
+```text
+/today
+Mark row 4 complete in status.xlsx
+Summarize the emails in this folder and list who owes what
+Fill in leave_template.docx for next week
+/briefing from notes.docx, five slides
+```
+
+## Managing Projects
+Your projects live in plain files on your disk, not in a separate database. Each one is a folder with a `PROJECT.md` record that both you and Eustace can read and edit.
+
+**To get started:** type `/project folder <path>` to tell Eustace where you keep your project folders. If a project has an Excel tracker but no record yet, open its folder and type `/project setup`.
+
+| Type | To |
+| --- | --- |
+| `/today` | See what's overdue, due in the next 7 days, or waiting too long on someone else, plus today's meetings if Outlook is open |
+| `/projects` | See every project on one board, with its status and next date |
+| `/project <name>` | Open one project: its actions, schedule, notes, and unfiled documents |
+| `/file` | File the loose documents in a project folder |
+| `/inbox` | Match your newest emails to the projects they belong to, by subject line |
+| `/remember <note>` | Save a fact for future conversations (`/notes` lists them) |
+| `/connections` | Find schedule clashes, tight dates, and numbers that don't match across your documents |
+
+`/today` and `/projects` don't use the AI service, so they cost nothing to run.
 
 ---
 
 ## Installation
+**You'll need:**
+* A Windows PC (no administrator rights required)
+* The API address and API key for your AI service (Eustace asks for both the first time it starts)
 
-### 1. Install Eustace
-1. Open [`install-block.ps1`](https://github.com/Colciferr/eustace/blob/main/install-block.ps1) and copy all of it, from `& {` to the last `}` (the **Copy raw file** button does this).
-2. Open PowerShell, paste it, and press Enter.
+**To install:**
+1. Open [`install-block.ps1`](https://github.com/Colciferr/eustace/blob/main/install-block.ps1) and press the **Copy raw file** button.
+2. Open PowerShell, paste, and press **Enter**.
+3. When Eustace starts, paste your API address and API key.
 
-If someone you know already has Eustace, they can send you the same block: `eustace --handover` prints it and puts it on their clipboard.
+After that, start **Eustace** from your Desktop or Start menu, or type `eustace` in a new PowerShell window.
 
-**What this does:**
-* Finds Python 3.11 or later. If there is none, it unpacks python.org's signed Python into your user folder (no installer, no administrator rights), and tries `winget` if that doesn't work.
-* Installs `pipx`, which keeps Eustace and everything it needs in its own folder.
-* Downloads Eustace from [PyPI](https://pypi.org/project/eustace/), registers the `eustace` command for your user account, and starts Eustace.
+The installer gets Python if you don't have it and puts everything in your own user folder. If a step fails, it says why in plain words. Pasting it again is always safe.
 
-Each step says how long it has been running and stops after a limit. If a step fails, the block says why in plain words and writes what happened to `~/.eustace/install.log`, which it also puts on your clipboard. Pasting the block again is safe: it updates an Eustace that works and reinstalls one that doesn't.
-
----
-
-### 2. Launch & Enter Your API Address and Key
-1. The install block starts Eustace when it finishes. After that, open a **new** PowerShell terminal (so your updated `PATH` loads), navigate to any folder you want to work in, and run:
-   ```powershell
-   eustace
-   ```
-2. On your first run, Eustace will prompt you to paste your **API address** and **API Key**. It saves both to `~/.eustace/.env` (as `EUSTACE_API_URL` and `STARK_API_KEY`).
-3. To use a different OpenAI-compatible service, change `EUSTACE_API_URL` in that file.
+Other ways to install are in the [setup and IT guide](https://github.com/Colciferr/eustace/blob/main/docs/IT-GUIDE.md).
 
 ---
 
-### Other ways to install
-**By hand, with Python already installed:**
-```powershell
-py -m pip install --user pipx; py -m pipx install eustace; py -m pipx ensurepath
-```
-If `py` isn't recognized, use `python` in its place. If a download times out, run `$env:PIP_DEFAULT_TIMEOUT=180` and then the same line again. Finished downloads are kept, so each run gets further.
+## Using Eustace
+Eustace opens in its own window, using Microsoft Edge. If Edge isn't available, it runs in the terminal instead. You can choose the terminal yourself with `eustace --terminal`.
 
-**From a copy of the repository:** use this if your PC can't reach PyPI. Download the repository, then run its installer, which also gets Python when it's missing.
+* **Change direction:** Type and press **Enter** while Eustace is working to add to your request. Press **Esc** to stop it.
+* **Side panel:** Press **Ctrl+B** to show or hide the plan, Eustace's notes, the files it used, and your `/todo` list.
+* **Preview:** Press **Ctrl+P** to see the workbook, slide, or document Eustace is working on, with its changes highlighted.
+* **Work in another folder:** Type `/cd <folder>`.
+* **Earlier conversations:** Type `/resume` to pick one back up, or `/save` to keep one for good.
+* **Learn more:** `/tips` shows examples, and `/help` lists every command and key.
 
-**Download, Option A - Using Git:** (use http to bypass signing in)
-```powershell
-git clone https://github.com/Colciferr/eustace
-```
-or
-```powershell
-git clone https://gitlab.com/Colciferr/eustace
-```
+## Approvals and Undo
+Eustace shows you each file change, command, and Outlook action and asks first. It also asks before reading outside your working folder.
 
-**Download, Option B - ZIP:** click the green **Code** button on GitHub, select **Download ZIP**, and extract it (e.g., to `Documents\eustace`).
+* **Always allow:** Choose **"Yes, and always allow"** to stop being asked about something. `/permissions` shows what you've allowed and lets you take it back.
+* **Auto mode:** Press **Shift+Tab** or type `/auto` to let Eustace read and write files without asking. Outlook actions, web searches, and most PowerShell commands still ask. Auto mode is off every time Eustace starts.
+* **Undo:** Type `/undo` to put back the files Eustace changed in your last request. `/undo list` goes further back, up to 7 days. It doesn't cover changes made by PowerShell or in Outlook.
+* **Off limits:** Eustace won't open password and key files or Windows system folders, and it blocks files that look like medical records.
 
-**Then run the installer** from inside that folder:
-```powershell
-powershell -ExecutionPolicy Bypass -File .\setup.ps1
-```
+What you ask, and the files Eustace reads to answer, go to the AI service you connected. Use one you trust with that information.
 
----
+## Skills
+Skills teach Eustace how to do a particular job your way. It comes with `/summarize`, `/memo`, `/briefing`, `/draft-email`, and `/project-management`.
 
-## Using the Screen
-Eustace opens in a full-screen view. Adding `"view": "classic"` to `~/.eustace/config.json` brings back the one it had before 2.24.
+* **Make your own:** After Eustace finishes a task, type `/skillify` to save how it was done for next time.
+* **Add others:** Eustace supports [Agent Skills](https://agentskills.io). Put each skill's folder in `~/.eustace/skills/`, then type `/skills` to load it.
+* **Set up a folder:** Type `/init` to write down how a folder works, so Eustace knows every time you start there.
 
-* **Scrolling:** the mouse wheel moves the conversation three lines at a time. **Ctrl+Up/Down** moves one line, **PgUp/PgDn** a page, and **Ctrl+Home/End** jumps to the oldest or newest line. While Eustace is working, plain Up/Down and Home/End do the same.
-* **Choosing:** when Eustace asks a question, use Up/Down and Enter, or click a choice once to highlight it and again to confirm it.
-* **Copying text:** `/copy` puts Eustace's last reply on the clipboard, and `/copy all` the whole conversation. With the mouse on, the classic Windows console can't select text by dragging while Eustace is open; in Windows Terminal, hold **Shift** while dragging.
-* **Turning the mouse off:** add `"mouse": false` to `~/.eustace/config.json`. Dragging to select works again, and the wheel and clicks stop.
-* `/help` lists every command and key.
+## Updating and Getting Help
+* **Update:** Type `/update`. Eustace checks for new versions once a day and tells you when there is one.
+* **Fix a problem:** Open **Fix Eustace** from the Start menu, or run `eustace --fix`. It checks your install, repairs what it can, and makes a report with your personal details removed.
+* **Report a bug:** [Open an issue](https://github.com/Colciferr/eustace/issues).
+* **Uninstall:** Run `eustace --uninstall`. Your settings and saved conversations stay in `~/.eustace`.
 
-## What Eustace Can Do
-* **Files and folders:** read, search, create, and edit files in the folder you start it in.
-* **Office documents:** read and write Word, Excel, and PowerPoint files, and read PDFs.
-* **Outlook:** list mail folders, read calendars (shared ones too), open drafts for you to send, and set up categories and mail rules. It can't send email or read an email straight from Outlook.
-* **Reading emails:** drag an email out of Outlook into your working folder and Eustace can read it, search it, or turn a folder of them into PDFs.
-* **PowerShell:** run commands for you, asking first.
-* **Clipboard and web:** read or fill the clipboard, and search the web for public information.
-
-## Agent Skills
-Eustace supports [Agent Skills](https://agentskills.io): folders of instructions it loads only when a task needs them. Each skill is a folder with a `SKILL.md` file. That file starts with a `name` (lowercase letters, digits, and hyphens) and a `description` of when to use it.
-
-* **Where to put skills:**
-  * `~/.eustace/skills/<name>/` loads without asking.
-  * `~/.agents/skills/<name>/` and `.agents/skills/<name>/` (in the folder you start Eustace in, or any folder above it up to the repo root) ask once before loading.
-
-## Approvals, Auto Mode & Undo
-By default, Eustace asks before it writes a file, runs a command, or reads outside the folder you started it in.
-
-* **Auto mode:** press **Shift+Tab** in the input box, type `/auto`, or start with `eustace --auto`. The top bar shows `>> AUTO`. File reads (anywhere), file writes, and PowerShell commands then run without asking. Auto mode is off each time Eustace starts.
-* **Still asks in auto mode:**
-  * Shell commands on the deny-list: deleting, registry, accounts, downloads, scheduled tasks and services, remoting, security settings, encoded or dynamically built commands, other interpreters, script files, `git push`/`reset --hard`/`clean`, and any script Eustace itself wrote this session. The prompt says which pattern matched. Add your own patterns (regular expressions) under `"shell_deny"` in `~/.eustace/config.json`; the built-in list can't be shortened.
-  * Writes to `AGENT.md`, `system_prompt.md`, `.git`, `.github`, and `.eustace` (these change Eustace's instructions or run automatically).
-  * Outlook actions (including every category and rule change), the clipboard, opening files, web searches, and dev-mode data.
-* **Never allowed in any mode:** system folders, secrets and credential files, PHI.
-* **Running as Administrator:** if Eustace runs elevated, the banner and status line show a red `⚠ ADMIN` warning, auto mode is unavailable (`--auto`, Shift+Tab, and `/auto` are refused with a reason), and every approval prompt says the action gets admin rights. Approvals and allow rules still work. Start Eustace from a normal PowerShell window to use auto mode.
-* **Undo:** `/undo` restores every file Eustace's file tools changed in the most recent request that wrote anything (and deletes files that request created), after one confirmation. When more than one request changed files, it lists them so you can pick how far back to go. Changes made by shell commands or in Outlook aren't covered. Checkpoints are kept for 7 days, up to 200 MB.
-
-## Customization & Updating
-* **Custom Persona:** You can edit `~/.eustace/system_prompt.md` at any time to customize Eustace's instructions or tone.
-* **Updating:** Run `eustace --update` to install the newest release from PyPI. `eustace --update 2.4.0` installs a specific release, and `eustace --update main` installs the newest commit from GitHub (needs Git).
-* **Uninstalling:** Run `eustace --uninstall`. Your `.eustace` folder (API key, config, saved sessions) is kept.
-
-## AI Disclaimer
-Codebase built with Claude Fable 5.1/2 and Gemini 4 Argon. Hardening and security audits mostly done by [Cloudflare](https://github.com/cloudflare/security-audit-skill).
+For scripting, security details, and administrator settings, see the [setup and IT guide](https://github.com/Colciferr/eustace/blob/main/docs/IT-GUIDE.md).
