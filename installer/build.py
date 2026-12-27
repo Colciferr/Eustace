@@ -139,8 +139,8 @@ def wix(payload: str, out: str, version: str, product: str) -> str:
     run(os.path.join(tools, "heat.exe"), "dir", payload, "-nologo", "-cg", "Payload", "-dr", "INSTALLDIR", "-srd", "-ag",
         "-sfrag", "-sreg", "-scom", "-var", "var.Payload", "-out", harvest)
     icon = os.path.join(REPO, "fonts", "eustace.ico")
-    # the pictures on the pages, drawn from the icon by the Python just filled (it has Pillow). -B: it writes nothing there
-    run(os.path.join(payload, "python.exe"), "-B", "-P", os.path.join(HERE, "art.py"), icon, work)
+    # the pictures on the pages, drawn from the logo (eustace/ui/logo.py) by the Python just filled (it has Pillow). -B: it writes nothing there
+    run(os.path.join(payload, "python.exe"), "-B", "-P", os.path.join(HERE, "art.py"), work)
     defines = [f"-dPayload={payload}", f"-dVersion={version}", f"-dProductCode={product}", f"-dIcon={icon}", f"-dArt={work}"]
     run(os.path.join(tools, "candle.exe"), "-nologo", "-arch", "x64", *defines, "-ext", "WixUIExtension",
         "-out", work + os.sep, os.path.join(HERE, "eustace.wxs"), harvest)

@@ -296,7 +296,7 @@ def _cmd_status(state: dict, arg: str) -> None:
         f"  [dim]Audit log:[/dim] {escape(security.guard.AUDIT_LOG_PATH)}"
         + (" [dim]· also in the Windows Application log[/dim]" if security.paths._AUDIT_STATE["event_log"] else "") + "\n"
         f"  [dim]Log:[/dim]      {escape(core.log._log_path())} [dim]· {core.log._LOG_STATE['warnings']} warning(s) from libraries this run[/dim]\n"
-        f"  [dim]Star:[/dim]     {'on' if ui.status._star_reason()[0] else 'off'} [dim]· {escape(ui.status._star_reason()[1])}[/dim]"
+        f"  [dim]Bow tie:[/dim]  {'on' if ui.status._star_reason()[0] else 'off'} [dim]· {escape(ui.status._star_reason()[1])}[/dim]"
     )
 
 
@@ -1636,6 +1636,20 @@ def _cmd_update(state: dict, arg: str) -> None:
         elif install.update._start_update_window(f"{install.update._DIST_NAME}=={newest}", say) == 0:
             raise _Quit   # the installer waits for this Eustace to end: Windows will not replace a running program
     _update_changed()
+
+
+def _cmd_animation(state: dict, arg: str) -> None:
+    """/animation: the cat's animation of a start, played again in Eustace's window. /animation off and
+    /animation on say whether a start plays it (config.json "startup_animation")."""
+    word = arg.strip().lower()
+    if word in ("off", "on"):
+        core.config._update_config(startup_animation=word == "on")
+        core.term.console.print("  [dim]The cat washes a paw at the first start of each day, and the name types out at later ones.[/dim]" if word == "on" else
+                      "  [dim]Eustace now opens without the animation. /animation on brings it back.[/dim]")
+    elif word:
+        core.term.console.print("[dim yellow]Usage: /animation, /animation off, or /animation on[/dim yellow]")
+    elif ui.view.SCREEN is None or not ui.view.SCREEN.greet():
+        core.term.console.print("  [dim]The animation plays in Eustace's own window. This view has none.[/dim]")
 
 
 def _update_changed() -> None:

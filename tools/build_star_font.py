@@ -1,34 +1,32 @@
-"""Builds fonts/EustaceMono-Regular.ttf: Cascadia Mono plus the 16 pixel-star glyphs Eustace animates.
+"""Builds fonts/EustaceMono-Regular.ttf: Cascadia Mono plus the 16 pixel-art glyphs Eustace animates while it
+works. They were a star until 3.15.0 and are now the bow tie of Eustace's cat (eustace/ui/logo.py), which is why
+the names here still say STAR: the settings, the glyph names in the font and the code points have not moved.
 
     python -m pip install fonttools
     python tools/build_star_font.py path/to/CascadiaMono-Regular.ttf
+    python tools/build_star_font.py --redraw      (only draws the sixteen glyphs again, in the font already here)
 
 The base font is the static CascadiaMono-Regular.ttf from a Cascadia Code release
 (https://github.com/microsoft/cascadia-code/releases, ttf/static/ in the zip). It is licensed under the SIL
 Open Font License 1.1 with the reserved name "Cascadia Code", so the result gets its own family name and
 ships with fonts/OFL.txt.
 
-Run this only when the star art changes. Eustace itself never needs fontTools: the built font is committed
+Run this only when the art changes. Eustace itself never needs fontTools: the built font is committed
 and installed by "eustace --install-font".
 
-To change the art, edit STAR below. Every glyph is generated from it:
+To change the art, edit BOW in eustace/ui/logo.py. Every glyph is generated from it:
   glyph = STAR_BASE + width_index * len(STAR_HEIGHTS) + height_index
-Those three constants are repeated in cli.py; tests/test_star.py fails if the two copies disagree or if the
+Those three constants are repeated in eustace/ui/star.py; tests/test_star.py fails if the two copies disagree or if the
 committed font does not match them.
 """
 import os
+import runpy
 import sys
 
-# One pixel per character, '#' filled. Must be left-right symmetric (the spin relies on it) and 7 wide.
-STAR = (
-    "...#...",
-    "...#...",
-    "#######",
-    ".#####.",
-    "..###..",
-    ".##.##.",
-    ".#...#.",
-)
+# The art and the way it turns are Eustace's own (eustace/ui/logo.py, which the window draws from too): one pixel
+# per character, '#' filled, the same left and right (the spin relies on it) and 7 wide.
+_LOGO = runpy.run_path(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "eustace", "ui", "logo.py"))
+STAR, squeeze = _LOGO["BOW"], _LOGO["turned"]
 STAR_BASE = 0xE900            # Private Use Area; clear of the Powerline (E0A0-E0D4) and Nerd Font icon ranges
 STAR_WIDTHS = (7, 5, 3, 1)    # pixel widths of the spin frames: face on, turning, turning, edge on
 STAR_HEIGHTS = (0, 2, 4, 5)   # pixels above the baseline for the bounce frames
@@ -39,26 +37,6 @@ PIXELS_PER_CELL = 8           # the star's pixel is 1/8 of the cell width
 # release has this one (the fourth number, 9, means "monospaced"). Copied so that Windows classifies Eustace
 # Mono the way it classifies that font. tests/test_star.py checks the result on a real console in CI.
 PANOSE = (2, 11, 6, 9, 2, 0, 0, 2, 0, 4)
-
-
-def squeeze(rows: tuple[str, ...], width: int) -> list[str]:
-    """The grid narrowed to `width` columns the way an old sprite turns: columns are folded toward the centre
-    (a pixel survives if any column folded onto it had one), so the result stays symmetric and keeps its height."""
-    full = len(rows[0])
-    if width == full:
-        return list(rows)
-    half, new_half = (full - 1) / 2, (width - 1) / 2
-    out = []
-    for row in rows:
-        cells = ["."] * width
-        for c, ch in enumerate(row):
-            if ch == "#":
-                d = c - half
-                # round half up, on the distance from the centre, so both sides fold the same way
-                folded = int(abs(d) * new_half / half + 0.5) if half else 0
-                cells[int(new_half + (folded if d > 0 else -folded))] = "#"
-        out.append("".join(cells))
-    return out
 
 
 def outline(rows: list[str]) -> list[list[tuple[int, int]]]:
@@ -119,6 +97,7 @@ BOX_FIRST, BOX_LAST = 0x2500, 0x259F
 BOX_SKIP = {0x2591, 0x2592, 0x2593}   # shades are dot patterns, not shapes that touch their neighbours
 BOX_OVERSHOOT = 256                   # more than one pixel at any size the console offers (1/8 em)
 BOX_NOTE = "box drawing refitted"
+GLYPHS_NOTE = "Eustace animation glyphs"
 
 
 def fit_box_glyphs(font) -> int:
@@ -164,8 +143,58 @@ def refit(path: str) -> int:
     return count
 
 
-def build(base_path: str, out_path: str) -> None:
+def draw_glyphs(font, cell: int, px: int) -> None:
+    """Draws the sixteen glyphs from STAR into the font: new ones in a font that has none, over the old ones in
+    a font that has them."""
     from fontTools.pens.ttGlyphPen import TTGlyphPen
+
+    names = glyph_names()
+    i = 0
+    for w in STAR_WIDTHS:
+        rows = squeeze(STAR, w)
+        left = (cell - w * px) // 2
+        for h in STAR_HEIGHTS:
+            pen = TTGlyphPen(None)
+            for contour in outline(rows):
+                pts = [(left + x * px, (h + y) * px) for x, y in contour]
+                pen.moveTo(pts[0])
+                for p in pts[1:]:
+                    pen.lineTo(p)
+                pen.closePath()
+            name = names[i]
+            font["glyf"][name] = pen.glyph()   # also appends a new name to the glyph order
+            font["hmtx"][name] = (cell, left + min(x for c in outline(rows) for x, _ in c) * px)
+            for table in font["cmap"].tables:
+                if table.isUnicode():
+                    table.cmap[STAR_BASE + i] = name
+            i += 1
+
+
+def redraw(path: str) -> int:
+    """Draws the sixteen glyphs again in an already built Eustace Mono (the Cascadia file is not needed for
+    this), and says so in the font's own description. Returns how many it drew."""
+    from fontTools.ttLib import TTFont
+
+    if any(row != row[::-1] for row in STAR) or len({len(row) for row in STAR}) != 1:
+        raise SystemExit("STAR must be rectangular and left-right symmetric.")
+    font = TTFont(path, recalcTimestamp=False)
+    names = glyph_names()
+    missing = [name for name in names if name not in font["glyf"].glyphs]
+    if missing:
+        raise SystemExit(f"{path} has no {missing[0]}: build it from the Cascadia file first.")
+    cell = font["hmtx"][names[0]][0]
+    draw_glyphs(font, cell, cell // PIXELS_PER_CELL)
+    for record in list(font["name"].names):
+        said = record.toUnicode()
+        for old, new in (("Eustace star glyphs", GLYPHS_NOTE), ("sixteen pixel-star glyphs", "sixteen pixel-art glyphs")):
+            said = said.replace(old, new)
+        if said != record.toUnicode():
+            font["name"].setName(said, record.nameID, record.platformID, record.platEncID, record.langID)
+    font.save(path)
+    return len(names)
+
+
+def build(base_path: str, out_path: str) -> None:
     from fontTools.ttLib import TTFont
 
     if any(row != row[::-1] for row in STAR) or len({len(row) for row in STAR}) != 1:
@@ -183,26 +212,8 @@ def build(base_path: str, out_path: str) -> None:
     if taken:
         raise SystemExit(f"The base font already uses {', '.join(hex(c) for c in taken)}.")
 
+    draw_glyphs(font, cell, px)
     names = glyph_names()
-    i = 0
-    for w in STAR_WIDTHS:
-        rows = squeeze(STAR, w)
-        left = (cell - w * px) // 2
-        for h in STAR_HEIGHTS:
-            pen = TTGlyphPen(None)
-            for contour in outline(rows):
-                pts = [(left + x * px, (h + y) * px) for x, y in contour]
-                pen.moveTo(pts[0])
-                for p in pts[1:]:
-                    pen.lineTo(p)
-                pen.closePath()
-            name = names[i]
-            font["glyf"][name] = pen.glyph()   # also appends the name to the glyph order
-            font["hmtx"][name] = (cell, left + min(x for c in outline(rows) for x, _ in c) * px)
-            for table in font["cmap"].tables:
-                if table.isUnicode():
-                    table.cmap[STAR_BASE + i] = name
-            i += 1
     font["OS/2"].ulUnicodeRange2 |= 1 << (60 - 32)   # Private Use Area
     fit_box_glyphs(font)
     for field, value in zip(("bFamilyType", "bSerifStyle", "bWeight", "bProportion", "bContrast", "bStrokeVariation",
@@ -215,8 +226,8 @@ def build(base_path: str, out_path: str) -> None:
     for name_id, value in (
         (1, STAR_FONT_FAMILY), (2, "Regular"), (4, STAR_FONT_FAMILY), (6, ps_name),
         (3, f"{ps_name};Eustace;derived from {base_family}"),
-        (5, f"{base_version}; Eustace star glyphs U+{STAR_BASE:04X}-U+{STAR_BASE + len(names) - 1:04X}; {BOX_NOTE}"),
-        (10, f"{base_family} with sixteen pixel-star glyphs added in the Private Use Area for the Eustace CLI. "
+        (5, f"{base_version}; {GLYPHS_NOTE} U+{STAR_BASE:04X}-U+{STAR_BASE + len(names) - 1:04X}; {BOX_NOTE}"),
+        (10, f"{base_family} with sixteen pixel-art glyphs added in the Private Use Area for the Eustace CLI. "
              "Not a Microsoft release."),
         (13, "This Font Software is licensed under the SIL Open Font License, Version 1.1."),
     ):
@@ -235,6 +246,9 @@ if __name__ == "__main__":
     target = os.path.join(here, "fonts", STAR_FONT_FILE)
     if sys.argv[1:] == ["--refit"]:   # only redo the box-drawing fix on the font already in the repository
         print(f"Refitted {refit(target)} box-drawing glyphs in {target}")
+        raise SystemExit(0)
+    if sys.argv[1:] == ["--redraw"]:  # only draw the sixteen glyphs again in the font already in the repository
+        print(f"Drew {redraw(target)} glyphs again in {target}")
         raise SystemExit(0)
     if len(sys.argv) != 2:
         raise SystemExit(__doc__)

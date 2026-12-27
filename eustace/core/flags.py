@@ -92,7 +92,7 @@ if "--help" in _ARGS or "-h" in _ARGS:
         "              eustace --update main\n"
         "  --install-font  Install the Eustace Mono font for your account (no admin rights; setup and updates\n"
         "              already do this unless config.json has \"star\": \"off\"). With it as the\n"
-        "              window's font, a star spins and bounces in front of \"Thinking...\" while Eustace works.\n"
+        "              window's font, a bow tie turns and bounces in front of \"Thinking...\" while Eustace works.\n"
         "  --remove-font   Remove that font again.\n"
         "  --fix           Check this PC's Eustace and repair what can be repaired without admin rights: the typed\n"
         "              command, whether all of Eustace loads, which kinds of work this PC lets through, and what\n"

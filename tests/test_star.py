@@ -85,6 +85,39 @@ class Ttf:
             start, end = (2 * v for v in struct.unpack(">HH", loca[2 * glyph:2 * glyph + 4]))
         return struct.unpack(">hhhh", self.tables["glyf"][start + 2:start + 10]) if end > start else None
 
+    def contours(self, glyph: int) -> list:
+        """A simple glyph's contours, each a list of its points (x, y)."""
+        long_offsets = struct.unpack(">h", self.tables["head"][50:52])[0]
+        start = struct.unpack(">I", self.tables["loca"][4 * glyph:][:4])[0] if long_offsets else 2 * struct.unpack(">H", self.tables["loca"][2 * glyph:][:2])[0]
+        data = self.tables["glyf"][start:]
+        count = struct.unpack(">h", data[:2])[0]
+        ends = struct.unpack(f">{count}H", data[10:10 + 2 * count])
+        at = 10 + 2 * count
+        at += 2 + struct.unpack(">H", data[at:at + 2])[0]   # the instructions are passed over
+        flags = []
+        while len(flags) <= ends[-1]:
+            flag = data[at]
+            at += 1
+            repeat = 0
+            if flag & 8:
+                repeat = data[at]
+                at += 1
+            flags.extend([flag] * (1 + repeat))
+        axes = []
+        for short, same in ((2, 16), (4, 32)):
+            value, values = 0, []
+            for flag in flags:
+                if flag & short:
+                    value += data[at] if flag & same else -data[at]
+                    at += 1
+                elif not flag & same:
+                    value += struct.unpack(">h", data[at:at + 2])[0]
+                    at += 2
+                values.append(value)
+            axes.append(values)
+        points = list(zip(*axes))
+        return [points[first:last + 1] for first, last in zip((0,) + tuple(e + 1 for e in ends[:-1]), ends)]
+
     ascent = property(lambda self: struct.unpack(">h", self.tables["hhea"][4:6])[0])
     panose = property(lambda self: tuple(self.tables["OS/2"][32:42]))
     fixed_pitch = property(lambda self: struct.unpack(">I", self.tables["post"][12:16])[0])
@@ -194,6 +227,21 @@ class FontFileTests(unittest.TestCase):
         used = {ch for ch in program_source() if ord(ch) > 126}
         used.discard("\ufeff")  # a byte-order mark Eustace strips from files it reads; never printed
         self.assertEqual(sorted(ch for ch in used if ord(ch) not in cmap), [])
+
+    def test_every_glyph_is_the_bow_tie_of_the_logo_turned_and_raised(self):
+        # 3.15.0: the star became the bow tie of Eustace's cat. The font is held to the drawing point for point,
+        # so art that changes in eustace/ui/logo.py without the font being drawn again (--redraw) fails here.
+        font, b = Ttf(FONT), builder()
+        cmap = font.cmap()
+        cell = font.advance(cmap[ord("A")])
+        px = cell // b.PIXELS_PER_CELL
+        self.assertEqual(b.STAR, ui.logo.BOW)
+        for i, ch in enumerate(GLYPHS):
+            width, height = ui.star.STAR_WIDTHS[i // len(ui.star.STAR_HEIGHTS)], ui.star.STAR_HEIGHTS[i % len(ui.star.STAR_HEIGHTS)]
+            left = (cell - width * px) // 2
+            drawn = [[(left + x * px, (height + y) * px) for x, y in contour] for contour in b.outline(ui.logo.turned(ui.logo.BOW, width))]
+            with self.subTest(glyph=hex(ord(ch))):
+                self.assertEqual(sorted(sorted(c) for c in font.contours(cmap[ord(ch)])), sorted(sorted(c) for c in drawn))
 
     def test_the_font_and_license_are_installed_with_the_package(self):
         with open(os.path.join(ROOT, "pyproject.toml"), encoding="utf-8") as f:
@@ -466,7 +514,7 @@ class PromptTests(unittest.TestCase):
     def test_status_says_whether_the_star_is_on_and_why(self):
         with star_font():
             ui.commands._cmd_status({"messages": []}, "")
-            self.assertIn("Star:", output())
+            self.assertIn("Bow tie:", output())
             self.assertIn(f"font is {install.font.STAR_FONT_FAMILY}", " ".join(output().split()))
 
 
