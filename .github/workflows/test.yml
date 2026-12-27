@@ -1014,12 +1014,156 @@ jobs:
           if ($out -notmatch "older than pipx accepts") { exit 1 }
           if ($out -notmatch [regex]::Escape("[ok] $env:EUSTACE_WANT is installed. Starting it...")) { Write-Host "The block did not report the install."; exit 1 }
 
+  installer:
+    # Eustace-X.Y.Z.msi, the installer (installer/build.py): built from this commit, then used the way a person
+    # uses it. Installed for this account with no questions, started, updated to a later build of itself through
+    # "eustace --update", and uninstalled, after which nothing but the settings folder may be left. The build
+    # itself refuses an installer that carries a program of its own, or a program folder that Eustace writes into.
+    runs-on: windows-latest
+    env:
+      EUSTACE_UPDATE_NO_PAUSE: "1"
+      EUSTACE_HOME: C:\Users\runneradmin\AppData\Local\Programs\Eustace
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065   # v5
+        with:
+          python-version: '3.14'
+      - name: Build the installer for this commit, and one for a later version to update to
+        shell: powershell
+        run: |
+          $want = (Select-String -Path eustace\core\base.py -Pattern '^VERSION = "(.+)"').Matches[0].Groups[1].Value
+          "EUSTACE_VERSION=$want" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          if ("$env:LOCALAPPDATA\Programs\Eustace" -ne $env:EUSTACE_HOME) { Write-Host "This runner's account folder is $env:LOCALAPPDATA."; exit 1 }
+          python -m pip install --quiet build==1.6.1
+          python -m build --wheel --outdir "$env:RUNNER_TEMP\wheels"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python installer\build.py --wheel "$env:RUNNER_TEMP\wheels\eustace-$want-py3-none-any.whl" --out "$env:RUNNER_TEMP\msi"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          # the same code numbered 99.0.0, in its own folder so the checkout stays as it is
+          Copy-Item $env:GITHUB_WORKSPACE "$env:RUNNER_TEMP\later" -Recurse
+          $base = "$env:RUNNER_TEMP\later\eustace\core\base.py"
+          (Get-Content $base -Raw) -replace '(?m)^VERSION = ".+"', 'VERSION = "99.0.0"' | Set-Content $base -NoNewline -Encoding utf8
+          python -m build --wheel --outdir "$env:RUNNER_TEMP\wheels" "$env:RUNNER_TEMP\later"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python installer\build.py --wheel "$env:RUNNER_TEMP\wheels\eustace-99.0.0-py3-none-any.whl" --out "$env:RUNNER_TEMP\later-msi"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Copy-Item "$env:RUNNER_TEMP\later-msi\Eustace-99.0.0.msi*" "$env:RUNNER_TEMP\msi"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02   # v4
+        with:
+          name: installer
+          path: |
+            ${{ runner.temp }}\msi\Eustace-${{ env.EUSTACE_VERSION }}.msi
+            ${{ runner.temp }}\msi\Eustace-${{ env.EUSTACE_VERSION }}.msi.sha256
+          if-no-files-found: error
+      - name: It installs for this account without a question, and Windows lists it once
+        shell: powershell
+        run: |
+          $done = Start-Process "$env:SystemRoot\System32\msiexec.exe" -ArgumentList "/i", "`"$env:RUNNER_TEMP\msi\Eustace-$env:EUSTACE_VERSION.msi`"", "/qn", "/norestart", "/l*v", "`"$env:RUNNER_TEMP\install.log`"" -Wait -PassThru
+          if ($done.ExitCode -ne 0) { Get-Content "$env:RUNNER_TEMP\install.log" -Tail 80; Write-Host "msiexec said $($done.ExitCode)"; exit 1 }
+          $says = (& "$env:EUSTACE_HOME\python.exe" -P -m eustace --version) -join ""
+          if ($says -ne "Eustace v$env:EUSTACE_VERSION") { Write-Host "It says: $says"; exit 1 }
+          $listed = @(Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*" | Where-Object { $_.DisplayName -eq "Eustace" })
+          if ($listed.Count -ne 1 -or $listed[0].DisplayVersion -ne $env:EUSTACE_VERSION) { Write-Host "Windows lists: $($listed | Out-String)"; exit 1 }
+          if (Get-ItemProperty "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*" | Where-Object { $_.DisplayName -eq "Eustace" }) { Write-Host "It was installed for every account."; exit 1 }
+          $shell = New-Object -ComObject WScript.Shell
+          foreach ($place in [Environment]::GetFolderPath("Desktop"), [Environment]::GetFolderPath("Programs")) {
+            $link = $shell.CreateShortcut("$place\Eustace.lnk")
+            "$place\Eustace.lnk -> $($link.TargetPath) $($link.Arguments) in $($link.WorkingDirectory)"
+            if ($link.TargetPath -ne "$env:EUSTACE_HOME\python.exe" -or $link.Arguments -ne "-P -m eustace --window") { Write-Host "The shortcut does not start Eustace."; exit 1 }
+            if ($link.WorkingDirectory -ne [Environment]::GetFolderPath("MyDocuments")) { Write-Host "The shortcut does not start in Documents."; exit 1 }
+          }
+          if (Get-ChildItem $env:EUSTACE_HOME -Recurse -Filter *.exe | Where-Object { $_.DirectoryName -like "*\Scripts" }) { Write-Host "A starter program was installed."; exit 1 }
+      - name: Eustace there knows its shortcuts as its own, sets up the typed command and the font, and writes nothing into its folder
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          $python = "$env:EUSTACE_HOME\python.exe"
+          $before = @(Get-ChildItem $env:EUSTACE_HOME -Recurse -File | ForEach-Object { $_.FullName })
+          & $python -P -c "import sys; sys.argv = ['x']; import cli, eustace; i = eustace.install; assert i.update._install_source() == ('installer', ''); assert all(i.shortcut._is_ours(p) for _, p in i.shortcut._shortcut_paths()), 'not ours'; i.shortcut._ensure_shortcuts(); i.doctor._ensure_rescue()"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if (-not (Test-Path "$([Environment]::GetFolderPath('Programs'))\Fix Eustace.lnk")) { Write-Host "Fix Eustace is not in the Start menu."; exit 1 }
+          & $python -P -m eustace --fix-start
+          if ($LASTEXITCODE -ne 0) { Get-Content "$env:USERPROFILE\.eustace\start.log"; exit 1 }
+          & $python -P -m eustace --install-font
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
+          $says = (powershell -NoLogo -Command "eustace --version") -join ""
+          if ($says -ne "Eustace v$env:EUSTACE_VERSION") { Write-Host "Typing eustace says: $says"; exit 1 }
+          $new = @(Get-ChildItem $env:EUSTACE_HOME -Recurse -File | ForEach-Object { $_.FullName } | Where-Object { $before -notcontains $_ })
+          if ($new) { Write-Host "Eustace wrote into its program folder:"; $new; exit 1 }
+      - name: eustace --update takes the next release's installer, and Windows still lists Eustace once
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          $python = "$env:EUSTACE_HOME\python.exe"
+          $server = Start-Process python -ArgumentList "-m", "http.server", "8765", "--bind", "127.0.0.1", "--directory", "`"$env:RUNNER_TEMP\msi`"" -PassThru -WindowStyle Hidden
+          Start-Sleep -Seconds 3
+          $env:EUSTACE_INSTALLER_URL = "http://127.0.0.1:8765/Eustace-{version}.msi"
+          # a branch is refused: the installer holds releases only
+          $refused = (& $python -P -m eustace --update main) -join "`n"
+          $refused
+          if ($refused -notmatch "releases only") { exit 1 }
+          # a download that does not match its published hash is not installed
+          Copy-Item "$env:RUNNER_TEMP\msi\Eustace-99.0.0.msi.sha256" "$env:RUNNER_TEMP\good.sha256"
+          Set-Content "$env:RUNNER_TEMP\msi\Eustace-99.0.0.msi.sha256" ("0" * 64 + "  Eustace-99.0.0.msi") -Encoding ASCII
+          $bad = (& $python -P -c "import sys; sys.argv = ['x']; import cli, eustace; sys.exit(eustace.install.update._start_update_window('eustace==99.0.0'))") -join "`n"
+          $bad
+          if ($LASTEXITCODE -ne 1 -or $bad -notmatch "does not match the hash") { exit 1 }
+          if (Test-Path "$env:USERPROFILE\.eustace\update\Eustace-99.0.0.msi") { Write-Host "The download that failed its check was kept."; exit 1 }
+          Copy-Item "$env:RUNNER_TEMP\good.sha256" "$env:RUNNER_TEMP\msi\Eustace-99.0.0.msi.sha256" -Force
+          & $python -P -c "import sys; sys.argv = ['x']; import cli, eustace; sys.exit(eustace.install.update._start_update_window('eustace==99.0.0'))"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $log = "$env:USERPROFILE\.eustace\update.log"
+          for ($i = 0; $i -lt 120 -and -not (Test-Path $log); $i++) { Start-Sleep -Seconds 5 }
+          Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
+          if (-not (Test-Path $log)) { Write-Host "The update window never finished."; exit 1 }
+          Get-Content $log
+          if (-not (Select-String -Path $log -Pattern "exit=0" -Quiet)) { exit 1 }
+          Start-Sleep -Seconds 15   # --post-update runs after the line is written
+          $says = (& $python -P -m eustace --version) -join ""
+          if ($says -ne "Eustace v99.0.0") { Write-Host "After the update it says: $says"; exit 1 }
+          $listed = @(Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*" | Where-Object { $_.DisplayName -eq "Eustace" })
+          if ($listed.Count -ne 1 -or $listed[0].DisplayVersion -ne "99.0.0") { Write-Host "Windows lists: $($listed | Out-String)"; exit 1 }
+          # the update is not an uninstall: what Eustace set up outside its folder is still there
+          foreach ($kept in "$env:USERPROFILE\.eustace\bin\eustace.cmd", "$env:USERPROFILE\.eustace\fix.cmd", "$([Environment]::GetFolderPath('Desktop'))\Eustace.lnk") {
+            if (-not (Test-Path $kept)) { Write-Host "The update removed $kept"; exit 1 }
+          }
+          if (-not (Test-Path "$env:LOCALAPPDATA\Microsoft\Windows\Fonts\EustaceMono-Regular*.ttf")) { Write-Host "The update removed the font."; exit 1 }
+          # an older installer does not replace a newer Eustace
+          $down = Start-Process "$env:SystemRoot\System32\msiexec.exe" -ArgumentList "/i", "`"$env:RUNNER_TEMP\msi\Eustace-$env:EUSTACE_VERSION.msi`"", "/qn", "/norestart" -Wait -PassThru
+          $says = (& $python -P -m eustace --version) -join ""
+          if ($down.ExitCode -eq 0 -or $says -ne "Eustace v99.0.0") { Write-Host "The older installer ran ($($down.ExitCode)); now: $says"; exit 1 }
+      - name: eustace --uninstall leaves the settings folder and nothing else
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          $python = "$env:EUSTACE_HOME\python.exe"
+          $settings = "$env:USERPROFILE\.eustace"
+          Set-Content "$settings\mine.txt" "the settings folder is the user's" -Encoding ASCII
+          # something added to the program folder after the install goes with it
+          New-Item -ItemType Directory -Force "$env:EUSTACE_HOME\Lib\site-packages\added_later" | Out-Null
+          Set-Content "$env:EUSTACE_HOME\Lib\site-packages\added_later\__init__.py" "x = 1" -Encoding ASCII
+          "n" | & $python -P -m eustace --uninstall
+          if (-not (Test-Path $python)) { Write-Host "Answering no still uninstalled."; exit 1 }
+          & $python -P -m eustace --uninstall --yes
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          for ($i = 0; $i -lt 60 -and ((Test-Path $env:EUSTACE_HOME) -or (Get-Process msiexec -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -ne 0 })); $i++) { Start-Sleep -Seconds 5 }
+          if (Test-Path $env:EUSTACE_HOME) { Write-Host "The program folder is still there:"; Get-ChildItem $env:EUSTACE_HOME -Recurse | Select-Object -First 40 -ExpandProperty FullName; exit 1 }
+          if (Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*" | Where-Object { $_.DisplayName -eq "Eustace" }) { Write-Host "Windows still lists Eustace."; exit 1 }
+          foreach ($left in "$([Environment]::GetFolderPath('Desktop'))\Eustace.lnk", "$([Environment]::GetFolderPath('Programs'))\Eustace.lnk", "$([Environment]::GetFolderPath('Programs'))\Fix Eustace.lnk", "$settings\bin", "$settings\fix.cmd", "$settings\start.json") {
+            if (Test-Path $left) { Write-Host "$left is still there."; exit 1 }
+          }
+          if (Test-Path "$env:LOCALAPPDATA\Microsoft\Windows\Fonts\EustaceMono-Regular*.ttf") { Write-Host "The font file is still there."; exit 1 }
+          if ((Get-ItemProperty "HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Fonts").PSObject.Properties.Name -contains "Eustace Mono (TrueType)") { Write-Host "The font is still registered."; exit 1 }
+          if (([Environment]::GetEnvironmentVariable("PATH", "User") -split ";") -contains "$settings\bin") { Write-Host "The typed command's folder is still on the PATH."; exit 1 }
+          if (-not (Test-Path "$settings\mine.txt")) { Write-Host "The settings folder was touched."; exit 1 }
+
   all-tests:
     # The one check a rule for main has to require. It passes only when every job above passed, so jobs can be
     # added, renamed and removed without the rule being touched (a unit test keeps its list of them whole).
     # always(): a job whose needs fail is otherwise skipped, and GitHub counts a skipped required check as passed.
     if: ${{ always() }}
-    needs: [locked-dependencies, unit, no-exe, nothing-starts-a-launcher, user-install, handover, signed-code-only, constrained-language, old-bundled-pip]
+    needs: [locked-dependencies, unit, no-exe, nothing-starts-a-launcher, user-install, handover, signed-code-only, constrained-language, old-bundled-pip, installer]
     runs-on: ubuntu-latest
     steps:
       - name: Every test job passed
