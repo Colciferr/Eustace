@@ -10,7 +10,7 @@ import time
 import unittest
 from unittest import mock
 
-from _harness import REPO, core, install, sandbox, ui
+from _harness import INDEX_RELEASES, REPO, core, install, sandbox, ui
 from test_window import WindowCase
 import eustace.ui.window_view as wv
 
@@ -184,6 +184,7 @@ class DailyLookTests(unittest.TestCase):
             return mock.Mock(returncode=0, stdout="eustace (3.12.0)\nAvailable versions: 3.12.0, 3.11.1\n", stderr="")
 
         with sandbox(), mock.patch.object(core.base, "VERSION", "3.11.1"), mock.patch.object(subprocess, "run", run), \
+                mock.patch.object(up, "_index_releases", INDEX_RELEASES), \
                 mock.patch("urllib.request.urlopen", side_effect=AssertionError("nothing else is asked")):
             look()
             self.assertEqual(up.NOTICE["version"], "3.12.0")
