@@ -268,8 +268,8 @@ def find_session(target: str = "") -> dict | None:
     sessions = resumable_sessions()
     t = target.strip()
     if not sessions:
-        core.term.console.print("[dim yellow]No earlier session to resume.[/dim yellow]" if list_saved_sessions()
-                      else "[dim yellow]No saved sessions found.[/dim yellow]")
+        core.term.console.print("[dim yellow]No earlier conversation to pick up.[/dim yellow]" if list_saved_sessions()
+                      else "[dim yellow]No saved conversations yet.[/dim yellow]")
         return None
     if not t:
         return sessions[0]
@@ -278,7 +278,7 @@ def find_session(target: str = "") -> dict | None:
     if chosen is None and t.isdigit() and 1 <= int(t) <= len(sessions):
         chosen = sessions[int(t) - 1]
     if chosen is None:
-        core.term.console.print(f"[bold red]Session '{escape(security.paths._visible_controls(t))}' not found.[/bold red] Use [cyan]/resume[/cyan] to list the saved ones.")
+        core.term.console.print(f"[bold red]Conversation '{escape(security.paths._visible_controls(t))}' not found.[/bold red] Use [cyan]/resume[/cyan] to list the saved ones.")
     return chosen
 
 
@@ -294,7 +294,7 @@ def load_session(target: "str | dict" = "") -> list[dict] | None:
     except (OSError, ValueError):
         messages = []
     if not messages:
-        core.term.console.print(f"[bold red]The saved session '{escape(item['name'])}' could not be read.[/bold red]")
+        core.term.console.print(f"[bold red]The saved conversation '{escape(item['name'])}' could not be read.[/bold red]")
         return None
     return [{"role": "system", "content": agent.trim.build_system_prompt()}] + messages
 

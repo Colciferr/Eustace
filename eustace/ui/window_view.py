@@ -67,6 +67,11 @@ ROW_PIXELS = 22                  # about the height of a row of the side panel
 PREVIEW_POLL_SECONDS = 1.0       # how often the file in the preview is looked at for changes
 TODO_ROWS_KEPT = 6               # rows the user's list always has under Eustace's notes
 SIDE_FILES = 8                   # the newest files of the request the side panel names, of those read and of those changed
+DONE_MARK = "✓"                  # a line that starts with this, under an action, is that action's result
+SUMMARY_MARK = "▸"               # the line that closes a request (eustace/agent/loop.py, _turn_summary)
+THEN_MOST = 8                    # commands one button may ask for after its first (a form's fields, saved one by one)
+DID_CHARS = 180                  # of what a button's command said, for the note on its screen
+CARD_DETAIL_CHARS = 60_000       # of an approval card's details
 TOOL_MARK = "●"                  # a detail line that starts with this names an action (eustace/agent/loop.py prints it)
 _SINK = dict(force_terminal=True, color_system="truecolor", legacy_windows=False, highlight=False)
 
@@ -230,7 +235,16 @@ def settings_data() -> dict:
     command the page sends (/model, /auto, /permissions remove N), so it runs by that command's own rules."""
     clean = security.paths._visible_controls
     rules = security.permissions._config_list("allow")
+    models = [m_id for m_id, _ in core.backend.AVAILABLE_MODELS]
+    try:
+        tips = ui.tips.tips_enabled()
+        folders = [clean(security.checkpoints._friendly_folder(folder)) for folder in agent.projects.projects_folders()]
+    except Exception:
+        tips, folders = True, []
     return {"version": core.base.VERSION, "model": core.models.MODEL, "service": core.backend.BACKEND_NAME,
+            "models": [[m_id, clean(core.models.short_model_label(m_id)) + (" (chat only)" if core.models.is_chat_only(m_id) else "")]
+                       for m_id in models + ([core.models.MODEL] if core.models.MODEL not in models else [])],
+            "tips": tips, "folders": folders,
             "credits": service.limits.credits_label() or "", "api": service.limits.api_label(),
             "auto": security.permissions.PERMISSION_MODE == "auto", "elevated": bool(security.permissions.ELEVATED),
             "session": sorted(clean(str(t)) for t in getattr(security.paths.APPROVAL_HANDLER, "approved_tools", ())),
@@ -296,16 +310,50 @@ def _page_logo() -> str:
 ACTIVITY_SHOWN = 40             # requests on the Activity screen
 
 
-def skills_data() -> dict:
-    """The skills loaded for this folder, each with the details it asks for, and the ones that did not load and
-    why. Running one is the typed shortcut (/name and the details, one to a line), as if the user had typed it."""
+HELP_JOBS = {"Email and calendar": "Email and calendar", "Documents": "Documents", "Projects": "Projects and trackers"}
+FIX_HELP = ("Close Eustace, then open Fix Eustace from the Start menu (or run: eustace --fix). "
+            "It checks this PC, repairs what it can, and writes a report you can send.")
+
+
+def help_data() -> dict:
+    """What the Help screen shows: what Eustace can do as requests to start from (ui.tips.FEATURES, by job), the
+    user's own saved procedures (skills no feature names), the keys and the typed commands, and what to do when
+    something is wrong, with the skills that did not load. An example is put in the message box, never sent."""
     clean = security.paths._visible_controls
-    skills = [{"name": clean(s["name"]), "description": clean(s["description"]), "where": clean(security.checkpoints._friendly_folder(s["dir"])),
-               "parameters": [{"label": clean(p["label"]), "ask": clean(p["ask"]), "options": [clean(o) for o in p["options"]], "default": clean(p["default"]),
-                               "required": bool(p["required"])} for p in s.get("parameters") or []]}
-              for s in list(agent.skills.SKILLS.values()) if agent.skills.SKILL_NAME_RE.fullmatch(s["name"])]
+    groups, named = {}, set()
+    for feature in ui.tips._available_features():
+        named.update([feature.skill] + [use[1:] for use in feature.uses if use.startswith("/")])
+        if feature.job in HELP_JOBS and feature.example:
+            groups.setdefault(HELP_JOBS[feature.job], []).append({"what": feature.what[:1].upper() + feature.what[1:], "example": feature.example})
+    own = [{"what": clean(s["description"]), "example": "/" + clean(s["name"]) + " "}
+           for s in list(agent.skills.SKILLS.values()) if agent.skills.SKILL_NAME_RE.fullmatch(s["name"]) and s["name"] not in named]
     problems = [{"name": clean(str(name)), "why": clean(str(p.get("why", ""))), "fix": clean(str(p.get("fix", "")))} for name, p in list(agent.skills.SKILL_PROBLEMS.items())]
-    return {"skills": skills, "problems": problems}
+    keys = [["Enter", "Send"], ["Esc", "Stop Eustace, or back out of a question"]] + [list(row) for row in _WindowView.help_keys]
+    return {"groups": [{"job": job, "items": items} for job, items in groups.items()], "own": own, "keys": keys,
+            "commands": [[name, entry[0]] for name, entry in ui.tips.COMMANDS.items()], "problems": problems, "fix": FIX_HELP,
+            "version": core.base.VERSION}
+
+
+def _no_markdown(text: str) -> str:
+    """A line of a reply without its Markdown marks, for a list that shows it as plain text."""
+    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", str(text))
+    return re.sub(r"\s+", " ", re.sub(r"(\*\*|__|`+|^\s{0,3}(#{1,6}|>|[-*+])\s+|(?<!\w)[*_](?=\S)|(?<=\S)[*_](?!\w))", "", text, flags=re.M)).strip()
+
+
+EARLIER_SHOWN = 60              # conversations on the Earlier conversations list
+
+
+def earlier_data() -> dict:
+    """The saved conversations other than the open one, newest first, for the list the page shows in place of a
+    question printed into the conversation: what was first asked, the project, when, and where it left off.
+    "n" is the number /resume takes."""
+    clean = security.paths._visible_controls
+    rows = []
+    for n, item in enumerate(agent.sessions.resumable_sessions()[:EARLIER_SHOWN], start=1):
+        rows.append({"n": n, "title": clean(_no_markdown(ui.startscreen._session_title(item))), "when": str(item.get("updated_at") or ""),
+                     "project": clean(agent.projects.project_name(item["project"])) if item.get("project") else "",
+                     "turns": int(item.get("turn_count") or 0), "last": clean(_no_markdown(item.get("last_reply") or ""))[:160]})
+    return {"rows": rows}
 
 
 def activity_data() -> dict:
@@ -584,7 +632,7 @@ class _Hub:
     def __init__(self):
         self.lock = threading.RLock()
         self.state: dict = {"items": [], "status": None, "preview": "", "mode": "busy", "ask": None, "queued": [],
-                            "bar": {}, "ended": False, "commands": [], "start": "talk", "side": None, "pane": None,
+                            "bar": {}, "ended": False, "commands": [], "start": "talk", "side": None, "side_has": False, "pane": None,
                             "side_min": SIDE_MIN_PIXELS}
         self.pages: list[queue.Queue] = []
         self.ever = False            # a page has connected at some point
@@ -712,8 +760,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 self.json(home_data)
             elif where == "settings":
                 self.json(settings_data)
-            elif where == "skills":
-                self.json(skills_data)
+            elif where == "help":
+                self.json(help_data)
+            elif where == "earlier":
+                self.json(earlier_data)
             elif where == "activity":
                 self.json(activity_data)
             elif where == "inbox":
@@ -793,14 +843,13 @@ class _WindowView(ui.view.View):
     mouse = False        # the console's mouse is not this view's to take
     preview = True
     update_bar = True    # a newer release is said in a bar with Update and Later, not in a printed line
+    cards = True         # approvals, saved files and tips are drawn by the page, not printed (show_card)
     help_keys = (("Shift+Enter", "Add a line"),
-                 ("Panel, at the top", "The same as Ctrl+B: what is beside the conversation (the plan, Eustace's notes, the files, your list, the preview)"),
+                 ("Ctrl+B", "Show or hide the side panel beside the conversation (the plan, Eustace's notes, the files, your list, the preview)"),
+                 ("Ctrl+P", "Show or hide the preview of the file Eustace is working on"),
                  ("Click in the side panel", "An item of your list ticks it; a workbook, deck or document among the files shows it in the preview"),
                  ("Drag the side panel's edge", "Make it wider or narrower (a double click puts it back)"),
-                 ("Ctrl+P", "Show or hide the preview of the file Eustace is working on"),
-                 ("Click an action's line", "Show or hide its details (Details, at the top, shows them all)"),
-                 ("Click a word at the top", "New conversation, Earlier conversations, Undo and Help, without typing"),
-                 ("Home, at the top", "What is due across your projects, and the projects themselves; a click opens one"),
+                 ("Click the line under a reply", "Show or hide the steps Eustace took (Show steps, above the conversation, shows them all)"),
                  ("Close the window", "Ends Eustace; the conversation is saved as always"))
 
     launch = staticmethod(open_window)   # what shows the page at an address (tests put their own here)
@@ -849,6 +898,12 @@ class _WindowView(ui.view.View):
         self._fed = self._watched = -1        # the reading of the preview's file, and the file asked for, last taken in
         self._jumps = 0                       # how often the pane was asked to go to what changed
         self._greeted = False                 # the page has been given this start's animation
+        self._unshown = False                 # what read_input returns next came from a button (take_unshown)
+        self._hush: list | None = None        # the prints of a button's command that stays on its screen, kept back from the conversation
+        self._card: dict | None = None        # what the next question with buttons is about (show_card)
+        self._then: collections.deque = collections.deque()   # the commands the same button asked for after its first, each run when the one before is done
+        self._lists = False
+        self._turn_from = 0                   # the newest item before the request under way: its steps fold under its closing line
 
     # ---- sizes, the side panel and the preview pane ---------------------------------------------------
 
@@ -862,12 +917,14 @@ class _WindowView(ui.view.View):
         """Whether the preview pane is in the window: it is wanted, there is a file in it, and the side column fits."""
         return ui.preview.PANE.state is not None and ui.preview.preview_wanted() and self.side_fits()
 
-    def _panel_up(self) -> bool:
-        """The side panel needs something to show, by the terminal view's rule: a plan's steps, notes, files of
+    def _panel_has(self) -> bool:
+        """Whether the side panel has something to show, by the terminal view's rule: a plan's steps, notes, files of
         this request, or the user's list (before the first message, only a list with something left to do)."""
-        return self.side_fits() and bool(
-            toolset.plan._TASKS or toolset.notes._PAD or security.checkpoints._ACTIVITY["using"] or security.checkpoints._ACTIVITY["changed"]
-            or toolset.todo.todo_open() or (self.started and toolset.todo.todo_items()))
+        return bool(toolset.plan._TASKS or toolset.notes._PAD or security.checkpoints._ACTIVITY["using"] or security.checkpoints._ACTIVITY["changed"]
+                    or toolset.todo.todo_open() or (self.started and toolset.todo.todo_items()))
+
+    def _panel_up(self) -> bool:
+        return self.side_fits() and self._panel_has()
 
     def side_shown(self) -> bool:
         return self._panel_up() or self._preview_up()
@@ -894,7 +951,9 @@ class _WindowView(ui.view.View):
                     self._fed = feed.serial
                     ui.preview.PANE.show(feed.state)
                 pane = ui.preview.PANE
-                self.hub.set(side=side_data() if self._panel_up() else None,
+                # side_has: whether there is anything for the side column at all, shown or not (the page's Side panel button)
+                self.hub.set(side_has=self._panel_has() or (ui.preview.PANE.state is not None and ui.preview.preview_wanted()),
+                             side=side_data() if self._panel_up() else None,
                              pane={"v": f"{self._fed}.{pane.version}.{self._jumps}", "jumps": self._jumps} if self._preview_up() else None)
         except Exception:   # what is beside the conversation is never worth a failed request
             pass
@@ -920,6 +979,10 @@ class _WindowView(ui.view.View):
         """Takes one print into the conversation. Called on any thread. Prints are grouped as the Textual view
         groups them: a line left unfinished takes what is printed next, and the detail lines after the line
         that names an action belong to it."""
+        with self._lock:
+            if self._hush is not None:   # a button's command that stays on its screen: said there, not here
+                self._hush.append((objects, kwargs, detail))
+                return
         whole = str(kwargs.get("end", "\n")).endswith("\n")
         reply = None if detail else _reply_of(objects)
         try:
@@ -936,6 +999,18 @@ class _WindowView(ui.view.View):
                 item, detail = self._new_item("tool"), False
             elif detail and last is not None and last["kind"] in ("tool", "detail"):
                 item = last
+            elif not detail and whole and last is not None and last["kind"] in ("tool", "detail") and plain.lstrip().startswith(DONE_MARK):
+                item, detail = last, True    # "✓ ..." under an action is that action's result: one of its details
+            elif not detail and len(objects) == 1 and isinstance(objects[0], ui.commands._UserMessage):
+                item = self._new_item("you")   # what the person sent: the page draws it in its own type
+                item["data"] = {"text": core.term.visible_controls(objects[0].text)}
+            elif not detail and whole and plain.lstrip().startswith(SUMMARY_MARK):
+                item = self._new_item("summary")   # the line that closes a request: its steps fold under it
+                item["data"] = {"text": plain.strip().lstrip(SUMMARY_MARK).strip()}
+                for step in self._items:
+                    if step["n"] > self._turn_from and step["kind"] in ("tool", "detail") and not step["fold"]:
+                        step["fold"] = item["n"]
+                        self._tell_item(step)
             else:
                 item = self._new_item("detail" if detail else "plain")
             item["parts"].append({"h": drawn, "d": bool(detail)})
@@ -980,12 +1055,12 @@ class _WindowView(ui.view.View):
 
     def _new_item(self, kind: str, fill: str = "") -> dict:
         self._count += 1
-        item = {"n": self._count, "kind": kind, "parts": [], "plain": [], "printed": [], "open": False, "fill": fill}
+        item = {"n": self._count, "kind": kind, "parts": [], "plain": [], "printed": [], "open": False, "fill": fill, "fold": 0, "data": None}
         self._items.append(item)
         return item
 
     def _tell_item(self, item: dict) -> None:
-        shown = {"n": item["n"], "kind": item["kind"], "parts": list(item["parts"]), "fill": item["fill"]}
+        shown = {"n": item["n"], "kind": item["kind"], "parts": list(item["parts"]), "fill": item["fill"], "fold": item["fold"], "data": item["data"]}
         with self.hub.lock:
             items = self.hub.state["items"]
             at = next((i for i in range(len(items) - 1, -1, -1) if items[i]["n"] == shown["n"]), None)   # nearly always the last
@@ -1019,6 +1094,63 @@ class _WindowView(ui.view.View):
                 item["printed"].append(None)
                 self._tell_item(item)
 
+    def show_card(self, kind: str, data: dict) -> bool:
+        """What the page draws itself. An approval's card waits for the question that follows it; the files a
+        request saved and a tip each become an item of the conversation with buttons of their own."""
+        clean = core.term.visible_controls
+        with self._lock:
+            if self._hush is not None:
+                return False
+            if kind == "approval":
+                self._card = {"head": clean(str(data.get("head", ""))), "said": clean(str(data.get("said", ""))),
+                              "cells": [[clean(str(part)) for part in cell[:3]] for cell in data.get("cells") or []],
+                              "lines": [[str(mark), clean(str(line))] for mark, line in data.get("lines") or []],
+                              "counts": list(data.get("counts") or [0, 0]), "more": int(data.get("more") or 0),
+                              "details": clean(str(data.get("details", "")))[:CARD_DETAIL_CHARS]}
+                return True
+            if kind in ("saved", "tip"):
+                item = self._new_item(kind)
+                item["data"] = data
+                item["plain"].append("Saved: " + ", ".join(f["name"] for f in data["files"]) + "\n" if kind == "saved" else "Tip: " + data["text"] + "\n")
+                item["printed"].append(None)
+                item["parts"].append({"h": "", "d": False})
+                self._tell_item(item)
+                return True
+        return False
+
+    def take_unshown(self) -> bool:
+        with self._lock:
+            unshown, self._unshown = self._unshown, False
+            return unshown
+
+    def _end_hush(self, replay: bool) -> None:
+        """A button's command that stays on its screen is over, or has a question to ask. Over: what it said goes
+        to the page as one short note for the screen the button is on. A question: what it said so far goes into
+        the conversation after all, where the question is asked."""
+        with self._lock:
+            held, self._hush = self._hush, None
+        if held is None:
+            return
+        if replay:
+            for objects, kwargs, detail in held:
+                self._printed(objects, kwargs, detail)
+            return
+        said = []
+        for objects, kwargs, detail in held:
+            if not detail:
+                try:
+                    said.append(self._drawn(objects, kwargs)[1])
+                except Exception:
+                    pass
+        text = " ".join(" ".join(said).split())
+        if self._lists and len(text) > DID_CHARS:
+            text = ""   # a list made for the conversation (the inbox, the drafts): the screen the button is on draws it itself
+        elif len(text) > DID_CHARS:   # a note, not the whole of it: up to the end of a sentence where one ends in time
+            cut = text[:DID_CHARS]
+            end = max(cut.rfind(". "), cut.rfind(": "))
+            text = cut[:end + 1] if end > DID_CHARS // 3 else cut.rstrip() + "..."
+        self.hub.tell({"t": "did", "said": text})
+
     def greet(self) -> bool:
         self.hub.tell({"t": "hello"})
         return True
@@ -1051,7 +1183,12 @@ class _WindowView(ui.view.View):
             percent = left[2] if left else None
             low, lower = max(service.limits.CREDIT_WARNING_LEVELS), min(service.limits.CREDIT_WARNING_LEVELS)
             tokens = security.checkpoints._TURN["tokens"]
-            return {"folder": ui.commands._short_folder(), "project": _project_name(),
+            credits_state = "ok" if percent is None or percent > low else "warn" if percent > lower else "bad"
+            # one word for the whole of it, worst first: the page shows it with a dot, and the rest behind a click
+            word = (["Key problem", "bad"] if state == "locked" else ["Low credits", credits_state] if credits_state != "ok"
+                    else ["Service not reached", "warn"] if state == "unreachable" else ["Key expires soon", "warn"] if state == "ok" and service.limits.key_expiry()
+                    else ["Ready", "ok"])
+            return {"word": word, "folder": ui.commands._short_folder(), "project": _project_name(),
                     "model": core.models.short_model_label(core.models.MODEL),
                     "tokens": ui.commands._tokens_label(tokens) if tokens else "",
                     "credits": service.limits.credits_label(short=True) if service.limits.credits_label() else "",
@@ -1094,11 +1231,19 @@ class _WindowView(ui.view.View):
     def _ask(self, mode: str, **request):
         if self.closed:
             raise EOFError()
+        self._end_hush(replay=mode != "input")
+        if mode != "input":
+            self._then.clear()   # the command had a question to ask: the ones after it are left for the person to ask for again
         with self._lock:
             self._answered.clear()
             self._result, self._abort = None, False
             self._asked += 1
             self._mode = mode
+            if mode == "menu" and self._card is not None:
+                request["card"] = self._card
+            self._card = None
+            if mode == "input":
+                self._turn_from = self._count
             self.hub.set(mode=mode, ask={"id": self._asked, **request}, bar=self._bar())
             self._look()
         while not self._answered.wait(0.25):
@@ -1116,7 +1261,17 @@ class _WindowView(ui.view.View):
 
     def read_input(self, prefill: str = "") -> str:
         with self._lock:
+            if self._then and not self.closed:
+                text, stay = self._then.popleft()
+                held = self._hush if stay else None      # one button, two commands: what both say is one note
+                if not stay:
+                    self._end_hush(replay=False)
+                self._unshown, self._hush = True, held if held is not None else ([] if stay else None)
+                self._turn_from = self._count
+                return text
             if self.queued and not self.closed:
+                self._end_hush(replay=False)
+                self._turn_from = self._count
                 text = self.queued.popleft()
                 self.started = self.started or not text.lstrip().startswith("/")
                 self.hub.set(queued=list(self.queued))
@@ -1174,6 +1329,27 @@ class _WindowView(ui.view.View):
                 else:   # while Eustace works, or while a question with buttons is open: it waits its turn
                     self.queued.append(text)
                     self.hub.set(queued=list(self.queued))
+        elif what == "do":
+            # a button's command: not typed, so not shown as typed (take_unshown). With "stay" what it says is kept
+            # out of the conversation and sent back as one note for the screen the button is on (_end_hush).
+            text = data.get("text")
+            if not isinstance(text, str) or not text.startswith("/") or "\n" in text or len(text) > SENT_LIMIT:
+                return False
+            with self._lock:
+                if self._mode != "input":
+                    self.hub.tell({"t": "did", "said": "Eustace is working. Try again when it is done."})
+                    return True
+                then = data.get("then") or []
+                then = [then] if isinstance(then, str) else then
+                if not isinstance(then, list) or len(then) > THEN_MOST or any(
+                        not isinstance(t, str) or not t.startswith("/") or "\n" in t or len(t) > SENT_LIMIT for t in then):
+                    return False
+                stay = data.get("stay") is True
+                self._then = collections.deque((t, stay) for t in then)
+                self._unshown = True
+                self._hush = [] if stay else None
+                self._lists = data.get("lists") is True   # the command lists what the button's screen then draws: only a short answer (a failure) is a note
+                self._finish(text)
         elif what == "answer":
             with self._lock:
                 if self._mode != "menu" or data.get("id") != self._asked:
@@ -1352,8 +1528,8 @@ PAGE = r"""<!doctype html>
 <style>
 :root{--ground:#161618;--panel:#1f1f23;--raised:#26262b;--line:#3a3a41;--text:#d2d2d6;--strong:#ebebee;--dim:#93939b;
 --blue:#74b4e4;--cyan:#6fc2cf;--green:#84c98e;--yellow:#dcc472;--red:#e88484;--magenta:#c9a0dc;--on-blue:#10202c;color-scheme:dark}
-:root[data-theme=light]{--ground:#f7f6f3;--panel:#eceae4;--raised:#ffffff;--line:#cdcac2;--text:#33333a;--strong:#111114;
---dim:#6b6b74;--blue:#1d6fb3;--cyan:#0f7684;--green:#2f7d3b;--yellow:#8a6a00;--red:#c0392b;--magenta:#7d4e9e;--on-blue:#ffffff;color-scheme:light}
+@media (prefers-color-scheme:light){:root{--ground:#f7f6f3;--panel:#eceae4;--raised:#ffffff;--line:#cdcac2;--text:#33333a;--strong:#111114;
+--dim:#6b6b74;--blue:#1d6fb3;--cyan:#0f7684;--green:#2f7d3b;--yellow:#8a6a00;--red:#c0392b;--magenta:#7d4e9e;--on-blue:#ffffff;color-scheme:light}}
 *{box-sizing:border-box}
 html,body{height:100%;margin:0}
 body{background:var(--ground);color:var(--text);font:15px/1.5 "Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,sans-serif;
@@ -1379,18 +1555,47 @@ background:color-mix(in srgb,var(--green) 16%,var(--panel));border-bottom:1px so
 #update button{padding:2px 12px}
 #update .main{background:var(--green);border-color:var(--green);color:var(--ground);font-weight:600}
 #update button:disabled{opacity:.5;cursor:default}
-#top{display:flex;align-items:center;gap:3px;padding:8px 12px;background:var(--panel);border-bottom:1px solid var(--line);white-space:nowrap}
-#top .name{display:flex;align-items:center;gap:6px;color:var(--strong);margin-right:8px}
+#top{position:relative;display:flex;align-items:stretch;gap:3px;padding:0 12px;background:var(--panel);border-bottom:1px solid var(--line);white-space:nowrap}
+#top .name{display:flex;align-items:center;gap:6px;color:var(--strong);margin-right:10px}
 canvas{image-rendering:pixelated}
-#top button{border-color:transparent;padding:4px 8px;color:var(--text)}
-#top button:hover{border-color:var(--line)}
-#top button.on{color:var(--strong);background:var(--raised);border-color:var(--line)}
-#where{margin-left:8px;overflow:hidden;text-overflow:ellipsis;color:var(--dim);flex:1 1 auto;min-width:4em}
-#where b{color:var(--strong);font-weight:600}
-#facts{display:flex;gap:12px;color:var(--dim);font-size:13px;align-items:center;flex:0 0 auto;margin-left:8px}
-#facts .off,#word.off{display:none}
-#facts .ok{color:var(--green)}#facts .warn{color:var(--yellow)}#facts .bad{color:var(--red)}
-#facts .badge{color:var(--yellow);font-weight:700}
+#tabs{display:flex;gap:2px}
+#top button{border:0;border-radius:0;padding:11px 11px 9px;color:var(--dim);border-bottom:2px solid transparent;background:none}
+#top button:hover{color:var(--strong);background:none}
+#top button.on{color:var(--strong);font-weight:600;border-bottom-color:var(--blue)}
+#morewrap{position:relative;display:flex}
+#moremenu,#statepanel{position:absolute;top:calc(100% + 4px);z-index:12;background:var(--raised);border:1px solid var(--line);border-radius:10px;
+box-shadow:0 6px 24px rgba(0,0,0,.35);padding:4px}
+#moremenu{left:0;min-width:150px;display:flex;flex-direction:column}
+#moremenu[hidden],#statepanel[hidden]{display:none}
+#top #moremenu button{text-align:left;border-radius:6px;border:0;padding:6px 12px;color:var(--text);font-weight:400}
+#top #moremenu button:hover,#top #moremenu button.on{background:var(--panel);color:var(--strong)}
+#gap{flex:1 1 auto;min-width:8px}
+#badges{display:flex;gap:8px;align-items:center;font-size:13px;color:var(--yellow);font-weight:700}
+#top #state{display:flex;align-items:center;gap:8px;color:var(--text);min-width:0;flex:0 1 auto}
+#state i{width:9px;height:9px;border-radius:50%;background:var(--green);flex:none}
+#state.warn i{background:var(--yellow)}#state.bad i{background:var(--red)}#state.busy i{background:var(--blue)}
+#state b{color:var(--strong);font-weight:600;overflow:hidden;text-overflow:ellipsis;min-width:0}
+#state b.off,#word.off{display:none}
+#state span{flex:none}
+#statepanel{right:12px;width:min(380px,calc(100vw - 24px));padding:10px 14px;white-space:normal;display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 14px;font-size:13px}
+#statepanel span{color:var(--dim)}
+#statepanel div{overflow-wrap:anywhere;color:var(--text)}
+#statepanel .warn{color:var(--yellow)}#statepanel .bad{color:var(--red)}#statepanel .ok{color:var(--green)}
+#strip{display:flex;gap:6px;align-items:center;padding:6px 12px;border-bottom:1px solid var(--line);font-size:13px;flex:none}
+body.home #strip{display:none}
+#strip button{padding:3px 10px;border-radius:999px;color:var(--text)}
+#strip .gap{flex:1 1 auto}
+#strip button[aria-pressed=true]{background:color-mix(in srgb,var(--blue) 18%,transparent);border-color:var(--blue);color:var(--strong)}
+#strip button[aria-pressed]::before{content:"";display:inline-block;width:7px;height:7px;border-radius:50%;border:1px solid var(--dim);margin-right:6px}
+#strip button[aria-pressed=true]::before{background:var(--blue);border-color:var(--blue)}
+#toast{position:fixed;left:50%;bottom:54px;transform:translateX(-50%);max-width:min(640px,calc(100vw - 40px));background:var(--raised);border:1px solid var(--line);
+border-radius:10px;padding:8px 14px;box-shadow:0 6px 24px rgba(0,0,0,.35);z-index:15;font-size:13px;color:var(--strong);display:none}
+#toast.on{display:block}
+#working{display:none;flex:none;align-items:center;gap:10px;width:100%;text-align:left;border:0;border-top:1px solid var(--line);border-radius:0;padding:6px 14px;color:var(--dim);background:var(--panel)}
+body.home.busy #working{display:flex}
+#working canvas{color:var(--blue);margin:-7px 0 3px}
+#working span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+#working small{margin-left:auto;color:var(--blue);flex:none}
 
 #work{flex:1 1 auto;min-height:0;display:flex}
 #left{flex:1 1 auto;min-width:0;min-height:0;display:flex;flex-direction:column}
@@ -1510,6 +1715,23 @@ button.entry:hover{background:var(--raised)}
 .item.tool pre:first-child:hover{color:var(--text)}
 .item .d{display:none;color:var(--dim)}
 .item.open .d,body.details .item .d{display:block}
+.item.tool pre:first-child,.item.summary pre,.item.you,.item.saved,.item.tip{font-family:"Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,sans-serif;font-size:15px}
+.item.folded{display:none}
+.item.folded.show,body.details .item.folded{display:block}
+.item.summary{margin:6px 0 4px}
+.item.summary button{border:0;padding:2px 8px;color:var(--dim);font-size:13px;border-radius:6px}
+.item.summary button:hover{color:var(--text)}
+.item.you{margin:2px 0 8px;padding:8px 12px;background:var(--panel);border-left:3px solid var(--blue);border-radius:0 8px 8px 0;color:var(--strong);white-space:pre-wrap;overflow-wrap:anywhere}
+.item.saved{margin:10px 0;border:1px solid color-mix(in srgb,var(--green) 55%,var(--line));border-radius:12px;background:var(--panel);padding:8px 12px}
+.item.saved h6{margin:0 0 4px;font-size:13px;color:var(--green);font-weight:600;display:flex;align-items:center;gap:8px}
+.item.saved h6 button{margin-left:auto}
+.savedfile{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:3px 0}
+.savedfile b{color:var(--strong);font-weight:600;overflow-wrap:anywhere}
+.savedfile small{color:var(--dim);font-size:13px;margin-right:auto}
+.item.saved button{padding:1px 10px;font-size:13px}
+.item.saved.old button{display:none}
+.item.tip{margin:8px 0;color:var(--dim);font-size:13px}
+.item.tip button{border:0;padding:0 4px;color:var(--blue);font-size:13px}
 .item.starter{margin:6px 0}
 .item.starter button{text-align:left;white-space:normal;color:var(--cyan);background:var(--panel)}
 #preview{opacity:.92}
@@ -1522,25 +1744,54 @@ button.entry:hover{background:var(--raised)}
 .bold{font-weight:700}
 .dim{opacity:.72}.italic{font-style:italic}.under{text-decoration:underline}.strike{text-decoration:line-through}
 
-#tabs{display:flex;gap:1px;margin-right:6px;padding:2px;border:1px solid var(--line);border-radius:10px}
-#tabs button{padding:3px 9px;border-radius:8px}
 #home{display:none;flex:1 1 auto;overflow-y:auto;padding:22px 0 14px}
 body.home #home{display:block}
 body.home #scroll{display:none}
 #homein{width:min(1100px,calc(100% - 36px));margin:0 auto}
-#homein h1{font-size:1.3em;color:var(--strong);margin:0 0 4px}
-#homein .sub{color:var(--dim);margin-bottom:18px}
+#homein h1{font-size:24px;line-height:1.25;color:var(--strong);margin:0 0 4px}
+#homein .sub{color:var(--dim);margin-bottom:18px;font-size:13px}
 .cols{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,6fr);gap:22px;align-items:start}
 @media (max-width:900px){.cols{grid-template-columns:1fr}}
-.pane h2{font-size:.82em;letter-spacing:.06em;text-transform:uppercase;color:var(--dim);margin:0 0 8px;font-weight:600}
+.pane h2{font-size:16px;color:var(--strong);margin:0 0 8px;font-weight:600}
 .group{border:1px solid var(--line);border-radius:12px;background:var(--panel);margin-bottom:14px;overflow:hidden}
-.group h3{margin:0;padding:8px 14px;font-size:.95em;color:var(--strong);border-bottom:1px solid var(--line);display:flex;gap:8px;align-items:baseline}
-.group h3 small{color:var(--dim);font-weight:400}
+.group h3{margin:0;padding:8px 14px;font-size:15px;color:var(--strong);border-bottom:1px solid var(--line);display:flex;gap:8px;align-items:baseline}
+.group h3 small{color:var(--dim);font-weight:400;font-size:13px}
 .row{display:block;width:100%;text-align:left;border:0;border-radius:0;border-top:1px solid var(--line);padding:8px 14px;background:none}
 .group h3+.row{border-top:0}
 button.row:hover{background:var(--raised);border-color:var(--line)}
 .row .what{color:var(--strong);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.row .more{color:var(--dim);font-size:.9em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.row .more{color:var(--dim);font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.row .code{color:var(--dim);font-size:13px;margin-left:8px}
+.count{display:inline-block;font-size:13px;border-radius:999px;padding:0 8px;border:1px solid var(--line);color:var(--dim);margin-left:6px;white-space:nowrap}
+.count.late{border-color:var(--red);color:var(--red)}.count.soon{border-color:var(--yellow);color:var(--yellow)}
+.showall{display:block;width:100%;border:0;border-top:1px solid var(--line);border-radius:0;padding:6px 14px;text-align:left;color:var(--blue);font-size:13px}
+.blank{border:1px dashed var(--line);border-radius:12px;padding:28px 24px;text-align:center;margin:8px 0 14px}
+.blank h3{margin:0 0 6px;font-size:16px;color:var(--strong)}
+.blank p{margin:0 0 14px;color:var(--dim)}
+.proj .go{visibility:hidden;font-size:13px;padding:1px 10px;grid-row:1 / 3;grid-column:4;align-self:center}
+.proj:hover .go,.proj:focus-within .go{visibility:visible}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.seg button{border:0;border-radius:0;padding:5px 12px}
+.seg button.on{background:var(--raised);color:var(--strong);font-weight:600}
+.switch{position:relative;flex:none;width:40px;height:22px;border-radius:999px;border:1px solid var(--line);background:var(--ground);padding:0}
+.switch::after{content:"";position:absolute;left:2px;top:2px;width:16px;height:16px;border-radius:50%;background:var(--dim);transition:left .12s}
+.switch[aria-checked=true]{background:var(--blue);border-color:var(--blue)}
+.switch[aria-checked=true]::after{left:20px;background:var(--on-blue)}
+.setrow select{font:inherit;color:inherit;background:var(--ground);border:1px solid var(--line);border-radius:8px;padding:4px 8px;max-width:260px}
+details.fold{border:1px solid var(--line);border-radius:12px;background:var(--panel);margin-bottom:14px;overflow:hidden}
+details.fold summary{padding:9px 14px;cursor:pointer;color:var(--strong);font-weight:600}
+details.fold[open] summary{border-bottom:1px solid var(--line)}
+.keys{display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 16px;padding:10px 14px;font-size:13px}
+.keys b{color:var(--strong);font-weight:600;white-space:nowrap}
+.keys span{color:var(--text)}
+.try{display:grid;grid-template-columns:minmax(0,1fr);gap:0}
+.try .what{white-space:normal}
+.hint{position:relative;display:inline-block}
+.hint>button{width:22px;height:22px;padding:0;border-radius:50%;font-size:13px;color:var(--dim)}
+.hint>div{display:none;position:absolute;right:0;top:calc(100% + 6px);width:300px;z-index:8;background:var(--raised);border:1px solid var(--line);border-radius:10px;padding:10px 12px;
+font-size:13px;color:var(--text);white-space:normal;box-shadow:0 6px 24px rgba(0,0,0,.35);text-align:left}
+.hint.on>div{display:block}
+.chip{display:inline-block;font-size:13px;border-radius:999px;padding:0 9px;border:1px solid var(--line);color:var(--text);white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis;vertical-align:bottom}
 .setrow{display:flex;gap:12px;align-items:center;justify-content:space-between}
 .setrow>div{min-width:0;overflow-wrap:anywhere}
 .setrow button{flex:0 0 auto}
@@ -1552,6 +1803,10 @@ button.row:hover{background:var(--raised);border-color:var(--line)}
 .mailrow .acts button{padding:2px 9px;font-size:.9em}
 .mailrow select{font:inherit;font-size:.9em;color:inherit;background:var(--ground);border:1px solid var(--line);border-radius:8px;padding:3px 6px;max-width:210px}
 .mailrow .what.new{font-weight:700}
+.mailrow{cursor:pointer}
+.mailrow .acts{display:none}
+.mailrow:hover .acts,.mailrow.sel .acts,.mailrow:focus-within .acts{display:flex}
+.mailrow.sel{background:var(--raised)}
 .late{color:var(--red)}.soon{color:var(--yellow)}.fine{color:var(--green)}
 body.people #homein{width:min(1500px,calc(100% - 36px))}
 .pseg{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
@@ -1562,12 +1817,12 @@ body.people #homein{width:min(1500px,calc(100% - 36px))}
 .ppl{display:grid;grid-template-columns:minmax(0,1fr) 360px;gap:18px;align-items:start}
 @media (max-width:900px){.ppl{grid-template-columns:minmax(0,1fr)}}
 .porg{border:1px solid var(--line);border-radius:12px;background:var(--panel);margin-bottom:14px;padding:10px 12px 12px}
-.porg h3{margin:0 0 8px;font-size:.82em;letter-spacing:.08em;text-transform:uppercase;color:var(--strong);display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
+.porg h3{margin:0 0 8px;font-size:16px;color:var(--strong);display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
 .porg h3 small,.pbox h4 small{color:var(--dim);font-weight:400;letter-spacing:0;text-transform:none}
-.poffices{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:10px;align-items:start}
-.pbox{border:1px solid var(--line);border-radius:10px;padding:8px}
+.poffices{display:flex;flex-wrap:wrap;gap:10px;align-items:flex-start}
+.pbox{border:1px solid var(--line);border-radius:10px;padding:8px;flex:0 1 calc(var(--n,1) * 236px + 18px);min-width:240px;max-width:100%}
 .pbox h4{margin:0 0 6px;font-size:.78em;letter-spacing:.07em;text-transform:uppercase;color:var(--dim);display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;overflow-wrap:anywhere}
-.pcards{display:grid;gap:6px}
+.pcards{display:grid;gap:6px;grid-template-columns:repeat(auto-fill,minmax(220px,1fr))}
 .porg>.pbox{border:0;padding:0}
 .porg>.pbox .pcards{grid-template-columns:repeat(auto-fill,minmax(230px,1fr))}
 .pcard{display:block;width:100%;text-align:left;background:var(--raised);border:1px solid var(--line);border-radius:8px;padding:7px 10px;min-width:0}
@@ -1590,13 +1845,13 @@ body.people #homein{width:min(1500px,calc(100% - 36px))}
 .pside h4{margin:14px 0 6px;font-size:.78em;letter-spacing:.07em;text-transform:uppercase;color:var(--dim)}
 .pnote{border:1px dashed var(--yellow);border-radius:10px;padding:8px 10px;margin-bottom:12px}
 .pnote button{margin-left:6px}
-.pfield{display:grid;grid-template-columns:104px minmax(0,1fr) auto;gap:8px;align-items:baseline;padding:3px 0}
+.pfield{display:grid;grid-template-columns:104px minmax(0,1fr);gap:8px;align-items:baseline;padding:3px 0}
+.pform input{font:inherit;color:inherit;background:var(--ground);border:1px solid var(--line);border-radius:6px;padding:3px 8px;min-width:0;width:100%}
+.pitem .code{color:var(--dim);font-size:13px;margin-left:8px}
 .plabel{color:var(--dim)}
 .pvalue small{color:var(--dim)}
 .plink{border:0;padding:0 2px;color:var(--blue);font-size:.9em}
 .plink:hover{text-decoration:underline;background:none}
-.pedit{grid-column:2 / 4;display:flex;gap:6px;flex-wrap:wrap}
-.pedit input{font:inherit;color:inherit;background:var(--ground);border:1px solid var(--line);border-radius:6px;padding:3px 8px;flex:1 1 140px;min-width:0}
 .pitem{border:1px solid var(--line);border-radius:8px;padding:6px 10px;margin-bottom:6px;background:var(--raised)}
 .pitem .what{color:var(--strong)}
 .pitem .more,.pside>.more{color:var(--dim);font-size:.9em}
@@ -1605,10 +1860,12 @@ body.people #homein{width:min(1500px,calc(100% - 36px))}
 .empty{color:var(--dim);padding:10px 14px}
 .dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:8px;background:var(--dim);flex:0 0 auto}
 .dot.RED{background:var(--red)}.dot.AMBER,.dot.YELLOW{background:var(--yellow)}.dot.GREEN{background:var(--green)}
-.proj{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:2px 4px;align-items:baseline}
+.proj{display:grid;grid-template-columns:auto minmax(0,1fr) auto auto;gap:2px 4px;align-items:baseline;cursor:pointer}
+.proj:hover{background:var(--raised)}
+.proj .next{margin-left:10px}
 .proj .name{color:var(--strong);font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .proj .when{color:var(--dim);font-size:.9em;white-space:nowrap}
-.proj .more{grid-column:2 / 4}
+.proj .more{grid-column:2 / 4;grid-row:2}
 .here{color:var(--blue);font-size:.85em;margin-left:8px;font-weight:400}
 #back{margin-bottom:12px}
 .head{display:flex;align-items:center;gap:12px;margin-bottom:4px;flex-wrap:wrap}
@@ -1621,14 +1878,23 @@ table.plain td.n{white-space:nowrap}
 body.map #map{display:grid}
 body.map #home{display:none}
 @media (max-width:860px){#map{grid-template-columns:minmax(0,1fr) 300px}}
-#mapbar{grid-column:1 / 3;display:flex;gap:8px;align-items:center;padding:8px 14px;border-bottom:1px solid var(--line);flex-wrap:wrap;font-size:13.5px}
+#mapbar{grid-column:1 / 3;display:flex;gap:8px;align-items:center;padding:8px 14px;border-bottom:1px solid var(--line);font-size:13px;white-space:nowrap;min-width:0}
+#mapbar>*{flex:none}
+#mapprojects{display:flex;gap:6px;overflow-x:auto;flex:0 1 auto;min-width:60px;scrollbar-width:none}
+#map.none{grid-template-columns:minmax(0,1fr)}
+#map.none #mapbar,#map.none #mappanel,#map.none #mapzoom{display:none}
+#mapempty .blank{max-width:520px;border:0}
+.kinds{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0 12px}
+.kinds button{font-size:13px;padding:1px 10px;border-radius:999px;border-color:color-mix(in srgb,var(--c,var(--line)) 60%,var(--line))}
+.kinds button.on{background:var(--raised);border-color:var(--c,var(--blue));color:var(--strong);font-weight:600}
+.kinds small{color:var(--dim)}
 #mapbar button{padding:3px 10px;display:inline-flex;align-items:center;gap:6px}
 #mapprojects button[aria-pressed=false]{opacity:.5}
 #mapbar button.on{background:var(--raised);border-color:var(--blue);color:var(--strong)}
 #mapbar button i{width:9px;height:9px;border-radius:50%;background:var(--c)}
 #mapbar button small{color:var(--dim)}
-#mapbar input{font:inherit;color:inherit;background:var(--ground);border:1px solid var(--line);border-radius:8px;padding:3px 10px;width:170px}
-#mapcount{color:var(--dim);margin-left:auto}
+#mapbar input{font:inherit;color:inherit;background:var(--ground);border:1px solid var(--line);border-radius:8px;padding:3px 10px;width:150px}
+#mapcount{color:var(--dim);margin-left:auto;overflow:hidden;text-overflow:ellipsis;flex:0 1 auto !important;min-width:0}
 #mapview{position:relative;overflow:hidden;cursor:grab;touch-action:none;user-select:none;background:var(--ground)}
 #mapview.drag{cursor:grabbing}
 #stage{position:absolute;left:0;top:0;transform-origin:0 0}
@@ -1668,7 +1934,8 @@ padding:5px 8px;text-align:left;overflow:hidden;font-size:12.5px;line-height:1.3
 .find.still{cursor:default}
 .find .tag{color:var(--c);font-size:.8em;font-weight:700;letter-spacing:.04em;text-transform:uppercase;display:flex;justify-content:space-between;gap:2px 8px;flex-wrap:wrap}
 .find .tag span{color:var(--dim);font-weight:400;text-transform:none;letter-spacing:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.find button.title{display:block;border:0;padding:0;background:none;color:var(--strong);font-weight:600;text-align:left;margin:2px 0}
+.find button.title{display:block;border:0;padding:0;background:none;color:var(--strong);font-weight:600;text-align:left;margin:2px 0;white-space:normal}
+.find>button.main{margin-top:8px}
 .find p{margin:4px 0 6px;font-size:.92em;overflow-wrap:anywhere;max-height:12em;overflow:hidden}
 .chips{display:flex;flex-wrap:wrap;gap:5px}
 .chips button{font-size:.82em;padding:1px 8px;border-left:3px solid var(--c);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -1680,9 +1947,8 @@ padding:5px 8px;text-align:left;overflow:hidden;font-size:12.5px;line-height:1.3
 .factrows div{overflow-wrap:anywhere}
 .unread{border:1px dashed var(--line);border-radius:10px;padding:8px 12px;margin-bottom:10px;font-size:.92em;color:var(--dim)}
 .unread button{margin-top:6px;display:block}
-#foot .hint{color:var(--dim);font-size:.9em;padding:0 2px 6px;display:none}
-body.home #foot .hint.on{display:block}
 #foot{padding:4px 0 12px;flex:0 0 auto}
+body.home #foot{display:none}
 #status{display:none;align-items:center;gap:10px;color:var(--dim);padding:4px 2px 8px}
 #status.on{display:flex}
 #status canvas{color:var(--blue);margin:-7px 0 3px}
@@ -1692,6 +1958,24 @@ body.home #foot .hint.on{display:block}
 #card.on{display:block}
 #question{white-space:pre-wrap;color:var(--strong);font-weight:600;margin-bottom:10px}
 #choices{display:flex;flex-direction:column;align-items:flex-start;gap:8px}
+#card.approval #choices{flex-direction:row;flex-wrap:wrap;align-items:center}
+#cardbody:empty,#cardmore:empty,#card.approval #note:empty{display:none}
+#card.approval #note{min-height:0;font-size:13px}
+#cardbody{margin-bottom:12px}
+#cardbody .said{color:var(--text)}
+#cardbody .fine{color:var(--dim);font-size:13px;margin-top:2px;white-space:pre-wrap}
+#cardbody table{border-collapse:collapse;margin-top:10px;max-width:100%}
+#cardbody th,#cardbody td{border:1px solid var(--line);padding:4px 10px;text-align:left;vertical-align:top;overflow-wrap:anywhere}
+#cardbody th{color:var(--dim);font-weight:600;font-size:13px;background:var(--ground)}
+#cardbody td.was{color:var(--dim);text-decoration:line-through}
+#cardbody td.now{color:var(--strong);background:color-mix(in srgb,var(--green) 16%,transparent)}
+#cardbody pre{margin:10px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;max-height:30vh;overflow-y:auto;background:var(--ground);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+#cardbody pre .del{color:var(--red)}#cardbody pre .add{color:var(--green)}
+#cardmore{margin-top:12px;display:flex;flex-direction:column;gap:8px;font-size:13px;color:var(--text)}
+#cardmore label{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+#cardmore select{font:inherit;color:inherit;background:var(--ground);border:1px solid var(--line);border-radius:8px;padding:2px 6px;max-width:100%}
+#cardmore button.link{border:0;padding:0;color:var(--blue);align-self:flex-start}
+#cardmore pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;max-height:40vh;overflow-y:auto;background:var(--ground);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
 #choices button{text-align:left}
 #note{color:var(--dim);margin-top:8px;min-height:1.5em;white-space:pre-wrap}
 #lineask{display:none;gap:8px;align-items:center}
@@ -1726,14 +2010,20 @@ max-height:260px;overflow-y:auto;box-shadow:0 6px 24px rgba(0,0,0,.35);z-index:5
 <div id="update"><span id="updatesays"></span><button id="updatenow" class="main" title="Closes Eustace and installs the new release in a window of its own">Update</button><button id="updatelater" title="Hides this until the next release">Later</button></div>
 <div id="top">
   <span class="name" role="img" aria-label="Eustace"><canvas id="mark"></canvas><canvas id="word"></canvas></span>
-  <span id="tabs"><button id="tab-home">Home</button><button id="tab-talk" class="on">Conversation</button><button id="tab-mail">Inbox</button><button id="tab-map">Connections</button><button id="tab-people">People</button><button id="tab-log">Activity</button><button id="tab-skills">Skills</button><button id="tab-set">Settings</button></span>
-  <button data-send="/new" title="Start a new conversation">New</button>
-  <button data-send="/resume" title="Go back to an earlier conversation">Earlier</button>
-  <button data-send="/help" title="What Eustace can do">Help</button>
-  <button id="details" title="Show what each action did">Details</button>
-  <button id="sidetoggle" class="on" title="Show or hide the plan, the notes, the files and the preview beside the conversation (Ctrl+B)">Panel</button>
-  <span id="where"></span>
-  <span id="facts"></span>
+  <span id="tabs"><button id="tab-home">Home</button><button id="tab-talk" class="on">Conversation</button><button id="tab-mail">Inbox</button><button id="tab-map">Connections</button><button id="tab-people">People</button></span>
+  <span id="morewrap"><button id="more" aria-haspopup="true" aria-expanded="false" title="History, Settings, and Help">More &#9662;</button>
+    <div id="moremenu" role="menu" hidden><button id="tab-log" role="menuitem">History</button><button id="tab-set" role="menuitem">Settings</button><button id="tab-help" role="menuitem">Help</button></div></span>
+  <span id="gap"></span>
+  <span id="badges"></span>
+  <button id="state" aria-haspopup="true" aria-expanded="false" title="The model, the credits, the API key, and the folder"><i></i><b id="stateproject"></b><span id="stateword">Ready</span></button>
+  <div id="statepanel" hidden></div>
+</div>
+<div id="strip">
+  <button id="newtalk" title="Start a new conversation. This one is saved.">New conversation</button>
+  <button id="earlier" title="Go back to a saved conversation">Earlier conversations</button>
+  <span class="gap"></span>
+  <button id="details" aria-pressed="false" disabled title="Nothing to show yet">Show steps</button>
+  <button id="sidetoggle" aria-pressed="false" disabled title="Nothing to show yet">Side panel</button>
 </div>
 <div id="work"><div id="left">
 <div id="home"><div id="homein"></div></div>
@@ -1741,28 +2031,29 @@ max-height:260px;overflow-y:auto;box-shadow:0 6px 24px rgba(0,0,0,.35);z-index:5
   <div id="mapbar"><span id="mapprojects"></span><input id="mapsearch" type="search" placeholder="Find in the items" autocomplete="off" spellcheck="false">
     <button id="maplinked" aria-pressed="false" title="Show only the items a connection touches">Linked only</button>
     <button id="maprecent" aria-pressed="false" title="Show only documents dated in the last 30 days">Last 30 days</button>
-    <span id="mapcount"></span></div>
+    <span id="mapcount"></span>
+    <span class="hint"><button title="How to read the map" aria-label="How to read the map">?</button><div>Each box is a project record or a document. Boxes that share words sit near each other. A red number on a box counts its conflicts, a yellow one its other connections. Drag to move, scroll to zoom.</div></span></div>
   <div id="mapview"><div id="stage"></div><div id="mapempty"></div><div id="mapnote"></div>
     <div id="mapzoom"><button id="zoomout" title="Zoom out">&minus;</button><button id="zoomin" title="Zoom in">+</button><button id="zoomfit" title="Show the whole map">Fit</button></div></div>
   <div id="mappanel"></div>
 </div>
 <div id="scroll"><div id="talk" role="log" aria-live="polite"></div></div>
 <div id="foot">
-  <div class="hint" id="homehint"></div>
   <div id="status"><canvas id="bow" aria-hidden="true"></canvas><span></span></div>
   <div id="queued"></div>
   <div id="card" role="dialog" aria-labelledby="question">
-    <div id="question"></div><div id="choices"></div><div id="note"></div>
+    <div id="question"></div><div id="cardbody"></div><div id="choices"></div><div id="note"></div><div id="cardmore"></div>
     <div id="lineask"><input id="line" type="text" autocomplete="off" spellcheck="false"><button class="main" id="lineok">OK</button></div>
   </div>
   <div id="compose">
     <div id="suggest"></div>
-    <textarea id="box" rows="1" placeholder="Ask Eustace, or type / for commands" autocomplete="off"></textarea>
+    <textarea id="box" rows="1" placeholder="Ask Eustace" autocomplete="off"></textarea>
     <button id="stop" hidden>Stop</button>
     <button id="go" class="main">Send</button>
   </div>
   <div id="keys"><span><b>Enter</b> sends</span><span><b>Shift+Enter</b> new line</span><span><b>Esc</b> stops Eustace</span></div>
 </div>
+<button id="working" title="Go to the conversation"><canvas id="bow2" aria-hidden="true"></canvas><span></span><small>Show</small></button>
 </div>
 <div id="divider" title="Drag to make this wider or narrower; a double click puts it back"></div>
 <div id="side">
@@ -1775,6 +2066,7 @@ max-height:260px;overflow-y:auto;box-shadow:0 6px 24px rgba(0,0,0,.35);z-index:5
   </div>
   <div id="panel"></div>
 </div></div>
+<div id="toast" role="status" aria-live="polite"></div>
 <div id="over"><div><h2>Eustace has closed</h2><p>Your conversation is saved. You can close this window.</p></div></div>
 <div id="hello" aria-hidden="true"><canvas></canvas></div>
 <pre id="ruler" class="mono">0000000000</pre>
@@ -1821,7 +2113,8 @@ function drawMark(letters) {
 }
 // The bow tie beside what Eustace is doing: it turns and bounces as its glyph does in the terminal.
 let bowAt = 0, bowTimer = 0;
-function drawBow() { pixels($("bow"), LOGO.bow[bowAt % LOGO.bow.length], whole(2), getComputedStyle($("bow")).color); }
+function cssColor(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim() || "#74b4e4"; }
+function drawBow() { for (const id of ["bow", "bow2"]) pixels($(id), LOGO.bow[bowAt % LOGO.bow.length], whole(2), cssColor("--blue")); }
 function working(on) {
   if (on && !bowTimer && !still.matches) bowTimer = setInterval(() => { bowAt++; drawBow(); }, LOGO.bow_seconds * 1000);
   if (!on && bowTimer) { clearInterval(bowTimer); bowTimer = bowAt = 0; drawBow(); }
@@ -1862,17 +2155,39 @@ function hello(kind) {
   step(began);
 }
 
+const shownFolds = new Set();   // the closing lines whose steps are open
+function fileButton(label, command, title) { const b = el("button", "", label); b.dataset.run = command; if (title) b.title = title; return b; }
 function drawItem(item) {
   let node = document.getElementById("i" + item.n);
   const fresh = !node;
   if (fresh) { node = el("div"); node.id = "i" + item.n; }
   const open = node.classList.contains("open");
-  node.className = "item " + item.kind + (open ? " open" : "");
+  node.className = "item " + item.kind + (open ? " open" : "") + (item.fold ? " folded" + (shownFolds.has(item.fold) ? " show" : "") : "");
+  if (item.fold) node.dataset.fold = item.fold;
   node.textContent = "";
   if (item.kind === "reply") {
     node.innerHTML = item.parts.map(p => p.h).join("");
   } else if (item.kind === "starter") {
     const b = el("button"); b.innerHTML = item.parts[0].h; b.dataset.fill = item.fill; node.appendChild(b);
+  } else if (item.kind === "you" && item.data) {
+    node.textContent = item.data.text;
+  } else if (item.kind === "saved" && item.data) {
+    // the files a request changed: each with what can be done next. What a file is called is put in as text.
+    const head = el("h6", "", "Saved"), undo = fileButton("Undo", "/undo", "Puts back every file this request changed");
+    head.appendChild(undo); node.appendChild(head);
+    for (const f of item.data.files) {
+      const row = el("div", "savedfile"); row.appendChild(el("b", "", f.name === "PROJECT.md" ? "Project notes (kept by Eustace)" : f.name)); row.appendChild(el("small", "", (f.new ? "New" : "Changed") + " \u00b7 " + f.folder));
+      row.appendChild(fileButton("Open", "/open " + f.n)); row.appendChild(fileButton("Show in folder", "/show " + f.n)); node.appendChild(row);
+    }
+    if (item.data.more) node.appendChild(el("div", "savedfile", "and " + item.data.more + " more"));
+  } else if (item.kind === "tip" && item.data) {
+    node.appendChild(document.createTextNode("Tip: " + item.data.text + " "));
+    const stop = el("button", "", "Stop tips"); stop.dataset.run = "/tips off"; stop.dataset.stay = "1"; node.appendChild(stop);
+  } else if (item.kind === "summary") {
+    // the line that closes a request: a click shows or hides the steps Eustace took
+    const b = el("button", "", item.data ? item.data.text : "");
+    b.dataset.steps = item.n; b.title = "Show or hide the steps Eustace took"; b.setAttribute("aria-expanded", String(shownFolds.has(item.n)));
+    node.appendChild(b);
   } else {
     for (const part of item.parts) {
       const pre = el("pre", part.d ? "d" : ""); pre.innerHTML = part.h; node.appendChild(pre);
@@ -1880,6 +2195,16 @@ function drawItem(item) {
     if (item.kind === "detail") node.classList.add("alld");
   }
   if (fresh) $("talk").insertBefore(node, $("preview"));
+  if (item.kind === "saved" || item.kind === "summary") ageSaved();
+  hasSteps();
+}
+function ageSaved() {   // Open, Show in folder and Undo mean the newest request: an older request's card keeps its names and loses its buttons
+  const all = [...document.querySelectorAll("#talk .item.saved, #talk .item.summary")];
+  all.forEach((node, at) => { if (node.classList.contains("saved")) node.classList.toggle("old", all.slice(at + 1).length > 0); });
+}
+function hasSteps() {
+  const any = S.items.some(i => i.kind === "tool" || i.kind === "detail"), b = $("details");
+  b.disabled = !any; b.title = any ? "Show every step Eustace took, and what each one did" : "Nothing to show yet";
 }
 function drawAll() {
   const talk = $("talk"); talk.textContent = "";
@@ -1892,29 +2217,72 @@ function drawBar() {
   const b = S.bar || {};
   $("il5").textContent = b.il5 || ""; $("il5").classList.toggle("on", !!b.il5);
   $("updatesays").textContent = b.update ? "Eustace " + b.update + " is available" : ""; $("update").classList.toggle("on", !!b.update);
-  const where = $("where"); where.textContent = "";
-  if (b.project) { where.appendChild(el("b", "", b.project)); where.appendChild(document.createTextNode("  \u00b7  ")); }
-  where.appendChild(document.createTextNode(b.folder || ""));
-  where.title = (b.project ? b.project + "  \u00b7  " : "") + (b.folder || "");   // the whole of it, when the row has room for part
-  const facts = $("facts"); facts.textContent = "";
-  for (const badge of b.badges || []) facts.appendChild(el("span", "badge", badge));
-  for (const [text, cls, what] of [[b.model, "", "model"], [b.tokens, "", "tokens"], [b.credits, b.credits_state, ""], [b.api, b.api_state, ""]])
-    if (text) { const fact = el("span", cls || "", text); if (what) fact.dataset.fact = what; facts.appendChild(fact); }
+  const badges = $("badges"); badges.textContent = "";
+  for (const badge of b.badges || []) badges.appendChild(el("span", "badge", badge));
+  // one word says how things stand; the rest (model, size, credits, key, folder) is behind a click on it
+  const busy = S.mode === "busy" && !!S.status && !S.ended, word = b.word || ["Ready", "ok"];
+  $("stateproject").textContent = b.project || "";
+  $("stateword").textContent = busy && word[1] === "ok" ? "Working" : word[0];
+  $("state").className = busy && word[1] === "ok" ? "busy" : word[1] === "ok" ? "" : word[1];
+  const panel = $("statepanel"); panel.textContent = "";
+  for (const [label, text, cls] of [["Project", b.project, ""], ["Folder", b.folder, ""], ["Model", b.model, ""], ["Conversation", b.tokens, ""],
+                                    ["Credits", b.credits, b.credits_state], ["API key", b.api, b.api_state]])
+    if (text) { panel.appendChild(el("span", "", label)); panel.appendChild(el("div", cls || "", text)); }
   fitBar();
 }
 function fitBar() {
-  // A top row with more to say than it has room for: the folder gives way first (the row's rules), then the
-  // model's name, then the size of the conversation, and last the letters of Eustace's own name beside the
-  // head. The credits, the key and the badges stay whole: they are what the row is there to warn with.
-  const top = $("top"), facts = $("facts");
-  for (const fact of facts.children) fact.classList.remove("off");
-  $("word").classList.remove("off");
-  for (const what of ["model", "tokens"]) {
-    if (top.scrollWidth <= top.clientWidth) break;
-    const fact = facts.querySelector('[data-fact="' + what + '"]');
-    if (fact) fact.classList.add("off");
-  }
+  // A top row with more to say than it has room for: the project's name gives way first, then the letters of
+  // Eustace's own name beside the head. The status word, its dot and the badges stay: they are what warns.
+  const top = $("top");
+  $("stateproject").classList.remove("off"); $("word").classList.remove("off");
+  if (top.scrollWidth > top.clientWidth) $("stateproject").classList.add("off");
   if (top.scrollWidth > top.clientWidth) $("word").classList.add("off");
+}
+function approvalCard(ask, shownAt) {
+  // An approval, drawn from what Eustace says it is about: one sentence, only what changes, two buttons. The
+  // rest is one click away. Every word of it is put in as text. Nothing is chosen until a button is clicked.
+  const card = ask.card, body = $("cardbody"), more = $("cardmore"), choices = $("choices"), keys = ask.options.map(o => o[0]);
+  const label = key => (ask.options.find(o => o[0] === key) || ["", ""])[1];
+  const lines = card.said.replace(" with /undo.", ".").split("\n");
+  body.appendChild(el("div", "said", lines[0]));
+  if (lines.length > 1) body.appendChild(el("div", "fine", lines.slice(1).join("\n")));
+  if (card.cells.length) {
+    const table = el("table"), head = el("tr");
+    for (const h of ["", "Before", "After"]) head.appendChild(el("th", "", h));
+    table.appendChild(head);
+    for (const [column, was, now] of card.cells) { const tr = el("tr"); tr.appendChild(el("th", "", column)); tr.appendChild(el("td", "was", was || "(empty)")); tr.appendChild(el("td", "now", now || "(empty)")); table.appendChild(tr); }
+    body.appendChild(table);
+  } else if (card.lines.length) {
+    const pre = el("pre", "mono");
+    for (const [mark, text] of card.lines) pre.appendChild(el("div", mark === "-" ? "del" : mark === "+" ? "add" : "", (mark ? mark + " " : "") + text));
+    if (card.more) pre.appendChild(el("div", "", "... and " + card.more + " more " + (card.more === 1 ? "line" : "lines") + " under Show details"));
+    body.appendChild(pre);
+  }
+  const verb = /save/i.test(label("yes")) ? "Save" : /run/i.test(label("yes")) ? "Run" : /search/i.test(label("yes")) ? "Search" : "Allow";
+  const again = keys.filter(k => k === "all" || k === "rule");
+  let pick = null, box = null;
+  const answer = key => { if (performance.now() - Math.max(shownAt, uncovered) >= GRACE) post("answer", {id: ask.id, key}); };
+  const yes = el("button", "main", verb); yes.dataset.key = "yes";
+  yes.addEventListener("click", () => answer(box && box.checked ? (pick ? pick.value : again[0]) : "yes"));
+  const no = el("button", "", "Don\u2019t " + verb.toLowerCase()); no.dataset.key = "no";
+  no.addEventListener("click", () => answer(null));
+  choices.appendChild(yes); choices.appendChild(no);
+  if (again.length) {
+    // "Yes, and never ask again for changes like this in <folder>..." reads here as the end of "Don't ask again ..."
+    const tail = key => key === "all" ? "for this kind of change, until I close Eustace" : label(key).replace(/^Yes, and (never ask again |always allow )?/, "") || label(key);
+    const row = el("label"); box = el("input"); box.type = "checkbox"; row.appendChild(box); row.appendChild(document.createTextNode("Don\u2019t ask again"));
+    if (again.length > 1) { pick = el("select"); pick.setAttribute("aria-label", "How long"); for (const k of again) pick.appendChild(new Option(tail(k), k)); pick.addEventListener("change", () => { box.checked = true; say(); }); row.appendChild(pick); }
+    else row.appendChild(document.createTextNode(" " + tail(again[0])));
+    const say = () => { $("note").textContent = box.checked ? (ask.notes || {})[pick ? pick.value : again[0]] || "" : ""; };
+    box.addEventListener("change", say);
+    more.appendChild(row);
+  }
+  if (keys.includes("tell")) { const tell = el("button", "link", "Tell Eustace what to do instead"); tell.addEventListener("click", () => answer("tell")); more.appendChild(tell); }
+  if (card.details) {
+    const show = el("button", "link", "Show details"), pre = el("pre", "mono", card.details); pre.hidden = true; show.setAttribute("aria-expanded", "false");
+    show.addEventListener("click", () => { pre.hidden = !pre.hidden; show.textContent = pre.hidden ? "Show details" : "Hide details"; show.setAttribute("aria-expanded", String(!pre.hidden)); toEnd(); });
+    more.appendChild(show); more.appendChild(pre);
+  }
 }
 function drawState() {
   const mode = S.ended ? "ended" : S.mode;
@@ -1933,9 +2301,14 @@ function drawState() {
   $("note").style.display = menu ? "" : "none";
   if ((menu || line) && ask.id !== shownAsk) {
     shownAsk = ask.id;
-    $("question").textContent = menu ? ask.question : (ask.prompt || "Your answer:");
-    const choices = $("choices"); choices.textContent = "";
-    if (menu) {
+    $("question").textContent = menu ? (ask.card ? ask.card.head : ask.question) : (ask.prompt || "Your answer:");
+    const choices = $("choices"); choices.textContent = ""; $("cardbody").textContent = ""; $("cardmore").textContent = "";
+    $("card").classList.toggle("approval", menu && !!ask.card);
+    if (menu && ask.card) {
+      $("note").textContent = "";
+      approvalCard(ask, performance.now());
+      if (document.activeElement !== $("box") || !$("box").value) document.activeElement.blur();
+    } else if (menu) {
       // A question that names no choice to start on highlights none: Enter alone then approves nothing. And a
       // click or key in the first moment after a question appears was meant for what was there before it.
       const shownAt = performance.now();
@@ -1960,14 +2333,15 @@ function drawState() {
   }
   $("stop").hidden = mode !== "busy";
   $("box").placeholder = menu ? "Answer with the buttons above (what you type here is sent afterward)"
-    : mode === "busy" ? "Eustace is working. What you send now joins at its next step" : "Ask Eustace, or type / for commands";
-  for (const b of document.querySelectorAll("#top [data-send]")) b.disabled = mode !== "input";
-  $("paneopen").disabled = mode !== "input";
-  $("updatenow").disabled = mode !== "input";
+    : mode === "busy" ? "Eustace is working. What you send now joins at its next step" : "Ask Eustace";
+  for (const b of [$("newtalk"), $("earlier"), $("paneopen"), $("updatenow")]) b.disabled = mode !== "input";
   if ((menu || line) && document.body.classList.contains("home")) show("talk");
-  $("homehint").textContent = mode === "input" ? "" : "Eustace is working: the buttons here wait until it is done.";
-  $("homehint").classList.toggle("on", mode !== "input");
+  // away from the conversation there is no message box: one slim row says what Eustace is doing, and leads back
+  const busy = mode === "busy" && !!S.status;
+  document.body.classList.toggle("busy", busy);
+  $("working").children[1].textContent = S.status || "";
   if (mode === "input" && lastMode !== "input" && document.body.classList.contains("home")) loadHome();
+  if (mode !== lastMode) drawBar();
   lastMode = mode;
   $("over").classList.toggle("on", !!S.ended || lost);
   if (S.ended) { try { window.close(); } catch (e) {} }
@@ -1988,12 +2362,13 @@ function apply(event) {
   } else if (event.t === "clear") { S.items = []; S.preview = ""; drawAll(); }
   else if (event.t === "drop") { S.items = S.items.filter(i => i.kind !== event.kind); for (const n of document.querySelectorAll(".item." + event.kind)) n.remove(); }
   else if (event.t === "hello") hello("full");   // /animation: asked for, so it plays whatever Windows says of animations
+  else if (event.t === "did") { toast(event.said); if (screen !== "talk") loadHome(); }
   else if (event.t === "box") { const box = $("box"); box.value = event.text + (box.value ? "\n" + box.value : ""); grow(); box.focus(); }
   else if (event.t === "set") {
     Object.assign(S, event.set);
     if ("preview" in event.set) drawPreview();
     if ("bar" in event.set) drawBar();
-    if ("side" in event.set || "pane" in event.set) drawSide();
+    if ("side" in event.set || "pane" in event.set || "side_has" in event.set) drawSide();
     drawState();
   }
   if (stick) toEnd();
@@ -2007,6 +2382,35 @@ function send(text, stay) {
   sent.push(text); if (sent.length > 200) sent.shift();
   sentAt = -1; hideSuggest();
   post("send", {text}); if (!stay && document.body.classList.contains("home")) show("talk"); toEnd();
+}
+// A button's command. It was not typed, so the conversation does not show it as typed. With stay, what it says
+// comes back as a short note on this screen (the "did" event) and nothing moves; without, it runs in the conversation.
+function run(command, stay, then, lists) {
+  if (S.ended || !command) return;
+  const data = {text: command, stay: !!stay}; if (then) data.then = then; if (lists) data.lists = true;
+  post("do", data); if (!stay) { show("talk"); toEnd(); }
+}
+let toastTimer = 0;
+function toast(text) {
+  const t = $("toast"); if (!text) return;
+  t.textContent = text; t.classList.add("on"); clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove("on"), 6000);
+}
+// One way to say a day and a time everywhere: "Today 8:52 AM", "Tue, Dec 29", and the year only when it is not this one.
+let TODAY = "";   // the day Eustace counts as today, once a screen has said it
+function when(text, clock) {
+  if (!text) return "";
+  const t = String(text).trim().replace(" ", "T"), timed = /T\d\d:\d\d/.test(t), d = new Date(timed ? t : t.slice(0, 10) + "T12:00:00");
+  if (isNaN(d)) return String(text);
+  const now = TODAY ? new Date(TODAY + "T12:00:00") : new Date(), same = (a, b) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+  const hour = timed && clock !== false ? d.toLocaleTimeString(undefined, {hour: "numeric", minute: "2-digit"}) : "";
+  if (same(d, now)) return hour ? "Today " + hour : "Today";
+  const opts = {weekday: "short", month: "short", day: "numeric"}; if (d.getFullYear() !== now.getFullYear()) opts.year = "numeric";
+  return d.toLocaleDateString(undefined, opts) + (hour ? ", " + hour : "");
+}
+function blank(title, text, button, command, stay) {   // a screen with nothing on it yet: what it is for, and the one thing to do
+  const b = el("div", "blank"); b.appendChild(el("h3", "", title)); b.appendChild(el("p", "", text));
+  if (button) { const go = el("button", "main", button); go.dataset.command = command; if (stay) go.dataset.stay = "1"; b.appendChild(go); }
+  return b;
 }
 function matches() {
   const text = $("box").value;
@@ -2063,94 +2467,139 @@ document.addEventListener("keydown", e => {
     return;
   }
   if (e.key !== "Escape") return;
+  if (!$("moremenu").hidden || !$("statepanel").hidden) return menus("");
   if ($("suggest").classList.contains("on")) return hideSuggest();
   if (S.mode === "menu" || S.mode === "line" || S.mode === "busy") { e.preventDefault(); post("stop"); }
 });
-$("top").addEventListener("click", e => { const b = e.target.closest("[data-send]"); if (b && !b.disabled) send(b.dataset.send); });
+$("newtalk").addEventListener("click", () => { if (S.mode === "input") run("/new"); });
+$("earlier").addEventListener("click", () => show("earlier"));
+$("working").addEventListener("click", () => show("talk"));
+function menus(which) {   // More and the status: one of them open at most, and a click elsewhere or Esc closes it
+  for (const [button, panel] of [["more", "moremenu"], ["state", "statepanel"]]) {
+    const open = which === button && $(panel).hidden; $(panel).hidden = !open; $(button).setAttribute("aria-expanded", String(open));
+  }
+}
+$("more").addEventListener("click", e => { e.stopPropagation(); menus("more"); });
+$("state").addEventListener("click", e => { e.stopPropagation(); menus("state"); });
+document.addEventListener("click", e => { if (!e.target.closest("#statepanel")) menus(""); for (const h of document.querySelectorAll(".hint.on")) if (!h.contains(e.target)) h.classList.remove("on"); });
 $("talk").addEventListener("click", e => {
   const fill = e.target.closest("[data-fill]");
   if (fill) { $("box").value = fill.dataset.fill; grow(); $("box").focus(); return; }
+  const act = e.target.closest("[data-run]");
+  if (act) { if (S.mode === "input") run(act.dataset.run, act.dataset.stay === "1"); return; }
+  const steps = e.target.closest("[data-steps]");
+  if (steps) {
+    const n = Number(steps.dataset.steps), open = !shownFolds.has(n); if (open) shownFolds.add(n); else shownFolds.delete(n);
+    steps.setAttribute("aria-expanded", String(open));
+    for (const node of document.querySelectorAll('#talk .item[data-fold="' + n + '"]')) node.classList.toggle("show", open);
+    return;
+  }
   const first = e.target.closest(".item.tool pre:first-child");
   if (first && !String(getSelection())) first.parentNode.classList.toggle("open");
 });
-$("updatenow").addEventListener("click", () => { if (S.mode === "input") send("/update"); });
+$("updatenow").addEventListener("click", () => { if (S.mode === "input") run("/update"); });
 $("updatelater").addEventListener("click", () => post("later", {version: (S.bar || {}).update}));
-$("details").addEventListener("click", () => { $("details").classList.toggle("on", document.body.classList.toggle("details")); });
-function theme(light) {
-  if (light) document.documentElement.dataset.theme = "light"; else delete document.documentElement.dataset.theme;
-  for (const b of document.querySelectorAll("[data-theme-switch]")) b.textContent = light ? "Use dark colors" : "Use light colors";
-  try { localStorage.setItem("eustace-theme", light ? "light" : "dark"); } catch (e) {}
-  redraw();
-}
-try { theme(localStorage.getItem("eustace-theme") === "light"); } catch (e) { redraw(); }
+$("details").addEventListener("click", () => { $("details").setAttribute("aria-pressed", String(document.body.classList.toggle("details"))); });
+// The colors follow Windows: light or dark, as its own setting says, with no switch of Eustace's to keep in step.
+matchMedia("(prefers-color-scheme: light)").addEventListener("change", redraw);
+redraw();
 { const kind = document.documentElement.dataset.hello; if ((kind === "full" || kind === "name") && !still.matches) hello(kind); }
 
 // ---- home: today, the projects, one project. Everything from a record is put in as text, never as HTML ----
 let homeAt = null;   // null: the lists; a number: that project's page
-function day(text) {
-  if (!text) return "";
-  const d = new Date(text + "T12:00:00");
-  return isNaN(d) ? text : d.toLocaleDateString(undefined, {day: "numeric", month: "short"});
-}
+const openGroups = new Set();   // the groups of Home shown whole ("Show all")
+let mailTab = "inbox", mailPick = 0;
+function day(text) { return when(text, false); }
 function days(n) { return n + (n === 1 ? " day" : " days"); }
-function group(title, count, rows, empty) {
+function group(title, count, rows, empty, most) {
   const g = el("div", "group"), h = el("h3", "", title);
   if (count != null) h.appendChild(el("small", "", String(count)));
   g.appendChild(h);
   if (!rows.length && empty) g.appendChild(el("div", "empty", empty));
-  for (const row of rows) g.appendChild(row);
+  const cut = most && rows.length > most && !openGroups.has(title);
+  for (const row of cut ? rows.slice(0, most) : rows) g.appendChild(row);
+  if (cut) { const all = el("button", "showall", "Show all " + rows.length); all.dataset.all = title; g.appendChild(all); }
   return g;
+}
+function merged(items) {
+  // an action and the schedule step for the same work are one row: the first is kept, with the other's number beside its own
+  const seen = new Map(), out = [];
+  for (const item of items) {
+    const key = item.number + "\n" + String(item.task || item.what).trim().toLowerCase(), first = seen.get(key);
+    if (first) { if (item.code && !first.codes.includes(item.code)) first.codes.push(item.code); continue; }
+    const row = Object.assign({}, item, {codes: item.code ? [item.code] : []}); seen.set(key, row); out.push(row);
+  }
+  return out;
 }
 function itemRow(item, kind) {
   const row = el("button", "row"); row.dataset.project = item.number;
-  row.appendChild(el("div", "what", item.what));
+  const what = el("div", "what", item.task || item.what);
+  if (item.codes && item.codes.length) what.appendChild(el("span", "code", item.codes.join(" \u00b7 ")));
+  row.appendChild(what);
   const more = el("div", "more");
-  const when = kind === "overdue" ? days(item.days) + " late" : kind === "waiting" ? "waiting " + days(item.days) : kind === "due_today" ? "due today" : "due " + day(item.date);
-  more.appendChild(el("span", kind === "overdue" ? "late" : kind === "week" ? "" : "soon", when));
-  more.appendChild(document.createTextNode("  \u00b7  " + item.project + (item.who ? "  \u00b7  " + (item.mine ? "yours" : item.who) : "")));
+  const said = kind === "overdue" ? days(item.days) + " late" : kind === "waiting" ? "Waiting " + days(item.days) : kind === "due_today" ? "Due today" : "Due " + day(item.date);
+  more.appendChild(el("span", kind === "overdue" ? "late" : kind === "week" ? "" : "soon", said));
+  more.appendChild(document.createTextNode("  \u00b7  " + item.project + (item.who ? "  \u00b7  " + owner(item) : "")));
   row.appendChild(more);
   return row;
 }
+function owner(item) {   // whose move it is, in one form: "Yours" or "Waiting on (name)". A tracker's own "WAITING ON INTERNAL" is said in sentence case.
+  if (item.mine) return "Yours";
+  let who = String(item.who).trim();
+  if (who.length > 3 && who === who.toUpperCase()) who = who.toLowerCase();
+  who = who.replace(/^waiting on\s+/i, "");
+  return "Waiting on " + who;
+}
 function projectRow(p) {
-  const row = el("button", "row proj"); row.dataset.project = p.number;
+  const row = el("div", "row proj"); row.dataset.project = p.number; row.setAttribute("role", "button"); row.tabIndex = 0;
   row.appendChild(el("span", "dot " + (p.set_up && !p.error ? p.flag || "" : "")));
-  const name = el("span", "name", p.name); if (p.here) name.appendChild(el("span", "here", "open now")); row.appendChild(name);
-  row.appendChild(el("span", "when", p.date ? "next " + day(p.date[0]) : ""));
-  let more = "";
-  if (!p.set_up) more = "Not set up yet: no project record in this folder";
-  else if (p.error) more = p.error;
-  else {
-    const bits = [];
-    if (p.next) bits.push(p.next.id + " " + p.next.task + (p.next.overdue ? " (" + days(p.next.overdue) + " late)" : ""));
-    bits.push(p.open + " open" + (p.overdue ? ", " + p.overdue + " late" : ""));
-    if (p.unfiled) bits.push(p.unfiled + " unfiled");
-    if (p.as_of) bits.push("as of " + day(p.as_of));
-    more = bits.join("  \u00b7  ");
+  const name = el("span", "name"); name.appendChild(el("span", "", p.name)); if (p.here) name.appendChild(el("span", "here", "Open now"));
+  row.appendChild(name);
+  const right = el("span", "when");
+  if (p.set_up && !p.error) {   // two counts at most: what is late, and what is waiting to be filed
+    if (p.overdue) right.appendChild(el("span", "count late", p.overdue + " late"));
+    if (p.unfiled) right.appendChild(el("span", "count", p.unfiled + " to file"));
   }
-  row.appendChild(el("span", "more", more));
+  if (p.date) right.appendChild(el("span", "next", "Next " + day(p.date[0]).replace(/^Today/, "today")));
+  row.appendChild(right);
+  const go = el("button", "go", p.set_up ? "Open project" : "Set up");
+  go.dataset.command = "/project " + p.number; if (!p.set_up) go.dataset.then = "/project setup";
+  row.appendChild(go);
+  const more = !p.set_up ? "Not set up yet" : p.error ? p.error : p.next ? p.next.task : p.open ? p.open + " open" : "Nothing open";
+  row.appendChild(el("span", "more", more + (p.as_of ? "  \u00b7  as of " + day(p.as_of) : "")));
   return row;
 }
 function drawHome(data) {
   const root = $("homein"); root.textContent = "";
   if (data.error) { root.appendChild(el("div", "empty", "Home could not be read: " + data.error)); return; }
   const t = data.today, b = data.board;
+  TODAY = t.day;
+  const lists = {overdue: merged(t.overdue), due_today: merged(t.due_today), week: merged(t.week), waiting: merged(t.waiting)};
   root.appendChild(el("h1", "", data.greeting || "Today"));
-  const counts = [t.overdue.length + " overdue", t.due_today.length + " due today", b.rows.length + (b.rows.length === 1 ? " project" : " projects")];
-  root.appendChild(el("div", "sub", new Date(t.day + "T12:00:00").toLocaleDateString(undefined, {weekday: "long", day: "numeric", month: "long"}) + "  \u00b7  " + counts.join("  \u00b7  ")));
+  const counts = [];   // only what there is: a zero says nothing
+  if (lists.overdue.length) counts.push(lists.overdue.length + " overdue");
+  if (lists.due_today.length) counts.push(lists.due_today.length + " due today");
+  if (b.rows.length) counts.push(b.rows.length + (b.rows.length === 1 ? " project" : " projects"));
+  root.appendChild(el("div", "sub", [new Date(t.day + "T12:00:00").toLocaleDateString(undefined, {weekday: "long", day: "numeric", month: "long"})].concat(counts).join("  \u00b7  ")));
+  if (!b.rows.length) {
+    root.appendChild(blank("No projects yet", "A project is a folder you keep for one piece of work. Choose the folder your project folders are in, and each one shows here with what is due.",
+      "Choose your projects folder", "/project folder choose", true));
+    return;
+  }
   const cols = el("div", "cols"), left = el("div", "pane"), right = el("div", "pane");
   left.appendChild(el("h2", "", "Today"));
-  left.appendChild(group("Overdue", t.overdue.length, t.overdue.map(i => itemRow(i, "overdue")), "Nothing is overdue."));
-  if (t.due_today.length) left.appendChild(group("Due today", t.due_today.length, t.due_today.map(i => itemRow(i, "due_today"))));
-  if (t.week.length) left.appendChild(group("This week", t.week.length, t.week.map(i => itemRow(i, "week"))));
-  if (t.waiting.length) left.appendChild(group("Waiting on someone else", t.waiting.length, t.waiting.map(i => itemRow(i, "waiting"))));
+  if (lists.overdue.length) left.appendChild(group("Overdue", lists.overdue.length, lists.overdue.map(i => itemRow(i, "overdue")), null, 3));
+  if (lists.due_today.length) left.appendChild(group("Due today", lists.due_today.length, lists.due_today.map(i => itemRow(i, "due_today")), null, 3));
+  if (lists.week.length) left.appendChild(group("This week", lists.week.length, lists.week.map(i => itemRow(i, "week")), null, 3));
+  if (lists.waiting.length) left.appendChild(group("Waiting on others", lists.waiting.length, lists.waiting.map(i => itemRow(i, "waiting")), null, 3));
+  if (!lists.overdue.length && !lists.due_today.length && !lists.week.length && !lists.waiting.length) left.appendChild(el("div", "empty", "Nothing is due this week."));
   const also = [];
-  for (const [name, n] of t.unfiled) also.push(el("div", "row", n + (n === 1 ? " file" : " files") + " not filed in " + name));
+  for (const [name, n] of t.unfiled) also.push(el("div", "row", n + (n === 1 ? " file" : " files") + " to file in " + name));
   for (const [name, why] of t.problems) also.push(el("div", "row late", name + ": " + why));
   if (also.length) left.appendChild(group("Also", null, also));
   right.appendChild(el("h2", "", "Projects"));
-  right.appendChild(group("Your projects", b.rows.length, b.rows.map(projectRow),
-    "No projects yet. A project is a folder with a PROJECT.md record: type /project folder to say where yours are kept."));
-  if (b.no_project) right.appendChild(el("div", "empty", b.no_project + (b.no_project === 1 ? " conversation belongs" : " conversations belong") + " to no project: Earlier, at the top, lists them."));
+  right.appendChild(group("Your projects", b.rows.length, b.rows.map(projectRow)));
+  if (b.no_project) right.appendChild(el("div", "empty", b.no_project + (b.no_project === 1 ? " conversation is" : " conversations are") + " not in a project."));
   cols.appendChild(left); cols.appendChild(right); root.appendChild(cols);
 }
 function cells(row, values) { for (const v of values) { const td = el("td", v[1] || "", v[0]); row.appendChild(td); } return row; }
@@ -2161,14 +2610,17 @@ function drawProject(p) {
   const d = p.digest || {};
   const head = el("div", "head");
   const h = el("h1"); h.appendChild(el("span", "dot " + (d.flag || ""))); h.appendChild(document.createTextNode(p.name)); head.appendChild(h);
-  const open = el("button", "main", "Open this project"); open.dataset.command = "/project " + p.number; head.appendChild(open);
+  if (p.set_up) { const open = el("button", "main", "Open project"); open.dataset.command = "/project " + p.number; open.title = "Work in this project: the conversation moves to its folder"; head.appendChild(open); }
   root.appendChild(head);
   root.appendChild(el("div", "sub", p.folder + (d.why ? "  \u00b7  " + d.why : "")));
-  if (!p.set_up) { root.appendChild(el("div", "empty", "This folder has no project record yet. Open it, then ask Eustace to set the project up (/project setup).")); return; }
+  if (!p.set_up) {
+    const none = blank("Not set up yet", "This folder has no project record yet. Eustace writes one from what is in the folder, and asks before it saves.", "Set up", "/project " + p.number);
+    none.querySelector("button").dataset.then = "/project setup"; root.appendChild(none); return;
+  }
   if (d.error) { root.appendChild(el("div", "empty late", d.error)); return; }
   const cols = el("div", "cols"), left = el("div", "pane"), right = el("div", "pane");
   const acts = el("table", "plain"); cells(acts.appendChild(el("tr")), [["Action"], ["Who"], ["Due"]]).querySelectorAll("td").forEach(td => { const th = el("th", "", td.textContent); td.replaceWith(th); });
-  for (const a of d.actions) cells(acts.appendChild(el("tr")), [[a.id + "  " + a.task], [a.mine ? "You" : a.who], [a.overdue ? days(a.overdue) + " late" : day(a.due), "n " + (a.overdue ? "late" : "")]]);
+  for (const a of d.actions) cells(acts.appendChild(el("tr")), [[a.id + "  " + a.task], [a.mine ? "Yours" : a.who], [a.overdue ? days(a.overdue) + " late" : day(a.due), "n " + (a.overdue ? "late" : "")]]);
   const ag = group("Open actions", d.actions.length, [], d.actions.length ? null : "No open actions."); if (d.actions.length) ag.appendChild(acts); left.appendChild(ag);
   const todo = d.steps.filter(s => !s.done);
   if (d.steps.length) {
@@ -2176,64 +2628,111 @@ function drawProject(p) {
     for (const s2 of todo.slice(0, 12)) cells(st.appendChild(el("tr")), [[s2.n + "  " + s2.name], [s2.owner], [day(s2.start) + " to " + day(s2.end), "n " + (s2.late ? "late" : "")]]);
     const sg = group("Schedule", todo.length + " of " + d.steps.length + " to go", [], todo.length ? null : "Every step is done."); if (todo.length) sg.appendChild(st); left.appendChild(sg);
   }
-  if (d.unfiled.length) left.appendChild(group("Not filed yet", d.unfiled.length, d.unfiled.slice(0, 12).map(n => el("div", "row", n))));
+  if (d.unfiled.length) left.appendChild(group("To file", d.unfiled.length, d.unfiled.slice(0, 12).map(n => el("div", "row", n))));
   const facts = d.overview.map(([k, v]) => { const r = el("div", "row"); r.appendChild(el("div", "more", k)); r.appendChild(el("div", "", v)); return r; });
   if (d.last && d.last.length) { const r = el("div", "row"); r.appendChild(el("div", "more", "Last logged, " + day(d.last[0]))); r.appendChild(el("div", "", d.last[1])); facts.push(r); }
   if (facts.length) right.appendChild(group("Overview", null, facts));
   if (d.notes.length) right.appendChild(group("Notes for Eustace", d.notes.length, d.notes.slice(0, 8).map(([n]) => el("div", "row", n))));
   right.appendChild(group("Conversations", p.chats.length, p.chats.slice(0, 12).map(c => {
-    const r = el("button", "row"); r.dataset.command = "/resume " + c.n; r.appendChild(el("div", "what", c.title || "Conversation " + c.n)); r.appendChild(el("div", "more", c.when)); return r;
+    const r = el("button", "row"); r.dataset.command = "/resume " + c.n; r.appendChild(el("div", "what", c.title || "Conversation " + c.n)); r.appendChild(el("div", "more", when(c.when))); return r;
   }), "No saved conversations in this project yet."));
   cols.appendChild(left); cols.appendChild(right); root.appendChild(cols);
 }
-function line(label, value, button, command) {
-  const r = el("div", "row setrow"); const text = el("div"); text.appendChild(el("div", "more", label)); text.appendChild(el("div", "", value)); r.appendChild(text);
-  if (button) { const b = el("button", "", button); b.dataset.command = command; r.appendChild(b); }
+// ---- settings: each control changes its setting where it is. Nothing here moves to another screen. ----
+function setRow(label, value, control) {
+  const r = el("div", "row setrow"), text = el("div"); text.appendChild(el("div", "", label)); if (value) text.appendChild(el("div", "more", value)); r.appendChild(text);
+  if (control) r.appendChild(control);
   return r;
 }
+function switchOf(on, command, label) {   // a switch runs the setting's own command and stays on this screen
+  const b = el("button", "switch"); b.setAttribute("role", "switch"); b.setAttribute("aria-checked", String(!!on)); b.setAttribute("aria-label", label);
+  b.dataset.command = command + (on ? " off" : " on"); b.dataset.stay = "1";
+  return b;
+}
+function stayButton(label, command) { const b = el("button", "", label); b.dataset.command = command; b.dataset.stay = "1"; return b; }
 function drawSettings(d) {
   const root = $("homein"); root.textContent = "";
   if (!d || d.error) { root.appendChild(el("div", "empty", "Settings could not be read" + (d ? ": " + d.error : "."))); return; }
   root.appendChild(el("h1", "", "Settings"));
-  root.appendChild(el("div", "sub", "Eustace " + d.version + "  \u00b7  each button here types the command for you, so you see what it did in the conversation"));
-  const cols = el("div", "cols"), left = el("div", "pane"), right = el("div", "pane");
-  left.appendChild(group("Model and credits", null, [
-    line("Model (" + d.service + ")", d.model, "Choose", "/model"),
-    line("Credits", d.credits || "The service has not said yet", "What this session used", "/cost"),
-    line("API key", d.api, "Check it now", "/key")]));
-  left.appendChild(group("Eustace", null, [
-    line("What Eustace can do", "Examples of each kind of work", "Show", "/tips"),
-    line("Commands and keys", "Everything that can be typed or pressed", "Show", "/help"),
-    d.update ? line("Version " + d.version, "Eustace " + d.update + " is available. Updating closes Eustace and installs it in a window of its own.", "Update", "/update")
-             : line("Version " + d.version, "Look for a newer release now, and install it when there is one", "Check now", "/update"),
-    line("Startup animation", d.animation ? "On: the cat washes a paw at the first start of each day" : "Off: Eustace opens without it",
-         d.animation ? "Turn off" : "Turn on", d.animation ? "/animation off" : "/animation on"),
-    line("Update notice", d.update_check ? "On: Eustace looks for a new release once a day and says when there is one" : "Off: Eustace does not look for new releases",
-         d.update_check ? "Turn off" : "Turn on", d.update_check ? "/update off" : "/update on"),
-    line("When something is wrong", "Close Eustace and run: eustace --fix  (or open Fix Eustace from the Start menu). It checks this PC, repairs what it can, and writes a report you can send."),
-    (() => { const r = line("Colors", "Light or dark, kept for this PC", "Use light colors"); const b = r.querySelector("button"); delete b.dataset.command; b.dataset.themeSwitch = "1";
-             b.textContent = document.documentElement.dataset.theme === "light" ? "Use dark colors" : "Use light colors"; return r; })(),
-    line("Where Eustace opens", d.view === "window" ? "In this window. eustace --terminal opens it in the terminal for one run." : "In this window for this run. Your settings name another view for the next start.")]));
-  const auto = d.elevated ? line("Auto mode", "Off, and not available while Eustace runs as Administrator")
-    : line("Auto mode", d.auto ? "On: file reads and writes, and commands that only look things up, run without asking" : "Off: Eustace asks before it writes a file or runs a command",
-           d.auto ? "Turn off" : "Turn on", d.auto ? "/auto off" : "/auto on");
-  const rows = [auto];
-  if (d.session.length) rows.push(line("Allowed until Eustace closes", d.session.join(", ")));
-  for (const rule of d.rules) rows.push(line(rule.valid ? "Never asks for" : "Not a valid rule, ignored", rule.rule, "Remove", "/permissions remove " + rule.n));
-  if (!d.rules.length) rows.push(line("Rules", "None. \u201cAlways allow\u201d on an approval adds one, and it shows here."));
-  right.appendChild(group("What Eustace may do without asking", d.rules.length || null, rows));
-  right.appendChild(el("div", "empty", "Rules are kept in " + d.config));
-  cols.appendChild(left); cols.appendChild(right); root.appendChild(cols);
+  const col = el("div", "pane"); col.style.maxWidth = "720px"; col.style.marginTop = "14px";
+  const model = el("select"); model.id = "setmodel"; model.setAttribute("aria-label", "Model");
+  for (const [id, label] of d.models) model.appendChild(new Option(label, id, false, id === d.model));
+  col.appendChild(group("AI service", null, [
+    setRow("Model", d.service, model),
+    setRow("Credits", d.credits || "The service has not said yet"),
+    setRow("API key", d.api, stayButton("Check now", "/key"))]));
+  const rows = [d.elevated ? setRow("Auto mode", "Not available while Eustace runs as Administrator")
+    : setRow("Auto mode", "Eustace reads and saves files, and runs commands that only look things up, without asking first", switchOf(d.auto, "/auto", "Auto mode"))];
+  if (d.session.length) rows.push(setRow("Allowed until Eustace closes", d.session.join(", ")));
+  for (const rule of d.rules) rows.push(setRow(rule.valid ? "Never asks for" : "Not a valid rule, ignored", rule.rule, stayButton("Remove", "/permissions remove " + rule.n)));
+  if (!d.rules.length) rows.push(setRow("Saved rules", "None. Choosing \u201cDon\u2019t ask again\u201d on an approval adds one here."));
+  col.appendChild(group("Permissions", null, rows));
+  col.appendChild(group("App", null, [
+    setRow("Projects folder", d.folders.length ? d.folders.join(", ") : "Not chosen yet", stayButton(d.folders.length ? "Add a folder" : "Choose folder", "/project folder choose")),
+    setRow("Tips", "One line under a reply when a feature fits what you asked", switchOf(d.tips, "/tips", "Tips")),
+    setRow("Update notice", "Says when a new release is available", switchOf(d.update_check, "/update", "Update notice")),
+    setRow("Startup animation", "The cat, at the first start of each day", switchOf(d.animation, "/animation", "Startup animation")),
+    d.update ? setRow("Eustace " + d.update + " is available", "Updating closes Eustace and installs it", stayButton("Update", "/update")) : setRow("Updates", "", stayButton("Check for updates", "/update"))]));
+  root.appendChild(col);
+  root.appendChild(el("div", "sub", "Eustace " + d.version));
 }
+// ---- help: what Eustace can do, as requests to start from. The rest is closed until asked for. ----
+function fold(title, body, open) { const f = el("details", "fold"); f.open = !!open; f.appendChild(el("summary", "", title)); f.appendChild(body); return f; }
+function tryRow(what, example) {
+  const r = el("button", "row try"); r.dataset.example = example; r.title = "Puts this in the message box for you to change or send";
+  r.appendChild(el("div", "what", what)); r.appendChild(el("div", "more", example.trim()));
+  return r;
+}
+function drawHelp(d) {
+  const root = $("homein"); root.textContent = "";
+  if (!d || d.error) { root.appendChild(el("div", "empty", "Help could not be shown" + (d ? ": " + d.error : "."))); return; }
+  root.appendChild(el("h1", "", "Help"));
+  root.appendChild(el("div", "sub", "Ask in your own words. Choose an example to start from it."));
+  const cols = el("div", "cols"), left = el("div", "pane"), right = el("div", "pane");
+  d.groups.forEach((g, n) => (n % 2 ? right : left).appendChild(group(g.job, null, g.items.map(i => tryRow(i.what, i.example)))));
+  if (d.own.length) right.appendChild(group("Your saved procedures", null, d.own.map(i => tryRow(i.what, i.example))));
+  cols.appendChild(left); cols.appendChild(right); root.appendChild(cols);
+  const keys = el("div", "keys"); for (const [key, what] of d.keys) { keys.appendChild(el("b", "", key)); keys.appendChild(el("span", "", what)); }
+  root.appendChild(fold("Keyboard shortcuts", keys));
+  const typed = el("div", "keys"); for (const [name, what] of d.commands) { typed.appendChild(el("b", "mono", name)); typed.appendChild(el("span", "", what)); }
+  root.appendChild(fold("Typed commands", typed));
+  const fix = el("div"); fix.appendChild(el("div", "row", d.fix));
+  for (const p of d.problems) { const r = el("div", "row"); r.appendChild(el("div", "what", "A saved procedure did not load: " + p.name)); r.appendChild(el("div", "more", p.why + ". " + p.fix)); r.lastChild.style.whiteSpace = "normal"; fix.appendChild(r); }
+  root.appendChild(fold("Fix a problem", fix, d.problems.length > 0));
+  root.appendChild(el("div", "sub", "Eustace " + d.version));
+}
+// ---- earlier conversations: a list of its own, not a question printed into the conversation ----
+function drawEarlier(d) {
+  const root = $("homein"); root.textContent = "";
+  if (!d || d.error) { root.appendChild(el("div", "empty", "The conversations could not be listed" + (d ? ": " + d.error : "."))); return; }
+  const head = el("div", "head"); head.appendChild(el("h1", "", "Earlier conversations"));
+  const cancel = el("button", "", "Cancel"); cancel.id = "earliercancel"; head.appendChild(cancel);
+  root.appendChild(head);
+  if (!d.rows.length) { root.appendChild(blank("No earlier conversations yet", "Each conversation is saved as you go, and listed here to pick up again.")); return; }
+  root.appendChild(el("div", "sub", "Choose one to pick it up where it left off."));
+  root.appendChild(group("Saved conversations", d.rows.length, d.rows.map(c => {
+    const r = el("button", "row"); r.dataset.command = "/resume " + c.n;
+    const what = el("div", "what", c.title || "Conversation " + c.n); r.appendChild(what);
+    const more = el("div", "more"); if (c.project) { more.appendChild(el("span", "chip", c.project)); more.appendChild(document.createTextNode("  ")); }
+    more.appendChild(document.createTextNode(when(c.when) + (c.last ? "  \u00b7  " + c.last : ""))); r.appendChild(more);
+    return r;
+  })));
+}
+// ---- inbox: what a row says is put in as text. A row's buttons show when the row is chosen. ----
 function mailRow(m, d) {
-  const r = el("div", "row mailrow"), text = el("div"), acts = el("div", "acts"), pick = el("select");
+  const r = el("div", "row mailrow" + (m.n === mailPick ? " sel" : "")), text = el("div"), acts = el("div", "acts"), pick = el("select");
+  r.dataset.row = m.n; r.tabIndex = 0;
   text.style.minWidth = "0";
   text.appendChild(el("div", "what" + (m.unread ? " new" : ""), m.subject || "(no subject)"));
-  text.appendChild(el("div", "more", m.received + (m.unread ? "  \u00b7  unread" : "") + (m.why ? "  \u00b7  " + m.why : "")));
+  const more = el("div", "more", when(m.received));
+  const project = d.projects.find(p => p.number === m.project);
+  if (project) { more.appendChild(document.createTextNode("  ")); const chip = el("span", "chip", project.name); if (m.why) chip.title = "Matched on " + m.why; more.appendChild(chip); }
+  if (m.why) more.appendChild(document.createTextNode("  Matched on " + m.why));
+  text.appendChild(more);
   pick.title = "The project this email belongs to"; pick.appendChild(new Option("Choose a project", ""));
   for (const p of d.projects) pick.appendChild(new Option(p.name, String(p.number), false, p.number === m.project));
   acts.appendChild(pick);
-  for (const [label, verb, needsId] of [["Propose a task", "task", true], ["Save as PDF", "pdf", true], ["How to save it", "save", false]]) {
+  for (const [label, verb, needsId] of [["Propose a task", "task", true], ["Save as PDF", "pdf", true], ["Save to project folder", "save", false]]) {
     const b = el("button", "", label); b.dataset.mail = m.n; b.dataset.verb = verb; b.disabled = !pick.value || (needsId && !m.usable); b.dataset.needs = needsId && !m.usable ? "id" : ""; acts.appendChild(b);
   }
   r.appendChild(text); r.appendChild(acts);
@@ -2243,158 +2742,133 @@ function drawInbox(d) {
   const root = $("homein"); root.textContent = "";
   if (!d || d.error) { root.appendChild(el("div", "empty", "The inbox could not be shown" + (d ? ": " + d.error : "."))); return; }
   const head = el("div", "head"); head.appendChild(el("h1", "", "Inbox"));
-  const again = el("button", d.read_at ? "" : "main", d.read_at ? "Read again" : "Read the inbox"); again.id = "mailread"; head.appendChild(again);
+  const seg = el("span", "seg");
+  for (const [tab, label] of [["inbox", "Inbox"], ["drafts", "Drafts" + (d.drafts_at && d.drafts.length ? " " + d.drafts.length : "")]]) { const b = el("button", mailTab === tab ? "on" : "", label); b.dataset.mailtab = tab; seg.appendChild(b); }
+  head.appendChild(seg);
+  const read = d.read_at || d.drafts_at;
+  if (read) { const again = el("button", "", "Check Outlook"); again.id = "mailread"; again.title = "Reads the inbox and the drafts again"; head.appendChild(again); }
   root.appendChild(head);
-  root.appendChild(el("div", "sub", (d.read_at ? "Your " + d.emails.length + " newest emails as of " + d.read_at + ", each beside the project its subject line points to. "
-    : "Not read yet since Eustace opened. Reading lists your " + d.most + " newest emails, each beside the project its subject line points to. ")
-    + "Eustace is given the subject lines and times only, never who wrote an email or what it says."));
-  if (d.read_at) {
-    const yes = d.emails.filter(m => m.project), no = d.emails.filter(m => !m.project);
-    if (!d.emails.length) root.appendChild(el("div", "empty", "The inbox is empty."));
-    if (yes.length) root.appendChild(group("Beside a project", yes.length, yes.map(m => mailRow(m, d))));
-    if (no.length) root.appendChild(group("No project found", no.length, no.map(m => mailRow(m, d))));
-    if (d.emails.length && !d.projects.length) root.appendChild(el("div", "empty", "No project has a record yet, so there is nothing to sort into."));
+  root.appendChild(el("div", "sub", mailTab === "inbox" ? "Subject lines only. Eustace never reads senders or message text." : "Eustace never sends. Open a draft to finish it in Outlook."));
+  if (!read) {
+    const none = blank("Outlook has not been checked yet", "Checking lists your " + d.most + " newest emails beside the project each subject line points to, and the drafts waiting to be sent.", "Check Outlook");
+    none.querySelector("button").id = "mailread"; delete none.querySelector("button").dataset.command; root.appendChild(none); return;
   }
-  const dhead = el("div", "head"); dhead.style.marginTop = "22px"; dhead.appendChild(el("h1", "", "Drafts"));
-  const dread = el("button", "", d.drafts_at ? "Read again" : "Read the drafts"); dread.id = "draftsread"; dhead.appendChild(dread);
-  root.appendChild(dhead);
-  root.appendChild(el("div", "sub", (d.drafts_at ? "The drafts waiting in Outlook as of " + d.drafts_at + ". " : "The drafts waiting in Outlook, not read yet since Eustace opened. ")
-    + "Eustace never sends an email: open a draft, then finish and send it yourself in Outlook."));
-  if (d.drafts_at) root.appendChild(group("Waiting in Outlook", d.drafts.length, d.drafts.map(m => {
-    const r = el("div", "row setrow"), text = el("div"); text.appendChild(el("div", "what", m.subject || "(no subject)")); if (m.when) text.appendChild(el("div", "more", m.when)); r.appendChild(text);
-    const b = el("button", "", "Open in Outlook"); b.dataset.draft = m.n; r.appendChild(b); return r;
-  }), "No drafts are waiting."));
+  if (mailTab === "inbox") {
+    const yes = d.emails.filter(m => m.project), no = d.emails.filter(m => !m.project);
+    if (!d.emails.length) root.appendChild(el("div", "empty", d.read_at ? "The inbox is empty." : "The inbox has not been read yet."));
+    if (yes.length) root.appendChild(group("Matched to a project", yes.length, yes.map(m => mailRow(m, d))));
+    if (no.length) root.appendChild(group("Not matched", no.length, no.map(m => mailRow(m, d))));
+    if (d.emails.length && !d.projects.length) root.appendChild(el("div", "empty", "No project is set up yet, so there is nothing to match to."));
+  } else {
+    root.appendChild(group("Waiting in Outlook", d.drafts.length, d.drafts.map(m => {
+      const r = el("div", "row setrow"), text = el("div"); text.appendChild(el("div", "what", m.subject || "(no subject)")); if (m.when) text.appendChild(el("div", "more", when(m.when))); r.appendChild(text);
+      const b = el("button", "", "Open in Outlook"); b.dataset.draft = m.n; r.appendChild(b); return r;
+    }), d.drafts_at ? "No drafts are waiting." : "The drafts have not been read yet."));
+  }
 }
+// ---- history: the requests that changed files ----
 function drawActivity(d) {
   const root = $("homein"); root.textContent = "";
-  if (!d || d.error) { root.appendChild(el("div", "empty", "The activity could not be shown" + (d ? ": " + d.error : "."))); return; }
-  const head = el("div", "head"); head.appendChild(el("h1", "", "Activity"));
-  if (d.entries.length) { const undo = el("button", "", "Undo"); undo.dataset.command = "/undo list"; undo.title = "Lists what can be undone and asks which. Nothing is undone by this click."; head.appendChild(undo); }
+  if (!d || d.error) { root.appendChild(el("div", "empty", "History could not be shown" + (d ? ": " + d.error : "."))); return; }
+  const head = el("div", "head"); head.appendChild(el("h1", "", "History"));
+  if (d.entries.length) { const undo = el("button", "", "Undo a request..."); undo.dataset.command = "/undo list"; undo.title = "Lists what can be undone and asks which. Nothing is undone by this click."; head.appendChild(undo); }
   root.appendChild(head);
-  root.appendChild(el("div", "sub", "Every request that changed a file in the last " + d.days + " days, newest first. Eustace keeps each file as it was before, so a request can be undone."));
-  if (!d.entries.length) { root.appendChild(el("div", "empty", "No file changes on record.")); return; }
+  if (!d.entries.length) { root.appendChild(blank("No file changes yet", "When Eustace changes a file, the request shows here and can be undone for " + d.days + " days.")); return; }
+  root.appendChild(el("div", "sub", "Files Eustace changed in the last " + d.days + " days. Any request can be undone."));
   for (const e of d.entries) {
-    const t = new Date(e.when), when = isNaN(t) ? "" : t.toLocaleString(undefined, {weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit"});
+    const t = new Date(e.when), clock = isNaN(t) ? "" : t.toLocaleTimeString(undefined, {hour: "numeric", minute: "2-digit"});
     const rows = e.files.slice(0, 12).map(f => {
       const r = el("div", "row setrow"), text = el("div");
-      text.appendChild(el("div", "what", f.name)); text.appendChild(el("div", "more", (f.project ? f.project + "  \u00b7  " : "") + f.folder)); r.appendChild(text);
-      r.appendChild(el("span", "more " + (f.gone ? "late" : f.new ? "fine" : ""), f.gone ? "no longer there" : f.new ? "new file" : "changed"));
+      text.appendChild(el("div", "what", f.name === "PROJECT.md" ? "Project notes (kept by Eustace)" : f.name)); text.appendChild(el("div", "more", (f.project ? f.project + "  \u00b7  " : "") + f.folder)); r.appendChild(text);
+      r.appendChild(el("span", "more " + (f.gone ? "late" : f.new ? "fine" : ""), f.gone ? "No longer there" : f.new ? "New" : "Changed"));
       return r;
     });
     if (e.files.length > 12) rows.push(el("div", "empty", "and " + (e.files.length - 12) + " more"));
-    const g = group(e.request ? "\u201c" + e.request + "\u201d" : "An earlier request", when + (e.this_run ? "" : "  \u00b7  an earlier run of Eustace"), rows);
-    root.appendChild(g);
+    root.appendChild(group(e.request ? "\u201c" + e.request + "\u201d" : "Changes at " + (clock || "an earlier time"), when(e.when), rows));
   }
   if (d.entries.length >= d.most) root.appendChild(el("div", "empty", "Only the newest " + d.most + " requests are shown."));
 }
-let lists = 0;
-function drawSkills(d) {
-  const root = $("homein"); root.textContent = "";
-  if (!d || d.error) { root.appendChild(el("div", "empty", "The skills could not be shown" + (d ? ": " + d.error : "."))); return; }
-  const head = el("div", "head"); head.appendChild(el("h1", "", "Skills"));
-  const again = el("button", "", "Look again"); again.id = "skillsread"; again.title = "Reads the skill folders again, so a skill added or corrected since Eustace opened shows"; head.appendChild(again);
-  root.appendChild(head);
-  root.appendChild(el("div", "sub", "A skill is a saved way of doing one kind of work. Fill in what it asks for and run it; it starts in the conversation as if you had typed its shortcut."));
-  if (!d.skills.length) root.appendChild(el("div", "empty", "No skills are loaded for this folder. After a piece of work you would do again, /skillify keeps how it was done as a skill."));
-  for (const s of d.skills) {
-    const rows = [];
-    const fields = s.parameters.length ? s.parameters : [{label: "", ask: "Anything to add (optional)", options: [], default: "", required: false}];
-    for (const p of fields) {
-      const r = el("label", "row skillrow"), input = el("input");
-      r.appendChild(el("span", "more", p.ask + (p.required ? " (needed)" : "")));
-      input.type = "text"; input.autocomplete = "off"; input.dataset.label = p.label; input.value = p.default; input.required = p.required; input.maxLength = 500;
-      if (p.options.length) { const list = el("datalist"); list.id = "opts" + (++lists); for (const o of p.options) list.appendChild(new Option(o, o)); input.setAttribute("list", list.id); r.appendChild(list); }
-      r.appendChild(input); rows.push(r);
-    }
-    const foot = el("div", "row setrow"), run = el("button", "main", "Run /" + s.name); run.dataset.skill = s.name;
-    run.disabled = fields.some(p => p.required && !p.default);
-    foot.appendChild(el("div", "more", s.where)); foot.appendChild(run); rows.push(foot);
-    const g = group("/" + s.name, null, rows); g.classList.add("skill");
-    g.insertBefore(el("div", "row", s.description), g.children[1]);
-    root.appendChild(g);
-  }
-  if (d.problems.length) root.appendChild(group("Not loaded", d.problems.length, d.problems.map(p => { const r = el("div", "row"); r.appendChild(el("div", "what", p.name)); r.appendChild(el("div", "more", p.why + ". " + p.fix)); return r; })));
-}
 let screen = "talk";
+const SCREENS = {home: ["home", () => drawHome], set: ["settings", () => drawSettings], mail: ["inbox", () => drawInbox], log: ["activity", () => drawActivity],
+                 help: ["help", () => drawHelp], earlier: ["earlier", () => drawEarlier], people: ["people", () => drawPeople]};
 function loadHome() {
   const at = homeAt, on = screen;
   if (on === "map") return loadMap();
-  const what = on === "set" ? "settings" : on === "mail" ? "inbox" : on === "log" ? "activity" : on === "skills" ? "skills" : on === "people" ? "people" : at == null ? "home" : "project/" + at;
-  fetch(base + what).then(r => r.json()).then(data => { if (at === homeAt && on === screen) (on === "set" ? drawSettings : on === "mail" ? drawInbox : on === "log" ? drawActivity : on === "skills" ? drawSkills : on === "people" ? drawPeople : at == null ? drawHome : drawProject)(data); })
+  if (!SCREENS[on]) return;
+  const project = on === "home" && at != null, what = project ? "project/" + at : SCREENS[on][0];
+  fetch(base + what).then(r => r.json()).then(data => { if (at === homeAt && on === screen) (project ? drawProject : SCREENS[on][1]())(data); })
     .catch(() => {});
 }
 function show(tab) {
   const side = tab !== "talk";
   if (side && screen !== tab && tab !== "map") $("homein").textContent = "";
-  screen = tab;
+  screen = tab; menus("");
   document.body.classList.toggle("home", side); document.body.classList.toggle("map", tab === "map");
   document.body.classList.toggle("people", tab === "people");
-  for (const name of ["home", "talk", "mail", "map", "people", "log", "skills", "set"]) $("tab-" + name).classList.toggle("on", tab === name);
-  if (side) loadHome(); else { measure(); toEnd(); }
+  for (const name of ["home", "talk", "mail", "map", "people", "log", "set", "help"]) $("tab-" + name).classList.toggle("on", tab === name);
+  $("tab-talk").classList.toggle("on", tab === "talk" || tab === "earlier");
+  $("more").classList.toggle("on", ["log", "set", "help"].includes(tab));
+  if (side) loadHome(); else { measure(); toEnd(); $("box").focus(); }
+  fitBar();
 }
 $("tab-home").addEventListener("click", () => { homeAt = null; show("home"); });
-$("tab-talk").addEventListener("click", () => show("talk"));
-$("tab-set").addEventListener("click", () => show("set"));
-$("tab-map").addEventListener("click", () => show("map"));
-$("tab-mail").addEventListener("click", () => show("mail"));
-$("tab-log").addEventListener("click", () => show("log"));
-$("tab-skills").addEventListener("click", () => show("skills"));
-$("tab-people").addEventListener("click", () => show("people"));
-$("homein").addEventListener("input", e => {   // a skill runs once each detail it cannot start without has an answer
+for (const name of ["talk", "set", "map", "mail", "log", "help", "people"]) $("tab-" + name).addEventListener("click", () => show(name));
+$("homein").addEventListener("input", e => {
   if (e.target.id === "pfind") { PP.query = e.target.value; return drawPeople(PP.data); }
-  if (e.target.closest(".pedit")) return e.target.setCustomValidity("");
-  const g = e.target.closest(".skill"); if (!g) return;
-  g.querySelector("[data-skill]").disabled = [...g.querySelectorAll("input[required]")].some(i => !i.value.trim());
+  if (e.target.closest(".pform")) e.target.setCustomValidity("");
 });
 $("homein").addEventListener("keydown", e => {
-  const edit = e.target.closest(".pedit input");
-  if (edit && e.key === "Enter") { e.preventDefault(); return savePerson(edit.dataset.field); }
-  if (edit && e.key === "Escape") { e.preventDefault(); PP.edit = ""; return drawPeople(PP.data); }
-  if (e.key === "Enter" && e.target.closest(".skill input")) { e.preventDefault(); e.target.closest(".skill").querySelector("[data-skill]").click(); }
+  const edit = e.target.closest(".pform input");
+  if (edit && e.key === "Enter") { e.preventDefault(); return savePerson(); }
+  if (edit && e.key === "Escape") { e.preventDefault(); PP.edit = false; return drawPeople(PP.data); }
+  if ((e.key === "Enter" || e.key === " ") && e.target.matches("[role=button], .mailrow")) { e.preventDefault(); e.target.click(); }
 });
-$("homein").addEventListener("change", e => {   // a project chosen for an email: its buttons work once there is one
-  const row = e.target.closest(".mailrow"); if (!row) return;
+$("homein").addEventListener("change", e => {
+  if (e.target.id === "setmodel") { if (S.mode === "input") run("/model " + e.target.value, true); else { toast("Eustace is working. Try again when it is done."); loadHome(); } return; }
+  const row = e.target.closest(".mailrow"); if (!row) return;   // a project chosen for an email: its buttons work once there is one
   for (const b of row.querySelectorAll("button")) b.disabled = !e.target.value || b.dataset.needs === "id";
 });
 $("homein").addEventListener("click", e => {
-  if (e.target.closest("[data-theme-switch]")) return theme(document.documentElement.dataset.theme !== "light");
-  if (e.target.closest("#skillsread")) { if (S.mode === "input") send("/skills", true); return; }
+  const hint = e.target.closest(".hint > button"); if (hint) { e.stopPropagation(); hint.parentNode.classList.toggle("on"); return; }
+  const all = e.target.closest("[data-all]"); if (all) { openGroups.add(all.dataset.all); return loadHome(); }
+  const example = e.target.closest("[data-example]");
+  if (example) { show("talk"); const box = $("box"); box.value = example.dataset.example; grow(); box.focus(); box.setSelectionRange(box.value.length, box.value.length); return; }
+  if (e.target.closest("#earliercancel")) return show("talk");
   if (screen === "people" && PP.data) {
     const view = e.target.closest("[data-view]"), person = e.target.closest("[data-person]"), edit = e.target.closest("[data-edit]");
     const save = e.target.closest("[data-save]"), act = e.target.closest("[data-people]"), back = e.target.closest("[data-back]");
     if (view) { PP.view = view.dataset.view; return drawPeople(PP.data); }
-    if (person) { const p = PP.data.people[Number(person.dataset.person)]; if (p) { PP.key = p.key === PP.key ? "" : p.key; PP.edit = ""; drawPeople(PP.data); } return; }
-    if (edit) { PP.edit = edit.dataset.edit; return drawPeople(PP.data); }
-    if (save) return savePerson(save.dataset.save);
+    if (person) { const p = PP.data.people[Number(person.dataset.person)]; if (p) { PP.key = p.key === PP.key ? "" : p.key; PP.edit = false; drawPeople(PP.data); } return; }
+    if (edit) { PP.edit = edit.dataset.edit === "1"; return drawPeople(PP.data); }
+    if (save) return savePerson();
     if (act) { peopleCommand(act.dataset.people); return; }
-    if (back) { if (S.mode === "input") send("/people " + back.dataset.back.replace(/\s+/g, " ").trim() + " bring back", true); return; }
-  }
-  const run = e.target.closest("[data-skill]");
-  if (run) {
-    // the shortcut as it would be typed: /name, then each detail that has an answer as "Label: answer", one to a line
-    const lines = [...run.closest(".group").querySelectorAll("input")].map(i => [i.dataset.label, i.value.replace(/\s+/g, " ").trim()]).filter(v => v[1]).map(v => v[0] ? v[0] + ": " + v[1] : v[1]);
-    if (S.mode === "input" && !run.disabled) send("/" + run.dataset.skill + (lines.length ? " " + lines.join("\n") : ""));
-    return;
+    if (back) { if (S.mode === "input") run("/people " + back.dataset.back.replace(/\s+/g, " ").trim() + " bring back", true); return; }
   }
   if (e.target.closest("#back")) { homeAt = null; return loadHome(); }
-  if (e.target.closest("#mailread")) { if (S.mode === "input") send("/inbox", true); return; }
-  if (e.target.closest("#draftsread")) { if (S.mode === "input") send("/drafts", true); return; }
+  const tab = e.target.closest("[data-mailtab]"); if (tab) { mailTab = tab.dataset.mailtab; return loadHome(); }
+  if (e.target.closest("#mailread")) { if (S.mode === "input") run("/inbox", true, "/drafts", true); else toast("Eustace is working. Try again when it is done."); return; }
   const draft = e.target.closest("[data-draft]");
-  if (draft) { if (S.mode === "input" && Number(draft.dataset.draft)) send("/drafts " + Number(draft.dataset.draft), true); return; }     // stays here: the list is drawn again when the command is done
+  if (draft) { if (S.mode === "input" && Number(draft.dataset.draft)) run("/drafts " + Number(draft.dataset.draft), true); return; }     // stays here: the list is drawn again when the command is done
   const mail = e.target.closest("[data-mail]");
   if (mail) {
     const to = mail.closest(".mailrow").querySelector("select").value;
-    if (S.mode === "input" && !mail.disabled && Number(to)) send("/inbox " + Number(mail.dataset.mail) + " " + mail.dataset.verb + " " + Number(to));
+    if (S.mode === "input" && !mail.disabled && Number(to)) run("/inbox " + Number(mail.dataset.mail) + " " + mail.dataset.verb + " " + Number(to));
     return;
   }
+  const row = e.target.closest(".mailrow");
+  if (row) { if (e.target.closest("select")) return; mailPick = Number(row.dataset.row); for (const r of document.querySelectorAll(".mailrow")) r.classList.toggle("sel", r === row); return; }
   const command = e.target.closest("[data-command]");
-  if (command) { if (S.mode === "input") { send(command.dataset.command); show("talk"); } return; }
+  if (command) {
+    if (S.mode !== "input") return toast("Eustace is working. Try again when it is done.");
+    if (command.matches(".switch")) command.setAttribute("aria-checked", String(command.getAttribute("aria-checked") !== "true"));   // at once; the screen is drawn again from the setting itself when the command is done
+    return run(command.dataset.command, command.dataset.stay === "1", command.dataset.then);
+  }
   const project = e.target.closest("[data-project]");
-  if (project && Number(project.dataset.project)) { homeAt = Number(project.dataset.project); loadHome(); $("home").scrollTop = 0; }
+  if (project && Number(project.dataset.project)) { homeAt = Number(project.dataset.project); if (screen !== "home") show("home"); else loadHome(); $("home").scrollTop = 0; }
 });
 
 // ---- people: everyone the projects involve, by office and by project, and one person's card ----
-const PP = {data: null, view: "office", query: "", key: "", edit: ""};
+const PP = {data: null, view: "office", query: "", key: "", edit: false};
 const FIELD = {name: "Name", title: "Title", office: "Office", organization: "Organization", reports: "Reports to", email: "Email", phone: "Phone", notes: "Notes"};
 function plural(n, word) { return n + " " + word + (n === 1 ? "" : "s"); }
 function personSeen(p) {
@@ -2408,16 +2882,17 @@ function personCard(i) {
   const top = el("div", "ptop"); top.appendChild(el("span", "pname", p.name));
   if (p.me) top.appendChild(badge("you", "You"));
   if (p.waiting_count) top.appendChild(badge("wait", p.waiting_count + " waiting"));
-  if (p.review) top.appendChild(badge("rev", "review"));
+  if (p.review) { const g = badge("rev", "guess"); g.title = "Placed here on limited evidence: " + p.review + ". Open to confirm or correct."; top.appendChild(g); }
   b.appendChild(top);
-  b.appendChild(el("div", "ptitle" + (p.title ? "" : " none"), p.title || (p.box ? "Shared mailbox" : "Title not seen")));
-  b.appendChild(el("div", "pmore", p.emails ? (p.mostly_cc ? "Mostly Cc, " : "") + plural(p.emails, "email") + (p.last ? "  \u00b7  last " + day(p.last) : "") : p.review || "No saved email"));
+  b.appendChild(el("div", "ptitle" + (p.title ? "" : " none"), p.title || (p.box ? "Shared mailbox" : "No title yet")));
+  b.appendChild(el("div", "pmore", p.emails ? plural(p.emails, "email") + (p.mostly_cc ? ", usually copied" : "") + (p.last ? "  \u00b7  last " + day(p.last).replace(/^Today$/, "today") : "") : "No saved email"));
   return b;
 }
 function personBox(title, small, list) {
   const shown = list.filter(i => personSeen(PP.data.people[i]));
   if (!shown.length) return null;
   const box = el("div", "pbox"), h = el("h4", "", title || "Office not known");
+  box.style.setProperty("--n", Math.min(shown.length, 4));   // a box is as wide as the people in it need, so the boxes pack
   if (small) h.appendChild(el("small", "", small));
   box.appendChild(h);
   const cards = el("div", "pcards"); for (const i of shown) cards.appendChild(personCard(i)); box.appendChild(cards);
@@ -2425,23 +2900,20 @@ function personBox(title, small, list) {
 }
 function fieldRow(p, field, value, note) {
   const r = el("div", "pfield"); r.appendChild(el("span", "plabel", FIELD[field]));
-  if (PP.edit === field) {
-    const input = el("input"); input.type = "text"; input.autocomplete = "off"; input.maxLength = 200; input.value = value; input.dataset.field = field; input.setAttribute("aria-label", FIELD[field]);
-    const save = el("button", "main", "Save"); save.dataset.save = field;
-    const cancel = el("button", "", "Cancel"); cancel.dataset.edit = "";
-    const box = el("span", "pedit"); box.appendChild(input); box.appendChild(save); box.appendChild(cancel); r.appendChild(box);
+  if (PP.edit) {
+    const input = el("input"); input.type = "text"; input.autocomplete = "off"; input.maxLength = 200; input.value = value; input.dataset.field = field; input.dataset.was = value; input.setAttribute("aria-label", FIELD[field]);
+    r.appendChild(input);
   } else {
     const v = el("span", "pvalue" + (value ? "" : " none"), value || "Not known");
     if (note) v.appendChild(el("small", "", " " + note));
     r.appendChild(v);
-    const change = el("button", "plink", value ? "Change" : "Set"); change.dataset.edit = field; change.title = "Kept in PEOPLE.md. Saving it empty leaves it to what Eustace finds."; r.appendChild(change);
   }
   return r;
 }
 function actionRows(title, list, count) {
   const out = [el("h4", "", title + "  \u00b7  " + count)];
   for (const a of list) {
-    const r = el("div", "pitem"), what = el("div", "what"); what.appendChild(el("b", "", a.id ? a.id + " " : "")); what.appendChild(document.createTextNode(a.task)); r.appendChild(what);
+    const r = el("div", "pitem"), what = el("div", "what", a.task); if (a.id) what.appendChild(el("span", "code", a.id)); r.appendChild(what);
     const more = el("div", "more", a.project); more.appendChild(el("span", a.late ? "late" : "", a.late ? "  \u00b7  " + a.late + " late" : a.due ? "  \u00b7  due " + day(a.due) : "")); r.appendChild(more);
     out.push(r);
   }
@@ -2452,46 +2924,60 @@ function personPanel() {
   const side = el("div", "pside"), d = PP.data, p = d.people.find(x => x.key === PP.key);
   if (!p) {
     const todo = d.people.filter(x => x.review);
-    side.appendChild(el("div", "pnote", todo.length ? plural(todo.length, "placement") + (todo.length === 1 ? " needs" : " need") + " review. Each was placed on limited evidence; open one to confirm or correct it."
-      : "Choose a person to see how to reach them, what is waiting on them, and when they are away."));
+    side.appendChild(el("div", "pnote", todo.length ? plural(todo.length, "person").replace("persons", "people") + " marked \u201cguess\u201d. Open one to confirm or correct where they sit."
+      : "Choose a person to see what is waiting on them, when they are away, and how to reach them."));
     return side;
   }
   side.appendChild(el("h2", "", p.name));
   side.appendChild(el("div", "sub", [p.title, p.office, p.org].filter(Boolean).join("  \u00b7  ") || "Not placed yet"));
   if (p.review) {
-    const n = el("div", "pnote"); n.appendChild(el("b", "", "Needs review: ")); n.appendChild(document.createTextNode(p.review + ". "));
+    const n = el("div", "pnote"); n.appendChild(el("b", "", "A guess: ")); n.appendChild(document.createTextNode(p.review + ". "));
     const ok = el("button", "", "Confirm as shown"); ok.dataset.people = "confirm"; n.appendChild(ok); side.appendChild(n);
   }
-  if (!p.box) {
-    side.appendChild(fieldRow(p, "title", p.title));
-    side.appendChild(fieldRow(p, "office", p.office, p.office && p.office_from && p.office_from !== "you" ? "(from the " + p.office_from + ")" : ""));
-    side.appendChild(fieldRow(p, "organization", p.org));
-    side.appendChild(fieldRow(p, "reports", p.reports, p.reports && !p.reports_sure ? "(a guess from titles)" : ""));
+  // what is waiting on them and when they are away come first: that is what the screen is opened for
+  if (!PP.edit) {
+    if (p.waiting_count) for (const e of actionRows("Waiting on them", p.waiting, p.waiting_count)) side.appendChild(e);
+    if (p.yours_count) for (const e of actionRows("Yours", p.yours, p.yours_count)) side.appendChild(e);
+    if (p.away.length) {
+      side.appendChild(el("h4", "", "Away"));
+      for (const a of p.away) { const r = el("div", "pitem"); r.appendChild(el("div", "what", day(a.from) + " to " + day(a.to) + (a.why ? ": " + a.why : ""))); r.appendChild(el("div", "more", [a.title, a.project].filter(Boolean).join("  \u00b7  "))); side.appendChild(r); }
+    }
   }
-  side.appendChild(fieldRow(p, "email", p.mail));
-  side.appendChild(fieldRow(p, "phone", p.phone));
-  side.appendChild(fieldRow(p, "notes", p.notes));
+  const form = el("div", PP.edit ? "pform" : "");
+  form.appendChild(el("h4", "", PP.edit ? "Edit " + p.name : "Contact"));
+  if (!p.box) {
+    form.appendChild(fieldRow(p, "title", p.title));
+    form.appendChild(fieldRow(p, "office", p.office, p.office && p.office_from && p.office_from !== "you" ? "(from the " + p.office_from + ")" : ""));
+    form.appendChild(fieldRow(p, "organization", p.org));
+    form.appendChild(fieldRow(p, "reports", p.reports, p.reports && !p.reports_sure ? "(a guess from titles)" : ""));
+  }
+  form.appendChild(fieldRow(p, "email", p.mail));
+  form.appendChild(fieldRow(p, "phone", p.phone));
+  form.appendChild(fieldRow(p, "notes", p.notes));
+  side.appendChild(form);
+  if (PP.edit) {
+    const acts = el("div", "pacts"), save = el("button", "main", "Save"), cancel = el("button", "", "Cancel"); save.dataset.save = "1"; cancel.dataset.edit = "0";
+    acts.appendChild(save); acts.appendChild(cancel); side.appendChild(acts);
+    side.appendChild(el("div", "more", "Kept in " + d.file + ". A field left empty goes back to what Eustace finds."));
+    return side;
+  }
   if (p.sources.length) { const r = el("div", "pfield"); r.appendChild(el("span", "plabel", "Sources")); r.appendChild(el("span", "pvalue", p.sources.join(", "))); side.appendChild(r); }
   if (p.projects.length && !p.me) { const r = el("div", "pfield"); r.appendChild(el("span", "plabel", "Projects")); r.appendChild(el("span", "pvalue", p.projects.map(x => x.name + " (" + x.role + ")").join("; "))); side.appendChild(r); }
-  if (p.waiting_count) for (const e of actionRows("Open Actions With " + p.name, p.waiting, p.waiting_count)) side.appendChild(e);
-  if (p.yours_count) for (const e of actionRows("Your Open Actions Involving " + p.name, p.yours, p.yours_count)) side.appendChild(e);
-  if (p.away.length) {
-    side.appendChild(el("h4", "", "Availability"));
-    for (const a of p.away) { const r = el("div", "pitem"); r.appendChild(el("div", "what", "Away " + day(a.from) + " to " + day(a.to) + (a.why ? ": " + a.why : ""))); r.appendChild(el("div", "more", [a.title, a.project].filter(Boolean).join("  \u00b7  "))); side.appendChild(r); }
-  }
   if (p.mail_list.length) {
-    side.appendChild(el("h4", "", "Recent Correspondence  \u00b7  " + p.emails + " saved"));
-    const how = {from: "from them", to: "to them", cc: "Cc to them"};
+    side.appendChild(el("h4", "", "Recent emails  \u00b7  " + p.emails + " saved"));
+    const how = {from: "from them", to: "to them", cc: "copied to them"};
     for (const m of p.mail_list) { const r = el("div", "pitem"); r.appendChild(el("div", "what", m.subject || "(no subject)")); r.appendChild(el("div", "more", [day(m.sent), how[m.how], m.project].filter(Boolean).join("  \u00b7  "))); side.appendChild(r); }
   }
   const acts = el("div", "pacts");
   if (p.mail && !p.me) { const b = el("button", "main", "Draft an email"); b.dataset.people = "draft"; b.title = "Starts in the conversation. Eustace never sends an email."; acts.appendChild(b); }
+  { const b = el("button", "", "Edit"); b.dataset.edit = "1"; b.title = "Correct the title, office, organization, or how to reach them"; acts.appendChild(b); }
   if (!p.confirmed && !p.review && !p.box && !p.me) { const b = el("button", "", "Confirm as shown"); b.dataset.people = "confirm"; acts.appendChild(b); }
   if (!p.me && !p.box) { const b = el("button", "", "This is me"); b.dataset.people = "me"; b.title = "Their organization then counts as yours"; acts.appendChild(b); }
   if (!p.me) { const b = el("button", "", "Leave out"); b.dataset.people = "leave out"; b.title = "Stops listing this person. They can be brought back from the foot of this screen."; acts.appendChild(b); }
   side.appendChild(acts);
   return side;
 }
+function orgName(org) { return /^[^\s@]+\.[^\s@]+$/.test(org) ? org.toLowerCase() : org; }   // a web domain reads as one; a name from a signature stays as written
 function drawPeople(d) {
   const root = $("homein"), typing = document.activeElement && document.activeElement.id === "pfind", caret = typing ? document.activeElement.selectionStart : 0;
   root.textContent = "";
@@ -2499,15 +2985,23 @@ function drawPeople(d) {
   PP.data = d;
   const todo = d.people.filter(p => p.review).length;
   const head = el("div", "head"); head.appendChild(el("h1", "", "People"));
+  if (!d.people.length && !d.left_out.length) {
+    root.appendChild(head);
+    root.appendChild(blank("No people yet", "People are read from the emails saved in your project folders and from the contacts in your trackers. Save an email to a project and they show here."));
+    return;
+  }
   const seg = el("span", "pseg");
-  for (const [view, label] of [["office", "By office"], ["project", "By project"], ["review", "Needs review" + (todo ? " " + todo : "")]]) { const b = el("button", PP.view === view ? "on" : "", label); b.dataset.view = view; seg.appendChild(b); }
+  for (const [view, label] of [["office", "By office"], ["project", "By project"], ["review", "Guesses" + (todo ? " " + todo : "")]]) { const b = el("button", PP.view === view ? "on" : "", label); b.dataset.view = view; seg.appendChild(b); }
   head.appendChild(seg);
   const find = el("input"); find.type = "search"; find.id = "pfind"; find.placeholder = "Find a person"; find.autocomplete = "off"; find.maxLength = 80; find.value = PP.query; find.setAttribute("aria-label", "Find a person"); head.appendChild(find);
   head.appendChild(el("span", "pcount", plural(d.people.length, "person").replace("persons", "people") + (d.me ? "  \u00b7  you are " + d.me : "")));
   root.appendChild(head);
-  root.appendChild(el("div", "sub", "Everyone your projects involve, worked out on this PC from " + plural(d.mail, "saved email") + " and your trackers, with no AI request. "
-    + "Names, titles, and offices come from signature blocks and tracker contacts. What you set is kept in " + d.file + "."
-    + (d.unread ? " " + plural(d.unread, "saved email") + " could not be read." : "") + (d.more > 0 ? " " + d.more + " more are not shown; /people lists everyone." : "")));
+  const sub = el("div", "sub", "From your saved emails and trackers. ");
+  const how = el("span", "hint"), q = el("button", "", "?"); q.title = "How this works"; q.setAttribute("aria-label", "How this works"); how.appendChild(q);
+  how.appendChild(el("div", "", "Worked out on this PC from " + plural(d.mail, "saved email") + " and your trackers. Nothing is sent to the AI service for it. Names, titles, and offices come from signature blocks and tracker contacts. "
+    + "A dashed card marked \u201cguess\u201d was placed on limited evidence. What you correct is kept in " + d.file + "."
+    + (d.unread ? " " + plural(d.unread, "saved email") + " could not be read." : "") + (d.more > 0 ? " " + d.more + " more people are not shown." : "")));
+  sub.appendChild(how); root.appendChild(sub);
   if (d.problem) root.appendChild(el("div", "pnote", d.problem));
   if (!d.me && d.people.length) root.appendChild(el("div", "pnote", "Eustace cannot tell which of these people is you, so it cannot tell your organization from the others. Open your own entry and choose This is me."));
   const wrap = el("div", "ppl"), main = el("div", "pmain");
@@ -2515,8 +3009,8 @@ function drawPeople(d) {
   if (PP.view === "office") for (const g of d.orgs) {
     const boxes = g.offices.map(o => personBox(g.inside === null ? "" : o.office, "", o.people)).filter(Boolean);
     if (!boxes.length) continue;
-    const org = el("div", "porg"), h = el("h3", "", g.org || "Organization not known"); const n = g.offices.reduce((sum, o) => sum + o.people.length, 0);
-    h.appendChild(el("small", "", (g.inside === true ? "your organization  \u00b7  " : g.inside === false ? "outside organization  \u00b7  " : "") + plural(n, "person").replace("persons", "people")));
+    const org = el("div", "porg"), h = el("h3", "", orgName(g.org) || "Organization not known"); const n = g.offices.reduce((sum, o) => sum + o.people.length, 0);
+    h.appendChild(el("small", "", (g.inside === true ? "Your organization  \u00b7  " : g.inside === false ? "Outside  \u00b7  " : "") + plural(n, "person").replace("persons", "people")));
     org.appendChild(h);
     if (g.inside === null) for (const b of boxes) { b.removeChild(b.firstChild); org.appendChild(b); } else { const grid = el("div", "poffices"); for (const b of boxes) grid.appendChild(b); org.appendChild(grid); }
     main.appendChild(org);
@@ -2533,7 +3027,8 @@ function drawPeople(d) {
   if (PP.view === "review") {
     const list = d.people.map((p, i) => i).filter(i => d.people[i].review);
     const box = personBox("Placed on limited evidence", "", list);
-    if (box) { const org = el("div", "porg"); org.appendChild(box); main.appendChild(org); } else main.appendChild(el("div", "empty", list.length ? "None of them match." : "Nothing needs review."));
+    if (box) box.style.setProperty("--n", 4);
+    if (box) { const org = el("div", "porg"); org.appendChild(box); main.appendChild(org); } else main.appendChild(el("div", "empty", list.length ? "None of them match." : "No guesses to check."));
   }
   if (PP.view !== "review" && d.people.length && !main.querySelector(".pcard")) main.appendChild(el("div", "empty", "Nobody matches \u201c" + PP.query.trim() + "\u201d."));
   if (d.left_out.length) {
@@ -2543,30 +3038,39 @@ function drawPeople(d) {
   }
   wrap.appendChild(main); wrap.appendChild(personPanel()); root.appendChild(wrap);
   if (typing) { const f = $("pfind"); f.focus(); f.setSelectionRange(caret, caret); }
-  const editing = root.querySelector(".pedit input"); if (editing && !typing) { editing.focus(); editing.select(); }
+  const editing = root.querySelector(".pform input"); if (editing && !typing && document.activeElement === document.body) editing.focus();
 }
-function peopleCommand(rest) {   // the typed command, with the person's address (or name) where a number would go; the screen is drawn again when it is done
+function peopleCommand(rest) {   // the command /people, with the person's address (or name) where a number would go; the screen is drawn again when it is done
   const p = PP.data && PP.data.people.find(x => x.key === PP.key);
-  if (!p || S.mode !== "input") return false;
+  if (!p) return false;
+  if (S.mode !== "input") { toast("Eustace is working. Try again when it is done."); return false; }
   const key = p.key.replace(/\s+/g, " ").trim();
-  if (rest === "me") send("/people me " + key, true);
-  else send("/people " + key + " " + rest, rest !== "draft");
+  if (rest === "me") run("/people me " + key, true);
+  else run("/people " + key + " " + rest, rest !== "draft");
   return true;
 }
-function savePerson(field) {
-  const input = $("homein").querySelector(".pedit input"); if (!input) return;
-  const text = input.value.replace(/\s+/g, " ").trim();
-  if (field === "email" && text && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(text)) { input.setCustomValidity("This does not read as an email address"); input.reportValidity(); return; }
-  if (peopleCommand(field + (text ? " " + text : ""))) { PP.edit = ""; drawPeople(PP.data); }
+function savePerson() {   // one Save for the whole form: each field that changed is its own /people command, run one after another
+  const p = PP.data && PP.data.people.find(x => x.key === PP.key), inputs = [...$("homein").querySelectorAll(".pform input")];
+  if (!p || !inputs.length) return;
+  const changes = [];
+  for (const input of inputs) {
+    const text = input.value.replace(/\s+/g, " ").trim();
+    if (input.dataset.field === "email" && text && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(text)) { input.setCustomValidity("This does not read as an email address"); input.reportValidity(); return; }
+    if (text !== input.dataset.was) changes.push(input.dataset.field + (text ? " " + text : ""));
+  }
+  if (!changes.length) { PP.edit = false; return drawPeople(PP.data); }
+  if (S.mode !== "input") return toast("Eustace is working. Try again when it is done.");
+  const key = p.key.replace(/\s+/g, " ").trim(), commands = changes.map(c => "/people " + key + " " + c);
+  run(commands[0], true, commands.slice(1)); PP.edit = false; drawPeople(PP.data);
 }
 
 // ---- connections: the items, placed so that near ones sit together, and the links drawn between them ----
-const KIND = {clash: ["Clash", "var(--red)"], tight: ["No room", "var(--yellow)"], behind: ["Tracker behind", "var(--cyan)"],
+const KIND = {clash: ["Conflict", "var(--red)"], tight: ["No room", "var(--yellow)"], behind: ["Tracker behind", "var(--cyan)"],
               due: ["Due", "var(--yellow)"], unlogged: ["Not logged", "var(--dim)"]};
 const HUES = ["var(--blue)", "var(--magenta)", "var(--green)", "var(--cyan)", "var(--yellow)"];
 const CW = 172, CH = 92, FAR = 0.5, NS = "http://www.w3.org/2000/svg";
 const M = {data: null, sig: "", Y: [], slot: [], cols: 0, rows: 0, k: 1, x: 0, y: 0, fit: 1, off: new Set(), query: "", linked: false, recent: false,
-           pick: null, item: null, cells: [], of: [], asked: 0};
+           pick: null, item: null, cells: [], of: [], asked: 0, kind: ""};
 function seeded(a) { return () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
 // Places n points in the plane so that near ones in the given distances stay near (t-SNE, the exact small-n form).
 function tsne(dist, n, perplexity, steps) {
@@ -2658,7 +3162,6 @@ function build() {   // the cells, where place() put them
 function move(glide) {
   const stage = $("stage"); stage.classList.toggle("glide", !!glide);
   stage.style.transform = "translate(" + M.x + "px," + M.y + "px) scale(" + M.k + ")"; stage.classList.toggle("far", M.k < FAR);
-  $("mapnote").textContent = M.data && M.data.items.length > 1 ? "Items that share words sit near each other" + (M.k < FAR ? ", and the ringed ones have connections" : "") + ". Drag to move, scroll to zoom." : "";
 }
 function frame(items, glide) {   // the view moved so that these items fill it; the whole map when none are named
   const view = $("mapview"), W = view.clientWidth, H = view.clientHeight; if (!W || !H || !M.data) return;
@@ -2713,19 +3216,22 @@ function paint() {
   panel(ok);
 }
 function card(link) {
-  const d = M.data, kind = KIND[link.kind] || [link.kind, "var(--dim)"], c = el("div", "find" + (M.pick === link.key ? " on" : "")); c.dataset.link = link.key; c.style.setProperty("--c", kind[1]);
-  const tag = el("div", "tag", kind[0]); tag.appendChild(el("span", "", link.projects.length > 1 ? "across " + link.projects.length + " projects" : link.projects[0] || "")); c.appendChild(tag);
-  c.appendChild(el("button", "title", link.title)); c.appendChild(el("p", "", link.why));
+  // closed, a card is its kind and its title; the one that is chosen says what was found, what to do, and where it came from
+  const d = M.data, kind = KIND[link.kind] || [link.kind, "var(--dim)"], on = M.pick === link.key, c = el("div", "find" + (on ? " on" : "")); c.dataset.link = link.key; c.style.setProperty("--c", kind[1]);
+  const tag = el("div", "tag", kind[0]); tag.appendChild(el("span", "", link.projects.length > 1 ? link.projects.length + " projects" : link.projects[0] || "")); c.appendChild(tag);
+  const title = el("button", "title", link.title); title.setAttribute("aria-expanded", String(on)); c.appendChild(title);
+  if (!on) return c;
+  const rows = el("div", "factrows"); rows.appendChild(el("span", "", "Found")); rows.appendChild(el("div", "", link.why));
+  if (link.task) { rows.appendChild(el("span", "", "Next step")); rows.appendChild(el("div", "", link.task)); }
+  c.appendChild(rows);
   const chips = el("div", "chips");
   for (const i of link.items.slice(0, 6)) { const b = el("button", "", label(d.items[i])); b.dataset.item = i; b.style.setProperty("--c", hue(d.items[i].project)); chips.appendChild(b); }
   if (link.items.length > 6) chips.appendChild(el("span", "more", "and " + (link.items.length - 6) + " more"));
   c.appendChild(chips);
   if (link.task) {
-    const t = el("div", "task"); t.appendChild(el("i", "", "Proposed")); t.appendChild(el("div", "", link.task));
     const here = link.items.length && projectOf(d.items[link.items[0]].project).here;
-    if (link.kind !== "unlogged") { const b = el("button", "main", "Add to tracker"); b.dataset.command = "/connections task " + link.key; t.appendChild(b); }
-    else if (here) { const b = el("button", "", "List them"); b.dataset.command = "/file"; t.appendChild(b); }
-    c.appendChild(t);
+    if (link.kind !== "unlogged") { const b = el("button", "main", "Add to tracker"); b.dataset.command = "/connections task " + link.key; b.title = "Eustace proposes the task and asks before it saves"; c.appendChild(b); }
+    else if (here) { const b = el("button", "", "List them"); b.dataset.command = "/file"; c.appendChild(b); }
   }
   return c;
 }
@@ -2733,9 +3239,15 @@ function panel(ok) {
   const d = M.data, root = $("mappanel"), was = root.dataset.at, at = M.item == null ? "all" : "item" + M.item, keep = was === at ? root.scrollTop : 0;
   root.textContent = ""; root.dataset.at = at;
   if (M.item == null) {
-    const list = d.links.filter(l => !l.items.length || l.items.some(i => ok[i]));
-    root.appendChild(el("h4", "", "What connects"));
-    root.appendChild(el("div", "sub", (list.length === 1 ? "1 thing" : list.length + " things") + " to look at, from the facts on record. Today is " + day(d.today) + "."));
+    const all = d.links.filter(l => !l.items.length || l.items.some(i => ok[i]));
+    if (M.kind && !all.some(l => l.kind === M.kind)) M.kind = "";
+    const list = all.filter(l => !M.kind || l.kind === M.kind);
+    root.appendChild(el("h4", "", "Connections"));
+    const kinds = el("div", "kinds");   // what was found, by kind: each chip is a filter
+    const chip = (kind, text, n, color) => { const b = el("button", M.kind === kind ? "on" : "", text + " "); b.appendChild(el("small", "", String(n))); b.dataset.kind = kind; if (color) b.style.setProperty("--c", color); kinds.appendChild(b); };
+    chip("", "All", all.length);
+    for (const kind in KIND) { const n = all.filter(l => l.kind === kind).length; if (n) chip(kind, KIND[kind][0], n, KIND[kind][1]); }
+    if (all.length) root.appendChild(kinds);
     for (const p of d.projects) if (p.unread) {
       const u = el("div", "unread", p.unread + (p.unread === 1 ? " document" : " documents") + " of " + p.name + (p.unread === 1 ? " is" : " are") + " not read yet, so "
         + (p.unread === 1 ? "its" : "their") + " facts are not here.");
@@ -2763,16 +3275,19 @@ function panel(ok) {
     }
   }
   root.scrollTop = keep;
+  const chosen = root.querySelector(".find.on"); if (chosen) chosen.scrollIntoView({block: "nearest"});   // the chosen card is in sight, whole
 }
 function drawMap(data) {
   const empty = $("mapempty");
   if (!data || data.error || !data.items.length) {
-    M.data = null; M.sig = ""; $("stage").textContent = ""; $("mappanel").textContent = ""; $("mapprojects").textContent = ""; $("mapcount").textContent = ""; $("mapnote").textContent = "";
-    empty.textContent = data && data.error ? "Connections could not be read: " + data.error
-      : "No projects yet. Connections are found between the facts in your projects' records and documents. A project is a folder with a PROJECT.md record: type /project folder to say where yours are kept.";
-    empty.classList.add("on"); return;
+    M.data = null; M.sig = ""; $("stage").textContent = ""; $("mappanel").textContent = ""; $("mapprojects").textContent = ""; $("mapcount").textContent = "";
+    empty.textContent = "";
+    if (data && data.error) empty.textContent = "Connections could not be read: " + data.error;
+    else empty.appendChild(blank("Nothing to connect yet", "Eustace looks for dates, amounts, and people that conflict across your projects. Choose the folder your project folders are in to start.",
+      "Choose your projects folder", "/project folder choose", true));
+    empty.classList.add("on"); $("map").classList.add("none"); return;
   }
-  empty.classList.remove("on");
+  empty.classList.remove("on"); $("map").classList.remove("none");
   const sig = JSON.stringify([data.items.map(it => [it.project, it.doc, it.title]), data.near]), fresh = sig !== M.sig;
   M.data = data;
   if (fresh) { M.sig = sig; M.pick = null; M.item = null; place(); }
@@ -2786,7 +3301,12 @@ function loadMap() {
   if (!M.data) { $("mapempty").textContent = "Reading the facts on record..."; $("mapempty").classList.add("on"); }
   fetch(base + "connections").then(r => r.json()).then(data => { if (asked === M.asked && screen === "map") drawMap(data); }).catch(() => {});
 }
+$("mapempty").addEventListener("click", e => {
+  const command = e.target.closest("[data-command]");
+  if (command) { if (S.mode === "input") run(command.dataset.command, command.dataset.stay === "1"); else toast("Eustace is working. Try again when it is done."); }
+});
 $("mapbar").addEventListener("click", e => {
+  const hint = e.target.closest(".hint > button"); if (hint) { e.stopPropagation(); hint.parentNode.classList.toggle("on"); return; }
   const b = e.target.closest("button"); if (!b || !M.data) return;
   if (b.dataset.toggle) { const n = Number(b.dataset.toggle); if (M.off.has(n)) M.off.delete(n); else M.off.add(n); b.setAttribute("aria-pressed", String(!M.off.has(n))); }
   else if (b.id === "maplinked") { M.linked = !M.linked; b.classList.toggle("on", M.linked); b.setAttribute("aria-pressed", String(M.linked)); }
@@ -2797,7 +3317,9 @@ $("mapsearch").addEventListener("input", e => { M.query = e.target.value; paint(
 $("mappanel").addEventListener("click", e => {
   if (!M.data) return;
   const command = e.target.closest("[data-command]");
-  if (command) { if (S.mode === "input") send(command.dataset.command); return; }
+  if (command) { if (S.mode === "input") run(command.dataset.command); else toast("Eustace is working. Try again when it is done."); return; }
+  const kind = e.target.closest("[data-kind]");
+  if (kind) { M.kind = kind.dataset.kind; M.pick = null; return paint(); }
   if (e.target.closest("#mapback")) { M.item = null; M.pick = null; return paint(); }
   const item = e.target.closest("[data-item]");
   if (item) { M.item = Number(item.dataset.item); M.pick = null; paint(); return frame([M.item], true); }
@@ -2868,10 +3390,11 @@ function fileRows(into, list, files, earlier) {
 function drawSide() {
   const d = S.side, panel = $("panel"), at = panel.scrollTop;
   document.body.classList.toggle("side", !!(d || S.pane)); document.body.classList.toggle("pane", !!S.pane);
-  const narrow = innerWidth < (S.side_min || 0);
-  $("sidetoggle").classList.toggle("on", sideOn && !narrow);
-  $("sidetoggle").title = narrow ? "The window is too narrow for the side panel: make it wider to see the plan, the notes, the files and the preview"
-    : "Show or hide the plan, the notes, the files and the preview beside the conversation (Ctrl+B)";
+  // Side panel, above the conversation: it can be pressed only when pressing it would change something
+  const narrow = innerWidth < (S.side_min || 0), has = !!S.side_has, toggle = $("sidetoggle");
+  toggle.disabled = narrow || !has; toggle.setAttribute("aria-pressed", String(sideOn && !narrow && has));
+  toggle.title = narrow ? "Make the window wider to see the side panel" : !has ? "Nothing to show yet"
+    : "Show or hide the plan, the notes, the files, and the preview beside the conversation (Ctrl+B)";
   panel.textContent = "";
   if (d) {
     if (d.tasks.length) {
@@ -3056,7 +3579,7 @@ $("panebody").addEventListener("keydown", e => {
 $("panetabs").addEventListener("click", e => { const b = e.target.closest("[data-tab]"); if (b && !b.disabled) post("pane", {tab: Number(b.dataset.tab)}); });
 $("panesaid").addEventListener("click", () => post("pane", {change: true}));
 $("paneoff").addEventListener("click", () => post("pane", {off: true}));
-$("paneopen").addEventListener("click", () => { if (S.mode === "input") send("/preview open", true); });
+$("paneopen").addEventListener("click", () => { if (S.mode === "input") run("/preview open", true); });
 $("panel").addEventListener("click", e => {
   const head = e.target.closest("h5");
   if (head) { const name = head.parentNode.dataset.name; if (!folded.delete(name)) folded.add(name); head.parentNode.classList.toggle("folded", folded.has(name)); return; }
@@ -3065,7 +3588,7 @@ $("panel").addEventListener("click", e => {
   const file = e.target.closest("[data-list]");
   if (file) post("pane", {show: {list: file.dataset.list, at: Number(file.dataset.at), name: file.dataset.name}});
 });
-function sideSwitch() { sideOn = !sideOn; try { localStorage.setItem("eustace-side", sideOn ? "on" : "off"); } catch (e) {} $("sidetoggle").classList.toggle("on", sideOn); measure(); }
+function sideSwitch() { sideOn = !sideOn; try { localStorage.setItem("eustace-side", sideOn ? "on" : "off"); } catch (e) {} drawSide(); }
 $("sidetoggle").addEventListener("click", sideSwitch);
 document.addEventListener("keydown", e => {
   if (!e.ctrlKey || e.altKey || e.shiftKey || e.metaKey) return;

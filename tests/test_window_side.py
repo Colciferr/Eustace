@@ -311,7 +311,7 @@ class PageTests(unittest.TestCase):
         self.assertNotIn("outerHTML", script)
         self.assertEqual(script.count("fetch("), 1)
         self.assertIn('fetch(base + "preview")', script)
-        self.assertIn('if (S.mode === "input") send("/preview open", true)', script)   # opening a copy is the typed command, with its rules
+        self.assertIn('if (S.mode === "input") run("/preview open", true)', script)   # opening a copy is the typed command, with its rules
         for asked in ('post("pane", {tab:', 'post("pane", {change: true})', 'post("pane", {off: true})', 'post("pane", {toggle: true})', 'post("todo", {n:'):
             self.assertIn(asked, script)
 

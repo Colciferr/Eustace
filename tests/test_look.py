@@ -511,7 +511,7 @@ class PickerTests(SessionCase):
         with sandbox(), keys(), mock.patch.object(ui.widgets, "_ask_menu", side_effect=AssertionError("no list to show")):
             box = {"messages": [{"role": "system", "content": "s"}]}
             ui.commands._cmd_resume(box, "")
-            self.assertIn("No saved sessions yet", output())
+            self.assertIn("No saved conversations yet", output())
 
     def test_without_the_input_box_the_typed_forms_are_unchanged(self):
         with sandbox():   # the harness has no console: the plain prompt

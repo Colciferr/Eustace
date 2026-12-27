@@ -306,6 +306,10 @@ def _print_result_card(turn: int) -> None:
     if not files:
         return
     _LAST_RESULT[:] = [e["path"] for e in files]
+    shown = [{"n": n, "name": security.paths._visible_controls(os.path.basename(e["path"])), "new": not e["existed"],
+              "folder": security.paths._visible_controls(_friendly_folder(os.path.dirname(e["path"])))} for n, e in enumerate(files[:6], 1)]
+    if ui.view.SCREEN is not None and ui.view.SCREEN.show_card("saved", {"files": shown, "more": max(len(files) - 6, 0)}):
+        return   # the view draws each file with its own Open, Show in folder and Undo buttons
     body = Text()
     for n, entry in enumerate(files[:6], 1):
         name, folder = os.path.basename(entry["path"]), _friendly_folder(os.path.dirname(entry["path"]))

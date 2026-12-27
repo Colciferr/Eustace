@@ -89,6 +89,17 @@ class View:
         """Raises KeyboardInterrupt once if the person pressed Esc or Ctrl+C since the last question."""
         raise NotImplementedError
 
+    def take_unshown(self) -> bool:
+        """Whether what read_input last returned came from a button, not the box: a command the person did not
+        type is not shown in the conversation as if they had. Answers True once."""
+        raise NotImplementedError
+
+    def show_card(self, kind: str, data: dict) -> bool:
+        """Offers the view something to draw in its own way instead of as printed text: "approval" (what an
+        approval is about, for the question that follows), "saved" (the files a request changed), "tip". True
+        when the view has taken it; False leaves the caller to print it."""
+        raise NotImplementedError
+
     # ---- what is shown ------------------------------------------------------------------------------
 
     def set_status(self, text: str | None) -> None:

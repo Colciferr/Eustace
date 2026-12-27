@@ -64,7 +64,7 @@ def _print_start_screen() -> None:
     if _standing_rules_line():
         core.term.console.print("  " + _standing_rules_line(), no_wrap=True, overflow="ellipsis")
     ui.commands.say_update("  ")
-    core.term.console.print(Padding(f"{ui.tips.START_POINTERS}\n[dim]{ui.tips.AI_NOTICE}[/dim]", (0, 2)))   # a narrow window wraps it inside the margin
+    core.term.console.print(Padding(f"{ui.tips.start_pointers()}\n[dim]{ui.tips.AI_NOTICE}[/dim]", (0, 2)))   # a narrow window wraps it inside the margin
     core.term.console.print()
     if ui.view.SCREEN is not None:
         ui.view.SCREEN.offer(ui.tips.starters())
@@ -90,7 +90,7 @@ def _print_banner() -> None:
         Panel.fit(
             title_line
             + f"[dim]Folder:[/dim] {escape(os.getcwd())}\n"
-            + ui.tips.START_POINTERS + "\n"
+            + ui.tips.start_pointers() + "\n"
             f"[dim]{ui.tips.AI_NOTICE}[/dim]"
             + ("\n[bold yellow]Auto mode is on[/bold yellow] [dim](started with --auto)[/dim]" if security.permissions.PERMISSION_MODE == "auto" else ""),
             border_style=ui.star._accent(),

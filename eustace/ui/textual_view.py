@@ -2006,6 +2006,12 @@ class _TextualView(ui.view.View):
             self._abort = False
             raise KeyboardInterrupt("Aborted via ESC key")
 
+    def take_unshown(self) -> bool:
+        return False   # every command here was typed, or clicked in the menu row, which shows it as typed
+
+    def show_card(self, kind: str, data: dict) -> bool:
+        return False   # this view prints its approvals, saved files, and tips
+
     # ---- what is shown --------------------------------------------------------------------------------
 
     def set_status(self, text: str | None) -> None:

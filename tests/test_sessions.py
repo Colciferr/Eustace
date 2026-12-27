@@ -282,7 +282,7 @@ class ConversationFileTests(_Conversations):
             agent.sessions.save_session(state["messages"], quiet=True)
             before = agent.sessions.AUTOSAVE_NAME, list(state["messages"])
             ui.commands._cmd_resume(state, "")   # only the open conversation is saved
-            self.assertIn("No earlier session", output())
+            self.assertIn("No earlier conversation", output())
             agent.sessions.save_session(convo(("another", "ok")), name="another", quiet=True)
             ui.commands._cmd_resume(state, "nope")
             ui.commands._cmd_resume(state, "7")

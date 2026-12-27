@@ -8,6 +8,7 @@ import fnmatch
 import hashlib
 import json
 import os
+import re
 import shutil
 import socket
 import stat
@@ -712,6 +713,7 @@ class CLIApprovalHandler:
         added = [new for kind, _, _, _, new in rows if kind == "chg" and new is not None]
         removed = [old for kind, _, old, _, _ in rows if kind == "chg" and old is not None]
         clipped = False
+        said = body.plain   # what will happen, before the preview of the change is put under it
         if added or removed:
             if removed:
                 body.append(f"\n\n{len(added)} line{'s' if len(added) != 1 else ''} added, {len(removed)} removed:", style="dim")
@@ -727,10 +729,22 @@ class CLIApprovalHandler:
             more = len(shown) - self.PLAIN_PREVIEW_LINES
             if more > 0:
                 body.append(f"\n  ... and {more} more line{'s' if more != 1 else ''} (press V to see every change)", style="dim")
-        core.term.console.print(Panel(body, title=f"[bold yellow]{head}[/bold yellow]", title_align="left", border_style="yellow",
-                            box=ui.status._panel_box(), padding=(0, 1)))
-        if detail_text:
-            core.term.console.print(f"  {detail_text}")
+        card = {"head": head, "said": said, "cells": _changed_cells(removed, added, detail_text),
+                "lines": [[mark.strip(), ln[:self.PLAIN_PREVIEW_CHARS]] for mark, ln, _ in shown[:self.PLAIN_PREVIEW_LINES]] if added or removed else [],
+                "counts": [len(added), len(removed)], "more": max(more, 0),
+                "details": "\n".join(part for part in (body.plain, Text.from_markup(detail_text).plain if detail_text else "",
+                                                       _diff_plain(rows)) if part)}
+        if ui.view.SCREEN is not None and ui.view.SCREEN.show_card("approval", card):
+            # a view that draws the card itself (the window): the printed card and its warnings stay in the
+            # conversation, one click away, and the card shows all of it under "Show details"
+            ui.view._detail("  " + escape(body.plain).replace("\n", "\n  "))
+            if detail_text:
+                ui.view._detail(f"  {detail_text}")
+        else:
+            core.term.console.print(Panel(body, title=f"[bold yellow]{head}[/bold yellow]", title_align="left", border_style="yellow",
+                                box=ui.status._panel_box(), padding=(0, 1)))
+            if detail_text:
+                core.term.console.print(f"  {detail_text}")
         if target:
             ui.view._detail(f"  [dim]{escape(_visible_controls(action_title))}[/dim]")
         return more > 0 or clipped
@@ -785,6 +799,51 @@ class CLIApprovalHandler:
         core.term.console.print({"yes": "  [dim green]✓ Approved[/dim green]", "all": f"  [dim green]✓ Approved, and for {escape(every)}[/dim green]",
                        "view": "", None: "  [dim]× Denied[/dim]"}.get(choice, ""))
         return choice or "no"
+
+
+CARD_DIFF_LINES = 400   # of a change, under an approval card's "Show details"
+
+
+def _diff_plain(rows: list[tuple]) -> str:
+    """A diff's rows (ui.widgets._diff_rows) as plain lines: "- " before a removed line, "+ " before an added one."""
+    out = []
+    for kind, _, old, _, new in rows:
+        if kind == "chg":
+            out += ([f"- {old}"] if old is not None else []) + ([f"+ {new}"] if new is not None else [])
+        elif kind == "sep":
+            out.append("...")
+        elif old is not None:
+            out.append(f"  {old}")
+    more = len(out) - CARD_DIFF_LINES
+    return "\n".join(out[:CARD_DIFF_LINES] + ([f"... and {more} more lines"] if more > 0 else []))
+
+
+def _changed_cells(removed: list[str], added: list[str], detail_text: str = "") -> list[list[str]]:
+    """Only what changed in a table's rows, for an approval card: [column, before, after] for each cell that
+    differs. A row of a tracker is shown in a diff as its cells joined by " | "; when every removed line has an
+    added line with as many cells, the cells are compared one by one. The column's heading comes from the
+    "header row" line of the tool's own description when it has as many cells. [] when the change is not rows
+    of a table, and the caller shows the lines instead."""
+    if not removed or len(removed) != len(added):
+        return []
+    split = lambda line: [cell.strip() for cell in line.split(" | ")]
+    pairs = [(split(old), split(new)) for old, new in zip(removed, added)]
+    if any(len(old) != len(new) or len(old) < 2 for old, new in pairs):
+        return []
+    heads = []
+    for line in (Text.from_markup(detail_text).plain if detail_text else "").splitlines():
+        found = re.search(r"header row \d+:\s*(.+)$", line)
+        if found:
+            heads = split(found.group(1))
+            break
+    cells = []
+    for old, new in pairs:
+        row = old[0] if old[0] == new[0] else ""   # the row's first cell names it (an action's number) when it did not change
+        for at, (before, after) in enumerate(zip(old, new)):
+            if before != after:
+                column = heads[at] if len(heads) == len(old) else f"Column {at + 1}"
+                cells.append([f"{row}  {column}".strip() if len(pairs) > 1 else column, before, after])
+    return cells[:40]
 
 
 DIFF_PREVIEW_LINES = 100

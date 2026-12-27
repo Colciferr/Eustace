@@ -287,10 +287,10 @@ class PageTests(unittest.TestCase):
     def test_the_names_letters_give_way_last_when_the_top_row_is_full(self):
         # the head stays; the letters go only when the row would otherwise cut the credits or the key's state
         fit = wv.PAGE.split("function fitBar()")[1].split("\n}\n")[0]
-        self.assertLess(fit.index('for (const what of ["model", "tokens"])'), fit.index('if (top.scrollWidth > top.clientWidth) $("word").classList.add("off");'))
-        self.assertLess(fit.index('$("word").classList.remove("off");'), fit.index('for (const what of ["model", "tokens"])'))
+        self.assertLess(fit.index('$("stateproject").classList.add("off")'), fit.index('if (top.scrollWidth > top.clientWidth) $("word").classList.add("off");'))
+        self.assertLess(fit.index('$("word").classList.remove("off");'), fit.index('$("stateproject").classList.add("off")'))
         self.assertNotIn('$("mark")', fit)
-        self.assertIn("#facts .off,#word.off{display:none}", wv.PAGE)
+        self.assertIn("#state b.off,#word.off{display:none}", wv.PAGE)
         resize = wv.PAGE.split('addEventListener("resize"')[1].split("\n")[0]
         self.assertLess(resize.index("redraw();"), resize.index("fitBar();"), "the name is measured at its new size")
 
@@ -309,8 +309,7 @@ class PageTests(unittest.TestCase):
         self.assertIn('if (performance.now() - Math.max(shownAt, uncovered) >= GRACE) post("answer", {id: ask.id, key});', script)
         self.assertEqual(wv.PAGE.count("__HELLO__"), 1)
         self.assertIn('<html lang="en" data-hello="__HELLO__">', wv.PAGE)
-        self.assertIn('line("Startup animation", d.animation ?', script)
-        self.assertIn('d.animation ? "/animation off" : "/animation on"', script)
+        self.assertIn('switchOf(d.animation, "/animation", "Startup animation")', script)   # a switch on Settings, changed in place
 
 
 class ServedPageTests(test_window.WindowCase):

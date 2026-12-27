@@ -724,6 +724,6 @@ class ScreenTests(PeopleCase):
 
     def test_the_page_has_the_tab_and_asks_for_the_people(self):
         import eustace.ui.window_view as wv
-        for part in ('<button id="tab-people">People</button>', 'on === "people" ? "people"', "function drawPeople(d)", '"/people " + key + " "'):
+        for part in ('<button id="tab-people">People</button>', 'people: ["people", () => drawPeople]', "function drawPeople(d)", '"/people " + key + " "'):
             self.assertIn(part, wv.PAGE)
         self.assertNotIn("innerHTML", wv.PAGE[wv.PAGE.index("// ---- people:"):wv.PAGE.index("// ---- connections:")])
