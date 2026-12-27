@@ -140,7 +140,7 @@ def sandbox(client=None, approval=None):
              "_install_star_font", "_read_console_font", "_set_console_font", "BUILTIN_SKILLS_DIRS",
              "_ensure_star_font", "_console_lacks_star_font", "_check_start_command", "_read_console_title",
              "_set_console_title", "_event_log_wanted", "POLICY", "_on_network_drive", "BUSY_WAITS_SECONDS",
-             "DEV_BUSY_WAITS_SECONDS")
+             "DEV_BUSY_WAITS_SECONDS", "start_update_check")
     saved = {n: getattr(owner(n), n) for n in names}
     cwd = os.getcwd()
     core.term.console = core.term.Console(file=io.StringIO(), width=120)  # keep test logs readable; inspect via core.term.console.file
@@ -153,6 +153,11 @@ def sandbox(client=None, approval=None):
     # an installed Eustace ships a persona under sys.prefix; tests must not see the machine's own copy or home
     install.update.SHIPPED_PROMPT_PATH = os.path.join(home, "shipped", "system_prompt.md")
     install.update._UPDATE_HOME = home
+    # A start of Eustace asks the package index for a newer release on a thread of its own, which outlives the
+    # test that started it and writes update-check.json into whichever home the next test has made: on Windows
+    # that open file stops the next test from removing its folder. Tests of the look (test_update_notice.py)
+    # put the real one back.
+    install.update.start_update_check = lambda changed=lambda: None: None
     # a busy service is asked again after waits of seconds; the tests of that (test_busy.py) set their own
     service.limits.BUSY_WAITS_SECONDS = service.limits.DEV_BUSY_WAITS_SECONDS = ()
     security.paths._event_log_wanted = lambda: False  # the PC's own Application log is not the tests' to write to

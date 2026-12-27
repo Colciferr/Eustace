@@ -15,6 +15,7 @@ from test_window import WindowCase
 import eustace.ui.window_view as wv
 
 up = install.update
+START_UPDATE_CHECK = up.start_update_check   # the real one: the tests' home (tests/_harness.py) starts no look of its own
 NOW = 1_800_000_000.0
 DAY = 86400
 
@@ -35,7 +36,7 @@ def notice(releases=("3.12.0", "3.11.1", "3.11.0"), version="3.11.1", check=None
         asked.append("dates")
         return {release: now - days * DAY for release, days in (dates or {}).items()}
 
-    with sandbox() as (_, home), mock.patch.object(up, "_index_releases", index), \
+    with sandbox() as (_, home), mock.patch.object(up, "start_update_check", START_UPDATE_CHECK), mock.patch.object(up, "_index_releases", index), \
             mock.patch.object(up, "_release_dates", release_dates), mock.patch.object(core.base, "VERSION", version), \
             mock.patch.object(time, "time", lambda: now), mock.patch.object(subprocess, "Popen") as popen:
         for name, data in (("update-check.json", check), ("config.json", config)):
@@ -183,7 +184,8 @@ class DailyLookTests(unittest.TestCase):
             calls.append(argv)
             return mock.Mock(returncode=0, stdout="eustace (3.12.0)\nAvailable versions: 3.12.0, 3.11.1\n", stderr="")
 
-        with sandbox(), mock.patch.object(core.base, "VERSION", "3.11.1"), mock.patch.object(subprocess, "run", run), \
+        with sandbox(), mock.patch.object(up, "start_update_check", START_UPDATE_CHECK), mock.patch.object(core.base, "VERSION", "3.11.1"), \
+                mock.patch.object(subprocess, "run", run), \
                 mock.patch("urllib.request.urlopen", side_effect=AssertionError("nothing else is asked")):
             look()
             self.assertEqual(up.NOTICE["version"], "3.12.0")
