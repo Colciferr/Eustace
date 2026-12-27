@@ -236,17 +236,17 @@ def _install_star_font(brief: bool = False) -> int:
         print("[!!] Windows did not load it. A policy on this PC may block fonts that are not installed for all\n"
               "     users; the steps below will show whether it is available.")
     print(
-        "\nWhere the star shows:\n"
+        "\nWhere the bow tie shows:\n"
         "  Windows PowerShell / Command Prompt window: nothing to do. Eustace switches its own window to the\n"
         "    font when it starts and puts your font back when it exits.\n"
         + ("  Windows Terminal, PowerShell tabs: Eustace has set the font for them. Close every Windows Terminal\n"
-           "    window and open it again to see the star.\n" if for_terminal else
-           "  Windows Terminal, PowerShell tabs: start Eustace in one and it sets the font for them. The star\n"
+           "    window and open it again to see the bow tie.\n" if for_terminal else
+           "  Windows Terminal, PowerShell tabs: start Eustace in one and it sets the font for them. The bow tie\n"
            "    shows once Windows Terminal has been closed and opened again.\n")
         + f"  Windows Terminal, other tabs: Settings > the profile > Appearance > Font face > {STAR_FONT_FAMILY}, then add\n"
         '    "star": "on"  to config.json in your .eustace folder (Eustace cannot read that terminal\'s font).\n'
-        "The font is Cascadia Mono with the star added, so Eustace's window shows that typeface.\n"
-        "Inside Eustace, /status says whether the star is on and why. Undo with  eustace --remove-font."
+        "The font is Cascadia Mono with the bow tie added, so Eustace's window shows that typeface.\n"
+        "Inside Eustace, /status says whether the bow tie is on and why. Undo with  eustace --remove-font."
     )
     return 0
 
@@ -304,6 +304,6 @@ def _ensure_star_font() -> None:
         with contextlib.redirect_stdout(said):
             code = _install_star_font(brief=True)
         if code != 0:   # "star": "off" is the install's own business: it does nothing then, and says so with 0
-            _LOG.warning("The star font could not be installed: %s", " ".join(said.getvalue().split()))
+            _LOG.warning("Eustace's font could not be installed: %s", " ".join(said.getvalue().split()))
     except Exception as e:
-        _LOG.warning("The star font could not be checked: %s: %s", type(e).__name__, e)
+        _LOG.warning("Eustace's font could not be checked: %s: %s", type(e).__name__, e)

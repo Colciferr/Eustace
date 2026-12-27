@@ -91,7 +91,8 @@ class WindowCase(unittest.TestCase):
         self.urls = []
         patches = [mock.patch.object(wv._WindowView, "launch", staticmethod(self.urls.append)),
                    mock.patch.object(wv, "GONE_SECONDS", 0.6), mock.patch.object(wv, "BYE_SECONDS", 0.2),
-                   mock.patch.object(wv, "_console_note", lambda text: None)]
+                   mock.patch.object(wv, "_console_note", lambda text: None),
+                   mock.patch.object(wv, "startup_animation", lambda: "")]   # tests/test_logo.py has the animation of a start
         for patch in patches:
             patch.start()
             self.addCleanup(patch.stop)

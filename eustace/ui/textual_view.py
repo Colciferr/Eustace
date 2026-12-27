@@ -2036,6 +2036,9 @@ class _TextualView(ui.view.View):
 
         self._do(emptied)
 
+    def greet(self) -> bool:
+        return False
+
     def offer(self, requests: list[str]) -> None:
         if not self.mouse or not requests:
             return

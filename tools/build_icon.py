@@ -1,34 +1,20 @@
-"""Builds fonts/eustace.ico, the icon of the desktop and Start menu shortcut (eustace --shortcut): a four-pointed
-star in the view's accent color on its panel color.
+"""Builds fonts/eustace.ico, the icon of the shortcuts and of the installer: the tuxedo cat. The head is
+drawn for 16, 24, 32 and 48 pixels and the sitting cat for 64 and 256, each from the grids in
+eustace/ui/logo.py, which also writes the file. Nothing is scaled except by whole numbers.
 
-    python -m pip install pillow
     python tools/build_icon.py
 
-Run this only when the icon changes. Eustace itself never needs Pillow: the built icon is committed.
+Run this only when the drawing changes: the built icon is committed, and tests/test_logo.py checks it against
+the grids. Nothing needs to be installed for it.
 """
-import math
 import os
+import runpy
 
-from PIL import Image, ImageDraw
-
-GROUND, STAR = "#1f1f23", "#74b4e4"   # ui.theme.THEME "panel" and "blue"
-SIZES = (16, 24, 32, 48, 64, 256)
-
-
-def picture(size: int) -> Image.Image:
-    big = size * 8   # drawn large and scaled down, for smooth edges
-    image = Image.new("RGBA", (big, big), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(image)
-    draw.rounded_rectangle([0, 0, big - 1, big - 1], radius=big * 0.2, fill=GROUND)
-    middle, points = big / 2, []
-    for i in range(8):
-        angle, reach = i * math.pi / 4 - math.pi / 2, big * (0.40 if i % 2 == 0 else 0.11)
-        points.append((middle + reach * math.cos(angle), middle + reach * math.sin(angle)))
-    draw.polygon(points, fill=STAR)
-    return image.resize((size, size), Image.LANCZOS)
-
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 if __name__ == "__main__":
-    out = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "fonts", "eustace.ico")
-    picture(max(SIZES)).save(out, sizes=[(s, s) for s in SIZES])
+    logo = runpy.run_path(os.path.join(REPO, "eustace", "ui", "logo.py"))   # as a file: it uses nothing of Eustace
+    out = os.path.join(REPO, "fonts", "eustace.ico")
+    with open(out, "wb") as f:
+        f.write(logo["ico"]())
     print("wrote", out)

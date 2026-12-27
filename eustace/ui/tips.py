@@ -361,6 +361,7 @@ COMMANDS: dict[str, tuple[str, typing.Callable[[dict, str], str | None]]] = {
     "/skills": ("List the skills loaded for this folder", _cmd_skills),
     "/skillify": ("Keep how this conversation's work was done as a skill: /skillify [what it is for]", ui.skillify._cmd_skillify),
     "/init": ("Have Eustace look over this folder and write its instruction file (AGENT.md)", _cmd_init),
+    "/animation": ("Play the cat's animation of a start again: /animation [off|on]", ui.commands._cmd_animation),
     "/update": ("Install the newest release of Eustace: /update [later|off|on]", ui.commands._cmd_update),
     "/exit": ("Quit Eustace", ui.commands._cmd_exit),
 }

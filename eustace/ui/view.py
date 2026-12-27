@@ -126,6 +126,10 @@ class View:
         change or send. They go when the first message is sent. A view with nothing to click shows none."""
         raise NotImplementedError
 
+    def greet(self) -> bool:
+        """Plays the animation of a start again (/animation). False where the view has none."""
+        raise NotImplementedError
+
     # ---- the side panel -----------------------------------------------------------------------------
 
     def side_fits(self) -> bool:
