@@ -789,11 +789,13 @@ def by_project(found: dict) -> list[dict]:
 
 
 def pick(found: dict, typed: str) -> dict | str:
-    """The person asked for, by their number in the list or by words of their name; or what to say."""
+    """The person asked for, by their number in the list, their address, or words of their name; or what to say."""
     typed = typed.strip().strip("\"'").strip()
     people = found["people"]
     if typed.isdigit():
         return people[int(typed) - 1] if 1 <= int(typed) <= len(people) else f"There is no person {typed} in the list. /people lists them."
+    if "@" in typed and " " not in typed:         # an address names one person whatever the list's numbers are now (the window sends it)
+        return next((p for p in people if p["mail"] == typed.lower()), f"Nobody found has the address {typed}. /people lists them.")
     words = typed.lower().split()
     exact = [p for p in people if p["name"].lower() == typed.lower()]
     close = exact or [p for p in people if words and all(w in p["name"].lower().split() for w in words)] or [p for p in people if words and all(w in p["name"].lower() for w in words)]

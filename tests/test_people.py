@@ -7,6 +7,7 @@ import json
 import os
 import types
 import unittest
+from unittest import mock
 
 from _harness import output
 from eustace import agent, core, security, toolset, ui
@@ -646,3 +647,83 @@ class CommandTests(PeopleCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ScreenTests(PeopleCase):
+    """What the window's People screen is given, and the typed commands its buttons send."""
+
+    def data(self):
+        import eustace.ui.window_view as wv
+        return wv.people_data()
+
+    def test_the_screen_gets_everyone_by_office_and_by_project_with_each_card(self):
+        self.usual()
+        d = self.data()
+        names = [p["name"] for p in d["people"]]
+        self.assertEqual((len(names), d["me"], d["home"], d["mail"], d["more"]), (6, "Jordan Avery", "port.example", 3, 0))
+        self.assertEqual(names[0], "Jordan Avery")
+        self.assertIs(d["orgs"][0]["inside"], True)
+        self.assertEqual(sorted(i for g in d["orgs"] for o in g["offices"] for i in o["people"]), list(range(6)))      # everyone is in the chart once
+        greer = next(p for p in d["people"] if p["name"] == "Tomas Greer")
+        self.assertEqual((greer["key"], greer["title"], greer["office"], greer["emails"], greer["waiting_count"]),
+                         ("tomas.greer@port.example", "Supervisor, Electrical Shop", "Facilities", 2, 1))
+        self.assertEqual([a["id"] for a in greer["waiting"]], ["A-01"])
+        self.assertEqual({m["how"] for m in greer["mail_list"]}, {"from"})
+        self.assertIn("signature in 2 emails", greer["sources"])
+        project = d["projects"][0]
+        self.assertEqual(project["name"], "Closet Cabling")
+        self.assertTrue(all(role["role"] in A.ROLE_ORDER for role in project["roles"]))
+        self.assertNotIn(0, [i for role in project["roles"] for i in role["people"]])       # the user is not under their own project
+        self.assertTrue(any(p["review"] for p in d["people"]))
+        json.dumps(d)       # all of it goes to the page as JSON
+
+    def test_nobody_found_is_an_empty_screen_and_no_error(self):
+        d = self.data()
+        self.assertEqual((d["people"], d["orgs"], d["projects"], d["me"], d["left_out"]), ([], [], [], "", []))
+
+    def test_no_more_than_the_most_are_sent_and_the_rest_are_counted(self):
+        import eustace.ui.window_view as wv
+        self.usual()
+        with mock.patch.object(wv, "PEOPLE_SHOWN", 2):
+            d = self.data()
+        self.assertEqual((len(d["people"]), d["more"]), (2, 4))
+        self.assertTrue(all(i < 2 for g in d["orgs"] for o in g["offices"] for i in o["people"]))
+        self.assertTrue(all(i < 2 for proj in d["projects"] for role in proj["roles"] for i in role["people"]))
+
+    def test_what_a_file_says_reaches_the_page_as_text_without_control_characters(self):
+        folder = self.project()
+        self.save(folder, "a.msg", sender=("Greer, Tomas", "tomas.greer@port.example"), text="Hello\r\n\r\nTomas Greer\r\n<img src=x onerror=alert(1)>\x1b[31m Lead\r\nFacilities\r\n555-0163")
+        greer = next(p for p in self.data()["people"] if p["name"] == "Tomas Greer")
+        self.assertIn("<img src=x onerror=alert(1)>", greer["title"])      # text: the page sets it with textContent
+        self.assertNotIn("\x1b", json.dumps(greer, ensure_ascii=False))
+
+    def test_the_buttons_name_a_person_by_address_whatever_the_numbers_are(self):
+        self.usual()
+        self.people()                                   # a list is on screen, so numbers mean that list
+        self.people("tomas.greer@port.example", "office", "Roads", "and", "Bridges")
+        self.assertEqual(self.who(self.find(), "Tomas Greer")["office"], "Roads and Bridges")
+        self.people("TOMAS.GREER@port.example", "confirm")
+        self.assertTrue(self.who(self.find(), "Tomas Greer")["confirmed"])
+        self.people("me", "cal@prairieridge.example")
+        self.assertEqual(self.find()["me"]["name"], "Cal Reyes")
+        self.people("me", "jordan.avery@port.example")
+        asked = self.people("cal@prairieridge.example", "draft")
+        self.assertIn("Cal Reyes <cal@prairieridge.example>", asked)
+        self.people("cal@prairieridge.example", "leave", "out")
+        d = self.data()
+        self.assertEqual(d["left_out"], ["Cal Reyes"])
+        self.assertNotIn("Cal Reyes", [p["name"] for p in d["people"]])
+        self.people("Cal", "Reyes", "bring", "back")
+        self.assertEqual(self.data()["left_out"], [])
+
+    def test_an_address_nobody_has_is_said_and_changes_nothing(self):
+        self.usual()
+        self.people("nobody@port.example", "office", "Roads")
+        self.assertIn("Nobody found has the address nobody@port.example", output())
+        self.assertFalse(os.path.exists(A.people_file()))
+
+    def test_the_page_has_the_tab_and_asks_for_the_people(self):
+        import eustace.ui.window_view as wv
+        for part in ('<button id="tab-people">People</button>', 'on === "people" ? "people"', "function drawPeople(d)", '"/people " + key + " "'):
+            self.assertIn(part, wv.PAGE)
+        self.assertNotIn("innerHTML", wv.PAGE[wv.PAGE.index("// ---- people:"):wv.PAGE.index("// ---- connections:")])
