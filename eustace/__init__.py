@@ -24,9 +24,10 @@ Two rules keep this working as one program:
    name out of another module, so there is one copy of every name and replacing it (a test does, and so does
    Eustace itself, for the console and the model) is seen everywhere.
 
-Two modules stand outside rule 1 (LAZY_MODULES): ui.window_view, Eustace's own window, and ui.textual_view, the
+Three modules stand outside rule 1 (LAZY_MODULES): ui.window_view, Eustace's own window, and ui.textual_view, the
 full-screen view in the terminal, load only when a view is about to be shown (ui.view._view_class), so a run
-that shows no view never loads Textual. They follow rule 2 like the rest.
+that shows no view never loads Textual. They follow rule 2 like the rest. ui.logo, the cat's pictures, loads
+with the window; it uses nothing of Eustace, so the scripts that build the icon and the installer run it as a file.
 
 This file imports nothing: "python -m eustace" runs it before __main__.py has taken the working folder off
 Python's module path.
@@ -49,4 +50,4 @@ MODULES = (
 )
 
 # Modules loaded only when they are needed, outside the order above.
-LAZY_MODULES = ("ui.textual_view", "ui.window_view")
+LAZY_MODULES = ("ui.textual_view", "ui.window_view", "ui.logo")

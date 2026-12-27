@@ -23,11 +23,14 @@ workbook, deck or document Eustace is working on: eustace/ui/preview.py reads th
 the page draws it as a table, a slide or paragraphs) over the side panel (the plan, Eustace's notes, the files of
 the request, the user's own list). Both reach the page as plain data and are put in as text, never as HTML."""
 
+import base64
 import collections
 import html
 import http.server
+import importlib
 import io
 import json
+import math
 import os
 import queue
 import re
@@ -46,6 +49,8 @@ from rich.padding import Padding
 from rich.text import Text
 
 from eustace import agent, core, install, security, service, toolset, ui
+
+importlib.import_module("eustace.ui.logo")   # the cat's pictures, from here on ui.logo: wanted only where there is a window
 
 WINDOW_SIZE = "1280,860"      # wide enough for the preview pane beside a conversation that still reads well
 POST_LIMIT = 256 * 1024          # bytes of one message from the page
@@ -231,7 +236,61 @@ def settings_data() -> dict:
             "session": sorted(clean(str(t)) for t in getattr(security.paths.APPROVAL_HANDLER, "approved_tools", ())),
             "rules": [{"n": n, "rule": clean(rule), "valid": bool(security.permissions._RULE_RE.match(rule))} for n, rule in enumerate(rules, start=1)],
             "config": core.env.CONFIG_PATH, "view": ui.view._view_asked() or "window",
-            "update": install.update.NOTICE["version"], "update_check": install.update._update_check_wanted()}
+            "update": install.update.NOTICE["version"], "update_check": install.update._update_check_wanted(),
+            "animation": _animation_wanted()}
+
+
+# ---- the cat's animation when Eustace starts ---------------------------------------------------------
+# It is short (ui.logo.SECONDS), a click or a key ends it, and it is the whole of it only at the first start of a
+# day: later starts that day only type the name out. config.json "startup_animation": false (/animation off)
+# stops both, and so does Windows when its own animations are off (the page asks for prefers-reduced-motion).
+HELLO_MARK = "hello-day"        # in the settings folder: the day of the last start that showed the cat
+
+
+def _animation_wanted() -> bool:
+    return core.config._read_config().get("startup_animation", True) is not False
+
+
+def startup_animation() -> str:
+    """What the window plays as it opens: "full" for the cat and then the name, "name" for the name alone, ""
+    for nothing. Asking counts as a start: the first "full" of a day writes that day down."""
+    if not _animation_wanted():
+        return ""
+    path, today = os.path.join(core.env.EUSTACE_HOME, HELLO_MARK), time.strftime("%Y-%m-%d")
+    try:
+        with open(path, encoding="utf-8") as f:
+            if f.read(20).strip() == today:
+                return "name"
+    except (OSError, ValueError):
+        pass
+    try:
+        os.makedirs(core.env.EUSTACE_HOME, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(today)
+    except OSError:
+        pass
+    return "full"
+
+
+def _bow_frames() -> list:
+    """The bow tie's frames in the order they play, each a grid as wide as the bow tie and as high as its bounce
+    needs: the turn and the bounce of the terminal's glyphs (ui.star), drawn from the same grid."""
+    star, bow = ui.star, ui.logo.BOW
+    blank, most = "." * len(bow[0]), max(star.STAR_HEIGHTS)
+    frames = []
+    for n in range(math.lcm(len(star._STAR_SPIN), len(star._STAR_BOUNCE))):
+        rows = ui.logo.turned(bow, star.STAR_WIDTHS[star._STAR_SPIN[n % len(star._STAR_SPIN)]])
+        up = star.STAR_HEIGHTS[star._STAR_BOUNCE[n % len(star._STAR_BOUNCE)]]
+        frames.append([blank] * (most - up) + [row.center(len(blank), ".") for row in rows] + [blank] * up)
+    return frames
+
+
+def _page_logo() -> str:
+    """The pictures the page draws, as its LOGO constant."""
+    logo = ui.logo
+    return json.dumps({"icons": {size: logo.head(size) for size in (16, 24, 32, 48)}, "name": logo.NAME, "poses": logo.poses(),
+                       "cat": logo.CAT_STEPS, "shrink": logo.SHRINK_STEPS, "typed": logo.NAME_STEPS, "seconds": logo.FRAME_SECONDS,
+                       "bow": _bow_frames(), "bow_seconds": ui.star.STAR_FRAME_SECONDS}, separators=(",", ":"))
 
 
 ACTIVITY_SHOWN = 40             # requests on the Activity screen
@@ -602,7 +661,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             where = self.route()
             if where == "":
                 nonce = secrets.token_urlsafe(12)
-                self.reply(200, PAGE.replace("__NONCE__", nonce).encode("utf-8"), "text/html; charset=utf-8", {
+                page = PAGE.replace("__NONCE__", nonce).replace("__HELLO__", self.server.view._hello())
+                self.reply(200, page.encode("utf-8"), "text/html; charset=utf-8", {
                     "Content-Security-Policy": f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; "
                                                "img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"})
             elif where == "events":
@@ -745,6 +805,7 @@ class _WindowView(ui.view.View):
         self.side = True                      # Panel, at the top of the page, hides or shows the side column
         self._fed = self._watched = -1        # the reading of the preview's file, and the file asked for, last taken in
         self._jumps = 0                       # how often the pane was asked to go to what changed
+        self._greeted = False                 # the page has been given this start's animation
 
     # ---- sizes, the side panel and the preview pane ---------------------------------------------------
 
@@ -914,6 +975,17 @@ class _WindowView(ui.view.View):
                 item["parts"].append({"h": html.escape(label), "d": False})
                 item["printed"].append(None)
                 self._tell_item(item)
+
+    def greet(self) -> bool:
+        self.hub.tell({"t": "hello"})
+        return True
+
+    def _hello(self) -> str:
+        """This start's animation (startup_animation), for the page as it is first served: one loaded again plays
+        nothing. Called on the server's threads."""
+        with self._lock:
+            first, self._greeted = not self._greeted, True
+        return startup_animation() if first else ""
 
     def _drop_starters(self) -> None:
         """The requests to start from go when the first message is sent. Called with the view's lock held."""
@@ -1231,7 +1303,8 @@ def _console_note(text: str) -> None:
 # ---- the page ---------------------------------------------------------------------------------------
 
 PAGE = r"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>Eustace</title>
+<html lang="en" data-hello="__HELLO__"><head><meta charset="utf-8"><title>Eustace</title>
+<link rel="icon" href="data:image/x-icon;base64,__ICON__">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
 :root{--ground:#161618;--panel:#1f1f23;--raised:#26262b;--line:#3a3a41;--text:#d2d2d6;--strong:#ebebee;--dim:#93939b;
@@ -1264,15 +1337,15 @@ background:color-mix(in srgb,var(--green) 16%,var(--panel));border-bottom:1px so
 #update .main{background:var(--green);border-color:var(--green);color:var(--ground);font-weight:600}
 #update button:disabled{opacity:.5;cursor:default}
 #top{display:flex;align-items:center;gap:3px;padding:8px 12px;background:var(--panel);border-bottom:1px solid var(--line);white-space:nowrap}
-#top .name{font-weight:700;color:var(--strong);margin-right:8px}
-#top .name b{color:var(--blue);margin-right:6px}
+#top .name{display:flex;align-items:center;gap:6px;color:var(--strong);margin-right:8px}
+canvas{image-rendering:pixelated}
 #top button{border-color:transparent;padding:4px 8px;color:var(--text)}
 #top button:hover{border-color:var(--line)}
 #top button.on{color:var(--strong);background:var(--raised);border-color:var(--line)}
 #where{margin-left:8px;overflow:hidden;text-overflow:ellipsis;color:var(--dim);flex:1 1 auto;min-width:4em}
 #where b{color:var(--strong);font-weight:600}
 #facts{display:flex;gap:12px;color:var(--dim);font-size:13px;align-items:center;flex:0 0 auto;margin-left:8px}
-#facts .off{display:none}
+#facts .off,#word.off{display:none}
 #facts .ok{color:var(--green)}#facts .warn{color:var(--yellow)}#facts .bad{color:var(--red)}
 #facts .badge{color:var(--yellow);font-weight:700}
 
@@ -1520,9 +1593,7 @@ body.home #foot .hint.on{display:block}
 #foot{padding:4px 0 12px;flex:0 0 auto}
 #status{display:none;align-items:center;gap:10px;color:var(--dim);padding:4px 2px 8px}
 #status.on{display:flex}
-#status i{width:9px;height:9px;border-radius:50%;background:var(--blue);animation:beat 1.2s ease-in-out infinite}
-@keyframes beat{0%,100%{opacity:.25;transform:scale(.8)}50%{opacity:1;transform:scale(1.15)}}
-@media (prefers-reduced-motion:reduce){#status i{animation:none}}
+#status canvas{color:var(--blue);margin:-7px 0 3px}
 #queued div{color:var(--dim);padding:0 2px 6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #queued span{color:var(--text)}
 #card{display:none;border:1px solid var(--yellow);border-radius:12px;padding:14px 16px;margin:0 0 10px;background:var(--panel)}
@@ -1549,6 +1620,10 @@ max-height:260px;overflow-y:auto;box-shadow:0 6px 24px rgba(0,0,0,.35);z-index:5
 #keys b{color:var(--text);font-weight:600}
 #over{display:none;position:fixed;inset:0;background:color-mix(in srgb,var(--ground) 88%,transparent);align-items:center;justify-content:center;z-index:20;text-align:center}
 #over.on{display:flex}
+#hello{display:none;position:fixed;inset:0;z-index:30;background:var(--panel)}
+#hello.on{display:block}
+#hello.fly{background:none}
+#hello canvas{position:absolute}
 #over div{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:26px 34px;max-width:440px}
 #over h2{margin:0 0 6px;color:var(--strong);font-size:1.15em}
 #over p{margin:0;color:var(--dim)}
@@ -1558,7 +1633,7 @@ max-height:260px;overflow-y:auto;box-shadow:0 6px 24px rgba(0,0,0,.35);z-index:5
 <div id="il5"></div>
 <div id="update"><span id="updatesays"></span><button id="updatenow" class="main" title="Closes Eustace and installs the new release in a window of its own">Update</button><button id="updatelater" title="Hides this until the next release">Later</button></div>
 <div id="top">
-  <span class="name"><b>&#10022;</b>Eustace</span>
+  <span class="name" role="img" aria-label="Eustace"><canvas id="mark"></canvas><canvas id="word"></canvas></span>
   <span id="tabs"><button id="tab-home">Home</button><button id="tab-talk" class="on">Conversation</button><button id="tab-mail">Inbox</button><button id="tab-map">Connections</button><button id="tab-log">Activity</button><button id="tab-skills">Skills</button><button id="tab-set">Settings</button></span>
   <button data-send="/new" title="Start a new conversation">New</button>
   <button data-send="/resume" title="Go back to an earlier conversation">Earlier</button>
@@ -1582,7 +1657,7 @@ max-height:260px;overflow-y:auto;box-shadow:0 6px 24px rgba(0,0,0,.35);z-index:5
 <div id="scroll"><div id="talk" role="log" aria-live="polite"></div></div>
 <div id="foot">
   <div class="hint" id="homehint"></div>
-  <div id="status"><i></i><span></span></div>
+  <div id="status"><canvas id="bow" aria-hidden="true"></canvas><span></span></div>
   <div id="queued"></div>
   <div id="card" role="dialog" aria-labelledby="question">
     <div id="question"></div><div id="choices"></div><div id="note"></div>
@@ -1609,6 +1684,7 @@ max-height:260px;overflow-y:auto;box-shadow:0 6px 24px rgba(0,0,0,.35);z-index:5
   <div id="panel"></div>
 </div></div>
 <div id="over"><div><h2>Eustace has closed</h2><p>Your conversation is saved. You can close this window.</p></div></div>
+<div id="hello" aria-hidden="true"><canvas></canvas></div>
 <pre id="ruler" class="mono">0000000000</pre>
 <script nonce="__NONCE__">
 "use strict";
@@ -1626,6 +1702,73 @@ function post(what, data) {
 function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
 function nearEnd() { const s = $("scroll"); return s.scrollHeight - s.scrollTop - s.clientHeight < 80; }
 function toEnd() { const s = $("scroll"); s.scrollTop = s.scrollHeight; }
+
+// ---- the cat ----------------------------------------------------------------------------------------
+// Pixel art, from eustace/ui/logo.py: each picture is rows of "#" black, "o" white, "g" grey, "." nothing.
+const LOGO = __LOGO__;
+const INK = {"#": "#000000", o: "#ffffff", g: "#808080"};
+const still = matchMedia("(prefers-reduced-motion: reduce)");
+// Pixel art is sharp only where each of its pixels is a whole number of the screen's, and Windows often shows
+// a page at 125 or 150 percent. So a picture is sized in the screen's pixels: as many to a pixel as fit.
+const whole = css => Math.max(1, Math.floor(css * (devicePixelRatio || 1) + 0.01));
+function pixels(c, rows, px, ink, cols) {   // ink: one color for every pixel; cols: only so many columns, from the left
+  const ratio = devicePixelRatio || 1, wide = rows[0].length;
+  c.width = wide * px; c.height = rows.length * px;
+  c.style.width = c.width / ratio + "px"; c.style.height = c.height / ratio + "px";
+  const g = c.getContext("2d");
+  rows.forEach((row, y) => { for (let x = 0; x < (cols == null ? wide : cols); x++) if (row[x] !== ".") { g.fillStyle = ink || INK[row[x]]; g.fillRect(x * px, y * px, px, px); } });
+}
+// The top row's corner: the head, in the largest of its drawings that fits 24 pixels of the page, and the name.
+let greeting = false;   // the animation of a start is playing, and draws the corner itself
+let uncovered = 0;      // when that animation last stopped covering the page: a question under it is new to the eye then
+function drawMark(letters) {
+  const most = whole(24); let rows = LOGO.icons[16], px = 1;
+  for (const size of [16, 24, 32, 48]) for (let k = 1; size * k <= most; k++) if (size * k >= rows.length * px) { rows = LOGO.icons[size]; px = k; }
+  pixels($("mark"), rows, px, null, letters < 0 ? 0 : null);
+  pixels($("word"), LOGO.name, whole(2), getComputedStyle($("word")).color, letters);
+}
+// The bow tie beside what Eustace is doing: it turns and bounces as its glyph does in the terminal.
+let bowAt = 0, bowTimer = 0;
+function drawBow() { pixels($("bow"), LOGO.bow[bowAt % LOGO.bow.length], whole(2), getComputedStyle($("bow")).color); }
+function working(on) {
+  if (on && !bowTimer && !still.matches) bowTimer = setInterval(() => { bowAt++; drawBow(); }, LOGO.bow_seconds * 1000);
+  if (!on && bowTimer) { clearInterval(bowTimer); bowTimer = bowAt = 0; drawBow(); }
+}
+function redraw() { if (!greeting) drawMark(); drawBow(); }   // the page's zoom or its colors changed
+// A start's animation. "full": the cat washes a paw and winks in the middle of the window, shrinks into the head
+// on its way to the corner, and the name types out beside it. "name": only the name types out. Each step draws
+// the whole of its frame, so a frame the PC was too busy for is passed over. A click or a key ends it at once.
+function hello(kind) {
+  if (greeting) return;
+  const over = $("hello"), c = over.firstElementChild, steps = [];
+  const show = (rows, px, a, fly) => {   // a: how far the picture is from the window's middle (0) to the corner (1)
+    over.className = fly ? "on fly" : "on"; pixels(c, rows, px);
+    const to = $("mark").getBoundingClientRect(), x = (innerWidth - c.offsetWidth) / 2, y = (innerHeight - c.offsetHeight) / 2;
+    c.style.left = x + (to.left - x) * a + "px"; c.style.top = y + (to.top - y) * a + "px";
+  };
+  const corner = letters => { if (over.className) uncovered = performance.now(); over.className = ""; drawMark(letters); };
+  if (kind === "full") {
+    for (const [pose, frames] of LOGO.cat) for (let i = 0; i < frames; i++) steps.push(() => show(LOGO.poses[pose], whole(4), 0));
+    LOGO.shrink.slice(0, -1).forEach(([size, times], i) => steps.push(() => show(size === 64 ? LOGO.poses.sit : LOGO.icons[size], whole(times), (i + 1) / LOGO.shrink.length, true)));
+  }
+  for (const letters of [0].concat(LOGO.typed)) steps.push(() => corner(letters));
+  const end = e => {
+    // while the cat covers the page, the key or the click that ends it does nothing else: a question may be waiting unseen
+    if (e && over.className) { e.preventDefault(); e.stopImmediatePropagation(); }
+    greeting = false; removeEventListener("keydown", end, true); removeEventListener("pointerdown", end, true); corner();
+  };
+  const began = performance.now(); let drawn = -1;
+  const step = now => {
+    if (!greeting) return;
+    const at = Math.floor((now - began) / (LOGO.seconds * 1000));
+    if (at >= steps.length) return end();
+    if (at > drawn) steps[drawn = at]();
+    requestAnimationFrame(step);
+  };
+  greeting = true; drawMark(-1);
+  addEventListener("keydown", end, true); addEventListener("pointerdown", end, true);
+  step(began);
+}
 
 function drawItem(item) {
   let node = document.getElementById("i" + item.n);
@@ -1669,19 +1812,22 @@ function drawBar() {
 }
 function fitBar() {
   // A top row with more to say than it has room for: the folder gives way first (the row's rules), then the
-  // model's name, then the size of the conversation. The credits, the key and the badges stay whole: they are
-  // what the row is there to warn with.
+  // model's name, then the size of the conversation, and last the letters of Eustace's own name beside the
+  // head. The credits, the key and the badges stay whole: they are what the row is there to warn with.
   const top = $("top"), facts = $("facts");
   for (const fact of facts.children) fact.classList.remove("off");
+  $("word").classList.remove("off");
   for (const what of ["model", "tokens"]) {
     if (top.scrollWidth <= top.clientWidth) break;
     const fact = facts.querySelector('[data-fact="' + what + '"]');
     if (fact) fact.classList.add("off");
   }
+  if (top.scrollWidth > top.clientWidth) $("word").classList.add("off");
 }
 function drawState() {
   const mode = S.ended ? "ended" : S.mode;
   $("status").classList.toggle("on", !!S.status && !S.ended);
+  working(!!S.status && !S.ended);
   $("status").lastElementChild.textContent = S.status || "";
   const q = $("queued"); q.textContent = "";
   for (const text of (S.queued || []).slice(0, 3)) {
@@ -1706,7 +1852,7 @@ function drawState() {
         const b = el("button", n === ask.index ? "main" : "", label);
         b.dataset.key = key;
         b.addEventListener("focus", () => { $("note").textContent = (ask.notes || {})[key] || ""; });
-        b.addEventListener("click", () => { if (performance.now() - shownAt >= GRACE) post("answer", {id: ask.id, key}); });
+        b.addEventListener("click", () => { if (performance.now() - Math.max(shownAt, uncovered) >= GRACE) post("answer", {id: ask.id, key}); });
         choices.appendChild(b);
       });
       const first = ask.index == null ? null : choices.children[ask.index];
@@ -1749,6 +1895,7 @@ function apply(event) {
     drawItem(event.item);
   } else if (event.t === "clear") { S.items = []; S.preview = ""; drawAll(); }
   else if (event.t === "drop") { S.items = S.items.filter(i => i.kind !== event.kind); for (const n of document.querySelectorAll(".item." + event.kind)) n.remove(); }
+  else if (event.t === "hello") hello("full");   // /animation: asked for, so it plays whatever Windows says of animations
   else if (event.t === "box") { const box = $("box"); box.value = event.text + (box.value ? "\n" + box.value : ""); grow(); box.focus(); }
   else if (event.t === "set") {
     Object.assign(S, event.set);
@@ -1841,8 +1988,10 @@ function theme(light) {
   if (light) document.documentElement.dataset.theme = "light"; else delete document.documentElement.dataset.theme;
   for (const b of document.querySelectorAll("[data-theme-switch]")) b.textContent = light ? "Use dark colors" : "Use light colors";
   try { localStorage.setItem("eustace-theme", light ? "light" : "dark"); } catch (e) {}
+  redraw();
 }
-try { theme(localStorage.getItem("eustace-theme") === "light"); } catch (e) {}
+try { theme(localStorage.getItem("eustace-theme") === "light"); } catch (e) { redraw(); }
+{ const kind = document.documentElement.dataset.hello; if ((kind === "full" || kind === "name") && !still.matches) hello(kind); }
 
 // ---- home: today, the projects, one project. Everything from a record is put in as text, never as HTML ----
 let homeAt = null;   // null: the lists; a number: that project's page
@@ -1965,6 +2114,8 @@ function drawSettings(d) {
     line("Commands and keys", "Everything that can be typed or pressed", "Show", "/help"),
     d.update ? line("Version " + d.version, "Eustace " + d.update + " is available. Updating closes Eustace and installs it in a window of its own.", "Update", "/update")
              : line("Version " + d.version, "Look for a newer release now, and install it when there is one", "Check now", "/update"),
+    line("Startup animation", d.animation ? "On: the cat washes a paw at the first start of each day" : "Off: Eustace opens without it",
+         d.animation ? "Turn off" : "Turn on", d.animation ? "/animation off" : "/animation on"),
     line("Update notice", d.update_check ? "On: Eustace looks for a new release once a day and says when there is one" : "Off: Eustace does not look for new releases",
          d.update_check ? "Turn off" : "Turn on", d.update_check ? "/update off" : "/update on"),
     line("When something is wrong", "Close Eustace and run: eustace --fix  (or open Fix Eustace from the Start menu). It checks this PC, repairs what it can, and writes a report you can send."),
@@ -2416,7 +2567,7 @@ function measure() {
   if (told) size.columns = told;
   post("size", size);
 }
-addEventListener("resize", () => { measure(); grow(); drawSide(); fitBar(); if (screen === "map" && M.data) frame(null, false); });
+addEventListener("resize", () => { redraw(); measure(); grow(); drawSide(); fitBar(); if (screen === "map" && M.data) frame(null, false); });
 new ResizeObserver(() => { measure(); if (P.data && P.data.kind === "slides") fitSlide(); }).observe($("talk"));
 new ResizeObserver(() => { if (P.data && P.data.kind === "slides") fitSlide(); }).observe($("panebody"));
 
@@ -2671,3 +2822,4 @@ function listen() {
 drawAll(); measure(); listen(); $("box").focus();
 </script></body></html>
 """
+PAGE = PAGE.replace("__LOGO__", _page_logo()).replace("__ICON__", base64.b64encode(ui.logo.ico()).decode("ascii"))

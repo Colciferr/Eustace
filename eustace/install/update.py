@@ -684,7 +684,7 @@ def _post_update(args: list[str]) -> int:
     try:
         install.font._install_star_font(brief=True)  # the font travels with every version; an update keeps it current
     except Exception as e:
-        print(f"[!!] Could not check the star font ({e}).")
+        print(f"[!!] Could not check Eustace's font ({e}).")
 
     mine_path = os.path.join(_UPDATE_HOME, "system_prompt.md")
     mine, shipped = _persona_text(mine_path), _persona_text(SHIPPED_PROMPT_PATH)

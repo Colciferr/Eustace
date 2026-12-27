@@ -24,7 +24,7 @@ WT_PROFILES = {"61c54bbd-c2c6-5271-96e7-009a87ff44bf": "Windows PowerShell",   #
 _WT_PACKAGES = ("Microsoft.WindowsTerminal_8wekyb3d8bbwe", "Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe")
 _WT_EXE = "WindowsTerminal.exe"
 WT_FONT_NOTE = (f"[dim]Windows Terminal will draw its PowerShell tabs in {install.font.STAR_FONT_FAMILY} from the next time it is opened, "
-                "so the star can show while Eustace works. To undo it:  eustace --remove-font[/dim]")
+                "so the bow tie can show while Eustace works. To undo it:  eustace --remove-font[/dim]")
 _WT_STAR: dict = {}   # what _wt_star_reason found; a tab's terminal cannot change while Eustace runs in it
 
 
@@ -263,7 +263,7 @@ def _wt_font_applies() -> tuple[bool, str]:
             return False, f"Windows Terminal's settings could not be read; {by_hand}"
         if face and face.lower() != install.font.STAR_FONT_FAMILY.lower():
             return False, (f"your Windows Terminal settings give this profile the font {face}; change it to "
-                           f"{install.font.STAR_FONT_FAMILY} there to see the star")
+                           f"{install.font.STAR_FONT_FAMILY} there to see the bow tie")
         if off and not face:
             return False, f"Eustace's font setting is switched off in Windows Terminal's settings; {by_hand}"
         faces.append(face)
@@ -271,7 +271,7 @@ def _wt_font_applies() -> tuple[bool, str]:
         return True, f"your Windows Terminal settings give this profile the font {install.font.STAR_FONT_FAMILY}"
     if guid not in WT_PROFILES:
         return False, f"Eustace sets the font for Windows Terminal's PowerShell profiles only; for this one, {by_hand}"
-    reopen = "close every Windows Terminal window and open it again to see the star"
+    reopen = "close every Windows Terminal window and open it again to see the bow tie"
     if not _wt_fragment_in_place():
         return False, f"the font is not set for Windows Terminal yet; start Eustace again, then {reopen}"
     try:

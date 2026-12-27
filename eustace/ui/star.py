@@ -1,4 +1,5 @@
-"""The star, and this console window's font."""
+"""The mark that moves while Eustace works, and this console window's font. The mark was a star until 3.15.0 and
+is now the bow tie of Eustace's cat; the setting is still called "star", and so are the names here."""
 
 import atexit
 import ctypes
@@ -8,7 +9,7 @@ import os
 import eustace.agent.calls  # noqa: F401  (the module before this one: see eustace/__init__.py)
 from eustace import core, install, security, toolset, ui
 
-# --- The star: the "Thinking..." animation, drawn with glyphs only the Eustace Mono font has ---
+# --- The "Thinking..." animation, a bow tie that turns and bounces, drawn with glyphs only the Eustace Mono font has ---
 # glyph = STAR_BASE + width index * len(STAR_HEIGHTS) + height index. These three constants are repeated in
 # tools/build_star_font.py, which draws the glyphs; tests/test_star.py holds the two copies and the font together.
 STAR_BASE = 0xE900
@@ -133,7 +134,7 @@ def _adopt_star_font() -> bool:
         _CONSOLE_FONT_BEFORE[:] = [before]
         return True
     _set_console_font(before)  # the console accepts a name it cannot use and picks something else
-    install.font._LOG.warning("This window did not take the font %s (it reported %r); the star is off.",
+    install.font._LOG.warning("This window did not take the font %s (it reported %r); the bow tie is off.",
                  install.font.STAR_FONT_FAMILY, after.FaceName if after is not None else "nothing")
     return False
 
