@@ -1204,22 +1204,6 @@ jobs:
           $code = (@(& "$env:GITHUB_WORKSPACE\installer\installed.ps1")[0] -split "\|")[2]
           $gone = Start-Process "$env:SystemRoot\System32\msiexec.exe" -ArgumentList "/x", $code, "/qn", "/norestart" -Wait -PassThru
           if ($gone.ExitCode -ne 0 -or (Test-Path $env:EUSTACE_HOME)) { Write-Host "Uninstalling by its product code failed ($($gone.ExitCode))."; exit 1 }
-      - name: TEMPORARY the pages as text in the log
-        if: ${{ always() }}
-        shell: powershell
-        run: |
-          Add-Type -AssemblyName System.Drawing
-          $codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq "image/jpeg" }
-          $quality = New-Object System.Drawing.Imaging.EncoderParameters 1
-          $quality.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter ([System.Drawing.Imaging.Encoder]::Quality), 70L
-          foreach ($png in Get-ChildItem "$env:RUNNER_TEMP\pages\*.png") {
-            $picture = [System.Drawing.Image]::FromFile($png.FullName)
-            $jpg = "$($png.FullName).jpg"
-            $picture.Save($jpg, $codec, $quality); $picture.Dispose()
-            "PAGE-BEGIN $($png.BaseName)"
-            [Convert]::ToBase64String([IO.File]::ReadAllBytes($jpg), "InsertLineBreaks")
-            "PAGE-END"
-          }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02   # v4
         if: ${{ always() }}
         with:
