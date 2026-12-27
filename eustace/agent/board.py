@@ -72,7 +72,7 @@ def _make_digest(project: dict, day: date) -> dict:
     if isinstance(facts, str):
         return {"error": agent.projects._cell(facts.removeprefix("Error: ").replace(project["record"] + " ", "The record "))}
     clean = agent.projects._cell
-    actions = [{"id": clean(a["id"]), "task": clean(a["task"]), "mine": a["mine"], "who": clean(a["who"] or a["court"]),
+    actions = [{"id": clean(a["id"]), "task": clean(a["task"]), "mine": a["mine"], "who": clean(a["who"] or a["holder"]),
                 "due": _iso(toolset.project._pf_day(a["due"])), "waiting": a["waiting"], "overdue": a["overdue"]} for a in facts["actions"]]
     steps = [{"n": clean(s["n"]), "name": clean(s["name"]), "owner": clean(s["owner"]), "start": _iso(s["start"]), "end": _iso(s["end"]),
               "done": s["done"], "late": s["late"], "state": s["state"]} for s in facts["steps"]]

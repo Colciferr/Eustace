@@ -22,7 +22,7 @@ project: {name}
 ---
 
 ## Action Tracker
-| ID | Task | Ball In Whose Court? | Contact | Due | Status |
+| ID | Task | Action Owner | Contact | Due | Status |
 | --- | --- | --- | --- | --- | --- |
 | A-01 | Install the circuit | WAITING ON INTERNAL | Mr. Greer (Facilities) | 2026-12-01 | Open |
 | A-02 | Send the signed scope | MY ACTION | Ms. Okafor | 2026-12-20 | Open |
