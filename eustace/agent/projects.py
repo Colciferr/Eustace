@@ -151,12 +151,12 @@ def status_lines(folder: str, facts: dict | str | None = None) -> list[str]:
         worst = max(acts, key=lambda a: a["overdue"])
         if worst["overdue"]:
             lines.append(f"Most overdue: {_cell(worst['id'])}, {_cell(worst['task'])}, {days(worst['overdue'])} past {_cell(worst['due'])}"
-                         + (f" (with {_cell(worst['who'] or worst['court'])})" if not worst["mine"] else " (the user's)"))
+                         + (f" (with {_cell(worst['who'] or worst['holder'])})" if not worst["mine"] else " (the user's)"))
         dated = [(d.date(), a) for a in acts if not a["overdue"] and (d := toolset.project._pf_day(a["due"]))]
         if dated:
             when, soon = min(dated, key=lambda p: p[0])
             lines.append(f"Next due: {_cell(soon['id'])}, {_cell(soon['task'])}, {when:%Y-%m-%d}"
-                         + (f" (with {_cell(soon['who'] or soon['court'])})" if not soon["mine"] else " (the user's)"))
+                         + (f" (with {_cell(soon['who'] or soon['holder'])})" if not soon["mine"] else " (the user's)"))
     steps = facts["steps"]
     now = next((s for s in steps if not s["done"]), None)
     if steps:

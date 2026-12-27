@@ -25,7 +25,7 @@ BANNER = dict(font=Font(bold=True, color="FFFFFF"), fill=PatternFill("solid", fg
 HEAD = dict(font=Font(bold=True), fill=PatternFill("solid", fgColor="D9E1F2"), border=BOX, alignment=Alignment(wrap_text=True))
 BODY = dict(font=Font(name="Calibri", size=10), fill=PatternFill("solid", fgColor="F7F7F7"), border=BOX,
             alignment=Alignment(wrap_text=True, vertical="top"))
-ACTIONS = ["Action ID", "Ball In Whose Court?", "Task", "Priority", "Target/Suspense", "Status"]
+ACTIONS = ["Action ID", "Action Owner", "Task", "Priority", "Target/Suspense", "Status"]
 TIMELINE = ["Date", "Milestone / Event", "Key Parties", "Details / Impact", "Source"]
 
 
@@ -68,9 +68,9 @@ def make_tracker(path="tracker.xlsx", real_dates=False):
     last = table(at, 3, ACTIONS, [["A-01", "MY ACTION (TSgt Davis)", "Send PWS to CO", "High", "2026-11-25", "Open"],
                                   ["A-02", "WAITING ON INTERNAL", "CE dig permit", "Med", "2026-12-01", "Open"],
                                   ["A-03", "CLOSED", "Site survey", "Low", "2026-11-10", "Done"]])
-    courts = DataValidation(type="list", formula1='"MY ACTION (TSgt Davis),WAITING ON INTERNAL,CLOSED"')
-    courts.add(f"B4:B{last}")
-    at.add_data_validation(courts)
+    owners = DataValidation(type="list", formula1='"MY ACTION (TSgt Davis),WAITING ON INTERNAL,CLOSED"')
+    owners.add(f"B4:B{last}")
+    at.add_data_validation(owners)
     at.conditional_formatting.add(f"A4:F{last}", FormulaRule(formula=['$B4="CLOSED"'], fill=PatternFill("solid", bgColor="DDDDDD")))
     at.conditional_formatting.add(f"D4:D{last}", CellIsRule(operator="equal", formula=['"High"'], font=Font(color="FF0000")))
     banner(at, last + 2, 6)                                                    # rows 3-6, footer 8
@@ -207,7 +207,7 @@ class InsertIntoTrackerTests(TrackerCase):
     def test_action_tracker_rows_take_the_dropdown_the_conditional_formats_and_the_print_area(self):
         make_tracker()
         result = toolset.tracker.insert_tracker_row("tracker.xlsx", "action tracker", [
-            {"Action ID": "A-04", "ball in whose  court?": "MY ACTION (TSgt Davis)", "Task": "Call the CO"}])
+            {"Action ID": "A-04", "action  owner": "MY ACTION (TSgt Davis)", "Task": "Call the CO"}])
         self.assertEqual(written_rows(result), [7])
         self.assertIn("at the end of the table", result)
         ws = openpyxl.load_workbook("tracker.xlsx")["Action Tracker"]
@@ -539,7 +539,7 @@ class UpdateTrackerRowTests(TrackerCase):
     def test_a_row_is_found_by_its_action_id(self):
         make_tracker()
         result = toolset.tracker.update_tracker_row("tracker.xlsx", "Action Tracker", [
-            {"find": {"Action ID": "a-02"}, "set": {"Status": "Closed", "Ball In Whose Court?": "CLOSED"}}])
+            {"find": {"Action ID": "a-02"}, "set": {"Status": "Closed", "Action Owner": "CLOSED"}}])
         self.assertIn("Success: updated 1 row (2 cells)", result)
         self.assertIn("R5: A-02 | CLOSED | CE dig permit | Med | 2026-12-01 | Closed", result)
         make_tracker("fresh.xlsx")

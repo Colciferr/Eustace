@@ -227,7 +227,7 @@ def _record_claims(facts: dict) -> list[dict]:
     refs_in = lambda text: list(agent.filing.keys_of("", [toolset.project._PfTable("", ["x"], [[text]])])["refs"].values())
     claims = []
     log = toolset.project._pf_role(tables, ("date",), ("milestone", "event", "entry", "what"))
-    acts = toolset.project._pf_role(tables, ("court",)) or toolset.project._pf_role(tables, ("owner", "poc", "who", "assigned"), ("suspense", "due", "target"))
+    acts = toolset.project._pf_role(tables, toolset.project._PF_HOLDER) or toolset.project._pf_role(tables, ("owner", "poc", "who", "assigned"), ("suspense", "due", "target"))
     due = acts.find("suspense", "due", "target") if acts else None
     rows = {row[0]: row for row in acts.rows} if acts else {}
     for a in facts["actions"]:

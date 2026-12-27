@@ -34,7 +34,7 @@ _TITLES = {"mr", "mrs", "ms", "miss", "dr", "sir", "prof"}
 _NOT_A_REF = {"DSN", "TEL", "EXT", "FAX", "CELL", "COMM", "FY", "CY", "PH"}      # capitals in front of digits that are a phone number or a year
 _NOT_PEOPLE = {"office", "board", "shop", "vendor", "customer", "contractor", "group", "staff", "desk", "branch", "section", "division",
                "department", "company", "tracker", "manager", "lead", "support", "services", "service", "center", "centre"}      # an office is not a surname
-_PEOPLE_COLS = ("poc", "owner", "contact", "who", "assigned", "court")
+_PEOPLE_COLS = ("poc", "owner", "contact", "who", "assigned", "awaiting", "court")      # "court": the heading older records gave the action owner
 _PEOPLE_TABLES = ("contact", "people", "stakeholder", "team", "roster")      # where a column headed Name holds people
 _WORD_RE = re.compile(r"[a-z0-9]+")
 _NAME_WORD_RE = re.compile(r"[A-Z][a-z'-]+|[A-Z]\.")

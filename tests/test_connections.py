@@ -20,7 +20,7 @@ project: {name}
 ---
 
 ## Action Tracker
-| Action ID | Ball In Whose Court? | Task | Specific POC | Target/Suspense | Status | Details & Exact Next Step | Source |
+| Action ID | Action Owner | Task | Specific POC | Target/Suspense | Status | Details & Exact Next Step | Source |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | A-03 | WAITING ON INTERNAL | CE to install dedicated circuit in closet 2B | Mr. Greer | 2026-11-13 | Open - no response | Asked CE 2026-11-05. No answer yet. | Email 2026-11-05 |
 | A-05 | BLOCKED | Contract award | Mr. Brandt | 2026-12-18 | Blocked | Award takes 5 working days. Quote expires 2026-12-18. | Email 2026-11-03 |
