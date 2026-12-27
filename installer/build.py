@@ -162,11 +162,11 @@ def read_back(msi: str) -> None:
         "while ($r = $v.GetType().InvokeMember('Fetch', 'InvokeMethod', $null, $v, $null)) { "
         "$n = $r.GetType().InvokeMember('FieldCount', 'GetProperty', $null, $r, $null); "
         "(1..$n | ForEach-Object { $r.GetType().InvokeMember('StringData', 'GetProperty', $null, $r, $_) }) -join '|' } "
-        "'--' }")
+        "'#end of table#' }")
     out = subprocess.run(["powershell", "-NoProfile", "-Command", script], env=dict(os.environ, EUSTACE_CHECK=os.path.abspath(msi)),
                          capture_output=True, text=True, check=True).stdout
-    actions, _, binaries = out.partition("--")
-    print("custom actions:\n" + actions.strip() + "\nbinary table:\n" + binaries.replace("--", "").strip(), flush=True)
+    actions, binaries = out.split("#end of table#")[:2]
+    print("custom actions:\n" + actions.strip() + "\nbinary table:\n" + binaries.strip(), flush=True)
     seen = {}
     for line in filter(None, (line.strip() for line in actions.splitlines())):
         name, kind, target = line.split("|", 2)
@@ -175,7 +175,7 @@ def read_back(msi: str) -> None:
             sys.exit(f"The installer holds a custom action it must not: {line}")
     if set(seen) != set(ALLOWED_ACTIONS):
         sys.exit(f"The installer's custom actions are {sorted(seen)}, not {sorted(ALLOWED_ACTIONS)}.")
-    for name in filter(None, (line.strip() for line in binaries.replace("--", "").splitlines())):
+    for name in filter(None, (line.strip() for line in binaries.splitlines())):
         if not re.fullmatch(r"WixUI_(Bmp|Ico)_\w+", name):   # the pictures on the installer's pages
             sys.exit(f"The installer carries {name} in its Binary table; only the pages' pictures may be there.")
 
