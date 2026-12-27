@@ -731,6 +731,8 @@ def _check_start_command() -> None:
         return  # the short command already works; nothing to tell
     # when it now works, only what was set up; when it does not, everything that was found
     print("\n".join(n for n in result["notes"] if not (result["works"] and n.startswith("[..]"))))
+    if result["works"] and "--window" in sys.argv[1:]:
+        return  # started by a shortcut or by the installer's last page: nobody typed anything, and the window is what they wait for
     try:
         input("\nPress Enter to start Eustace.")
     except EOFError:

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The words on the installer's first page, in place of WiX's own. Every other page keeps WiX's words. -->
+<WixLocalization Culture="en-us" xmlns="http://schemas.microsoft.com/wix/2006/localization">
+  <String Id="WelcomeDlgDescription" Overridable="yes">Setup installs [ProductName] for your account on this PC. It needs no administrator rights and downloads nothing. Click Next to continue or Cancel to exit.</String>
+</WixLocalization>

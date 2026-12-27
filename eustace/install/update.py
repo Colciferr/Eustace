@@ -121,11 +121,35 @@ sys.exit(code)
 """
 
 
+# --- An install made by the installer (Eustace-X.Y.Z.msi) ---
+# The installer lays down a Python of Eustace's own with every library and Eustace already in it, and leaves this
+# record beside the other shipped files. Windows Installer owns every file of such an install, so it is never
+# changed with pip: an update is the next release's installer, and the uninstall is Windows' own.
+INSTALLER_RECORD = "installer.json"
+INSTALLER_URL = "https://github.com/Colciferr/eustace/releases/download/v{version}/Eustace-{version}.msi"
+INSTALLER_PAGE = "https://github.com/Colciferr/eustace/releases"
+_PRODUCT_RE = re.compile(r"\{[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}\}")
+
+
+def _installer_record() -> dict:
+    """What the installer wrote about this install ({"product": the code Windows Installer knows it by}); {} for
+    an install made any other way."""
+    try:
+        with open(os.path.join(_share_root(), INSTALLER_RECORD), encoding="utf-8") as f:
+            record = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return record if isinstance(record, dict) and _PRODUCT_RE.fullmatch(str(record.get("product", ""))) else {}
+
+
 def _install_source() -> tuple[str, str]:
-    """Where this install came from: ("index", "") for a release from the package index, ("git", commit) for a
-    commit of the repository, ("folder", "") for a folder ("pipx install .") or a source checkout. pip records a direct
-    install's origin in direct_url.json; a release from the index has none."""
+    """Where this install came from: ("installer", "") for one the installer made, ("index", "") for a release
+    from the package index, ("git", commit) for a commit of the repository, ("folder", "") for a folder
+    ("pipx install .") or a source checkout. pip records a direct install's origin in direct_url.json; a release
+    from the index has none."""
     import importlib.metadata
+    if _installer_record():
+        return "installer", ""
     here = os.path.normcase(os.path.realpath(core.base.CLI_FILE))
     try:
         dist = importlib.metadata.distribution(_DIST_NAME)
@@ -261,12 +285,105 @@ def _persona_hash(text: str | None) -> str:
 
 def _describe_install(source: str, commit: str) -> str:
     return {"index": f"Eustace v{core.base.VERSION} (a release from the package index)",
+            "installer": f"Eustace v{core.base.VERSION} (from the installer)",
             "git": f"Eustace v{core.base.VERSION} (commit {commit[:7]})"}.get(
         source, f"Eustace v{core.base.VERSION} (installed from a folder; commit unknown)")
 
 
+def _download(url: str, path: str, say=print) -> str:
+    """Saves what is at url to path and returns its SHA-256. say(line) is told how far it is, every tenth."""
+    digest, done, said = hashlib.sha256(), 0, 0
+    request = urllib.request.Request(url, headers={"User-Agent": "eustace"})
+    with urllib.request.urlopen(request, timeout=60) as answer, open(path, "wb") as f:
+        total = int(answer.headers.get("Content-Length") or 0)
+        while True:
+            block = answer.read(1 << 16)
+            if not block:
+                break
+            f.write(block)
+            digest.update(block)
+            done += len(block)
+            if total and done * 10 // total > said:
+                said = done * 10 // total
+                say(f"  {said * 10}% of {total / 1e6:.0f} MB")
+    return digest.hexdigest()
+
+
+# Runs in its own console window after this process has exited. It cannot be this install's Python: the installer
+# replaces that. {wait}: seconds to give this Eustace to end. msiexec is started with "start /wait" because cmd
+# does not wait for a program that has a window of its own. 3010 means installed, with a restart of Windows owed.
+_INSTALLER_UPDATE_CMD = (
+    "@echo off\r\n"
+    "title Eustace update\r\n"
+    "echo == Eustace update ==\r\n"
+    "echo Installing Eustace v{release}. Close any other Eustace windows.\r\n"
+    '"%SystemRoot%\\System32\\ping.exe" -n {wait} 127.0.0.1 >nul\r\n'
+    'start "" /wait "%SystemRoot%\\System32\\msiexec.exe" /i "{msi}" /passive /norestart\r\n'
+    "set code=%errorlevel%\r\n"
+    'if "%code%"=="3010" set code=0\r\n'
+    '>>"{log}" echo %date% %time% {release} exit=%code%\r\n'
+    'if not "%code%"=="0" goto failed\r\n'
+    'del "{msi}" >nul 2>&1\r\n'
+    '"{python}" -P -m cli --post-update {old} {old_hash}\r\n'
+    "goto done\r\n"
+    ":failed\r\n"
+    "echo.\r\n"
+    "echo [!!] The update did not install (Windows Installer said %code%). Eustace v{old} is still in place.\r\n"
+    "echo      Close every other Eustace window and run  eustace --update  again,\r\n"
+    "echo      or double-click the installer: {msi}\r\n"
+    ":done\r\n"
+    "if not defined EUSTACE_UPDATE_NO_PAUSE pause\r\n")
+
+
+def _start_installer_update(release: str, say=print) -> int:
+    """Updates an install the installer made: downloads that release's installer, checks it against the hash
+    published beside it, and hands it to Windows Installer in a new window once this Eustace has ended. Returns
+    the exit code. say(line) tells the user."""
+    url = os.environ.get("EUSTACE_INSTALLER_URL", INSTALLER_URL).format(version=release)   # tests set it
+    by_hand = f"The installers are at {INSTALLER_PAGE} : download Eustace-{release}.msi there and double-click it."
+    why = _url_answers(url)
+    if why:
+        say(f"Update failed: the installer for v{release} could not be reached ({why}).\n{by_hand}")
+        return 1
+    folder = os.path.join(_UPDATE_HOME, "update")
+    msi, script = os.path.join(folder, f"Eustace-{release}.msi"), os.path.join(folder, "update.cmd")
+    say(f"Downloading the installer for v{release}...")
+    try:
+        os.makedirs(folder, exist_ok=True)
+        with urllib.request.urlopen(urllib.request.Request(url + ".sha256", headers={"User-Agent": "eustace"}),
+                                    timeout=60) as answer:
+            want = answer.read(200).decode("ascii", "replace").split()[:1]
+        have = _download(url, msi, say)
+        if want != [have]:
+            os.remove(msi)
+            say(f"Update failed: the download does not match the hash published with it, so it was deleted.\n{by_hand}")
+            return 1
+        spell = lambda path: path.replace("%", "%%")   # a % in a path would be read as the start of a variable
+        text = _INSTALLER_UPDATE_CMD.format(
+            release=release, wait=4, msi=spell(msi), log=spell(os.path.join(_UPDATE_HOME, "update.log")),
+            python=spell(sys.executable), old=core.base.VERSION,
+            old_hash=_persona_hash(_persona_text(SHIPPED_PROMPT_PATH)))
+        with open(script, "wb") as f:
+            f.write(text.encode("oem" if os.name == "nt" else "ascii"))
+        cmd = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "cmd.exe")
+        subprocess.Popen([cmd, "/c", script], cwd=_UPDATE_HOME,
+                         creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0), close_fds=True)
+    except Exception as e:   # the network, the disk, a path cmd cannot spell
+        say(f"Update failed: {type(e).__name__}: {e}\n{by_hand}")
+        return 1
+    say("Updating in a new window. Close any other Eustace windows, and start Eustace again when it finishes.")
+    return 0
+
+
 def _start_update_window(spec: str, say=print) -> int:
-    """Opens the installer window for a pip requirement. Returns the exit code. say(line) tells the user."""
+    """Opens the installer window for a pip requirement. Returns the exit code. say(line) tells the user. An
+    install the installer made takes the release's installer instead of the requirement."""
+    if _installer_record():
+        if not spec.startswith(f"{_DIST_NAME}=="):
+            say("Update failed: this Eustace came from the installer, which holds releases only. A branch or commit "
+                "needs an install made with pip (see the README).")
+            return 1
+        return _start_installer_update(spec.partition("==")[2], say)
     os.makedirs(_UPDATE_HOME, exist_ok=True)
     try:
         subprocess.Popen(
@@ -340,12 +457,13 @@ def _update_from_index(release: str) -> int:
     """eustace --update [X.Y.Z | latest]: installs the newest release on the package index (with "update_min_days"
     set, the newest that has been out that long), the newest of all ("latest"), or the one named."""
     source, commit = _install_source()
+    released = source in ("index", "installer")   # this install is a release, so the same release is nothing new
     newest_wanted, release = release == "latest", "" if release == "latest" else release
     try:
         releases = _index_releases()
     except RuntimeError as e:
         print(f"Update failed: {e}")
-        if source != "index":
+        if source not in ("index", "installer"):
             print("To install a commit from GitHub instead, name a branch:  eustace --update main")
         return 1
     if release and release not in releases:
@@ -361,18 +479,18 @@ def _update_from_index(release: str) -> int:
             print("Could not read from pypi.org when each release came out, so the newest is taken as it is.")
         elif settled != target:
             print(f"Newest:    v{target}, which has not been {waited} yet. To take it now:  eustace --update latest")
-            if not settled or (source == "index" and _release_key(settled) <= _release_key(core.base.VERSION)):
+            if not settled or (released and _release_key(settled) <= _release_key(core.base.VERSION)):
                 print("Installed: " + _describe_install(source, commit))
                 print(f"Nothing to install: this is the newest release that has been {waited}."
-                      if source == "index" else f"No release has been {waited} yet.")
+                      if released else f"No release has been {waited} yet.")
                 return 0
             target, which = settled, f" (the newest release {waited})"
     print("Installed: " + _describe_install(source, commit))
     print(f"Available: v{target} on the package index{which}")
-    if source == "index" and target == core.base.VERSION:
+    if released and target == core.base.VERSION:
         print("Already up to date.")
         return 0
-    if source == "index" and not release and _release_key(target) < _release_key(core.base.VERSION):
+    if released and not release and _release_key(target) < _release_key(core.base.VERSION):
         print(f"This install is newer than the newest release. To go back to v{target}:  eustace --update {target}")
         return 0
     # a commit or folder install at the same version number is still replaced: the release is what was asked for
@@ -520,6 +638,8 @@ def _self_update(args: list[str]) -> int:
     ref = args[0] if args else ""
     if not ref or ref == "latest" or _RELEASE_RE.fullmatch(ref):
         return _update_from_index(ref)
+    if _installer_record():
+        return _start_update_window(ref)   # says why not
     have = _installed_commit()
     installed = "Installed: " + _describe_install(*(("git", have) if have else (_install_source()[0], "")))
     try:
