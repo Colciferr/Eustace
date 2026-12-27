@@ -9,6 +9,10 @@ It installs without administrator rights and works with any OpenAI-compatible AI
 
 ![Eustace updating a project tracker, with the changed cells highlighted in the preview](https://raw.githubusercontent.com/Colciferr/eustace/main/docs/images/tracker-update.png)
 
+![Eustace's People screen, showing everyone your projects involve grouped by office, with one person's details open](https://raw.githubusercontent.com/Colciferr/eustace/main/docs/images/people.png)
+
+![Eustace's Connections screen, a map of what your project documents say, with a schedule clash between two projects picked out](https://raw.githubusercontent.com/Colciferr/eustace/main/docs/images/connections.png)
+
 ## What Eustace Can Do
 * **Projects:** See what's overdue, due soon, or waiting on someone else across all your projects.
 * **Office documents and PDFs:** Read PDFs, and read, create, and edit Word, Excel, and PowerPoint files. Eustace can update a tracker in place, fill in a Word template without losing its formatting, build a slide deck, and draw charts.
