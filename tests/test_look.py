@@ -132,22 +132,27 @@ class StepTests(SessionCase):
     def test_the_mark_keeps_moving_while_a_tool_runs(self):
         seen = {}
 
+        def moved(screen, frames):
+            """Waits for the mark to have moved this many times. Returns (how many times it had, how long it took):
+            a busy test machine may take its time, so the wait is for the frames, not for a set time."""
+            began = time.monotonic()
+            while screen.frame < frames and time.monotonic() - began < 15:
+                time.sleep(0.02)
+            return screen.frame, time.monotonic() - began
+
         def session():
             screen = ui.view.SCREEN
             screen.set_status("Reading file (big.pdf) · action 1")   # nothing calls tick() while a tool runs
-            time.sleep(0.6)
-            seen["frames"] = screen.frame
+            seen["first"] = moved(screen, 3)
             screen.set_status("Reading file (other.pdf) · action 2")
-            time.sleep(0.3)
-            seen["frames_second"] = screen.frame
+            seen["second"] = moved(screen, 1)
             screen.set_status(None)
 
         with sandbox():
             fullscreen(session, lambda pipe, screen: None)
-        self.assertGreaterEqual(seen["frames"], 3)
-        self.assertLessEqual(seen["frames"], 9)             # one clock, at the star's pace, however often it is set
-        self.assertGreaterEqual(seen["frames_second"], 1)
-        self.assertLessEqual(seen["frames_second"], 5)
+        for (frames, took), least in ((seen["first"], 3), (seen["second"], 1)):
+            self.assertGreaterEqual(frames, least)
+            self.assertLessEqual(frames, took / ui.star.STAR_FRAME_SECONDS + 2)      # one clock, at the star's pace, however often it is set
 
 class SpeakerTests(SessionCase):
     @staticmethod
