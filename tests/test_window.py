@@ -542,18 +542,31 @@ class ConnectionsScreenTests(WholeSittingTests):
                 self.assertEqual(status, 200)
                 self.assertEqual(got["projects"], [{"number": 1, "name": "Alpha &lt;b&gt; & co", "here": True, "unread": 1}])
                 self.assertEqual((got["today"], got["left_out"], got["most_read"]), ("2026-12-04", 0, 40))
-                items = got["items"]
-                self.assertEqual([(it["record"], it["doc"]) for it in items], [(True, ""), (False, "01_Docs/funding.txt"), (False, "01_Docs/quote.txt"),
-                                                                              (False, "phone note.txt"), (False, "vendor question.txt")])
-                self.assertEqual(items[2]["title"], "Quotation <img src=x onerror=alert(1)> PRC-2026-0417")     # as text: the page never makes HTML of it
-                self.assertEqual([it["loose"] for it in items], [False, False, False, True, True])
-                self.assertIn(["Not free", "Tomas Greer, 21 Dec to 1 Jan 2027: on leave"], items[3]["facts"])
+                self.assertEqual((got["not_read"], got["not_read_count"]), ([], 0))
+                with mock.patch.object(wv.agent.connections, "FAILED", [("01_Docs/a\x1b.txt", "the service gave no answer")] * 9):
+                    again = self.get(view, "connections")[1]
+                self.assertEqual((again["not_read"][0], len(again["not_read"]), again["not_read_count"]), ({"doc": "a\\x1b.txt", "why": "the service gave no answer"}, 6, 9))
+                items = got["items"]                                                                           # each fact is a thing of its own
+                self.assertEqual(sorted(items[0]), ["date", "doc", "kind", "loose", "on", "project", "record", "source", "text", "title"])
+                per = lambda doc: [(it["kind"], it["text"]) for it in items if it["doc"] == doc]
+                self.assertEqual([len(per(doc)) for doc in ("", "01_Docs/funding.txt", "01_Docs/quote.txt", "phone note.txt", "vendor question.txt")], [7, 2, 2, 4, 2])
+                self.assertEqual([it["doc"] for it in items], sorted(it["doc"] for it in items))                 # a source's facts are together, the record's first
+                self.assertEqual(per("")[:2], [("Open action", "A-03 CE to install dedicated circuit in closet 2B: with Mr. Greer, due 13 Nov (last moved 5 Nov)"),
+                                               ("Open action", "A-05 Contract award: with Mr. Brandt, due 18 Dec (last moved 3 Nov)")])
+                self.assertIn(("Logged", "Outage windows received: Best window 11-25 Jan 2027. (24 Nov)"), per(""))
+                self.assertIn(("Not free", "Tomas Greer, 21 Dec to 1 Jan 2027: on leave"), per("phone note.txt"))
+                self.assertEqual({it["title"] for it in items if it["doc"] == "01_Docs/quote.txt"}, {"Quotation <img src=x onerror=alert(1)> PRC-2026-0417"})   # as text: the page never makes HTML of it
+                self.assertEqual({(it["doc"], it["loose"]) for it in items if it["loose"]}, {("phone note.txt", True), ("vendor question.txt", True)})
+                self.assertEqual(len({it["source"] for it in items}), 5)
+                self.assertEqual(len({(it["source"], it["doc"]) for it in items}), 5)
                 links = got["links"]
                 self.assertEqual([link["kind"] for link in links], ["clash", "clash", "tight", "behind", "due", "unlogged"])
-                self.assertEqual(links[0]["items"], [0, 1, 2])
-                self.assertEqual(links[5]["items"], [3, 4])
+                said = lambda link: sorted(items[i]["text"] for i in link["items"])                              # a link joins the very facts it rests on
+                self.assertEqual(said(links[0]), ["$46,750.00 for PRC-2026-0417", "$48,750.00 for PRC-2026-0417", "$48,750.00 for Quote PRC-2026-0417"])
+                self.assertEqual(said(links[2]), ["A-05 by 18 Dec: the quote expires", "A-05 on 18 Dec: funds by 11 Dec, then 5 working days"])
+                self.assertEqual(sorted(items[i]["doc"] for i in links[5]["items"]), ["phone note.txt", "vendor question.txt"])
                 self.assertTrue(all(link["projects"] == ["Alpha &lt;b&gt; & co"] and len(link["key"]) == 8 for link in links))
-                self.assertEqual([len(row) for row in got["near"]], [4, 3, 2, 1, 0])
+                self.assertEqual([len(row) for row in got["near"]], list(range(len(items) - 1, -1, -1)))
                 self.assertTrue(all(20 <= n <= 100 for row in got["near"] for n in row))                         # one project: never nothing
                 self.assertEqual(client.requests, [])                                                            # the screen costs nothing
                 for what in ("connections/x", "connections/1", "connection"):
@@ -574,7 +587,7 @@ class ConnectionsScreenTests(WholeSittingTests):
 
     def test_too_many_items_keep_the_linked_ones_and_say_how_many_are_left_out(self):
         item = lambda n, linked: {"project": "P", "number": 1, "folder": "/p", "doc": f"{n:03d}.txt", "title": f"doc {n}", "date": f"2026-11-{1 + n % 28:02d}",
-                                  "loose": False, "claims": [{"k": "due", "of": f"thing {n}", "by": "2026-12-04"}] if linked else [], "ids": set()}
+                                  "loose": False, "claims": [{"k": "due", "of": f"thing {n}", "by": "2026-12-04"}] if linked else [{"k": "fact", "about": f"thing {n}", "says": "is so", "on": ""}], "ids": set()}
         found = [item(n, linked=n in (7, 9)) for n in range(12)]
         with sandbox(client=ScriptedClient()), mock.patch.object(wv.agent.connections, "items", lambda: found), \
                 mock.patch.object(wv.agent.connections, "MAP_ITEMS", 5), mock.patch.object(wv.agent.connections, "waiting", lambda: []), \
@@ -606,9 +619,11 @@ class ConnectionsScreenTests(WholeSittingTests):
         script = wv.PAGE.split("// ---- connections:")[1].split("let told = 0;")[0]
         self.assertNotIn("innerHTML", script)
         self.assertNotIn("outerHTML", script)
-        for command in ('"/connections task " + link.key', '"/connections read"', '"/project " + p.number', '"/file"'):
+        for command in ('"/connections task " + link.key', '"/connections read all"', '"/file"'):
             self.assertIn(command, script)
-        self.assertIn('if (S.mode === "input") run(command.dataset.command)', script)
+        self.assertIn('if (S.mode === "input") run(command.dataset.command, command.dataset.stay === "1")', script)
+        self.assertIn("function label(it) { return it.text; }", script)              # a box is a fact, in its own words
+        self.assertNotIn("it.facts", script)
         self.assertIn('clash: ["Conflict", "var(--red)"]', script)                    # one plain word, not CLASH
         self.assertEqual(script.count("fetch("), 1)                                    # one address is read, none is written
         self.assertIn('fetch(base + "connections")', script)
