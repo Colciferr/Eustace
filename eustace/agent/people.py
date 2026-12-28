@@ -36,7 +36,9 @@ from eustace import agent, core, security, toolset
 # =====================================================================
 
 PEOPLE_FILE = "PEOPLE.md"
-PEOPLE_TABLE, LEFT_OUT_TABLE = "People", "Left Out"
+PEOPLE_TABLE, LEFT_OUT_TABLE, SAME_TABLE = "People", "Left Out", "Same Person"
+SAME_HEADERS = ("Name", "Email", "Same as", "Same as email", "Added")      # "Bob Stone" in a tracker is the Robert Stone of the emails, on the user's word
+ORG_KEY = "people_org"               # config.json: what the user calls their own organization, where its mail domain would show
 PEOPLE_HEADERS = ("Name", "Title", "Office", "Organization", "Reports to", "Email", "Phone", "Notes")
 LEFT_OUT_HEADERS = ("Name", "Email", "Added")
 FIELDS = {"name": "Name", "title": "Title", "office": "Office", "organization": "Organization", "org": "Organization",
@@ -473,6 +475,40 @@ def leave_out(person: dict, back: bool = False) -> str:
     return _edit_file(edit)
 
 
+def join(person: dict, other: dict) -> str:
+    """Keeps the user's word that two entries are one person: `person` is from now on read as `other` (the one
+    with an address stays when only one has it), in PEOPLE_FILE's SAME_TABLE. Returns "" or why not."""
+    if person is other:
+        return "that is the same entry"
+    if person["mail"] and not other["mail"]:
+        person, other = other, person
+    def edit(tables):
+        t = _table(tables, SAME_TABLE, SAME_HEADERS)
+        cols = {h: t.col(h) for h in SAME_HEADERS}
+        for row in t.rows:       # whoever was already read as the one folded in follows them
+            if (person["mail"] and row[cols["Same as email"]].strip().lower() == person["mail"]) or (not person["mail"] and not row[cols["Same as email"]].strip() and row[cols["Same as"]].strip().lower() == person["name"].lower()):
+                row[cols["Same as"]], row[cols["Same as email"]] = toolset.project._pf_text(other["name"]), toolset.project._pf_text(other["mail"])
+        row = [""] * len(t.headers)
+        row[cols["Name"]], row[cols["Email"]], row[cols["Same as"]], row[cols["Same as email"]] = (toolset.project._pf_text(v) for v in (person["name"], person["mail"], other["name"], other["mail"]))
+        row[cols["Added"]] = f"{toolset.project._pf_today():%Y-%m-%d}"
+        t.rows.append(row)
+        return ""
+    return _edit_file(edit)
+
+
+def separate(same: dict) -> str:
+    """Takes back one row of SAME_TABLE (an entry of find()'s "joined"): the two are read apart again."""
+    def edit(tables):
+        t = agent.memory._table(tables, SAME_TABLE)
+        name, mail = (t.col("Name"), t.col("Email")) if t is not None else (None, None)
+        for row in t.rows if t is not None and name is not None else []:
+            if agent.projects._cell(row[name]) == same["Name"] and (mail is None or agent.projects._cell(row[mail]).lower() == same["Email"].lower()):
+                t.rows.remove(row)
+                return ""
+        return "they are not among those joined"
+    return _edit_file(edit)
+
+
 # ---- everyone -----------------------------------------------------------------------------------------
 
 def _new(parts: dict, mail: str, shown: str) -> dict:
@@ -484,6 +520,7 @@ def _new(parts: dict, mail: str, shown: str) -> dict:
             "noted": collections.Counter(),         # where a tracker cell or an email's text says they sit, in brackets after their name
             "styles": {},                           # forms of address seen in front of their name: {word: [how much it counts, the last day seen]}
             "titles": collections.Counter(), "offices": collections.Counter(), "phones": collections.Counter(),      # their own signature block
+            "title_last": {},                       # the day each of those titles was last signed with
             "orgs": collections.Counter(), "org_in": {}, "roles": {}, "jobs": collections.Counter()}                 # a tracker's row for them
 
 
@@ -491,16 +528,36 @@ class _Found:
     """The people found so far, and the way a new sighting is matched to one of them: by address first, then by
     name when exactly one person found goes by it."""
 
-    def __init__(self):
+    def __init__(self, same: list[dict] = ()):
         self.all, self.by_mail, self.styles = [], {}, frozenset()
+        self.same = list(same)       # the user's word that two names are one person (SAME_TABLE)
+        self.unclear = []            # after person() found nobody: the people a bare surname could have been
 
-    def person(self, shown: str, mail: str = "", make: bool = True, book: bool = False, when: str = "") -> dict | None:
+    def known_as(self, shown: str, mail: str) -> dict | None:
+        """The SAME_TABLE row a sighting falls under: by its address, else (with no address) by its whole name."""
+        if mail:
+            return next((s for s in self.same if s["Email"].lower() == mail), None)
+        parts = name_parts(shown, self.styles)
+        if not parts["person"] or not parts["given"]:
+            return None
+        for s in self.same:
+            theirs = name_parts(s["Name"], self.styles)
+            if not s["Email"] and theirs["person"] and (theirs["given"].lower(), theirs["surname"].lower()) == (parts["given"].lower(), parts["surname"].lower()):
+                return s
+        return None
+
+    def person(self, shown: str, mail: str = "", make: bool = True, book: bool = False, when: str = "", project: int | None = None) -> dict | None:
         """The person a name (and an address) is, made when there is none yet. What else the name carries is kept
         as it is met: a form of address in front, and what follows it (the address book's addition when `book`,
         sent on the day `when`; else a note of where they sit). A name with no day is from a tracker or a
         document, which is kept up to date: it counts as the latest word on how someone is addressed."""
+        self.unclear = []
+        mail = mail.strip().lower()
+        same = self.known_as(shown, mail)
+        if same is not None:
+            shown, mail = same["Same as"], same["Same as email"].lower() if _MAIL_RE.fullmatch(same["Same as email"]) else ""
         parts = name_parts(shown, self.styles)
-        p = self._person(parts, shown, mail.strip().lower(), make)
+        p = self._person(parts, shown, mail, make, project)
         if p is not None and not p["box"]:
             if parts["rest"] and book:
                 p["book"][parts["rest"]] = max(p["book"].get(parts["rest"], ""), when)
@@ -510,7 +567,7 @@ class _Found:
                 _style(p, parts["style"], 3, when if book else LATEST)
         return p
 
-    def _person(self, parts: dict, shown: str, mail: str, make: bool) -> dict | None:
+    def _person(self, parts: dict, shown: str, mail: str, make: bool, project: int | None = None) -> dict | None:
         if mail and mail in self.by_mail:
             return self.by_mail[mail]
         if not parts["person"] and mail:
@@ -520,6 +577,8 @@ class _Found:
             exact = [p for p in same if p["given"] and parts["given"] and p["given"].lower() == parts["given"].lower()] or same
             if len(exact) > 1 and not mail and len([p for p in exact if not p['mail']]) == 1:
                 exact = [p for p in exact if not p['mail']]
+            if len(exact) > 1 and not mail and project is not None and len([p for p in exact if project in p["projects"]]) == 1:
+                exact = [p for p in exact if project in p["projects"]]       # "Mr. Greer" in a project's tracker is the Greer on that project
             if len(exact) == 1:
                 p = exact[0]
                 if mail:
@@ -529,6 +588,7 @@ class _Found:
                     p["given"], p["name"] = parts["given"], f"{parts['given']} {p['surname']}"
                 return p
             if same and not mail and not parts["given"]:
+                self.unclear = same
                 return None       # a surname two people share says nothing of which one
         elif not mail:
             flat = agent.filing._flat(shown)
@@ -546,6 +606,13 @@ class _Found:
 
 def _best(counter: collections.Counter) -> str:
     return max(counter, key=lambda k: (counter[k], len(k)), default="")
+
+
+def _signed(p: dict) -> str:
+    """The title someone signs with: the one signed with most lately among those seen twice or more (a move to a
+    new job shows after two emails, and one misread signature never replaces many good ones), else the commonest."""
+    twice = [t for t, n in p["titles"].items() if n >= 2 and t in p["title_last"]]
+    return max(twice, key=lambda t: (p["title_last"][t], p["titles"][t]), default="") or _best(p["titles"])
 
 
 def _phone(seen: collections.Counter) -> str:
@@ -778,7 +845,11 @@ def _find(day: date) -> dict:
         projects.append({**p, "number": number})
     names = {p["number"]: p["name"] for p in projects}
     mail, unread = _mail(projects)
-    found = _Found()
+    tables = _file_tables()      # what the user has said: who is the same person first, the rest once everyone is found
+    problem, tables = (tables, []) if isinstance(tables, str) else ("", tables[2])
+    joined = [s for s in _rows(tables, SAME_TABLE, SAME_HEADERS) if s["Same as"] and (s["Name"] or s["Email"])]
+    found = _Found(joined)
+    unplaced = []                # open actions whose holder is a surname two people on the project share
     sightings = []       # with an address first, so a bare name later meets the person it belongs to
     for m in mail:
         for how in ("from", "to", "cc"):
@@ -796,6 +867,8 @@ def _find(day: date) -> dict:
             for kind, key in (("titles", "title"), ("offices", "office"), ("phones", "phone")):
                 if m["sig"][key]:
                     p[kind][m["sig"][key]] += 1
+            if m["sig"]["title"]:
+                p["title_last"][m["sig"]["title"]] = max(p["title_last"].get(m["sig"]["title"], ""), m["sent"])
 
     found.styles = _style_words(found.all, mail)       # so a tracker's "Capt Mara Lindqvist" is Mara Lindqvist, as the emails have her
     for proj in projects:
@@ -815,7 +888,7 @@ def _find(day: date) -> dict:
                     addr = _MAIL_RE.search(" ".join(row))
                     if not addr and not name_parts(row[who], found.styles)["person"]:
                         continue        # "Vendor POC", "Help Desk": with no address it is neither a person nor a mailbox to write to
-                    p = found.person(row[who], addr.group(0) if addr else "")
+                    p = found.person(row[who], addr.group(0) if addr else "", project=proj["number"])
                     if p is None:
                         continue
                     p["contact"] = True
@@ -832,14 +905,16 @@ def _find(day: date) -> dict:
             else:
                 for i in (i for i, h in enumerate(t.headers) if any(w in words(h) for w in agent.filing._PEOPLE_COLS)):
                     for row in t.rows:
-                        p = found.person(row[i]) if agent.filing._surname(row[i]) else None
+                        p = found.person(row[i], project=proj["number"]) if agent.filing._surname(row[i]) else None
                         if p is not None:
                             p["projects"].setdefault(proj["number"], proj["name"])
         for a in facts["actions"]:
-            p = found.person(a["who"], make=False) if agent.filing._surname(a["who"]) else None
+            p = found.person(a["who"], make=False, project=proj["number"]) if agent.filing._surname(a["who"]) else None
+            action = {"project": proj["name"], "number": proj["number"], "id": _cell(a["id"]), "task": _cell(a["task"]), "due": _cell(a["due"]), "overdue": a["overdue"]}
             if p is not None:
-                p["yours" if a["mine"] else "waiting"].append({"project": proj["name"], "id": _cell(a["id"]), "task": _cell(a["task"]), "due": _cell(a["due"]),
-                                                                "overdue": a["overdue"]})
+                p["yours" if a["mine"] else "waiting"].append(action)
+            elif found.unclear:      # not dropped without a word: shown for the user to name the one meant
+                unplaced.append({**action, "who": _cell(a["who"]), "could": list(found.unclear)})
 
     for item in agent.connections.items():
         for c in item["claims"]:
@@ -858,17 +933,18 @@ def _find(day: date) -> dict:
                         p["projects"].setdefault(proj["number"], proj["name"])
                         p["named"].append(_cell(read["title"] or os.path.basename(doc)))
 
-    # what the user has said
-    tables = _file_tables()
-    problem, tables = (tables, []) if isinstance(tables, str) else ("", tables[2])
     rows = _rows(tables, PEOPLE_TABLE, PEOPLE_HEADERS)
     for row in rows:
-        p = found.person(row["Name"], row["Email"] if _MAIL_RE.fullmatch(row["Email"]) else "")
+        address = row["Email"] if _MAIL_RE.fullmatch(row["Email"]) else ""
+        if found.known_as(row["Name"], address.lower()) is not None:
+            continue        # a row kept for a name that has since been said to be someone else: that person's own row stands
+        p = found.person(row["Name"], address)
         if p is not None:
             p["row"] = row
     out_rows = _rows(tables, LEFT_OUT_TABLE, LEFT_OUT_HEADERS)
     gone = [p for row in out_rows if (p := found.person(row["Name"], row["Email"] if _MAIL_RE.fullmatch(row["Email"]) else "", make=False)) is not None]
     people = [p for p in found.all if not any(p is g for g in gone)]
+    unplaced = [{**u, "could": [p["name"] for p in u["could"] if any(p is q for q in people)]} for u in unplaced]
 
     styles = _read_together(people, mail)
     me = _me(people, len(mail))
@@ -899,8 +975,8 @@ def _find(day: date) -> dict:
     ordered = [p for group in chart(people, home) for office in group["offices"] for p in office["people"]]
     for n, p in enumerate(ordered, start=1):
         p["number"] = n
-    return {"people": ordered, "me": me, "home": home, "file": people_file(), "problem": problem, "mail": len(mail), "unread": unread,
-            "left_out": len(gone), "gone": gone, "projects": [{"number": p["number"], "name": p["name"]} for p in projects]}
+    return {"people": ordered, "me": me, "home": home, "home_name": _cell(str(core.config._read_config().get(ORG_KEY) or "")), "file": people_file(), "problem": problem, "mail": len(mail), "unread": unread,
+            "joined": joined, "unplaced": [u for u in unplaced if u["could"]], "left_out": len(gone), "gone": gone, "projects": [{"number": p["number"], "name": p["name"]} for p in projects]}
 
 
 def _me(people: list[dict], emails: int) -> dict | None:
@@ -930,7 +1006,7 @@ def _settle(p: dict, home: str, me: dict | None, styles: frozenset = frozenset()
         if parts["person"]:
             p["name"], p["given"], p["surname"], p["box"] = " ".join(filter(None, [parts["given"], parts["surname"]])), parts["given"], parts["surname"], False
             p["style"] = parts["style"] or p["style"]
-    p["title"] = row.get("Title") or _best(p["titles"]) or _best(collections.Counter({job: n for job, n in p["jobs"].items() if job}))
+    p["title"] = row.get("Title") or _signed(p) or _best(collections.Counter({job: n for job, n in p["jobs"].items() if job}))
     p["phone"] = row.get("Phone") or _phone(p["phones"])
     p["notes"] = row.get("Notes", "")
     p["reports_said"] = row.get("Reports to", "")
@@ -976,14 +1052,15 @@ def _reports(people: list[dict]) -> None:
 
 def _check(p: dict) -> str:
     """What about a person is the user's to settle, as a few words, or "" when nothing is: two offices on
-    record for them, no organization, no office. Each is something the user can put right in one step."""
+    record for them, or an open action held by someone with no organization or no office. Each is something
+    the user can put right in one step."""
     if p["box"] or p["me"]:
         return ""
     if p["conflict"]:
         where = f"The tracker for {p['conflict']['project']}" if p["conflict"]["project"] else "A tracker"
         return f"{where} gives the office as {p['conflict']['other']}" if p["conflict"]["tracker"] else f"{where} gives the office as {p['office']}, the emails as {p['conflict']['other']}"
-    if p["confirmed"]:
-        return ""
+    if p["confirmed"] or not (p["waiting"] or p["yours"]):
+        return ""       # someone only ever copied sits under "Office not known" with no mark: there is nothing waiting on knowing
     if p["inside"] is None:
         return "Organization not known"
     if p["inside"] and not p["office"]:

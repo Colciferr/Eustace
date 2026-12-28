@@ -42,6 +42,8 @@ project: {name}
 | Sam Ortiz | Summit AV | | Account manager |
 """
 
+WITH_PRUITT = RECORD.replace("| A-03 |", "| A-04 | Check the panel schedule | WAITING ON INTERNAL | Devon Pruitt | 2026-12-09 | Open |\n| A-03 |")      # someone nothing else places holds an action
+PRUITT = ("Pruitt, Devon", "devon.pruitt@port.example")
 SIG = "\r\n".join(["Jordan,", "", "The crew can start on the 14th.", "", "Thanks,", "", "{name}", "{title}", "{office}", "555-0163", "", "NOTICE: this email is for its addressee only."])
 ME = ("Avery, Jordan", "jordan.avery@port.example")
 GREER = ("Greer, Tomas (Facilities)", "tomas.greer@port.example")
@@ -260,7 +262,7 @@ class FindTests(PeopleCase):
         self.save(folder, "d.msg", sender=("Pat Lowe", "pat.lowe@gmail.com"), to=(ME,), text="Hi\n\nPat Lowe\nOwner\nLowe Electric\n555-0199")
         found = self.find()
         lowe = self.who(found, "Pat Lowe")
-        self.assertEqual((lowe["inside"], lowe["title"], lowe["check"]), (None, "Owner", "Organization not known"))
+        self.assertEqual((lowe["inside"], lowe["title"], lowe["check"]), (None, "Owner", ""))       # not placed, and nothing waits on placing them
         self.assertEqual(A.chart(found["people"], found["home"])[-1]["org"], A.NOT_PLACED)
 
     def test_a_shared_mailbox_is_listed_apart_and_is_nobodys_colleague(self):
@@ -281,9 +283,12 @@ class FindTests(PeopleCase):
 
     def test_someone_is_for_review_only_when_there_is_something_to_settle(self):
         folder = self.usual()
-        self.save(folder, "d.msg", sender=ME, to=(GREER,), cc=(("Pruitt, Devon", "devon.pruitt@port.example"), ("Hale, Rory (Finance)", "rory.hale@port.example")))
+        self.save(folder, "d.msg", sender=ME, to=(GREER,), cc=(PRUITT, ("Hale, Rory (Finance)", "rory.hale@port.example")))
         found = self.find()
-        self.assertEqual(self.who(found, "Devon Pruitt")["check"], "Office not known")
+        self.assertEqual((self.who(found, "Devon Pruitt")["office"], self.who(found, "Devon Pruitt")["check"]), ("", ""))       # only ever copied: no mark, however many emails are saved
+        put(os.path.join(folder, "PROJECT.md"), WITH_PRUITT.format(name="Closet Cabling"))
+        found = self.find()
+        self.assertEqual(self.who(found, "Devon Pruitt")["check"], "Office not known")       # an open action is waiting on them: where they sit matters
         self.assertEqual(self.who(found, "Tomas Greer")["check"], "")
         # only ever copied, and never signed anything: the address book says where they sit, and that is enough
         self.assertEqual((self.who(found, "Rory Hale")["office"], self.who(found, "Rory Hale")["check"]), ("Finance", ""))
@@ -411,7 +416,7 @@ class PlaceTests(PeopleCase):
         self.assertEqual([(a["from"], a["to"], a["why"], a["title"]) for a in self.who(found, "Tomas Greer")["away"]],
                          [("2026-12-21", "2027-01-01", "on leave", "Phone call with Mr. Greer")])
         nand = self.who(found, "Priya Nand")
-        self.assertEqual((nand["check"], nand["named"]), ("Organization not known", ["Phone call with Mr. Greer"]))
+        self.assertEqual((nand["check"], nand["inside"], nand["named"]), ("", None, ["Phone call with Mr. Greer"]))
         self.assertEqual(sum(1 for p in found["people"] if p["surname"] == "Greer"), 1)
 
 
@@ -837,7 +842,8 @@ class CommandTests(PeopleCase):
         self.usual()
         self.assertIsNone(self.people())
         shown = output()
-        self.assertIn("6 people in 3 saved emails and the trackers of 1 project; 1 to review", shown)
+        self.assertIn("6 people in 3 saved emails and the trackers of 1 project", shown)
+        self.assertNotIn("to review", shown)        # the director was only ever copied: nothing waits on knowing her office
         self.assertIn("port.example (your organization)", shown)
         for line in ("Project Office", "Jordan Avery (you)", "Facilities", "Tomas Greer", "Supervisor, Electrical Shop", "1 waiting", "Prairie Ridge Cabling", "Summit AV", "mostly Cc"):
             self.assertIn(line, shown)
@@ -913,14 +919,18 @@ class CommandTests(PeopleCase):
         self.assertIn("Nobody left out has 'nobody' in their name", output())
 
     def test_review_lists_the_ones_with_something_to_settle_and_what_it_is(self):
-        self.usual()
+        folder = self.usual()
+        put(os.path.join(folder, "PROJECT.md"), WITH_PRUITT.format(name="Closet Cabling"))
+        self.save(folder, "d.msg", sender=ME, to=(GREER,), cc=(PRUITT,))
         self.people("review")
         shown = output()
         self.assertIn("Office not known", shown)
+        self.assertIn("1 to review", shown)
         self.assertNotIn("Tomas Greer", shown)
+        self.assertNotIn("Mara Lindqvist", shown)
         self.people("check")
         self.assertIn("Office not known", output())
-        self.people("lindqvist")
+        self.people("pruitt")
         self.assertIn("office and its name sets it", output())
 
     def test_by_project_uses_the_professional_headings(self):
@@ -1109,6 +1119,127 @@ class EditFlowTests(PeopleCase):
         self.assertIn("b.dataset.back = g.key", page)
 
 
+class ChoiceTests(PeopleCase):
+    """The seven choices the user took as recommended (2026-12-28)."""
+
+    STONE = ("Stone, Robert", "robert.stone@port.example")
+    BOB = "| Name | Organization | Role |\n| --- | --- | --- |\n| Bob Stone | Facilities | Site inspector |\n"
+
+    def setUp(self):
+        super().setUp()
+        import eustace.ui.window_view       # ui.window_view, whichever test runs first
+
+    def stones(self):
+        folder = self.project(text=CONTACTS.format(table=self.BOB))
+        self.save(folder, "a.msg", sender=self.STONE, to=(ME,), text=signed(name="Robert Stone", title="Inspector", office="Facilities"))
+        self.save(folder, "b.msg", sender=ME, to=(OKAFOR,))
+        return folder
+
+    def test_two_entries_the_user_says_are_one_person_are_one_and_can_be_parted(self):
+        self.stones()
+        self.assertEqual(sorted(p["name"] for p in self.find()["people"] if p["surname"] == "Stone"), ["Bob Stone", "Robert Stone"])
+        self.people("Bob", "Stone", "same", "as", "robert.stone@port.example")
+        self.assertIn("Bob Stone is now read as Robert Stone", output())
+        found = self.find()
+        stone = self.who(found, "Robert Stone")
+        self.assertEqual([p["name"] for p in found["people"] if p["surname"] == "Stone"], ["Robert Stone"])
+        self.assertTrue(stone["contact"])                               # what the tracker says of Bob is now said of Robert
+        self.assertIn("## Same Person", read(A.people_file()).decode())
+        self.assertEqual(ui.window_view.people_data()["joined"], [{"name": "Bob Stone", "key": "Bob Stone", "now": "Robert Stone"}])
+        self.people("Bob", "Stone", "separate")
+        self.assertIn("listed apart from Robert Stone again", output())
+        self.assertEqual(len([p for p in self.find()["people"] if p["surname"] == "Stone"]), 2)
+
+    def test_the_entry_with_an_address_is_the_one_kept_whichever_is_named_first(self):
+        self.stones()
+        self.people("robert.stone@port.example", "same", "as", "Bob", "Stone")
+        self.assertEqual([(p["name"], p["mail"]) for p in self.find()["people"] if p["surname"] == "Stone"], [("Robert Stone", "robert.stone@port.example")])
+
+    def test_two_addresses_of_one_person_are_one_and_what_was_set_for_the_one_folded_in_does_not_win(self):
+        folder = self.stones()
+        self.save(folder, "c.msg", sender=("Stone, Robert", "rstone77@gmail.com"), to=(ME,))
+        self.people("rstone77@gmail.com", "title", "Wrong", "Title")
+        self.people("rstone77@gmail.com", "same", "as", "robert.stone@port.example")
+        found = self.find()
+        stone = next(p for p in found["people"] if p["mail"] == "robert.stone@port.example")
+        self.assertEqual((stone["from"], stone["title"]), (2, "Inspector"))
+        self.assertFalse([p for p in found["people"] if p["mail"] == "rstone77@gmail.com"])
+        self.people("me", "same", "as")                                 # nothing to join: the usage, and nothing kept
+        self.assertEqual(len(self.find()["joined"]), 1)
+
+    def test_a_mailbox_and_an_entry_with_itself_are_not_joined(self):
+        folder = self.stones()
+        self.save(folder, "c.msg", sender=ME, to=(("Help Desk", "help@port.example"),))
+        self.people("Bob", "Stone", "same", "as", "help@port.example")
+        self.assertIn("shared mailbox", output())
+        self.people("Bob", "Stone", "same", "as", "Bob", "Stone")
+        self.assertIn("Nothing kept", output())
+        self.assertEqual(self.find()["joined"], [])
+
+    def test_a_surname_two_people_share_is_the_one_on_that_project(self):
+        near = self.project(text=RECORD)                                # "Mr. Greer" holds A-01 here, and Tomas Greer writes here
+        self.save(near, "a.msg", text=signed())
+        self.save(near, "b.msg", sender=ME, to=(GREER,))
+        far = self.project(name="Other Works", text=CONTACTS.format(table=self.BOB))
+        self.save(far, "c.msg", sender=("Greer, Ana", "ana.greer@port.example"), to=(ME,))
+        found = self.find()
+        self.assertEqual([a["id"] for a in self.who(found, "Tomas Greer")["waiting"]], ["A-01"])
+        self.assertEqual((self.who(found, "Ana Greer")["waiting"], found["unplaced"]), ([], []))
+
+    def test_an_action_whose_holder_could_be_two_people_on_the_project_is_listed_not_dropped(self):
+        folder = self.project(text=RECORD.replace("Mr. Tomas Greer", "Mr. Greer").replace("tomas.greer@port.example / ", ""))
+        self.save(folder, "a.msg", text=signed())
+        self.save(folder, "b.msg", sender=("Greer, Ana", "ana.greer@port.example"), to=(ME,))
+        self.save(folder, "c.msg", sender=ME, to=(GREER,))
+        found = self.find()
+        self.assertEqual([(u["who"], u["id"], sorted(u["could"])) for u in found["unplaced"]], [("Mr. Greer (Facilities)", "A-01", ["Ana Greer", "Tomas Greer"])])
+        self.assertEqual(ui.window_view.people_data()["unplaced"][0]["number"], 1)
+        self.people("review")
+        shown = output()
+        self.assertIn("Open actions with no clear holder", shown)
+        self.assertIn("could be", shown)
+        self.assertIn("1 to review", shown)
+
+    def test_the_title_signed_with_lately_wins_once_it_is_seen_twice(self):
+        folder = self.project()
+        day = lambda n: dt.datetime(2026, 8, n, 15, 0, tzinfo=dt.timezone.utc)
+        for n in (1, 2, 3):
+            self.save(folder, f"old{n}.msg", sender=OKAFOR, to=(ME,), sent=day(n), text=signed(name="Dana Okafor", title="Budget Analyst", office="Finance"))
+        self.save(folder, "new1.msg", sender=OKAFOR, to=(ME,), sent=day(20), text=signed(name="Dana Okafor", title="Finance Manager", office="Finance"))
+        self.save(folder, "me.msg", sender=ME, to=(OKAFOR,))
+        self.assertEqual(self.who(self.find(), "Dana Okafor")["title"], "Budget Analyst")      # one signature is not yet a new job
+        self.save(folder, "new2.msg", sender=OKAFOR, to=(ME,), sent=day(21), text=signed(name="Dana Okafor", title="Finance Manager", office="Finance"))
+        self.assertEqual(self.who(self.find(), "Dana Okafor")["title"], "Finance Manager")
+
+    def test_the_users_organization_is_called_what_they_call_it(self):
+        self.usual()
+        self.people("my", "organization", "Harlan", "Port", "Authority")
+        self.assertEqual((self.find()["home_name"], ui.window_view.people_data()["home_name"]), ("Harlan Port Authority", "Harlan Port Authority"))
+        self.people()
+        self.assertIn("Harlan Port Authority (your organization)", output())
+        self.people("my", "organization")
+        self.assertEqual(self.find()["home_name"], "")
+
+    def test_the_folder_of_a_saved_email_is_opened_and_nothing_else_is(self):
+        folder = self.usual()
+        opened = []
+        with mock.patch.object(os, "startfile", opened.append, create=True):
+            self.people("greer", "folder", "1")
+            self.people("greer", "folder", "9")                         # no such email: the usage
+        self.assertEqual([os.path.realpath(f) for f in opened], [os.path.realpath(os.path.join(folder, "03_Archive"))])       # their latest email is the one kept there
+        self.assertIn("Opened the folder", output())
+
+    def test_the_page_draws_even_columns_and_the_new_controls(self):
+        import eustace.ui.window_view as wv
+        page = wv.PAGE[wv.PAGE.index("// ---- people:"):wv.PAGE.index("// ---- connections:")]
+        for part in ("function fitBoxes()", "Same person as", "Same Person As", "Open Actions With No Clear Holder", "Name the person in full in the tracker", "Name it", "Your organization",
+                     "r.dataset.project = a.number", '"folder " + (n + 1)', "/people my organization ", " same as "):
+            self.assertIn(part, page)
+        self.assertIn('" separate"', wv.PAGE)
+        self.assertIn(".poffices{display:grid;grid-template-columns:repeat(auto-fill,minmax(232px,1fr))", wv.PAGE)
+        self.assertIn('if (screen === "people") fitBoxes();', wv.PAGE)
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -1139,7 +1270,9 @@ class ScreenTests(PeopleCase):
         self.assertEqual(project["name"], "Closet Cabling")
         self.assertTrue(all(role["role"] in A.ROLE_ORDER for role in project["roles"]))
         self.assertNotIn(0, [i for role in project["roles"] for i in role["people"]])       # the user is not under their own project
-        self.assertTrue(any(p["review"] for p in d["people"]))
+        self.assertFalse(any(p["review"] for p in d["people"]))       # nobody here holds an action without an office
+        self.assertEqual((d["home_name"], d["joined"], d["unplaced"]), ("", [], []))
+        self.assertEqual(greer["waiting"][0]["number"], 1)             # an action leads to its project
         json.dumps(d)       # all of it goes to the page as JSON
 
     def test_open_actions_are_sent_late_first_then_soonest_and_counted_by_project(self):

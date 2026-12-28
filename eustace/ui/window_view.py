@@ -413,7 +413,7 @@ def people_data() -> dict:
     at = {id(p): n for n, p in enumerate(shown)}
 
     def action(a: dict) -> dict:
-        return {"id": text(a["id"]), "task": text(a["task"]), "project": text(a["project"]), "due": text(a["due"]),
+        return {"id": text(a["id"]), "task": text(a["task"]), "project": text(a["project"]), "number": int(a.get("number") or 0), "due": text(a["due"]),
                 "late": toolset.project._pf_days(a["overdue"]) if a["overdue"] else ""}
 
     soonest = lambda a: (not a["overdue"], a["due"] or "9999")       # what is late first, then what is due next: the list is cut at 12
@@ -436,7 +436,10 @@ def people_data() -> dict:
              "offices": [{"office": text(o["office"]), "people": [at[id(q)] for q in o["people"] if id(q) in at]} for o in g["offices"]]} for g in chart]
     projects = [{"number": proj["number"], "name": text(proj["name"]),
                  "roles": [{"role": label, "people": [at[id(q)] for q in who if id(q) in at]} for label, who in proj["roles"]]} for proj in agent.people.by_project(found)]
+    joined = [{"name": text(s["Name"] or s["Email"]), "key": text(s["Email"] or s["Name"]), "now": text(s["Same as"])} for s in found["joined"][:40]]
+    unplaced = [{**action(u), "who": text(u["who"]), "could": [text(name) for name in u["could"]]} for u in found["unplaced"][:40]]
     return {"people": people, "orgs": orgs, "projects": projects, "me": text(found["me"]["name"]) if found["me"] else "", "home": text(found["home"]),
+            "home_name": text(found["home_name"]), "joined": joined, "unplaced": unplaced,
             "mail": found["mail"], "unread": found["unread"], "left_out": [{"name": text(g["name"]), "key": text(g["mail"] or g["name"])} for g in found["gone"][:40]], "more": len(found["people"]) - len(shown), "total": len(found["people"]),
             "file": text(security.checkpoints._friendly_folder(found["file"])), "problem": text(found["problem"]), "fields": list(agent.people.FIELDS)}
 
@@ -1832,18 +1835,26 @@ body.people #homein{width:min(1500px,calc(100% - 36px))}
 .porg{border:1px solid var(--line);border-radius:12px;background:var(--panel);margin-bottom:14px;padding:10px 12px 12px}
 .porg h3{margin:0 0 8px;font-size:16px;color:var(--strong);display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
 .porg h3 small,.pbox h4 small{color:var(--dim);font-weight:400;letter-spacing:0;text-transform:none}
-.poffices{display:flex;flex-wrap:wrap;gap:10px;align-items:flex-start}
-.pbox{border:1px solid var(--line);border-radius:10px;padding:8px;flex:0 1 calc(var(--n,1) * 236px + 18px);min-width:240px;max-width:100%}
+.poffices{display:grid;grid-template-columns:repeat(auto-fill,minmax(232px,1fr));gap:12px 10px;align-items:start}
+.pbox{min-width:0;grid-column:span var(--span,1)}
 .pbox h4{margin:0 0 6px;font-size:.78em;letter-spacing:.07em;text-transform:uppercase;color:var(--dim);display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;overflow-wrap:anywhere}
-.pcards{display:grid;gap:6px;grid-template-columns:repeat(auto-fill,minmax(220px,1fr))}
-.porg>.pbox{border:0;padding:0}
-.porg>.pbox .pcards{grid-template-columns:repeat(auto-fill,minmax(230px,1fr))}
+.pcards{display:grid;gap:6px 10px;grid-template-columns:repeat(var(--span,1),minmax(0,1fr))}
+.porg>.pbox .pcards{grid-template-columns:repeat(auto-fill,minmax(232px,1fr))}
+.porg h3 .plink{font-size:.8em;font-weight:400}
+.porg h3 input,.pside input.pjoin{font:inherit;color:inherit;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:5px 10px}
+.porg h3 input{font-size:.9em;font-weight:400;width:min(320px,100%)}
+.porg h3 button:not(.plink){font-size:.8em;font-weight:400;padding:3px 10px}
+.pitem[role=button]{cursor:pointer}
+.pitem[role=button]:hover{border-color:var(--dim)}
+.palso{display:flex;gap:14px;flex-wrap:wrap;margin-top:10px}
+.ppick{display:block;width:100%;text-align:left;margin-bottom:6px}
+.ppick small{color:var(--dim);margin-left:8px}
+.pside input.pjoin{width:100%;margin-bottom:8px}
 .pcard{display:block;width:100%;text-align:left;background:var(--raised);border:1px solid var(--line);border-radius:8px;padding:7px 10px;min-width:0}
 .pcard:hover{border-color:var(--dim)}
 .pcard.rev{border-style:dashed;border-color:var(--yellow)}
 .pcard.me{border-color:var(--blue)}
 .pcard.on{outline:2px solid var(--blue);outline-offset:1px}
-.pcard.pdeep{width:calc(100% - 16px);margin-left:16px}
 body.people .sub .hint>div{left:0;right:auto}
 .ptop{display:flex;gap:6px;align-items:baseline;justify-content:space-between}
 .pname{color:var(--strong);font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
@@ -2835,11 +2846,15 @@ $("tab-home").addEventListener("click", () => { homeAt = null; show("home"); });
 for (const name of ["talk", "set", "map", "mail", "log", "help", "people"]) $("tab-" + name).addEventListener("click", () => show(name));
 $("homein").addEventListener("input", e => {
   if (e.target.id === "pfind") { PP.query = e.target.value; return drawPeople(PP.data); }
+  if (e.target.id === "pjoin") { PP.joinFind = e.target.value; PP.focus = true; return drawPeople(PP.data); }
   if (e.target.closest(".pform")) e.target.setCustomValidity("");
 });
 $("homein").addEventListener("keydown", e => {
   const edit = e.target.closest(".pform input");
   if (edit && e.key === "Enter") { e.preventDefault(); return savePerson(); }
+  if (e.target.id === "porgname" && e.key === "Enter") { e.preventDefault(); return nameOrg(); }
+  if (PP.naming && e.key === "Escape" && e.target.closest(".porg h3")) { e.preventDefault(); PP.naming = false; return drawPeople(PP.data); }
+  if (PP.join && e.key === "Escape" && e.target.closest(".pside")) { e.preventDefault(); PP.join = false; return drawPeople(PP.data); }
   if (PP.edit && e.key === "Escape" && e.target.closest(".pside")) { e.preventDefault(); PP.edit = false; return drawPeople(PP.data); }   // from Save and Cancel too
   if ((e.key === "Enter" || e.key === " ") && e.target.matches("[role=button], .mailrow")) { e.preventDefault(); e.target.click(); }
 });
@@ -2857,9 +2872,14 @@ $("homein").addEventListener("click", e => {
   if (screen === "people" && PP.data) {
     const view = e.target.closest("[data-view]"), person = e.target.closest("[data-person]"), edit = e.target.closest("[data-edit]");
     const save = e.target.closest("[data-save]"), act = e.target.closest("[data-people]"), back = e.target.closest("[data-back]");
+    const join = e.target.closest("[data-join]"), pick = e.target.closest("[data-same]"), apart = e.target.closest("[data-apart]"), naming = e.target.closest("[data-orgname]");
     if (view) { PP.view = view.dataset.view; return drawPeople(PP.data); }
-    if (person) { const p = PP.data.people[Number(person.dataset.person)]; if (p) { PP.key = p.key === PP.key ? "" : p.key; PP.edit = false; drawPeople(PP.data); } return; }
-    if (edit) { PP.edit = edit.dataset.edit === "1"; PP.field = edit.dataset.field || ""; return drawPeople(PP.data); }
+    if (person) { const p = PP.data.people[Number(person.dataset.person)]; if (p) { PP.key = p.key === PP.key ? "" : p.key; PP.edit = PP.join = false; drawPeople(PP.data); } return; }
+    if (edit) { PP.edit = edit.dataset.edit === "1"; PP.join = false; PP.field = edit.dataset.field || ""; return drawPeople(PP.data); }
+    if (join) { PP.join = join.dataset.join === "1"; PP.joinFind = ""; PP.edit = false; return drawPeople(PP.data); }
+    if (pick) return samePerson(pick.dataset.same);
+    if (apart) { if (S.mode === "input") run("/people " + apart.dataset.apart.replace(/\s+/g, " ").trim() + " separate", true); else toast("Eustace is working. Try again when it is done."); return; }
+    if (naming) { if (naming.dataset.orgname === "save") return nameOrg(); PP.naming = naming.dataset.orgname === "edit"; return drawPeople(PP.data); }
     if (save) return savePerson();
     if (act) { peopleCommand(act.dataset.people); return; }
     if (back) { if (S.mode === "input") run("/people " + back.dataset.back.replace(/\s+/g, " ").trim() + " bring back", true); else toast("Eustace is working. Try again when it is done."); return; }
@@ -2888,7 +2908,7 @@ $("homein").addEventListener("click", e => {
 });
 
 // ---- people: everyone the projects involve, by office and by project, and one person's card ----
-const PP = {data: null, view: "office", query: "", key: "", name: "", edit: false, field: ""};
+const PP = {data: null, view: "office", query: "", key: "", name: "", edit: false, field: "", join: false, joinFind: "", naming: false};
 const FIELD = {name: "Name", title: "Title", office: "Office", organization: "Organization", reports: "Reports to", email: "Email", phone: "Phone", notes: "Notes"};
 function plural(n, word) { return n + " " + word + (n === 1 ? "" : "s"); }
 function personSeen(p) {   // every word typed is somewhere in what the card and the panel say of them, in any order
@@ -2929,7 +2949,7 @@ function personBox(title, small, list, project) {
   const shown = list.filter(i => personSeen(PP.data.people[i]));
   if (!shown.length) return null;
   const box = el("div", "pbox"), h = el("h4", "", title || "Office not known");
-  box.style.setProperty("--n", Math.min(shown.length, 4));   // a box is as wide as the people in it need, so the boxes pack
+  box.dataset.cards = shown.length;   // an office takes as many of the chart's even columns as it has people (fitBoxes)
   if (small) h.appendChild(el("small", "", small));
   box.appendChild(h);
   const cards = el("div", "pcards"); for (const i of shown) cards.appendChild(personCard(i, project)); box.appendChild(cards);
@@ -2952,6 +2972,7 @@ function actionRows(title, list, count) {
   const out = [el("h4", "", title + "  \u00b7  " + count)];
   for (const a of list) {
     const r = el("div", "pitem"), what = el("div", "what", a.task); if (a.id) what.appendChild(el("span", "code", a.id)); r.appendChild(what);
+    if (a.number) { r.dataset.project = a.number; r.setAttribute("role", "button"); r.tabIndex = 0; r.title = "Open " + a.project; }
     const more = el("div", "more", a.project); more.appendChild(el("span", a.late ? "late" : "", a.late ? "  \u00b7  " + a.late + " late" : a.due ? "  \u00b7  due " + shortDay(a.due) : "")); r.appendChild(more);
     out.push(r);
   }
@@ -2975,6 +2996,16 @@ function personPanel() {
       const use = el("button", "", "Use " + p.other_office); use.dataset.people = "office " + p.other_office; does.appendChild(use);
     } else { const set = el("button", "", p.placed ? "Add the office" : "Add the organization"); set.dataset.edit = "1"; set.dataset.field = p.placed ? "office" : "organization"; does.appendChild(set); }
     n.appendChild(does); side.appendChild(n);
+  }
+  if (PP.join && !p.box && !p.me) {   // the other entry that is this same person: picked from the list, the nearest names first
+    side.appendChild(el("h4", "", "Same Person As"));
+    const find = el("input", "pjoin"); find.type = "search"; find.id = "pjoin"; find.placeholder = "Find the other entry"; find.autocomplete = "off"; find.maxLength = 80; find.value = PP.joinFind; find.setAttribute("aria-label", "Find the other entry"); side.appendChild(find);
+    const words = PP.joinFind.toLowerCase().split(/\s+/).filter(Boolean), last = p.name.toLowerCase().split(" ").pop();
+    const others = d.people.filter(x => x !== p && !x.box && (words.length ? words.every(w => (x.name + " " + x.mail).toLowerCase().includes(w)) : x.name.toLowerCase().split(" ").pop() === last));
+    for (const x of others.slice(0, 8)) { const b = el("button", "ppick", called(x)); b.dataset.same = x.key; b.appendChild(el("small", "", [x.title, x.mail].filter(Boolean).join("  \u00b7  "))); side.appendChild(b); }
+    if (!others.length) side.appendChild(el("div", "more", words.length ? "Nobody matches." : "Type part of the other entry\u2019s name."));
+    const acts = el("div", "pacts"), cancel = el("button", "", "Cancel"); cancel.dataset.join = "0"; acts.appendChild(cancel); side.appendChild(acts);
+    return side;
   }
   // what is waiting on them and when they are away come first: that is what the screen is opened for
   if (!PP.edit) {
@@ -3009,15 +3040,21 @@ function personPanel() {
   if (p.mail_list.length) {
     const h = el("h4", "", "Recent Correspondence"); if (p.mostly_cc && !p.me) h.appendChild(el("small", "", "  \u00b7  usually copied")); side.appendChild(h);
     const how = p.me ? {from: "from you", to: "to you", cc: "copied to you"} : {from: "from them", to: "to them", cc: "copied to them"};
-    for (const m of p.mail_list) { const r = el("div", "pitem"); r.appendChild(el("div", "what", m.subject || "(no subject)")); r.appendChild(el("div", "more", [shortDay(m.sent), how[m.how], m.project].filter(Boolean).join("  \u00b7  "))); side.appendChild(r); }
+    for (const [n, m] of p.mail_list.entries()) { const r = el("div", "pitem"); r.appendChild(el("div", "what", m.subject || "(no subject)"));
+      r.dataset.people = "folder " + (n + 1); r.setAttribute("role", "button"); r.tabIndex = 0; r.title = "Show this saved email in its folder"; r.appendChild(el("div", "more", [shortDay(m.sent), how[m.how], m.project].filter(Boolean).join("  \u00b7  "))); side.appendChild(r); }
     if (p.emails > p.mail_list.length) side.appendChild(el("div", "more", "and " + (p.emails - p.mail_list.length) + " earlier"));
   }
   const acts = el("div", "pacts");
   if (p.mail && !p.me) { const b = el("button", "main", "Draft an email"); b.dataset.people = "draft"; b.title = "Starts in the conversation. Eustace never sends an email."; acts.appendChild(b); }
   { const b = el("button", "", "Edit"); b.dataset.edit = "1"; b.title = "Correct the title, office, organization, or how to reach them"; acts.appendChild(b); }
   if (!p.confirmed && !p.review && !p.box && !p.me) { const b = el("button", "", "Confirm as shown"); b.dataset.people = "confirm"; acts.appendChild(b); }
-  if (!p.me && !p.box) { const b = el("button", "", "This is me"); b.dataset.people = "me"; b.title = "Their organization then counts as yours"; acts.appendChild(b); }
   if (!p.me) { const b = el("button", "", "Leave out"); b.dataset.people = "leave out"; b.title = "Stops listing this person. They can be brought back from the foot of this screen."; acts.appendChild(b); }
+  if (!p.me && !p.box) {   // the two that change who a person is sit apart from the everyday buttons
+    const also = el("div", "palso");
+    { const b = el("button", "plink", "Same person as\u2026"); b.dataset.join = "1"; b.title = "Two entries for one person (Bob Stone in a tracker, Robert Stone in the emails) become one"; also.appendChild(b); }
+    { const b = el("button", "plink", "This is me"); b.dataset.people = "me"; b.title = "Their organization then counts as yours"; also.appendChild(b); }
+    side.appendChild(also);
+  }
   side.appendChild(acts);
   return side;
 }
@@ -3040,7 +3077,7 @@ function drawPeople(d) {
     const now = d.people.filter(p => p.name === PP.name && p.key.includes("@"));
     if (now.length === 1) PP.key = now[0].key;
   }
-  const todo = d.people.filter(p => p.review).length;
+  const todo = d.people.filter(p => p.review).length + d.unplaced.length;
   const head = el("div", "head"); head.appendChild(el("h1", "", "People"));
   if (!d.people.length && !d.left_out.length) {
     root.appendChild(head);
@@ -3068,8 +3105,17 @@ function drawPeople(d) {
       if (b && g.inside === false && !o.office) b.removeChild(b.firstChild);   // an office is kept for the user's own organization: outside it, no heading says one is missing
       return b; }).filter(Boolean);
     if (!boxes.length) continue;
-    const org = el("div", "porg"), h = el("h3", "", orgName(g.org) || "Organization not known"); const n = g.offices.reduce((sum, o) => sum + o.people.length, 0);
-    h.appendChild(el("small", "", (g.inside === true ? "Your organization  \u00b7  " : g.inside === false ? "Outside  \u00b7  " : "") + plural(n, "person").replace("persons", "people")));
+    const n = g.offices.reduce((sum, o) => sum + o.people.length, 0), count = plural(n, "person").replace("persons", "people");
+    const org = el("div", "porg"), h = el("h3", "", g.inside === true ? "" : orgName(g.org) || "Organization not known");
+    if (g.inside !== true) h.appendChild(el("small", "", (g.inside === false ? "Outside  \u00b7  " : "") + count));
+    else if (PP.naming) {   // the user's own organization is called what they call it; its mail domain is only where it was read from
+      const name = el("input"); name.type = "text"; name.id = "porgname"; name.maxLength = 80; name.autocomplete = "off"; name.placeholder = "Name of your organization"; name.value = d.home_name; name.setAttribute("aria-label", "Name of your organization"); h.appendChild(name);
+      const save = el("button", "main", "Save"); save.dataset.orgname = "save"; h.appendChild(save); const cancel = el("button", "", "Cancel"); cancel.dataset.orgname = "cancel"; h.appendChild(cancel);
+    } else {
+      h.appendChild(document.createTextNode(d.home_name || "Your organization"));
+      h.appendChild(el("small", "", (d.home_name ? "Your organization  \u00b7  " : "") + [orgName(g.org), count].filter(Boolean).join("  \u00b7  ")));
+      const name = el("button", "plink", d.home_name ? "Rename" : "Name it"); name.dataset.orgname = "edit"; name.title = "What to call your organization here"; h.appendChild(name);
+    }
     org.appendChild(h);
     if (g.inside === null) for (const b of boxes) { b.removeChild(b.firstChild); org.appendChild(b); } else { const grid = el("div", "poffices"); for (const b of boxes) grid.appendChild(b); org.appendChild(grid); }
     main.appendChild(org);
@@ -3086,8 +3132,17 @@ function drawPeople(d) {
   if (PP.view === "review") {
     const list = d.people.map((p, i) => i).filter(i => d.people[i].review);
     const box = personBox("Needs Review", "", list);
-    if (box) box.style.setProperty("--n", 4);
-    if (box) { const org = el("div", "porg"); org.appendChild(box); main.appendChild(org); } else main.appendChild(el("div", "empty", list.length ? "None of them match." : "Nothing to review."));
+    if (box) { const org = el("div", "porg"); org.appendChild(box); main.appendChild(org); } else if (!d.unplaced.length) main.appendChild(el("div", "empty", list.length ? "None of them match." : "Nothing to review."));
+    if (d.unplaced.length) {   // an action whose holder is a surname two people share is not dropped: the tracker is where it is put right
+      const org = el("div", "porg"), h = el("h3", "", "Open Actions With No Clear Holder"); h.appendChild(el("small", "", "Name the person in full in the tracker")); org.appendChild(h);
+      for (const u of d.unplaced) {
+        const r = el("div", "pitem"), what = el("div", "what", u.task); if (u.id) what.appendChild(el("span", "code", u.id)); r.appendChild(what);
+        r.appendChild(el("div", "more", "\u201c" + u.who + "\u201d could be " + u.could.join(" or ") + "  \u00b7  " + u.project + (u.late ? "  \u00b7  " + u.late + " late" : u.due ? "  \u00b7  due " + shortDay(u.due) : "")));
+        if (u.number) { r.dataset.project = u.number; r.setAttribute("role", "button"); r.tabIndex = 0; r.title = "Open " + u.project; }
+        org.appendChild(r);
+      }
+      main.appendChild(org);
+    }
   }
   if (PP.view !== "review" && d.people.length && !main.querySelector(".pcard")) main.appendChild(el("div", "empty", "Nobody matches \u201c" + PP.query.trim() + "\u201d."));
   if (d.left_out.length) {
@@ -3098,14 +3153,27 @@ function drawPeople(d) {
     }
     main.appendChild(out);
   }
+  if (d.joined.length) {
+    const out = el("div", "pout"); out.appendChild(el("span", "", "Joined: "));
+    for (const g of d.joined) { const b = el("button", "plink", g.name + " (now " + g.now + ")"); b.dataset.apart = g.key; b.title = "List " + g.name + " apart from " + g.now + " again"; out.appendChild(b); }
+    main.appendChild(out);
+  }
   const side = personPanel(); side.dataset.key = PP.key + "|" + PP.edit;
   wrap.appendChild(main); wrap.appendChild(side); root.appendChild(wrap);
-  side.scrollTop = kept;
+  side.scrollTop = kept; fitBoxes();
+  { const f = $("pjoin") || $("porgname"); if (f && (PP.focus || !typing)) { f.focus(); f.setSelectionRange(f.value.length, f.value.length); } PP.focus = false; }
   for (const [field, value] of typed) { const i = side.querySelector(".pform input[data-field=\"" + field + "\"]"); if (i) i.value = value; }
   if (typing) { const f = $("pfind"); f.focus(); f.setSelectionRange(caret, caret); }
   else if (holding) { const f = holding === "card" ? root.querySelector(".pcard.on") : root.querySelector(holding); if (f) f.focus({preventScroll: true}); }   // a card opened from the keyboard keeps the keyboard
   const editing = root.querySelector(".pform input[data-field=\"" + (PP.field || "") + "\"]") || root.querySelector(".pform input"); PP.field = "";
   if (editing && !typing && document.activeElement === document.body) { editing.focus(); if (same && fieldCaret !== null) editing.setSelectionRange(fieldCaret, fieldCaret); }
+}
+function fitBoxes() {   // even columns: every card is one column wide, and an office spans as many columns as it has people, up to the row
+  for (const g of document.querySelectorAll("#homein .poffices")) {
+    for (const b of g.children) b.style.setProperty("--span", 1);   // counted with every office one column wide: a span past the row would add columns of its own
+    const cols = getComputedStyle(g).gridTemplateColumns.split(" ").length;
+    for (const b of g.children) b.style.setProperty("--span", Math.max(1, Math.min(Number(b.dataset.cards) || 1, cols)));
+  }
 }
 function peopleCommand(rest) {   // the command /people, with the person's address (or name) where a number would go; the screen is drawn again when it is done
   const p = PP.data && PP.data.people.find(x => x.key === PP.key);
@@ -3115,6 +3183,19 @@ function peopleCommand(rest) {   // the command /people, with the person's addre
   if (rest === "me") run("/people me " + key, true);
   else run("/people " + key + " " + rest, rest !== "draft");
   return true;
+}
+function samePerson(other) {   // the open entry and the one picked are one person: the one with an address is the one kept
+  const p = PP.data.people.find(x => x.key === PP.key), q = PP.data.people.find(x => x.key === other);
+  if (!p || !q) return;
+  if (S.mode !== "input") return toast("Eustace is working. Try again when it is done.");
+  const flat = key => key.replace(/\s+/g, " ").trim(), kept = p.mail && !q.mail ? p : q;
+  run("/people " + flat(p.key) + " same as " + flat(q.key), true);
+  PP.join = false; PP.key = kept.key; PP.name = kept.name; drawPeople(PP.data);
+}
+function nameOrg() {
+  const box = $("porgname"); if (!box) return;
+  if (S.mode !== "input") return toast("Eustace is working. Try again when it is done.");
+  run("/people my organization " + box.value.replace(/\s+/g, " ").trim(), true); PP.naming = false; drawPeople(PP.data);
 }
 function savePerson() {   // one Save for the whole form: each field that changed is its own /people command, run one after another
   const p = PP.data && PP.data.people.find(x => x.key === PP.key), inputs = [...$("homein").querySelectorAll(".pform input")];
@@ -3444,7 +3525,7 @@ function measure() {
   if (told) size.columns = told;
   post("size", size);
 }
-addEventListener("resize", () => { redraw(); measure(); grow(); drawSide(); fitBar(); if (screen === "map" && M.data) frame(null, false); });
+addEventListener("resize", () => { redraw(); measure(); grow(); drawSide(); fitBar(); if (screen === "people") fitBoxes(); if (screen === "map" && M.data) frame(null, false); });
 new ResizeObserver(() => { measure(); if (P.data && P.data.kind === "slides") fitSlide(); }).observe($("talk"));
 new ResizeObserver(() => { if (P.data && P.data.kind === "slides") fitSlide(); }).observe($("panebody"));
 
