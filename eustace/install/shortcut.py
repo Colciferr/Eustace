@@ -172,10 +172,9 @@ def _is_another_installs(path: str) -> bool:
     """Whether one of Eustace's shortcuts starts another copy of Eustace that is still on this PC. Such a
     shortcut is that copy's: an uninstall of this one leaves it."""
     try:
-        program = _read_link(path)["program"]
+        return install.startcmd._another_python(_read_link(path)["program"])
     except Exception:
         return False
-    return bool(program) and os.path.isfile(program) and not install.font._same_path(program, sys.executable)
 
 
 def _mark(write: bool = False, forget: bool = False) -> bool:
