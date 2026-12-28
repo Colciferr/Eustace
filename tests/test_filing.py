@@ -145,6 +145,40 @@ class WhichProjectTests(FilingCase):
         self.assertEqual(agent.filing.match("PRC-2026-0417 and Q 5521 compared", keys), (-1, ""))
         self.assertEqual(agent.filing.match("PRC-2026-0417 and Q 5521 compared, cabling", keys)[0], 0)
 
+    def test_what_to_do_with_an_email(self):
+        keys = self.keys()
+        F, A, I = agent.filing.FILE, agent.filing.ASK, agent.filing.IGNORE
+        for subject, want in (
+                ("FW: Vendor Question - Quote PRC-2026-0417 Expiration", (F, [0], "PRC-2026-0417")),
+                ("Second floor wireless survey", (F, [1], "its name")),
+                ("Bldg 1220 outage Saturday", (A, [0, 1], "Bldg 1220")),              # a project's email, and the subject cannot say which
+                ("PRC-2026-0417 and Q 5521 compared", (F, [0, 1], "PRC-2026-0417")),      # it names both, and both get it
+                ("PRC-2026-0417: Whitfield asks about the wireless", (F, [0, 1], "PRC-2026-0417")),   # the second needs less, once the email is a project's
+                ("wireless on the second floor", (F, [1], "'second', 'floor', 'wireless'")),
+                ("Second floor closed for cleaning", (A, [1], "'second', 'floor'")),      # two of its words: asked, not filed
+                ("Okafor and the cabling", (A, [0], "'cabling', Okafor")),
+                ("Greer: outage window", (I, [], "")),                              # a surname alone is not enough to ask about
+                ("Okafor out next week", (I, [], "")),
+                ("Mail security: You have messages in quarantine", (I, [], "")),
+                ("Portal - (AB12345) Leave Return Notice", (I, [], "")),
+                ("Alert: Updates available for download Type: Software Updates", (I, [], "")),
+                ("[External] Don't miss out on auto insurance savings", (I, [], "")),
+                ("You have late tasks", (I, [], "")),
+                ("Project update", (I, [], "")),
+                ("", (I, [], ""))):
+            self.assertEqual(agent.filing.triage(subject, keys), want, subject)
+
+    def test_a_conversation_already_settled_goes_the_same_way(self):
+        keys = self.keys()
+        topic = agent.filing.topic
+        self.assertEqual(topic("RE: FW:  re[2]: Outage window?"), topic("Outage Window"))
+        self.assertNotEqual(topic("Regarding: Outage window"), topic("Outage window"))
+        filed = {topic("Outage window"): 1, topic("Bldg 1220 outage Saturday"): -1, topic("Gone"): 7}
+        self.assertEqual(agent.filing.triage("RE: Outage window", keys, filed), (agent.filing.FILE, [1], "the same conversation"))
+        self.assertEqual(agent.filing.triage("FW: Bldg 1220 outage Saturday", keys, filed), (agent.filing.IGNORE, [], ""))      # the user said no once
+        self.assertEqual(agent.filing.triage("RE: Gone", keys, filed), (agent.filing.IGNORE, [], ""))                           # its project is no more
+        self.assertEqual(agent.filing.triage("RE:", keys, {"": 0}), (agent.filing.IGNORE, [], ""))
+
     def test_the_log_of_conversations_is_not_matched_on(self):
         P._pf_edit(self.wireless, lambda t: t.append(P._PfTable(P.PF_CHATS, list(P.PF_CHATS_HEADERS), [["2026-12-07", "about ZZ 9000", "memo ZZ-9000.docx", "auto_1"]])) or "")
         self.assertNotIn("zz9000", agent.filing.keys_of("x", P._pf_parse(read(os.path.join(self.wireless, "PROJECT.md")).decode())[2])["refs"])

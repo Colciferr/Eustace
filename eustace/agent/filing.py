@@ -17,7 +17,8 @@ from eustace import agent, security, toolset
 #   - which project an email belongs to, from its subject line alone. Outlook on a managed PC gives a program
 #     the subject and the time, not the sender or the body, so the match is the subject against what each
 #     record knows: its reference numbers (a quote, a work order, a building), the project's name, and the
-#     surnames of its people. An email that fits no project, or two equally, is left under "No project".
+#     surnames of its people. Most mail fits no project and is ignored: Eustace keeps no second inbox. An
+#     email that points to one project is filed there; one that could be either of two is asked about.
 # =====================================================================
 
 MATCH_AT = 3                 # the least score that puts an email with a project
@@ -117,18 +118,19 @@ def keys_of(name: str, tables: list) -> dict:
     return {"refs": refs, "people": sorted(people), "name": _flat(name), "words": words}
 
 
-def match(subject: str, projects: list[dict]) -> tuple[int, str]:
-    """(which of the projects an email with this subject most likely belongs to, why), from each project's
-    keys_of. (-1, "") when none scores MATCH_AT, or two score the same."""
+def _scores(subject: str, projects: list[dict], shared_too: bool = False) -> list[tuple[int, int, str]]:
+    """(score, which project, why) for each project the subject says something of, best first. A key that more
+    than one project has (the building two projects are both in) counts for none of them, unless `shared_too`."""
     flat, words = _flat(subject), set(_WORD_RE.findall(subject.lower()))
     if not flat:
-        return -1, ""
-    shared_refs, shared_words, shared_people = _shared(projects, "refs"), _shared(projects, "words"), _shared(projects, "people")
+        return []
+    none = set()
+    shared_refs, shared_words, shared_people = (none, none, none) if shared_too else (_shared(projects, "refs"), _shared(projects, "words"), _shared(projects, "people"))
     scored = []
     for n, keys in enumerate(projects):
         score, why = 0, []
         for ref, written in keys["refs"].items():
-            if ref in flat and ref not in shared_refs:      # a number two projects share (a building) tells them apart from nothing
+            if ref in flat and ref not in shared_refs:
                 score += REF_SCORE
                 why.append(written)
         if len(keys["name"]) >= 6 and keys["name"] in flat:
@@ -141,12 +143,48 @@ def match(subject: str, projects: list[dict]) -> tuple[int, str]:
         hits = [p for p in keys["people"] if p in words and p not in shared_people]
         score += PERSON_SCORE * len(hits)
         why += [p.capitalize() for p in hits]
-        if score >= MATCH_AT:
+        if score:
             scored.append((score, n, ", ".join(why[:3])))
     scored.sort(key=lambda s: -s[0])
+    return scored
+
+
+def match(subject: str, projects: list[dict]) -> tuple[int, str]:
+    """(which of the projects an email with this subject most likely belongs to, why), from each project's
+    keys_of. (-1, "") when none scores MATCH_AT, or two score the same."""
+    scored = [s for s in _scores(subject, projects) if s[0] >= MATCH_AT]
     if not scored or (len(scored) > 1 and scored[0][0] == scored[1][0]):
         return -1, ""
     return scored[0][1], scored[0][2]
+
+
+FILE, ASK, IGNORE = "file", "ask", "ignore"
+FILE_AT = 4                  # the least score that files an email with nobody asked: a reference number, the project's name, three of its words
+AMONG = 3                    # the most projects one email is filed in, or asked about
+_PREFIX_RE = re.compile(r"^\s*(?:(?:re|fw|fwd|aw|wg)\s*(?:\[\d+\])?\s*:\s*)+", re.I)
+
+
+def topic(subject: str) -> str:
+    """What a conversation is called: the subject line without the RE: and FW: its replies put in front, as
+    compared. Every email of one conversation has the same one."""
+    return _flat(_PREFIX_RE.sub("", subject))
+
+
+def triage(subject: str, projects: list[dict], filed: dict | None = None) -> tuple[str, list[int], str]:
+    """What to do with an email, from its subject line: (FILE, [the projects], why) when it points to a project
+    (to more than one when it names more than one: each then gets it); (ASK, [the projects it could be], why)
+    when it says something of a project and not enough to file unasked (two of its words, or only what projects
+    share, such as a building); (IGNORE, [], "") for everything else, which is most mail. `filed` gives, for the
+    conversations already settled, the project each went to (or -1 for one the user said belongs to none): an
+    email of such a conversation goes the same way."""
+    was = (filed or {}).get(topic(subject)) if topic(subject) else None
+    if was is not None:
+        return (FILE, [was], "the same conversation") if 0 <= was < len(projects) else (IGNORE, [], "")
+    own = [s for s in _scores(subject, projects) if s[0] >= MATCH_AT]
+    if own and own[0][0] >= FILE_AT:
+        return FILE, [n for _, n, _ in own[:AMONG]], own[0][2]
+    could = own or [s for s in _scores(subject, projects, shared_too=True) if s[0] >= FILE_AT]
+    return (ASK, sorted(n for _, n, _ in could[:AMONG]), could[0][2]) if could else (IGNORE, [], "")
 
 
 def _shared(projects: list[dict], kind: str) -> set:
