@@ -352,6 +352,7 @@ class ExamineTests(unittest.TestCase):
                  "_exe_candidates": lambda: ["C:\\bin\\eustace.exe"],
                  "_runs_this_version": lambda argv: self.fail(f"the check started {argv}"),
                  "_whole_program": lambda: whole or _whole(),
+                 "_put_back": lambda: self.fail("the check started pip"),
                  "_url_answers": lambda url, method="HEAD", timeout=20: network.get(url.split("/")[2], ""),
                  "_newest_release": lambda: newest, "_mark": lambda write=False: False, **replaced}
         with _home(**names) as home:
@@ -402,11 +403,54 @@ class ExamineTests(unittest.TestCase):
 
     def test_an_eustace_that_does_not_load_is_said_with_its_last_line_and_what_puts_it_right(self):
         trace = 'Traceback (most recent call last):\n  File "cli.py", line 7\nModuleNotFoundError: No module named \'rich\''
-        found, text, support = self._found(whole={"error": trace})
+        found, text, support = self._found(whole={"error": trace}, _put_back=lambda: "the package index does not answer")
         self.assertIn("[!!] Eustace does not start: ModuleNotFoundError: No module named 'rich'", text)
-        self.assertIn("eustace --update latest  puts it back", text)
+        self.assertIn("[..] A missing part could not be fetched again: the package index does not answer", text)
+        self.assertIn("Install Eustace again with the file or the lines you were first sent", text)
+        self.assertNotIn("puts it back", text)   # "eustace --update latest" said "Already up to date." and changed nothing
         self.assertEqual(support, "")
         self.assertNotIn("The AI service", text)   # which service is only known once Eustace has loaded
+
+    RICH_GONE = 'Traceback (most recent call last):\n  File "cli.py", line 7\nModuleNotFoundError: No module named \'rich\''
+
+    def test_a_missing_library_is_fetched_again_and_the_program_is_looked_at_a_second_time(self):
+        looks, fetched = [{"error": self.RICH_GONE}, _whole()], []
+        found, text, support = self._found(_whole_program=lambda: looks.pop(0), _put_back=lambda: fetched.append(1) or "")
+        self.assertEqual((fetched, looks), ([1], []))
+        self.assertIn("[ok] A part of Eustace was missing and has been put back (ModuleNotFoundError: No module named 'rich').", text)
+        self.assertIn(f"All of Eustace v{core.base.VERSION} loads", text)
+        self.assertEqual([f for f in found if f[0] == "The program" and f[1] == "!!"], [])
+        self.assertEqual(support, "== Eustace ==\nthe support file")
+
+    def test_a_missing_library_for_one_kind_of_work_is_fetched_again_too(self):
+        gone = _whole(parts={"openpyxl": "ModuleNotFoundError: No module named 'openpyxl'"})
+        looks = [gone, _whole()]
+        found, text, _ = self._found(_whole_program=lambda: looks.pop(0), _put_back=lambda: "")
+        self.assertIn("[ok] A part of Eustace was missing and has been put back (openpyxl was missing).", text)
+        self.assertNotIn("will not work", text)
+
+    def test_fetching_that_changes_nothing_is_not_called_a_repair(self):
+        looks = [{"error": self.RICH_GONE}, {"error": self.RICH_GONE}]
+        found, text, _ = self._found(_whole_program=lambda: looks.pop(0), _put_back=lambda: "")
+        self.assertNotIn("put back", text.replace("to put it back", ""))
+        self.assertIn("[!!] Eustace does not start", text)
+
+    def test_a_part_this_pc_refuses_is_never_fetched_again(self):
+        refused = _whole(parts={"pptx": "ImportError: DLL load failed: An Application Control policy has blocked this file."})
+        self._found(whole=refused)   # _put_back fails the test when it is called
+        self._found(whole={"error": "ImportError: DLL load failed while importing _x: blocked this file"})
+
+    def test_pywin32_missing_is_left_alone_because_windows_itself_does_that_work(self):
+        _, text, _ = self._found(whole=_whole(parts={"win32com.client": "ModuleNotFoundError: No module named 'win32com'"}))
+        self.assertIn("go through Windows itself", text)
+
+    def test_an_install_the_installer_made_is_never_changed_with_pip(self):
+        found, text, _ = self._found(whole={"error": self.RICH_GONE}, _installer_record=lambda: {"product": "{X}"},
+                                     _install_source=lambda: ("installer", ""))
+        self.assertIn("Run the Eustace installer again", text)
+
+    def test_a_folder_of_source_code_is_never_changed_with_pip(self):
+        self._found(whole={"error": self.RICH_GONE}, _is_installed=lambda: False)
 
     def test_a_part_this_pc_refuses_to_load_names_the_work_that_is_lost(self):
         why = "ImportError: DLL load failed while importing _win32sysloader: An Application Control policy has blocked this file."
@@ -609,6 +653,89 @@ class FixCommandTests(unittest.TestCase):
         self.assertIn("eustace --fix", handler)
         self.assertIn("install.doctor._rescue_words()", handler)
 
+
+
+class PutBackTests(unittest.TestCase):
+    """What pip is asked for when a library is missing."""
+
+    def _run(self, needs, code=0, said=b"Successfully installed rich-14.0\n", user=False):
+        ran = []
+
+        def run(argv, **kwargs):
+            ran.append((argv, kwargs))
+            return NS(returncode=code, stdout=said)
+        with _home(_in_user_site=lambda: user), mock.patch("importlib.metadata.requires", lambda name: needs), \
+                mock.patch.object(subprocess, "run", run):
+            return install.doctor._put_back(), ran
+
+    def test_pip_gets_what_the_install_says_eustace_needs_and_not_eustace_itself(self):
+        why, ran = self._run(["rich", "textual==8.2.8", "lxml!=6.2.1", 'pytest; extra == "dev"'])
+        self.assertEqual(why, "")
+        self.assertEqual(ran[0][0], [PYTHON, "-P", "-m", "pip", "install", "--disable-pip-version-check",
+                                     "rich", "textual==8.2.8", "lxml!=6.2.1"])
+        self.assertIs(ran[0][1]["stdin"], subprocess.DEVNULL)
+
+    def test_an_install_in_the_accounts_own_folder_stays_there(self):
+        _, ran = self._run(["rich"], user=True)
+        self.assertEqual(ran[0][0][6:], ["--user", "rich"])
+
+    def test_a_pip_that_fails_gives_its_last_line_as_the_reason(self):
+        why, _ = self._run(["rich"], code=1, said=b"Looking in indexes\nERROR: No matching distribution found for rich\n")
+        self.assertEqual(why, "ERROR: No matching distribution found for rich")
+
+    def test_an_install_without_a_record_of_what_it_needs_starts_no_pip(self):
+        why, ran = self._run(None)
+        self.assertEqual((why, ran), ("the install does not say what Eustace needs", []))
+
+
+class StartsWithoutALibraryTests(unittest.TestCase):
+    """The flags that mend, update or remove an install are handled before any library is needed, and a start
+    that cannot load the rest says so in plain words. Each runs in a Python of its own in which one library
+    cannot be imported."""
+    BLOCK = ("import sys\n"
+             "class B:\n"
+             "    def find_spec(self, name, path=None, target=None):\n"
+             "        if name.split('.')[0] == GONE:\n"
+             "            raise ModuleNotFoundError('No module named %r' % GONE, name=GONE)\n"
+             "sys.meta_path.insert(0, B())\n")
+
+    def _start(self, gone, args, installed=True):
+        code = (f"GONE = {gone!r}\n" + self.BLOCK + f"sys.argv = ['eustace'] + {list(args)!r}\n"
+                "import eustace.install.startcmd as s\n"
+                f"s._is_installed = lambda: {installed}\n"
+                "import cli\n")
+        done = subprocess.run([sys.executable, "-c", code], cwd=REPO, stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, timeout=120, env=dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path)))
+        return done.returncode, done.stdout, done.stderr
+
+    def test_the_version_is_said_with_any_one_of_them_missing(self):
+        for gone in ("rich", "dotenv", "truststore"):
+            with self.subTest(gone):
+                self.assertEqual(self._start(gone, ["--version"])[:2], (0, f"Eustace v{core.base.VERSION}\n"))
+
+    def test_a_start_says_what_is_wrong_in_plain_words_and_names_the_check(self):
+        for gone in ("rich", "truststore"):
+            with self.subTest(gone):
+                code, out, err = self._start(gone, [])
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("Eustace cannot start: a part of it is missing", err)
+                self.assertIn(f"No module named '{gone}'", err)
+                self.assertIn('"Fix Eustace" in the Start menu', err)
+                self.assertIn("-P -m eustace --fix", err)
+                self.assertNotIn("Traceback", err)
+
+    def test_the_shortcuts_window_waits_to_be_read(self):
+        waited = []
+        with mock.patch("builtins.input", lambda prompt="": waited.append(prompt)), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(install.doctor._cannot_start(ImportError("x"), wait=True), 1)
+            self.assertEqual(install.doctor._cannot_start(ImportError("x"), wait=False), 1)
+        self.assertEqual(waited, ["\nPress Enter to close this window."])
+
+    def test_a_folder_of_source_code_keeps_its_traceback(self):
+        code, _, err = self._start("rich", [], installed=False)
+        self.assertNotEqual(code, 0)
+        self.assertIn("Traceback", err)
+        self.assertNotIn("Eustace cannot start", err)
 
 if __name__ == "__main__":
     unittest.main()

@@ -28,6 +28,7 @@ if os.name != "nt":   # .cmd files are written in the console's code page, an en
 # program must be one application control lets through wherever Python runs; see the top of this file.
 STARTED = {
     ("eustace/install/doctor.py", "sys.executable"),          # a second Eustace, to see that all of it loads
+    ("eustace/install/doctor.py", "pip"),                     # python -m pip, to fetch a library that is missing
     ("eustace/install/handover.py", "clip"),                  # System32\clip.exe, by full path
     ("eustace/install/startcmd.py", "argv + "),               # eustace.cmd through cmd.exe (see RunsThisVersionTests)
     ("eustace/install/startcmd.py", "shell"),                 # PowerShell, by full path

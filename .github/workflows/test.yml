@@ -258,6 +258,30 @@ jobs:
           if ($says -ne $env:EUSTACE_WANT) { Write-Host "fix.cmd from cmd.exe: $says"; exit 1 }
           $says = (powershell -NoLogo -NoProfile -Command "~\.eustace\fix --version") -join ""
           if ($says -ne $env:EUSTACE_WANT) { Write-Host "~\.eustace\fix from PowerShell: $says"; exit 1 }
+      - name: With a library gone, a start says so in plain words, and the fix file fetches it again
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          # what an update that stopped partway leaves: Eustace is there, something it needs is not
+          & $env:EUSTACE_PY -P -m pip uninstall -y --disable-pip-version-check rich
+          if ($LASTEXITCODE -ne 0) { Write-Host "pip could not remove rich; this step would test nothing."; exit 1 }
+          $start = (cmd /d /c "`"$env:EUSTACE_PY`" -P -m eustace -p hello 2>&1") -join "`n"
+          $start
+          foreach ($want in "Eustace cannot start: a part of it is missing", "No module named 'rich'", "Fix Eustace", "-P -m eustace --fix") {
+            if ($start -notmatch [regex]::Escape($want)) { Write-Host "Missing from what the start said: $want"; exit 1 }
+          }
+          if ($start -match "Traceback") { Write-Host "The start showed a traceback."; exit 1 }
+          $says = (cmd /d /c "`"$env:USERPROFILE\.eustace\fix.cmd`" --version") -join ""
+          if ($says -ne $env:EUSTACE_WANT) { Write-Host "fix.cmd does not answer with rich gone: $says"; exit 1 }
+          $out = (cmd /d /c "`"$env:USERPROFILE\.eustace\fix.cmd`" 2>&1") -join "`n"
+          $out
+          foreach ($want in "A part of Eustace was missing and has been put back", "No module named 'rich'", "All of Eustace v") {
+            if ($out -notmatch [regex]::Escape($want)) { Write-Host "Missing from what the fix file said: $want"; exit 1 }
+          }
+          & $env:EUSTACE_PY -P -c "import rich"
+          if ($LASTEXITCODE -ne 0) { Write-Host "rich is still gone after the check."; exit 1 }
+          $says = (& $env:EUSTACE_PY -P -m eustace --version) -join ""
+          if ($says -ne $env:EUSTACE_WANT) { Write-Host "Eustace does not answer after the check: $says"; exit 1 }
       - name: eustace --uninstall, typed, removes the program and every trace of the start command
         shell: powershell
         working-directory: ${{ runner.temp }}
