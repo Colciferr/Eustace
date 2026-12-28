@@ -666,6 +666,32 @@ jobs:
           if ($out -match "Installing Eustace") { Write-Host "A working install was replaced instead of updated."; exit 1 }
           if ($out -match "\[!!\]") { exit 1 }
           if (-not (Test-Path "$env:USERPROFILE\.eustace\mine.txt")) { Write-Host "A file in the settings folder is gone."; exit 1 }
+      - name: With a copy from plain pip beside it, the block removes that copy and leaves one Eustace
+        # the state of a PC whose owner installed an earlier Eustace with "pip install --user": that copy lives
+        # in Python's own packages, where pipx never looks, and "python -m eustace" would go on starting it
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          $ErrorActionPreference = "Continue"
+          $wheel = (Get-ChildItem "$env:RUNNER_TEMP\wheels\eustace-*.whl" | Select-Object -First 1).FullName
+          python -m pip install --quiet --user --no-deps --disable-pip-version-check $wheel
+          python -P -c "import importlib.metadata as m; print(m.version('eustace'))"
+          if ($LASTEXITCODE -ne 0) { Write-Host "The copy from plain pip did not install, so its removal would not be tested."; exit 1 }
+          $block = Get-Content "$env:GITHUB_WORKSPACE\install-block.ps1" -Raw
+          $out = ($block | powershell -NoLogo -NoProfile -Command - 2>&1 | ForEach-Object { "$_" }) -join "`n"
+          $out
+          if ($out -notmatch "Another copy of Eustace \(v[\d.]+\) is on this PC too") { Write-Host "The block did not see the copy from plain pip."; exit 1 }
+          if ($out -notmatch "That copy is removed") { Write-Host "The block did not remove it."; Get-Content "$env:USERPROFILE\.eustace\install.log" -Tail 40; exit 1 }
+          if ($out -notmatch [regex]::Escape("[ok] $env:EUSTACE_WANT is installed. Starting it...")) { exit 1 }
+          if ($out -notmatch "Next time, start it from the Eustace icon") { Write-Host "Nothing said how to start Eustace next time."; exit 1 }
+          python -P -c "import importlib.metadata as m; m.version('eustace')" 2>$null
+          if ($LASTEXITCODE -eq 0) { Write-Host "The copy from plain pip is still there."; exit 1 }
+          $run = "$env:PIPX_HOME\venvs\eustace\Scripts\python.exe"
+          $says = (& $run -P -m eustace --version) -join ""
+          if ($says -ne $env:EUSTACE_WANT) { Write-Host "The pipx copy no longer answers: $says"; exit 1 }
+          if (-not (Test-Path "$env:USERPROFILE\.eustace\mine.txt")) { Write-Host "A file in the settings folder is gone."; exit 1 }
+          $out = ($block | powershell -NoLogo -NoProfile -Command - 2>&1 | ForEach-Object { "$_" }) -join "`n"
+          if ($out -match "Another copy of Eustace") { Write-Host "A second run still speaks of another copy."; $out; exit 1 }
       - name: Make Install-Eustace.cmd, the same block as one file to double-click
         shell: powershell
         run: |

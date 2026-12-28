@@ -85,7 +85,7 @@ class FileTests(unittest.TestCase):
     def test_the_block_says_again_the_way_it_was_started(self):
         block = _block()
         self.assertIn('$again = "Paste the lines again"', block)
-        self.assertIn('if ($env:EUSTACE_INSTALL_FILE) { $again = "Double-click the install file again"; Remove-Item Env:EUSTACE_INSTALL_FILE }', block)
+        self.assertIn('if ($env:EUSTACE_INSTALL_FILE) { $again = "Double-click the install file again"; $given = "this file"; Remove-Item Env:EUSTACE_INSTALL_FILE }', block)
         # the name is taken away before anything is started, so Eustace and what it runs never see it
         self.assertLess(block.index("Remove-Item Env:EUSTACE_INSTALL_FILE"), block.index("function Say"))
         said = "\n".join(line for line in block.splitlines() if not line.lstrip().startswith("#"))

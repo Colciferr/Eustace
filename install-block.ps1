@@ -4,8 +4,11 @@
   # Install-Eustace.cmd (installer/install_file.py) carries these same lines for a double click and names itself
   # here, so that "again" is said the way this run was started. The name is not passed on to what is started.
   $again = "Paste the lines again"
-  if ($env:EUSTACE_INSTALL_FILE) { $again = "Double-click the install file again"; Remove-Item Env:EUSTACE_INSTALL_FILE }
-  $dir = Join-Path $HOME ".eustace"
+  $given = "these lines"
+  if ($env:EUSTACE_INSTALL_FILE) { $again = "Double-click the install file again"; $given = "this file"; Remove-Item Env:EUSTACE_INSTALL_FILE }
+  # The account's own folder, where Eustace keeps its settings folder. Not $HOME: on a PC with a home drive on
+  # the network Windows PowerShell's $HOME is that drive, and the log would be written where Eustace never looks.
+  $dir = Join-Path $env:USERPROFILE ".eustace"
   $log = Join-Path $dir "install.log"
   New-Item -ItemType Directory -Force $dir | Out-Null
   Set-Content $log ("Eustace install " + (Get-Date -Format s) + ", PowerShell " + $PSVersionTable.PSVersion + ", " + $ExecutionContext.SessionState.LanguageMode)
@@ -14,7 +17,9 @@
     Say "[!!] $text" "Red"
     try { Get-Content $log -Raw | Set-Clipboard; $copied = " It is on your clipboard now: paste it into a message." } catch { }
     Say "     What happened is written in $log.$copied" "Gray"
-    Say "     Send it to the person who gave you these lines." "Gray"
+    Say "     Send it to the person who gave you $given." "Gray"
+    # the clipboard held the pasted lines until now; pasting again would paste the report into PowerShell
+    if ($copied -and $given -eq "these lines") { Say "     To try again, copy the lines again first: your clipboard now holds the report." "Gray" }
   }
   function Python-At($exe, $pre) {
     if (-not (Get-Command $exe -ErrorAction SilentlyContinue)) { return }
@@ -30,6 +35,7 @@
     $found += @(Get-ChildItem "$env:LOCALAPPDATA\Programs\Python\Python3*\python.exe", "$env:LOCALAPPDATA\Python\pythoncore-3*\python.exe",
       "$env:ProgramFiles\Python3*\python.exe" -ErrorAction SilentlyContinue | ForEach-Object { Python-At $_.FullName @() })
     foreach ($p in $found) { Add-Content $log "Python $($p.V) at $($p.P)" }
+    $state.pythons = @($found)
     $found | Where-Object { $_.V -ge [version]"3.11" } | Sort-Object V -Descending | Select-Object -First 1
   }
   function Fetch($url, $file) {
@@ -47,7 +53,7 @@
     $mine = (Get-ItemProperty "HKCU:\Environment" -ErrorAction SilentlyContinue).Path
     if ("$machine$mine") { "$machine;$mine" } else { $env:PATH }
   }
-  $state = @{ blocked = $false }
+  $state = @{ blocked = $false; pythons = @() }
   function Unpack-Python {
     # Python without an installer: python.org publishes each release as a plain archive on nuget.org. Locked-down
     # PCs often refuse the python.org installer ("Bad Image ... 0xc0e90002") yet let the signed python.exe run.
@@ -240,7 +246,23 @@
   if ($version -notmatch "^Eustace v") {
     Give-Up "Eustace was installed but does not start: $version"; return
   }
+  # One Eustace on the PC. A copy installed earlier with plain pip lives in that Python's own packages, not in the
+  # folder pipx keeps, so it was not seen above and is still there: "py -m eustace" would start it, and the two
+  # copies would take the typed word "eustace" from each other at each start. It is removed with pip, which
+  # leaves the settings folder and what the new copy set up alone. A copy that is a developer's folder of source
+  # code (an editable install) is not touched. Asked only now, with the new copy seen to work.
+  foreach ($p in @($state.pythons | Where-Object { $_.V -ge [version]"3.11" } | Sort-Object P -Unique)) {
+    $ask = "import importlib.metadata as m, json; d = m.distribution('eustace'); " +
+      "u = json.loads(d.read_text('direct_url.json') or '{}'); print('' if u.get('dir_info', {}).get('editable') else d.version)"
+    $old = "$(& $p.P -P -c $ask 2>$null | Select-Object -Last 1)".Trim()
+    if ($old -notmatch "^\d+\.\d+") { continue }
+    Say "[..] Another copy of Eustace (v$old) is on this PC too, installed another way. Removing it, so that there is one..." "Yellow"
+    $gone = Run $p.P "-P -m pip uninstall -y --disable-pip-version-check eustace" (Limit 300)
+    if ($gone -eq 0) { Say "[ok] That copy is removed. Your settings are kept." "Green" }
+    else { Say "[..] That copy could not be removed. The new one works; $log says why the other stayed." "Gray" }
+  }
   Say "[ok] $version is installed. Starting it..." "Green"
+  Say "     Next time, start it from the Eustace icon on your Desktop or in the Start menu." "Gray"
   & $run -P -m eustace
 }
 
