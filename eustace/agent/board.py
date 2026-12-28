@@ -187,6 +187,18 @@ def board(day: date | None = None, here: str = "") -> dict:
     return {"day": day, "rows": rows, "no_project": chats.get("", 0), "unread": unread}
 
 
+def _meeting(line: str, today: str) -> str:
+    """One calendar line as Today shows it: no list mark, no bold, today's date left out (every line is today),
+    and "Busy" left out (it is what a meeting is unless the line says otherwise)."""
+    line = agent.projects._cell(line[2:] if line.startswith("- ") else line).replace("**", "")
+    when, mark, rest = line.partition("): ")
+    if not mark or " (" not in when:
+        return line
+    when, _, busy = when.rpartition(" (")
+    when = (when[len(today):].strip() if when.startswith(today) else when).replace("[ALL DAY]", "All day") or "All day"
+    return f"{when}{'' if busy == 'Busy' else f' ({busy})'}: {rest}"
+
+
 def meetings_today() -> list[str] | None:
     """Today's appointments from the user's own Outlook calendar, one line each, or None when they cannot be had:
     Outlook is not running (it is never started for this), its library is missing, or a rule stops the read.
@@ -198,8 +210,9 @@ def meetings_today() -> list[str] | None:
         app = client.GetActiveObject("Outlook.Application")
         folder = app.GetNamespace("MAPI").GetDefaultFolder(toolset.outlook._OL_FOLDER_CALENDAR)
         now = datetime.now()
-        found, _ = toolset.outlook._calendar_events(folder, now.replace(hour=0, minute=0, second=0), now.replace(hour=23, minute=59, second=59), MAX_MEETINGS)
-        return [agent.projects._cell(line[2:] if line.startswith("- ") else line).replace("**", "") for _, line in sorted(found, key=lambda pair: pair[0])]
+        found, _ = toolset.outlook._calendar_events(folder, now.replace(hour=0, minute=0, second=0), now.replace(hour=23, minute=59, second=59), MAX_MEETINGS + 1)
+        lines = [_meeting(line, now.strftime("%Y-%m-%d")) for _, line in sorted(found, key=lambda pair: pair[0])]
+        return lines[:MAX_MEETINGS] + ([f"More than {MAX_MEETINGS} today: Outlook has the rest"] if len(lines) > MAX_MEETINGS else [])
     except Exception:
         return None
 

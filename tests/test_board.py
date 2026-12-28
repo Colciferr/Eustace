@@ -245,7 +245,7 @@ class TodayTests(BoardCase):
         self.addCleanup(setattr, toolset.outlook, "_calendar_events", real_events)
         found = agent.board.meetings_today()
         self.assertEqual(calls[-1], 9)
-        self.assertEqual(found[0], "2026-12-07 09:00 to 2026-12-07 09:30 (Busy): Stand-up")
+        self.assertEqual(found[0], "2026-12-07 09:00 to 2026-12-07 09:30: Stand-up")
         self.assertNotIn("\x1b", found[1])
         saved = core.env.DEV_MODE
         core.env.DEV_MODE = True

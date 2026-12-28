@@ -1068,6 +1068,8 @@ def _msg_by_copying(app, ns, item, path: str) -> None:
         raise RuntimeError("the open Outlook window does not list that email (it is in another folder, in a collapsed group, or under the other of Focused and Other)")
     changes = ctypes.WinDLL("user32").GetClipboardSequenceNumber
     before, text, mark = list(toolset.outlook._com_items(window.Selection)), toolset.desktop._clipboard_text_raw(), changes()
+    if toolset.desktop._clipboard_holds_other(text):
+        raise RuntimeError("the clipboard holds something other than text (a picture, or copied files), which copying the email would replace")
     try:
         window.ClearSelection()
         window.AddToSelection(item)
@@ -1107,7 +1109,7 @@ def _export(app, ns, item, entry_id: str, made: str, unattended: bool) -> tuple[
                 return "", f"the email is larger than {MAX_MSG_BYTES // (1024 * 1024)} MB"
             return name, ""
         except Exception as e:
-            why.append(f"{'Copying it in Outlook' if name == 'copy' else 'Saving it through a new message'}: {str(e).strip() or type(e).__name__}")
+            why.append(f"{'Copying it in Outlook' if name == 'copy' else 'Saving it through a new message'}: {toolset.outlook._plain(e)}")
             try:
                 if os.path.lexists(made):
                     os.remove(made)

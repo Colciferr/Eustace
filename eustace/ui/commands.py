@@ -162,7 +162,7 @@ def _check_mail(quiet: bool) -> None:
             shutil.rmtree(work, ignore_errors=True)
     except Exception as e:
         if not quiet:
-            core.term.console.print(f"  [yellow]Outlook could not be checked: {_shown(e)}[/yellow]")
+            core.term.console.print(f"  [yellow]Outlook could not be checked: {_shown(toolset.outlook._plain(e))}[/yellow]")
         return
     finally:
         if not quiet:
@@ -1159,7 +1159,7 @@ def _cmd_drafts(state: dict, arg: str) -> None:
         ui.status._show_status_line("Reading the Outlook drafts...")
         try:
             _, ns = toolset.outlook._get_outlook_ns()
-            mail, _ = toolset.outlook._recent_mail(toolset.mailsetup._mail_folder(ns, "Drafts"), DRAFTS_SHOWN)
+            mail, _ = toolset.outlook._recent_mail(toolset.mailsetup._mail_folder(ns, "Drafts"), DRAFTS_SHOWN, by="LastModificationTime")
         except Exception as e:
             core.term.console.print(f"  [yellow]The drafts could not be read: {_shown(e)}[/yellow]")
             return None
@@ -1183,7 +1183,7 @@ def _cmd_drafts(state: dict, arg: str) -> None:
             _, ns = toolset.outlook._get_outlook_ns()
             ns.GetItemFromID(m["entry_id"]).Display()
         except Exception as e:
-            core.term.console.print(f"  [yellow]The draft could not be opened: {_shown(e)}[/yellow] [dim](/drafts lists them again)[/dim]")
+            core.term.console.print(f"  [yellow]The draft could not be opened: {_shown(toolset.outlook._plain(e))}[/yellow] [dim](/drafts lists them again)[/dim]")
             return None
         core.term.console.print(f"  [green]✓[/green] Opened in Outlook: {_shown(agent.projects._cell(m['subject']))} [dim](sending it is yours to do there)[/dim]")
         return None

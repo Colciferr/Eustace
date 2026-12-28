@@ -648,7 +648,7 @@ class MailScreenTests(WholeSittingTests):
 
         class Item:
             def __init__(self, n, received, subject, unread):
-                self.Subject, self.ReceivedTime, self.UnRead, self.EntryID = subject, received, unread, f"{n:02d}" + "AB" * 20
+                self.Subject, self.ReceivedTime, self.LastModificationTime, self.UnRead, self.EntryID = subject, received, received, unread, f"{n:02d}" + "AB" * 20
                 self.MessageClass, self.Categories = "IPM.Note", ""
 
             def __getattr__(self, name):      # the sender and the body are what a managed Outlook stops and asks about
