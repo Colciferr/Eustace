@@ -59,7 +59,20 @@ TOOL_GROUPS: dict[str, dict] = {
         "tools": ("chart",),
         "words": (r"charts?|graphs?|plots?|pie|gantt|timelines?|visuali[sz]\w+|trends?|break ?downs?|compar(e|es|ed|ing|isons?)|versus|vs|"
                   r"costs?|spend(ing)?|totals?|percent(ages?)?|how (many|much)|stat(s|istics)|metrics|over time|"
-                  r"per (day|week|month|quarter|year)",),
+                  r"per (day|week|month|quarter|year)|"
+                  # What a project manager asks without naming a picture: money against a plan, a ranking, a spread,
+                  # something moving. A file's name is not a question about its numbers, so "budget.xlsx" is left to
+                  # the documents group (the chart tool comes once the file is read), and each word is held to the
+                  # sense that is about amounts ("draw up a list" and "the faster the better" are not).
+                  r"(budgets?|forecasts?|actuals?|variances?|averages?|roadmaps?|dashboards?|histograms?|distributions?)(?!\.\w)|"
+                  r"burn(s|ed|ing)?(?![- ]in)|burn(down|up)|draw ?downs?|drawn down|earned value|cash ?flow|money|headcount|"
+                  r"(by|per) (owner|vendor|contractor|subcontractor|crew|trade|area|phase|step|package)|by (month|week|quarter|year)|"
+                  r"rank(s|ed|ing)?|share of|side by side|cheapest|(most|least) expensive|top (\d+|three|five|ten)|"
+                  r"(has|have|had|with) the (most|fewest|least)|correlat\w+|relationship between|"
+                  r"(grow|shrink|slipp?|climb|ris|dropp?)ing|falling(?! object)|(slower|faster) than|getting (slower|faster|worse|better|longer)|"
+                  r"taking longer|(furthest|farthest|most) behind|stack(s|ed)? up|"
+                  r"ahead or behind|against (the |our )?(plan|baseline|target|estimate)|(used|spent|billed|charged) against|"
+                  r"draw(?! up)|picture of|how late|show (me |us )?the schedule",),
         "after": ("project_status", "scratchpad"),
         "after_reading": (".xlsx", ".xlsm", ".xls", ".csv", ".tsv"),
     },
