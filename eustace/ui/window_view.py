@@ -213,7 +213,8 @@ def home_data() -> dict:
     """Today and the projects board (eustace/agent/board.py), read on this PC at no cost. Meetings are left
     out: Outlook is asked on the session's thread only."""
     here = os.getcwd()
-    return {"today": agent.board.today(meetings=False), "board": agent.board.board(here=here), "greeting": ui.startscreen._greeting()}
+    return {"today": agent.board.today(meetings=False), "board": agent.board.board(here=here), "ahead": agent.board.ahead(),
+            "greeting": ui.startscreen._greeting()}
 
 
 def project_data(number: int) -> dict | None:
@@ -228,6 +229,61 @@ def project_data(number: int) -> dict | None:
              for n, item in page["chats"]]
     return {"number": number, "name": page["name"], "folder": page["folder"], "set_up": True, "day": page["day"], "old_name": page["old_name"],
             "digest": page["digest"], "chats": chats, "next_date": page["next_date"]}
+
+
+# What a saved rule lets Eustace do without asking, in words, by the rule's first word (a tool's name, or "read").
+RULE_WORDS = {security.permissions.READ_RULE_NAME: "Read files", "write_file": "Save files", "edit_file": "Change files", "write_docx": "Write Word documents",
+              "fill_docx_template": "Fill in Word templates", "update_excel": "Change Excel workbooks", "insert_tracker_row": "Add rows to trackers",
+              "update_tracker_row": "Update rows of trackers", "update_project": "Update project records", "write_pptx": "Write PowerPoint files",
+              "edit_pptx": "Change PowerPoint files", "emails_to_pdf": "Save emails as PDF", "print_email_to_pdf": "Save emails as PDF",
+              "chart": "Save charts"}
+
+
+def rule_data(n: int, rule: str) -> dict:
+    """One saved rule for the Settings screen: its number for /permissions remove, the rule as saved, whether it
+    is one Eustace follows, and what it covers in words: "kind" ("folder", "file", "command", or "other" for a rule
+    of a tool this screen has no words for), "what" (what
+    Eustace may do), "target" (the folder, the file or the command) and "under" (a folder rule covers the
+    folders in it; a command rule that ends in * covers every command that starts that way)."""
+    clean = security.paths._visible_controls
+    found = security.permissions._RULE_RE.match(rule)
+    out = {"n": n, "rule": clean(rule), "valid": bool(found), "kind": "", "what": "", "target": "", "under": False}
+    if not found:
+        return out
+    name, target = found.groups()
+    target = target.strip()
+    if name == "run_powershell":
+        under = target.endswith("*")
+        return {**out, "kind": "command", "what": "Commands that start with" if under else "This command",
+                "target": clean(target[:-1].rstrip() if under else target), "under": under}
+    if name != security.permissions.READ_RULE_NAME and name not in RULE_WORDS:
+        return {**out, "kind": "other", "target": clean(rule)}       # a tool this screen has no words for: the rule as it is saved
+    under = target.replace("\\", "/").endswith("/**")
+    place = (target[:-3] if under else target).replace("/", os.sep)
+    try:
+        place = security.checkpoints._friendly_folder(os.path.expanduser(place))
+    except Exception:
+        pass
+    return {**out, "kind": "folder" if under else "file", "what": RULE_WORDS[name], "target": clean(place), "under": under}
+
+
+# What Eustace does for a request, and the kind of permission it takes (security/permissions.py). None: nothing
+# is asked. "": it is asked every time, in every mode.
+ASKED_ABOUT = (("Read files in the folder it is working in", None), ("Read files in other folders", "read_outside"),
+               ("Save or change files", "write"), ("Run commands that only look things up", "shell"), ("Run any other command", ""),
+               ("Read email and the calendar, write draft emails", "outlook"), ("Use the clipboard, open a file in its program, search the web", "web_search"))
+
+
+def asks_data() -> list[dict]:
+    """For the Settings screen: each thing Eustace may do, and whether it asks first as things stand now. Auto mode
+    covers only the kinds in AUTO_KINDS that are not in NEVER_AUTOMATIC_KINDS; a saved rule covers single folders
+    and commands of those kinds, which the screen lists beside this."""
+    perms = security.permissions
+    auto = perms.PERMISSION_MODE == "auto" and not perms.ELEVATED
+    def goes(kind) -> bool:
+        return kind is None or (bool(kind) and auto and kind in perms.AUTO_KINDS and kind not in perms.NEVER_AUTOMATIC_KINDS)
+    return [{"what": what, "asks": not goes(kind), "rules": bool(kind) and not goes(kind) and kind in perms.AUTO_KINDS and kind not in perms.NEVER_AUTOMATIC_KINDS}
+            for what, kind in ASKED_ABOUT]
 
 
 def settings_data() -> dict:
@@ -248,7 +304,8 @@ def settings_data() -> dict:
             "credits": service.limits.credits_label() or "", "api": service.limits.api_label(),
             "auto": security.permissions.PERMISSION_MODE == "auto", "elevated": bool(security.permissions.ELEVATED),
             "session": sorted(clean(str(t)) for t in getattr(security.paths.APPROVAL_HANDLER, "approved_tools", ())),
-            "rules": [{"n": n, "rule": clean(rule), "valid": bool(security.permissions._RULE_RE.match(rule))} for n, rule in enumerate(rules, start=1)],
+            "rules": [rule_data(n, rule) for n, rule in enumerate(rules, start=1)],
+            "asks": asks_data(),
             "config": core.env.CONFIG_PATH, "view": ui.view._view_asked() or "window",
             "update": install.update.NOTICE["version"], "update_check": install.update._update_check_wanted(),
             "animation": _animation_wanted()}
@@ -1526,10 +1583,10 @@ PAGE = r"""<!doctype html>
 <link rel="icon" href="data:image/x-icon;base64,__ICON__">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
-:root{--ground:#161618;--panel:#1f1f23;--raised:#26262b;--line:#3a3a41;--text:#d2d2d6;--strong:#ebebee;--dim:#93939b;
---blue:#74b4e4;--cyan:#6fc2cf;--green:#84c98e;--yellow:#dcc472;--red:#e88484;--magenta:#c9a0dc;--on-blue:#10202c;color-scheme:dark}
+:root{--ground:#1e2024;--panel:#272a2f;--raised:#30333a;--line:#3b3f47;--text:#c8cad1;--strong:#e6e7eb;--dim:#989ba6;--quiet:#737884;
+--blue:#7fb2dc;--cyan:#79bcc6;--green:#8cc496;--yellow:#d6c07a;--red:#e08c8c;--magenta:#c3a3d4;--on-blue:#12212d;color-scheme:dark}
 @media (prefers-color-scheme:light){:root{--ground:#f7f6f3;--panel:#eceae4;--raised:#ffffff;--line:#cdcac2;--text:#33333a;--strong:#111114;
---dim:#6b6b74;--blue:#1d6fb3;--cyan:#0f7684;--green:#2f7d3b;--yellow:#8a6a00;--red:#c0392b;--magenta:#7d4e9e;--on-blue:#ffffff;color-scheme:light}}
+--dim:#6b6b74;--quiet:#8b8a92;--blue:#1d6fb3;--cyan:#0f7684;--green:#2f7d3b;--yellow:#8a6a00;--red:#c0392b;--magenta:#7d4e9e;--on-blue:#ffffff;color-scheme:light}}
 *{box-sizing:border-box}
 html,body{height:100%;margin:0}
 body{background:var(--ground);color:var(--text);font:15px/1.5 "Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,sans-serif;
@@ -1770,6 +1827,107 @@ button.row:hover{background:var(--raised);border-color:var(--line)}
 .blank p{margin:0 0 14px;color:var(--dim)}
 .proj .go{visibility:hidden;font-size:13px;padding:1px 10px;grid-row:1 / 3;grid-column:4;align-self:center}
 .proj:hover .go,.proj:focus-within .go{visibility:visible}
+.dash{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,6fr);gap:16px;margin-bottom:16px}
+@media (max-width:900px){.dash{grid-template-columns:1fr}}
+.card{border:1px solid var(--line);border-radius:14px;background:var(--panel);padding:16px 18px;min-width:0}
+.card>h2{margin:0 0 10px;font-size:13px;font-weight:600;color:var(--dim);letter-spacing:.06em;text-transform:uppercase;display:flex;gap:12px;align-items:baseline}
+.card>h2 span{margin-left:auto;font-weight:400;letter-spacing:0;text-transform:none;display:flex;gap:14px;flex-wrap:wrap;justify-content:flex-end}
+.first{display:flex;flex-direction:column;border-color:color-mix(in srgb,var(--blue) 45%,var(--line));background:color-mix(in srgb,var(--blue) 7%,var(--panel))}
+.first.late{border-color:color-mix(in srgb,var(--red) 45%,var(--line));background:color-mix(in srgb,var(--red) 7%,var(--panel))}
+.first .task{font-size:22px;line-height:1.25;font-weight:600;color:var(--strong);margin:2px 0 8px;overflow-wrap:anywhere}
+.first .meta{color:var(--text);display:flex;gap:6px 10px;flex-wrap:wrap;align-items:center;margin-bottom:14px}
+.first .meta span+span::before{content:"\00b7";margin-right:10px;color:var(--dim)}
+.tag{display:inline-flex;align-items:center;gap:6px;font-size:13px;font-weight:600;border-radius:999px;padding:1px 10px;white-space:nowrap;color:var(--strong);
+background:color-mix(in srgb,var(--c,var(--quiet)) 22%,transparent);border:1px solid color-mix(in srgb,var(--c,var(--quiet)) 55%,transparent)}
+.tag::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--c,var(--quiet))}
+.tag.late{--c:var(--red)}.tag.soon{--c:var(--yellow)}.tag.fine{--c:var(--green)}.tag.next{--c:var(--blue)}
+.first .acts{display:flex;gap:8px;margin-bottom:14px}
+.then{margin-top:auto;border-top:1px solid color-mix(in srgb,var(--line) 70%,transparent);padding-top:8px}
+.then h4{margin:0 0 2px;font-size:13px;font-weight:600;color:var(--dim)}
+.then button{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;width:100%;text-align:left;border:0;border-radius:6px;padding:3px 6px;margin:0 -6px;width:calc(100% + 12px)}
+.then button span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.then button small{color:var(--dim);font-size:13px;white-space:nowrap}
+.tiles{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-bottom:14px}
+.tile{display:block;text-align:left;border:1px solid var(--line);border-radius:10px;background:var(--ground);padding:8px 12px;min-width:0}
+.tile b{display:flex;align-items:center;gap:8px;font-size:28px;line-height:1.15;font-weight:600;color:var(--strong)}
+.tile b i{width:8px;height:8px;border-radius:50%;background:var(--c,transparent);flex:none}
+.tile span{display:block;color:var(--dim);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tile.none b{color:var(--dim);font-weight:400}
+.tile.on{border-color:var(--blue)}
+.key{display:inline-flex;align-items:center;gap:6px;color:var(--dim);font-size:13px;white-space:nowrap}
+.key i{width:10px;height:10px;border-radius:3px;background:var(--c);flex:none}
+.cols14{display:grid;grid-template-columns:repeat(var(--n,14),minmax(0,1fr));align-items:end;height:112px;border-bottom:1px solid var(--line)}
+.col14{display:flex;flex-direction:column;align-items:center;justify-content:flex-end;gap:2px;height:100%;min-width:0;cursor:default}
+.col14 em{font-style:normal;font-size:12px;color:var(--text);line-height:1.2;font-variant-numeric:tabular-nums}
+.col14 i{display:block;width:min(24px,62%);background:var(--c)}
+.col14 i:first-of-type{border-radius:4px 4px 0 0}
+.col14:hover i{filter:brightness(1.15)}
+.days14{display:grid;grid-template-columns:repeat(var(--n,14),minmax(0,1fr));margin-top:4px;font-size:12px;color:var(--dim);text-align:center;line-height:1.3;font-variant-numeric:tabular-nums}
+.days14 div.off{opacity:.55}
+.days14 div.now{color:var(--strong);font-weight:600}
+.days14 small{display:block;font-size:11px}
+.chartnone{color:var(--dim);font-size:13px;margin-top:8px}
+.plan{margin-bottom:16px;padding-bottom:8px}
+.planrow{display:grid;grid-template-columns:300px minmax(0,1fr);gap:0 16px;align-items:center;border-top:1px solid color-mix(in srgb,var(--line) 70%,transparent);padding:7px 0;cursor:pointer;position:relative}
+.planrow:hover{background:color-mix(in srgb,var(--raised) 60%,transparent)}
+.planhead{display:grid;grid-template-columns:300px minmax(0,1fr);gap:0 16px;font-size:12px;color:var(--dim)}
+.planname{min-width:0}
+.planname .l1{display:flex;align-items:center;gap:0;min-width:0}
+.planname .name{color:var(--strong);font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.planname .more{color:var(--dim);font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding-left:18px}
+.planname .count{margin:0 6px 0 0}
+.track{position:relative;min-width:0}
+.track .lane{position:relative;height:10px;margin:2px 0}
+.track .none{color:var(--dim);font-size:13px;display:flex;gap:10px;align-items:center}
+.track .none button{padding:1px 10px;font-size:13px}
+.bar{position:absolute;top:0;height:10px;border-radius:3px;background:var(--quiet);min-width:6px;box-shadow:0 0 0 1px var(--panel)}
+.bar.now{background:var(--blue)}.bar.planned{background:color-mix(in srgb,var(--blue) 55%,var(--panel))}.bar.late{background:var(--red)}
+.bar.over{background:repeating-linear-gradient(135deg,color-mix(in srgb,var(--red) 55%,var(--panel)) 0 3px,color-mix(in srgb,var(--red) 22%,var(--panel)) 3px 6px);border-radius:0 3px 3px 0;min-width:0;box-shadow:none}
+.bar:hover{filter:brightness(1.2)}
+.axis{position:relative;height:18px}
+.axis span{position:absolute;top:0;white-space:nowrap;padding-left:5px;border-left:1px solid var(--line);height:18px}
+.axis span.today{border-left:0;padding:0 6px;transform:translateX(-50%);color:var(--strong);font-weight:600;background:var(--panel);z-index:1}
+.grid,.todayline{position:absolute;top:0;bottom:0;width:0;border-left:1px solid color-mix(in srgb,var(--line) 70%,transparent);pointer-events:none}
+.todayline{border-left:1.5px dashed var(--dim)}
+.planbody{position:relative}
+.planlines{position:absolute;left:316px;right:0;top:0;bottom:0;pointer-events:none}
+.planrow .go{position:absolute;right:6px;top:50%;transform:translateY(-50%);visibility:hidden;font-size:13px;padding:1px 10px;background:var(--raised);z-index:2}
+.planrow:hover .go,.planrow:focus-within .go{visibility:visible}
+@media (max-width:900px){.planrow,.planhead{grid-template-columns:200px minmax(0,1fr)}.planlines{left:216px}}
+.tabs{display:flex;gap:4px;flex-wrap:wrap;margin:-2px 0 8px}
+.tabs button{border-color:transparent;border-radius:999px;padding:2px 12px;color:var(--dim)}
+.tabs button small{margin-left:6px;color:var(--dim)}
+.tabs button.on{background:var(--raised);border-color:var(--line);color:var(--strong);font-weight:600}
+.card .row{padding-left:0;padding-right:0;border-top-color:color-mix(in srgb,var(--line) 70%,transparent)}
+.card button.row:hover{background:color-mix(in srgb,var(--raised) 60%,transparent)}
+.card .showall{padding-left:0}
+.card .empty{padding:10px 0}
+#tip{position:fixed;z-index:20;display:none;max-width:320px;background:var(--raised);border:1px solid var(--line);border-radius:8px;padding:6px 10px;font-size:13px;color:var(--text);
+box-shadow:0 6px 24px rgba(0,0,0,.3);pointer-events:none;white-space:pre-line}
+#tip b{display:block;color:var(--strong);font-weight:600}
+.asks{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:0}
+.asks>div{padding:7px 14px;border-top:1px solid var(--line)}
+.asks>div:nth-child(-n+2){border-top:0}
+.asks .say{display:flex;justify-content:flex-end;align-items:center}
+.asks small{display:block;color:var(--dim);font-size:13px}
+.mode{display:grid;grid-template-columns:1fr 1fr;gap:10px;padding:12px 14px}
+.mode button{text-align:left;padding:10px 12px;border-radius:10px;white-space:normal;display:flex;flex-direction:column;justify-content:flex-start}
+.mode button b{display:flex;align-items:center;gap:8px;color:var(--strong);font-weight:600}
+.mode button b::before{content:"";width:12px;height:12px;border-radius:50%;border:1.5px solid var(--dim);flex:none}
+.mode button[aria-checked=true]{border-color:var(--blue);background:color-mix(in srgb,var(--blue) 10%,transparent)}
+.mode button[aria-checked=true] b::before{border-color:var(--blue);background:radial-gradient(var(--blue) 0 45%,transparent 50%)}
+.mode button span{display:block;color:var(--dim);font-size:13px;margin-top:2px}
+.place{padding:10px 14px;border-top:1px solid var(--line)}
+.group h3+.place{border-top:0}
+.place .where{display:flex;gap:8px;align-items:baseline;color:var(--strong);font-weight:600;overflow-wrap:anywhere}
+.place .where small{color:var(--dim);font-weight:400;font-size:13px;white-space:nowrap}
+.place .may{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+.may span{display:inline-flex;align-items:center;gap:2px;border:1px solid var(--line);border-radius:999px;padding:0 2px 0 10px;font-size:13px;background:var(--ground)}
+.may span button{border:0;border-radius:50%;width:20px;height:20px;padding:0;line-height:1;color:var(--dim);font-size:15px}
+.may span button:hover{color:var(--strong);background:var(--raised)}
+.cmdrow{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:12px;align-items:center}
+.cmdrow code{display:block;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--strong);background:var(--ground);border:1px solid var(--line);border-radius:6px;padding:3px 8px;margin-top:3px;max-height:4.6em;overflow:hidden}
+.cmdrow button{padding:2px 10px;font-size:13px}
 .seg{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
 .seg button{border:0;border-radius:0;padding:5px 12px}
 .seg button.on{background:var(--raised);color:var(--strong);font-weight:600}
@@ -2067,6 +2225,7 @@ max-height:260px;overflow-y:auto;box-shadow:0 6px 24px rgba(0,0,0,.35);z-index:5
   <div id="panel"></div>
 </div></div>
 <div id="toast" role="status" aria-live="polite"></div>
+<div id="tip" role="tooltip"></div>
 <div id="over"><div><h2>Eustace has closed</h2><p>Your conversation is saved. You can close this window.</p></div></div>
 <div id="hello" aria-hidden="true"><canvas></canvas></div>
 <pre id="ruler" class="mono">0000000000</pre>
@@ -2505,6 +2664,16 @@ matchMedia("(prefers-color-scheme: light)").addEventListener("change", redraw);
 redraw();
 { const kind = document.documentElement.dataset.hello; if ((kind === "full" || kind === "name") && !still.matches) hello(kind); }
 
+// A mark of a chart says what it is when the pointer is on it: data-tip, its first line in bold.
+document.addEventListener("mousemove", e => {
+  const mark = e.target.closest && e.target.closest("[data-tip]"), tip = $("tip");
+  if (!mark) { tip.style.display = "none"; return; }
+  if (tip.dataset.of !== mark.dataset.tip) { const [first, ...rest] = mark.dataset.tip.split("\n"); tip.textContent = ""; tip.appendChild(el("b", "", first)); tip.appendChild(document.createTextNode(rest.join("\n"))); tip.dataset.of = mark.dataset.tip; }
+  tip.style.display = "block";
+  const w = tip.offsetWidth, h = tip.offsetHeight;
+  tip.style.left = Math.max(8, Math.min(innerWidth - w - 8, e.clientX + 14)) + "px"; tip.style.top = (e.clientY + 18 + h > innerHeight ? e.clientY - h - 10 : e.clientY + 18) + "px";
+});
+document.addEventListener("scroll", () => { $("tip").style.display = "none"; }, true);
 // ---- home: today, the projects, one project. Everything from a record is put in as text, never as HTML ----
 let homeAt = null;   // null: the lists; a number: that project's page
 const openGroups = new Set();   // the groups of Home shown whole ("Show all")
@@ -2550,24 +2719,168 @@ function owner(item) {   // whose move it is, in one form: "Yours" or "Waiting o
   who = who.replace(/^waiting on\s+/i, "");
   return "Waiting on " + who;
 }
-function projectRow(p) {
-  const row = el("div", "row proj"); row.dataset.project = p.number; row.setAttribute("role", "button"); row.tabIndex = 0;
-  row.appendChild(el("span", "dot " + (p.set_up && !p.error ? p.flag || "" : "")));
-  const name = el("span", "name"); name.appendChild(el("span", "", p.name)); if (p.here) name.appendChild(el("span", "here", "Open now"));
-  row.appendChild(name);
-  const right = el("span", "when");
-  if (p.set_up && !p.error) {   // two counts at most: what is late, and what is waiting to be filed
-    if (p.overdue) right.appendChild(el("span", "count late", p.overdue + " late"));
-    if (p.unfiled) right.appendChild(el("span", "count", p.unfiled + " to file"));
+// ---- Home is a dashboard: the one thing to start with, the counts, what the next two weeks hold, and every
+// project's schedule on one time line. The lists it is made from are under it.
+let dueTab = "";   // the list shown under the charts: "" is the first that has anything
+const DAY = 86400000, dayNo = text => Math.round(Date.parse(String(text).slice(0, 10) + "T00:00:00Z") / DAY), dayText = n => new Date(n * DAY).toISOString().slice(0, 10);
+function tag(kind, text) { return el("span", "tag " + kind, text); }
+function key(color, text) { const k = el("span", "key"); const i = el("i"); i.style.setProperty("--c", color); k.appendChild(i); k.appendChild(document.createTextNode(text)); return k; }
+function said(item, kind) { return kind === "overdue" ? days(item.days) + " late" : kind === "waiting" ? "Waiting " + days(item.days) : kind === "due_today" ? "Due today" : "Due " + day(item.date); }
+function firstThings(lists) {
+  // what to start with: the user's own work before what waits on someone else, the latest of it first
+  const all = [["overdue", lists.overdue], ["due_today", lists.due_today], ["week", lists.week]], out = [];
+  for (const mine of [true, false]) for (const [kind, items] of all) for (const item of items) if (!!item.mine === mine && (mine || kind !== "week")) out.push([kind, item]);
+  for (const item of lists.week) if (!item.mine) out.push(["week", item]);
+  return out;
+}
+function firstCard(lists) {
+  const things = firstThings(lists), card = el("div", "card first");
+  card.appendChild(el("h2", "", "Start here"));
+  if (!things.length) {
+    card.appendChild(el("div", "task", "Nothing is due this week"));
+    const meta = el("div", "meta"); meta.appendChild(tag("fine", "All clear")); meta.appendChild(el("span", "", "Nothing is overdue, and nothing is due in the next 7 days.")); card.appendChild(meta);
+    return card;
   }
-  if (p.date) right.appendChild(el("span", "next", "Next " + day(p.date[0]).replace(/^Today/, "today")));
-  row.appendChild(right);
-  const go = el("button", "go", p.set_up ? "Open project" : "Set up");
-  go.dataset.command = "/project " + p.number; if (!p.set_up) go.dataset.then = "/project setup";
-  row.appendChild(go);
-  const more = !p.set_up ? "Not set up yet" : p.error ? p.error : p.next ? p.next.task : p.open ? p.open + " open" : "Nothing open";
-  row.appendChild(el("span", "more", more + (p.as_of ? "  \u00b7  as of " + day(p.as_of) : "")));
-  return row;
+  const [kind, item] = things[0];
+  if (kind === "overdue") card.classList.add("late");
+  card.appendChild(el("div", "task", item.task || item.what));
+  const meta = el("div", "meta");
+  meta.appendChild(tag(kind === "overdue" ? "late" : kind === "due_today" ? "soon" : "next", said(item, kind)));
+  meta.appendChild(el("span", "", item.project)); if (item.who) meta.appendChild(el("span", "", owner(item)));
+  if (item.codes && item.codes.length) meta.appendChild(el("span", "", item.codes.join(", ")));
+  card.appendChild(meta);
+  const acts = el("div", "acts"), open = el("button", "main", "Open project"); open.dataset.command = "/project " + item.number;
+  open.title = "Work in this project: the conversation moves to its folder";
+  const see = el("button", "", "See the project"); see.dataset.project = item.number;
+  acts.appendChild(open); acts.appendChild(see); card.appendChild(acts);
+  if (things.length > 1) {
+    const then = el("div", "then"); then.appendChild(el("h4", "", "Then"));
+    for (const [k, i] of things.slice(1, 3)) {
+      const b = el("button"); b.dataset.project = i.number; b.appendChild(el("span", "", i.task || i.what)); b.appendChild(el("small", "", said(i, k) + "  \u00b7  " + (i.mine ? "Yours" : i.project))); then.appendChild(b);
+    }
+    card.appendChild(then);
+  }
+  return card;
+}
+const DUE_TABS = [["overdue", "Overdue", "var(--red)", "Overdue"], ["due_today", "Due today", "var(--yellow)", "Due today"], ["week", "Next 7 days", "", "Next 7 days"], ["waiting", "Waiting on others", "", "Long waits"]];
+function aheadCard(lists, ahead) {
+  const card = el("div", "card"), tiles = el("div", "tiles");
+  for (const [name, title, color, label] of DUE_TABS) {
+    const n = lists[name].length, t = el("button", "tile" + (n ? "" : " none")); t.dataset.due = name; t.title = title;
+    const b = el("b"); if (n && color) { const i = el("i"); i.style.setProperty("--c", color); b.appendChild(i); } b.appendChild(document.createTextNode(String(n)));
+    t.appendChild(b); t.appendChild(el("span", "", label)); tiles.appendChild(t);
+  }
+  card.appendChild(tiles);
+  const h = el("h2", "", "Due in the next " + ahead.days.length + " days"), keys = el("span");
+  keys.appendChild(key("var(--blue)", "Yours")); keys.appendChild(key("var(--quiet)", "Waiting on others")); h.appendChild(keys); card.appendChild(h);
+  const most = Math.max(1, ...ahead.days.map(d => d.mine + d.others)), unit = Math.min(22, 84 / most);
+  const cols = el("div", "cols14"), names = el("div", "days14"); cols.style.setProperty("--n", ahead.days.length); names.style.setProperty("--n", ahead.days.length);
+  cols.setAttribute("role", "img");
+  const spoken = [];
+  ahead.days.forEach((d, n) => {
+    const date = new Date(d.date + "T12:00:00"), total = d.mine + d.others, col = el("div", "col14"), off = [0, 6].includes(date.getDay());
+    const full = date.toLocaleDateString(undefined, {weekday: "long", month: "long", day: "numeric"});
+    col.dataset.tip = (n ? full : "Today, " + full) + "\n" + (total ? [d.mine ? d.mine + " yours" : "", d.others ? d.others + " waiting on others" : ""].filter(Boolean).join(", ") : "Nothing due");
+    if (total) { col.appendChild(el("em", "", String(total))); spoken.push(full + ": " + total); }
+    for (const [count, color] of [[d.others, "var(--quiet)"], [d.mine, "var(--blue)"]]) if (count) { const bar = el("i"); bar.style.height = Math.max(4, count * unit - 2) + "px"; bar.style.setProperty("--c", color); col.appendChild(bar); }
+    cols.appendChild(col);
+    const name = el("div", (off ? "off" : "") + (n ? "" : " now"), n ? date.toLocaleDateString(undefined, {weekday: "short"}).slice(0, 2) : "Today"); name.appendChild(el("small", "", String(date.getDate()))); names.appendChild(name);
+  });
+  cols.setAttribute("aria-label", "Things due on each of the next " + ahead.days.length + " days. " + (spoken.join("; ") || "Nothing is due."));
+  card.appendChild(cols); card.appendChild(names);
+  if (!spoken.length) card.appendChild(el("div", "chartnone", "Nothing is due in the next " + ahead.days.length + " days."));
+  return card;
+}
+function lanes(steps) {   // steps that run at the same time go on rows of their own, three at most
+  const rows = [];
+  for (const step of steps.slice().sort((a, b) => a.from - b.from)) {
+    let row = rows.find(r => r[r.length - 1].to < step.from);
+    if (!row) { if (rows.length < 3) { row = []; rows.push(row); } else row = rows.reduce((a, b) => a[a.length - 1].to <= b[b.length - 1].to ? a : b); }
+    row.push(step);
+  }
+  return rows;
+}
+function planCard(rows, plans, today) {
+  const card = el("div", "card plan"), now = dayNo(today), of = new Map(plans.map(p => [p.number, p]));
+  const h = el("h2", "", "Projects"), keys = el("span");
+  const steps = plans.flatMap(p => p.steps.map(s => Object.assign({}, s, {from: dayNo(s.start), to: Math.max(dayNo(s.end), dayNo(s.start))})));
+  if (steps.length) for (const [c, t] of [["var(--quiet)", "Done"], ["var(--blue)", "Under way"], ["color-mix(in srgb,var(--blue) 55%,var(--panel))", "To come"], ["var(--red)", "Late"]]) keys.appendChild(key(c, t));
+  h.appendChild(keys); card.appendChild(h);
+  // the time line: from six weeks back, or the first step if that is later, to the last step (at least four weeks on, at most six months)
+  const first = Math.max(Math.min(now - 14, ...steps.map(s => s.from)), now - 42), last = Math.min(Math.max(now + 28, ...steps.map(s => s.to + 1)), now + 183) + 3, span = last - first;
+  const at = n => Math.max(0, Math.min(100, (n - first) / span * 100));
+  const head = el("div", "planhead"); head.appendChild(el("div")); const axis = el("div", "axis"); head.appendChild(axis);
+  const lines = el("div", "planlines");
+  if (steps.length) {
+    for (let d = new Date(dayText(first) + "T00:00:00Z"); dayNo(d.toISOString()) < last; d.setUTCDate(d.getUTCDate() + 1)) {
+      if (d.getUTCDate() !== 1) continue;
+      const x = at(dayNo(d.toISOString()));
+      if (x < 96 && Math.abs(x - at(now)) > 7) { const m = el("span", "", d.toLocaleDateString(undefined, {month: "short", timeZone: "UTC"})); m.style.left = x + "%"; axis.appendChild(m); }
+      const g = el("div", "grid"); g.style.left = x + "%"; lines.appendChild(g);
+    }
+    const t = el("span", "today", "Today"); t.style.left = at(now) + "%"; axis.appendChild(t);
+    const line = el("div", "todayline"); line.style.left = at(now) + "%"; lines.appendChild(line);
+    card.appendChild(head);
+  }
+  const body = el("div", "planbody"); body.appendChild(lines);
+  for (const p of rows) {
+    const row = el("div", "planrow"); row.dataset.project = p.number; row.setAttribute("role", "button"); row.tabIndex = 0;
+    const ok = p.set_up && !p.error, name = el("div", "planname"), l1 = el("div", "l1");
+    l1.appendChild(el("span", "dot " + (ok ? p.flag || "" : "")));
+    l1.appendChild(el("span", "name", p.name)); if (p.here) l1.appendChild(el("span", "here", "Open now"));
+    name.appendChild(l1);
+    const more = !p.set_up ? "Not set up yet" : p.error ? p.error : p.next ? p.next.task : p.open ? p.open + " open" : "Nothing open";
+    const l2 = el("div", "more");
+    if (ok && p.overdue) l2.appendChild(el("span", "count late", p.overdue + " late"));
+    if (ok && p.unfiled) l2.appendChild(el("span", "count", p.unfiled + " to file"));
+    l2.appendChild(document.createTextNode(more + (p.as_of ? "  \u00b7  as of " + day(p.as_of) : "")));
+    name.appendChild(l2);
+    row.appendChild(name);
+    const track = el("div", "track"), plan = of.get(p.number);
+    if (plan && steps.length) {
+      const mine = plan.steps.map(s => Object.assign({}, s, {from: dayNo(s.start), to: Math.max(dayNo(s.end), dayNo(s.start))})).filter(s => s.to >= first && s.from <= last);
+      const done = plan.steps.filter(s => s.done).length;
+      track.setAttribute("role", "img"); track.setAttribute("aria-label", "Schedule: " + done + " of " + plan.steps.length + " steps done. " + plan.steps.filter(s => !s.done).map(s => s.name + (s.late ? ", " + days(s.late) + " late" : ", ends " + day(s.end))).join("; "));
+      for (const lane of lanes(mine)) {
+        const l = el("div", "lane");
+        for (const s2 of lane) {
+          const state = s2.done ? "done" : s2.late ? "late" : s2.state === "now" ? "now" : "planned", bar = el("div", "bar " + state);
+          const x = at(s2.from), w = at(s2.to + 1) - x; bar.style.left = x + "%"; bar.style.width = w + "%";
+          bar.dataset.tip = "Step " + s2.n + ": " + s2.name + "\n" + (s2.owner ? s2.owner + "\n" : "") + (s2.start === s2.end ? day(s2.start) : day(s2.start) + " to " + day(s2.end)) + "\n"
+            + (s2.done ? "Done" : s2.late ? days(s2.late) + " late" : s2.state === "now" ? "Under way" : "To come");
+          l.appendChild(bar);
+          if (state === "late" && now > s2.to + 1) { const over = el("div", "bar over"); over.style.left = at(s2.to + 1) + "%"; over.style.width = at(now) - at(s2.to + 1) + "%"; over.dataset.tip = bar.dataset.tip; l.appendChild(over); }
+        }
+        track.appendChild(l);
+      }
+    } else {
+      const none = el("div", "none", !p.set_up ? "Eustace has not written this project's record yet." : p.error ? "" : "No schedule in this project's record.");
+      track.appendChild(none);
+    }
+    row.appendChild(track);
+    const go = el("button", "go", p.set_up ? "Open project" : "Set up");
+    go.dataset.command = "/project " + p.number; if (!p.set_up) go.dataset.then = "/project setup";
+    row.appendChild(go);
+    body.appendChild(row);
+  }
+  card.appendChild(body);
+  return card;
+}
+function dueCard(lists) {
+  const card = el("div", "card"); card.id = "due"; card.appendChild(el("h2", "", "What is due"));
+  const shown = lists[dueTab] && lists[dueTab].length ? dueTab : (DUE_TABS.find(([name]) => lists[name].length) || [""])[0];
+  const tabs = el("div", "tabs"); tabs.setAttribute("role", "tablist");
+  for (const [name, label] of DUE_TABS) {
+    if (!lists[name].length) continue;
+    const b = el("button", name === shown ? "on" : "", label); b.dataset.due = name; b.setAttribute("role", "tab"); b.setAttribute("aria-selected", String(name === shown));
+    b.appendChild(el("small", "", String(lists[name].length))); tabs.appendChild(b);
+  }
+  if (!shown) { card.appendChild(el("div", "empty", "Nothing is overdue, due this week, or waiting on someone else.")); return card; }
+  card.appendChild(tabs);
+  const items = lists[shown], cut = items.length > 5 && !openGroups.has(shown);
+  for (const item of cut ? items.slice(0, 5) : items) card.appendChild(itemRow(item, shown));
+  if (cut) { const all = el("button", "showall", "Show all " + items.length); all.dataset.all = shown; card.appendChild(all); }
+  return card;
 }
 function drawHome(data) {
   const root = $("homein"); root.textContent = "";
@@ -2576,31 +2889,22 @@ function drawHome(data) {
   TODAY = t.day;
   const lists = {overdue: merged(t.overdue), due_today: merged(t.due_today), week: merged(t.week), waiting: merged(t.waiting)};
   root.appendChild(el("h1", "", data.greeting || "Today"));
-  const counts = [];   // only what there is: a zero says nothing
-  if (lists.overdue.length) counts.push(lists.overdue.length + " overdue");
-  if (lists.due_today.length) counts.push(lists.due_today.length + " due today");
-  if (b.rows.length) counts.push(b.rows.length + (b.rows.length === 1 ? " project" : " projects"));
-  root.appendChild(el("div", "sub", [new Date(t.day + "T12:00:00").toLocaleDateString(undefined, {weekday: "long", day: "numeric", month: "long"})].concat(counts).join("  \u00b7  ")));
+  root.appendChild(el("div", "sub", [new Date(t.day + "T12:00:00").toLocaleDateString(undefined, {weekday: "long", day: "numeric", month: "long"}),
+    b.rows.length ? b.rows.length + (b.rows.length === 1 ? " project" : " projects") : ""].filter(Boolean).join("  \u00b7  ")));
   if (!b.rows.length) {
     root.appendChild(blank("No projects yet", "A project is a folder you keep for one piece of work. Choose the folder your project folders are in, and each one shows here with what is due.",
       "Choose your projects folder", "/project folder choose", true));
     return;
   }
-  const cols = el("div", "cols"), left = el("div", "pane"), right = el("div", "pane");
-  left.appendChild(el("h2", "", "Today"));
-  if (lists.overdue.length) left.appendChild(group("Overdue", lists.overdue.length, lists.overdue.map(i => itemRow(i, "overdue")), null, 3));
-  if (lists.due_today.length) left.appendChild(group("Due today", lists.due_today.length, lists.due_today.map(i => itemRow(i, "due_today")), null, 3));
-  if (lists.week.length) left.appendChild(group("This week", lists.week.length, lists.week.map(i => itemRow(i, "week")), null, 3));
-  if (lists.waiting.length) left.appendChild(group("Waiting on others", lists.waiting.length, lists.waiting.map(i => itemRow(i, "waiting")), null, 3));
-  if (!lists.overdue.length && !lists.due_today.length && !lists.week.length && !lists.waiting.length) left.appendChild(el("div", "empty", "Nothing is due this week."));
+  const dash = el("div", "dash"); dash.appendChild(firstCard(lists)); dash.appendChild(aheadCard(lists, data.ahead)); root.appendChild(dash);
+  root.appendChild(planCard(b.rows, data.ahead.plans, t.day));
   const also = [];
   for (const [name, n] of t.unfiled) also.push(el("div", "row", n + (n === 1 ? " file" : " files") + " to file in " + name));
   for (const [name, why] of t.problems) also.push(el("div", "row late", name + ": " + why));
-  if (also.length) left.appendChild(group("Also", null, also));
-  right.appendChild(el("h2", "", "Projects"));
-  right.appendChild(group("Your projects", b.rows.length, b.rows.map(projectRow)));
-  if (b.no_project) right.appendChild(el("div", "empty", b.no_project + (b.no_project === 1 ? " conversation is" : " conversations are") + " not in a project."));
-  cols.appendChild(left); cols.appendChild(right); root.appendChild(cols);
+  if (b.no_project) also.push(el("div", "row", b.no_project + (b.no_project === 1 ? " conversation is" : " conversations are") + " not in a project."));
+  const under = el("div", also.length ? "cols" : ""); under.appendChild(dueCard(lists));
+  if (also.length) { const card = el("div", "card"); card.appendChild(el("h2", "", "Also")); for (const row of also) card.appendChild(row); under.appendChild(card); }
+  root.appendChild(under);
 }
 function cells(row, values) { for (const v of values) { const td = el("td", v[1] || "", v[0]); row.appendChild(td); } return row; }
 function drawProject(p) {
@@ -2661,12 +2965,51 @@ function drawSettings(d) {
     setRow("Model", d.service, model),
     setRow("Credits", d.credits || "The service has not said yet"),
     setRow("API key", d.api, stayButton("Check now", "/key"))]));
-  const rows = [d.elevated ? setRow("Auto mode", "Not available while Eustace runs as Administrator")
-    : setRow("Auto mode", "Eustace reads and saves files, and runs commands that only look things up, without asking first", switchOf(d.auto, "/auto", "Auto mode"))];
-  if (d.session.length) rows.push(setRow("Allowed until Eustace closes", d.session.join(", ")));
-  for (const rule of d.rules) rows.push(setRow(rule.valid ? "Never asks for" : "Not a valid rule, ignored", rule.rule, stayButton("Remove", "/permissions remove " + rule.n)));
-  if (!d.rules.length) rows.push(setRow("Saved rules", "None. Choosing \u201cDon\u2019t ask again\u201d on an approval adds one here."));
-  col.appendChild(group("Permissions", null, rows));
+  // Permissions: how Eustace asks (one of two ways), what that means for each thing it does, and what was allowed for good
+  const mode = el("div", "mode"); mode.setAttribute("role", "radiogroup"); mode.setAttribute("aria-label", "When Eustace asks");
+  for (const [on, title, text] of [[false, "Ask first", "Eustace shows each change and each command, and waits for your yes."],
+                                   [true, "Auto mode", "Eustace reads and saves files, and runs commands that only look things up, without asking."]]) {
+    const b = el("button"); b.setAttribute("role", "radio"); b.setAttribute("aria-checked", String(d.auto === on));
+    b.appendChild(el("b", "", title)); b.appendChild(el("span", "", text));
+    if (d.elevated) b.disabled = true; else if (d.auto !== on) { b.dataset.command = "/auto " + (on ? "on" : "off"); b.dataset.stay = "1"; }
+    mode.appendChild(b);
+  }
+  const asks = el("div", "asks");
+  for (const a of d.asks) {
+    const what = el("div", "", a.what); if (a.rules && d.rules.length) what.appendChild(el("small", "", "Except what is under Always allowed"));
+    const say = el("div", "say"); say.appendChild(tag(a.asks ? "" : "next", a.asks ? "Asks first" : "Goes ahead"));
+    asks.appendChild(what); asks.appendChild(say);
+  }
+  const perms = group("Permissions", null, [mode]);
+  if (d.elevated) perms.appendChild(el("div", "empty", "Auto mode is not available while Eustace runs as Administrator."));
+  const now = el("h3", "", "What Eustace asks about now"); now.style.borderTop = "1px solid var(--line)"; perms.appendChild(now); perms.appendChild(asks);
+  if (d.session.length) perms.appendChild(setRow("Allowed until Eustace closes", d.session.join(", ")));
+  col.appendChild(perms);
+  // a saved rule is one thing Eustace may do in one folder, or one command: the folders first, each with all it may do there
+  const places = new Map(), commands = [], other = [], bad = [];
+  for (const rule of d.rules) {
+    if (!rule.valid) bad.push(rule); else if (rule.kind === "command") commands.push(rule); else if (rule.kind === "other") other.push(rule);
+    else { const key = rule.kind + "\n" + rule.target; if (!places.has(key)) places.set(key, []); places.get(key).push(rule); }
+  }
+  const remove = (rule, label) => { const b = el("button", "", label); b.dataset.command = "/permissions remove " + rule.n; b.dataset.stay = "1"; b.title = rule.rule; return b; };
+  const allowed = [];
+  for (const rules of places.values()) {
+    const place = el("div", "place"), where = el("div", "where", rules[0].target);
+    where.appendChild(el("small", "", rules[0].kind === "folder" ? "and the folders in it" : "this file only")); place.appendChild(where);
+    const may = el("div", "may");
+    for (const rule of rules) { const chip = el("span", "", rule.what), x = remove(rule, "\u00d7"); x.setAttribute("aria-label", "Stop allowing: " + rule.what + " in " + rule.target); chip.appendChild(x); may.appendChild(chip); }
+    place.appendChild(may); allowed.push(place);
+  }
+  const cut = commands.length > 4 && !openGroups.has("commands");
+  for (const rule of cut ? commands.slice(0, 4) : commands) {
+    const r = el("div", "row cmdrow"), text = el("div"); text.appendChild(el("div", "more", "Runs without asking: " + rule.what.toLowerCase())); text.appendChild(el("code", "", rule.target + (rule.under ? " \u2026" : "")));
+    r.appendChild(text); r.appendChild(remove(rule, "Remove")); allowed.push(r);
+  }
+  if (cut) { const all = el("button", "showall", "Show all " + commands.length + " commands"); all.dataset.all = "commands"; allowed.push(all); }
+  for (const rule of other) allowed.push(setRow("Goes ahead without asking", rule.rule, remove(rule, "Remove")));
+  for (const rule of bad) allowed.push(setRow("Not a valid rule, ignored", rule.rule, remove(rule, "Remove")));
+  col.appendChild(group("Always allowed", d.rules.length || null, allowed,
+    "Nothing yet. When Eustace asks, choosing \u201cDon\u2019t ask again\u201d adds the folder or the command here."));
   col.appendChild(group("App", null, [
     setRow("Projects folder", d.folders.length ? d.folders.join(", ") : "Not chosen yet", stayButton(d.folders.length ? "Add a folder" : "Choose folder", "/project folder choose")),
     setRow("Tips", "One line under a reply when a feature fits what you asked", switchOf(d.tips, "/tips", "Tips")),
@@ -2831,6 +3174,8 @@ $("homein").addEventListener("change", e => {
 $("homein").addEventListener("click", e => {
   const hint = e.target.closest(".hint > button"); if (hint) { e.stopPropagation(); hint.parentNode.classList.toggle("on"); return; }
   const all = e.target.closest("[data-all]"); if (all) { openGroups.add(all.dataset.all); return loadHome(); }
+  const due = e.target.closest("[data-due]");
+  if (due) { dueTab = due.dataset.due; const tile = due.classList.contains("tile"); loadHome(); if (tile) setTimeout(() => { const card = $("due"); if (card) card.scrollIntoView({block: "nearest", behavior: still.matches ? "auto" : "smooth"}); }, 150); return; }
   const example = e.target.closest("[data-example]");
   if (example) { show("talk"); const box = $("box"); box.value = example.dataset.example; grow(); box.focus(); box.setSelectionRange(box.value.length, box.value.length); return; }
   if (e.target.closest("#earliercancel")) return show("talk");

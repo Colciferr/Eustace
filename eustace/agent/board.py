@@ -24,6 +24,7 @@ from eustace import agent, core, security, service, toolset
 SEEN_FILE = "projects_seen.json"      # in Eustace's folder: {record path: {"stamp": [...], "digest": {...}}}
 STALE_WAIT_DAYS = 14                  # an action with someone else for this long is worth a nudge
 WEEK_DAYS = 7
+AHEAD_DAYS = 14                       # the days the Home chart of what is due looks ahead, today included
 MAX_MEETINGS = 20
 _LOCK = threading.RLock()
 _SEEN: dict = {"loaded": False, "entries": {}}
@@ -256,6 +257,33 @@ def today(day: date | None = None, meetings: bool = True) -> dict:
     out["waiting"].sort(key=lambda i: -i["days"])
     out["week"].sort(key=lambda i: i["days"])
     return out
+
+
+def ahead(day: date | None = None, days: int = AHEAD_DAYS) -> dict:
+    """What a chart of the coming days is drawn from: {"days": one entry for each of the next `days` days, today
+    first, with how many things are due that day that are the user's ("mine") and someone else's ("others"),
+    "plans": one entry per project that has a schedule, with its board number, name and steps (number, name,
+    owner, first and last day, whether it is done, how many days late, state)}. An action and the schedule step
+    for the same work count once, as on Today's lists. Projects that cannot be read now are left out."""
+    day = day or toolset.project._pf_today()
+    counts = {day + timedelta(days=n): {"mine": 0, "others": 0} for n in range(days)}
+    plans = []
+    for p in digests(day)[0]:
+        d = p["digest"]
+        if p["as_of"] or d is None or d.get("error"):
+            continue
+        seen = set()
+        due = [(a["task"], _day(a["due"]), a["mine"]) for a in d["actions"]] + [(s["name"], _day(s["end"]), False) for s in d["steps"] if not s["done"]]
+        for task, when, mine in due:
+            key = task.strip().lower()
+            if when in counts and key not in seen:
+                seen.add(key)
+                counts[when]["mine" if mine else "others"] += 1
+        steps = [{"n": s["n"], "name": s["name"], "owner": s["owner"], "start": s["start"] or s["end"], "end": s["end"] or s["start"],
+                  "done": bool(s["done"]), "late": s["late"], "state": s["state"]} for s in d["steps"] if s["start"] or s["end"]]
+        if steps:
+            plans.append({"number": p["number"], "name": p["name"], "steps": steps})
+    return {"day": day, "days": [{"date": when, **n} for when, n in counts.items()], "plans": plans}
 
 
 def page(folder: str, day: date | None = None) -> dict | None:
