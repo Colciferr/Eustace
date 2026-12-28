@@ -90,11 +90,17 @@ def _short_count(n: int) -> str:
 
 MAIL_EVERY = 15 * 60         # seconds between the mail room's own checks
 MAIL_READ, MAIL_FIRST_READ = 100, 400      # the newest emails one check reads, and the first check, which looks further back
+MAIL_FOLDERS = ("", "Sent Items")      # the Inbox, and what the user sent
+MAIL_FILED_SHOWN = 20
+_MAIL_FILED: list[dict] = []     # the filed emails /mail filed last listed, by their numbers there
 MAIL_USAGE = (
     "/mail             file the new email that belongs to a project into its folder, now\n"
     "/mail yes 1       email 1 of the ones Eustace asks about does belong to the project named: save it there\n"
     "/mail yes 1 2     the same, for project 2 of /projects\n"
     "/mail no 1        it belongs to no project: its conversation is not asked about again\n"
+    "/mail filed       the emails Eustace filed lately, and when it last checked Outlook\n"
+    "/mail wrong 1     email 1 of that list does not belong there: its copy is removed (the email stays in Outlook)\n"
+    "/mail wrong 1 2   the same, and the copy goes to project 2 of /projects instead\n"
     "/mail off         stop filing email by itself (/mail on starts it again)"
 )
 _MAIL = {"at": None}         # when the mail room last checked in this run (time.monotonic), None before the first
@@ -116,20 +122,67 @@ def _mail_asks() -> None:
         core.term.console.print(f"  [bold]{n}[/bold] {_shown(agent.projects._cell(a['subject'], agent.filing.SUBJECT_SHOWN))} [dim]({names}; {yes} or /mail no {n})[/dim]")
 
 
+def _mail_place(folder: str, held=()) -> str:
+    """The folder in a project that a filed email goes to (agent.filing.email_folder), made when it is not there
+    yet; the project's own folder when it cannot be made."""
+    where = agent.filing.email_folder(folder, [h[3] for h in held])
+    try:
+        if not os.path.isdir(where) and not security.paths._guard_write(where)[1]:
+            os.makedirs(where, exist_ok=True)
+    except OSError:
+        pass
+    return where if os.path.isdir(where) else folder
+
+
+def _mail_status() -> str:
+    """One line on how the mail room stands."""
+    now = agent.filing.status()
+    if not now["on"]:
+        return "Eustace is not filing email by itself (/mail on starts it)."
+    if not now["at"]:
+        return "Outlook has not been checked yet."
+    when = now["at"][11:] if now["at"].startswith(f"{datetime.now():%Y-%m-%d}") else now["at"]
+    return f"Outlook was last checked at {when}" + (f", and could not be read: {now['said'].rstrip('.')}." if now["said"] else f". {_plural(now['today'], 'email')} filed today.")
+
+
+def _mail_filed() -> list[dict]:
+    """Prints the emails last filed, newest first, and returns them as numbered."""
+    found = agent.filing.filed()[:MAIL_FILED_SHOWN]
+    core.term.console.print(f"  [dim]{_shown(_mail_status())}[/dim]")
+    if not found:
+        core.term.console.print("  [dim]Eustace has filed no email yet.[/dim]")
+        return found
+    rows = [(f"[bold]{n}[/bold]", f"[dim]{_shown(f['at'])}[/dim]", _shown(agent.projects._cell(f["subject"], agent.filing.SUBJECT_SHOWN)),
+             f"[dim]{_shown(f['project']['name'] if f['project'] else os.path.basename(str(f['folder'])))}{'' if f['there'] else ' (moved since)'}[/dim]")
+            for n, f in enumerate(found, start=1)]
+    core.term.console.print(_fitted(rows, 2, right=(0,), caps={3: max(20, core.term.console.width // 3)}, indent=2))
+    core.term.console.print("  [dim]/mail wrong and a number takes one back; add a project's number to move it there instead.[/dim]")
+    return found
+
+
 def _check_mail(quiet: bool) -> None:
     """One check of the mail room (agent.filing.check_mail). A quiet one is Eustace's own: it says something only
     when it filed an email, starts nothing (Outlook must be open already), and saves the unattended way."""
     _MAIL["at"] = time.monotonic()
     if quiet and not toolset.outlook._outlook_is_open():
+        agent.filing.note_check("Outlook is not open")
         return
     if not quiet:
         ui.status._show_status_line("Checking Outlook for project email...")
     try:
         _, ns = toolset.outlook._get_outlook_ns()
-        inbox, read_to = toolset.mailsetup._mail_folder(ns, ""), agent.filing.room()["read_to"]
-        mail, _ = toolset.outlook._recent_mail(inbox, MAIL_READ if read_to else MAIL_FIRST_READ)
-        if read_to and len(mail) >= MAIL_READ and min(str(m["received"]) for m in mail) > read_to:
-            mail, _ = toolset.outlook._recent_mail(inbox, MAIL_FIRST_READ)      # more came in than one check reads (a weekend, a leave): read further back
+        read_to, mail = agent.filing.room()["read_to"], []
+        for name in MAIL_FOLDERS:      # what came in, and what the user wrote: a reply is as much the project's as the email it answers
+            try:
+                box = toolset.mailsetup._mail_folder(ns, name)
+            except Exception:
+                if not name:
+                    raise
+                continue      # a mailbox with no such folder is read without it
+            new, _ = toolset.outlook._recent_mail(box, MAIL_READ if read_to else MAIL_FIRST_READ)
+            if read_to and len(new) >= MAIL_READ and min(str(m["received"]) for m in new) > read_to:
+                new, _ = toolset.outlook._recent_mail(box, MAIL_FIRST_READ)      # more came in than one check reads (a weekend, a leave): read further back
+            mail += [m for m in new if all(m["entry_id"] != had["entry_id"] for had in mail)]
         usable = lambda m: bool(re.fullmatch(r"[0-9A-Fa-f]{16,}", str(m["entry_id"])))
         work, read = tempfile.mkdtemp(prefix="eustace-look-"), {}      # the emails read to decide, each kept until the check is done
 
@@ -155,18 +208,20 @@ def _check_mail(quiet: bool) -> None:
                     return agent.filing.already(email or toolset.emailpdf._read_msg_people(path), held)
                 except Exception:
                     return ""      # an export that cannot be read back is saved as it is
-            return toolset.emailpdf.save_email_file(m["entry_id"], folder, unattended=quiet, made=made, same=same if held else None)[1]
+            return toolset.emailpdf.save_email_file(m["entry_id"], _mail_place(folder, held), unattended=quiet, made=made, same=same if held else None)
         try:
             done = agent.filing.check_mail([m for m in mail if usable(m)], save, look=look)
         finally:
             shutil.rmtree(work, ignore_errors=True)
     except Exception as e:
+        agent.filing.note_check(toolset.outlook._plain(e))
         if not quiet:
             core.term.console.print(f"  [yellow]Outlook could not be checked: {_shown(toolset.outlook._plain(e))}[/yellow]")
         return
     finally:
         if not quiet:
             ui.status._clear_status_line()
+    agent.filing.note_check()
     for m, project in done["filed"]:
         core.term.console.print(f"  [green]✓[/green] Filed in {_shown(project['name'])}: {_shown(agent.projects._cell(m['subject'], agent.filing.SUBJECT_SHOWN))}")
     if quiet:
@@ -225,16 +280,42 @@ def _cmd_mail(state: dict, arg: str) -> None:
             return
         ui.status._show_status_line("Saving the email from Outlook...")
         try:
-            saved, why = toolset.emailpdf.save_email_file(ask["entry_id"], project["folder"])
+            saved, why = toolset.emailpdf.save_email_file(ask["entry_id"], _mail_place(project["folder"], agent.filing.known([project])[0]["mail"]))
         finally:
             ui.status._clear_status_line()
-        agent.filing.answer(ask["entry_id"], project["folder"])      # where the conversation belongs is settled either way
+        agent.filing.answer(ask["entry_id"], project["folder"], saved)      # where the conversation belongs is settled either way
         if not saved:
             core.term.console.print(f"  [yellow]Eustace could not save that email. Drag it from Outlook into {_shown(project['folder'])}.[/yellow]")
             core.term.console.print(f"  [dim]Later emails of this conversation go to {_shown(project['name'])}. What went wrong: {_shown(why.rstrip('.'))}.[/dim]")
             return
         core.term.console.print(f"  [green]✓[/green] Filed in {_shown(project['name'])}: {_shown(os.path.basename(saved))}")
         _mail_asks()
+    elif words == ["filed"]:
+        _MAIL_FILED[:] = _mail_filed()
+    elif words[0] == "wrong" and len(words) in (2, 3) and re.fullmatch(r"\d{1,3}|[0-9a-f]{16,}", words[1]) and all(w.isdigit() for w in words[2:]):
+        # by its number in the list /mail filed printed, or by the email's own id (the window's buttons)
+        item = (_MAIL_FILED[int(words[1]) - 1] if 1 <= int(words[1]) <= len(_MAIL_FILED) else None) if len(words[1]) <= 3 else \
+            next((f for f in agent.filing.filed() if str(f["entry_id"]).lower() == words[1]), None)
+        if item is None:
+            core.term.console.print(f"  [dim yellow]There is no email {words[1]} in the list. /mail filed lists them.[/dim yellow]" if len(words[1]) <= 3 else
+                                    "  [dim yellow]Eustace has no filing of that email to take back.[/dim yellow]")
+            return
+        projects = agent.projects.find_projects()[0]
+        to = None
+        if len(words) == 3:
+            to = projects[int(words[2]) - 1] if 1 <= int(words[2]) <= len(projects) and projects[int(words[2]) - 1]["record"] else None
+            if not to or agent.projects._same(to["folder"], item["folder"]):
+                core.term.console.print("  [dim yellow]" + ("That is the project it is in." if to else "That project has no record, or there is no such number. /projects lists them.") + "[/dim yellow]")
+                return
+        now, why = agent.filing.wrong(item, to["folder"] if to else "", [h[3] for h in agent.filing.known([to])[0]["mail"]] if to else ())
+        subject = _shown(agent.projects._cell(item["subject"], agent.filing.SUBJECT_SHOWN))
+        if why:
+            core.term.console.print(f"  [yellow]That could not be taken back: {_shown(why.rstrip('.'))}.[/yellow]")
+            return
+        _MAIL_FILED.clear()      # the numbers have moved
+        core.term.console.print(f"  [green]✓[/green] Moved to {_shown(to['name'])}: {subject} [dim](later emails of this conversation go there)[/dim]" if to else
+                                f"  [green]✓[/green] Taken out of {_shown(item['project']['name'] if item['project'] else os.path.basename(str(item['folder'])))}: {subject} "
+                                "[dim](it is still in Outlook; Eustace leaves that conversation alone from here on)[/dim]")
     else:
         core.term.console.print(escape(MAIL_USAGE))
 

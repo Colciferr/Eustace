@@ -672,7 +672,7 @@ class MailScreenTests(WholeSittingTests):
 
         def folder(ns, wanted):
             asked.append(threading.current_thread())
-            return types.SimpleNamespace(Items=Items([Item(n, *m) for n, m in enumerate(self.DRAFTS if wanted == "Drafts" else self.MAIL)]))
+            return types.SimpleNamespace(Items=Items([Item(n, *m) for n, m in enumerate(self.DRAFTS if wanted == "Drafts" else [] if wanted == "Sent Items" else self.MAIL)]))
 
         def item(entry_id):
             if not entry_id.startswith("00"):
@@ -730,7 +730,7 @@ class MailScreenTests(WholeSittingTests):
         self.MAIL = [("2026-12-07 09:14:00", "Greer and the <b>alpha</b> fit-out\x1b[2J", True), ("2026-12-07 08:02:00", "Lunch?", False)]
 
         def save(entry_id, folder, unattended=False):
-            saved.append((entry_id, os.path.basename(folder), unattended, "_worker" in threading.current_thread().name))
+            saved.append((entry_id, os.path.basename(os.path.dirname(folder)), unattended, "_worker" in threading.current_thread().name))      # into the project's Emails folder
             return os.path.join(folder, "email.msg"), ""
         with sandbox(client=ScriptedClient(), approval=RecordingApproval()) as (ws, _), mock.patch.object(wv.toolset.project, "_pf_today", lambda: tc.TODAY), \
                 mock.patch.object(wv.toolset.outlook, "_outlook_is_open", lambda: True), mock.patch.object(wv.toolset.emailpdf, "save_email_file", save), \
@@ -745,17 +745,17 @@ class MailScreenTests(WholeSittingTests):
             make_project(kept, "Alpha Office Fit-Out", text=tc.RECORD)
             view, page = self.sitting()
             page.until(lambda s: s["mode"] == "input")      # the first prompt checked the mail by itself, on the session's thread
-            self.assertEqual(["_worker" in a.name for a in asked if isinstance(a, threading.Thread)], [True])
+            self.assertEqual(["_worker" in a.name for a in asked if isinstance(a, threading.Thread)], [True, True])      # the Inbox, and Sent Items
             status, got = self.get(view, "home")
             self.assertEqual(got["mail"], [{"n": 1, "id": "00" + "AB" * 20, "received": "2026-12-07 09:14", "subject": "Greer and the <b>alpha</b> fit-out\\x1b[2J", "why": "'alpha', Greer", "projects": [{"number": 1, "name": "Alpha Office Fit-Out"}]}])
             self.assertEqual(saved, [])                                                         # asked about, not filed
-            self.assertEqual(len([a for a in asked if isinstance(a, threading.Thread)]), 1)      # Home itself asks Outlook nothing
+            self.assertEqual(len([a for a in asked if isinstance(a, threading.Thread)]), 2)      # Home itself asks Outlook nothing
             self.assertEqual([a for a in asked if isinstance(a, str)], [])                      # neither sender nor body was touched
             page.post("do", {"text": "/mail auto", "stay": True})                               # the page's clock: not due again so soon
             page.post("do", {"text": "/mail yes " + "00" + "AB" * 20 + " 1", "stay": True})                            # what the row's button types
             page.until(lambda s: s["mode"] == "input" and saved)
             self.assertEqual(saved, [("00" + "AB" * 20, "Alpha Office Fit-Out", False, True)])
-            self.assertEqual(len([a for a in asked if isinstance(a, threading.Thread)]), 1)
+            self.assertEqual(len([a for a in asked if isinstance(a, threading.Thread)]), 2)
             page.until(lambda s: self.get(view, "home")[1]["mail"] == [])
             self.assertNotIn("Lunch", read_text(wv.agent.filing._room_path()))
             for what in ("inbox", "inbox/1"):

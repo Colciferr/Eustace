@@ -339,7 +339,7 @@ class MailRoomTests(MailCase):
 
     def test_a_file_that_is_not_the_mail_rooms_is_read_as_empty(self):
         put(agent.filing._room_path(), '{"read_to": 5, "asks": {"a": 1}, "seen": ["x"]}')
-        self.assertEqual(agent.filing.room(), {"read_to": "", "seen": ["x"], "settled": {}, "saved": [], "asks": [], "stuck": {}})
+        self.assertEqual(agent.filing.room(), {"read_to": "", "seen": ["x"], "settled": {}, "saved": [], "asks": [], "stuck": {}, "filed": [], "checked": {}})
 
 
 class MailCommandTests(MailCase):
@@ -347,7 +347,7 @@ class MailCommandTests(MailCase):
 
     def setUp(self):
         super().setUp()
-        self.inbox, self.open, self.how = [], True, []
+        self.inbox, self.sent, self.open, self.how, self.where = [], [], True, [], []
         saved = (toolset.outlook._get_outlook_ns, toolset.mailsetup._mail_folder, toolset.outlook._recent_mail, toolset.outlook._outlook_is_open,
                  toolset.emailpdf.save_email_file, ui.commands._MAIL["at"], agent.filing.FIRST_DAYS, ui.view.SCREEN)
         self.texts, self.looked = {}, []      # what the emails Eustace reads say, by subject: (the sender's address, the text)
@@ -367,11 +367,12 @@ class MailCommandTests(MailCase):
                 return same(made), ""
             if case.refuse:
                 return "", case.refuse
-            case.saved.append((entry_id[:2], os.path.basename(folder)))
-            return os.path.join(folder, "x.msg"), ""
+            case.where.append(folder)      # the folder in the project that the email went to
+            case.saved.append((entry_id[:2], os.path.basename(os.path.dirname(folder) if os.path.basename(folder) == agent.filing.EMAIL_FOLDER else folder)))
+            return put(os.path.join(folder, f"{entry_id[:2]}.msg"), "an email") or os.path.join(folder, f"{entry_id[:2]}.msg"), ""
         toolset.outlook._get_outlook_ns = lambda: (object(), object())
-        toolset.mailsetup._mail_folder = lambda ns, wanted: None
-        toolset.outlook._recent_mail = lambda folder, limit, *a, **k: (case.reads.append(limit) or list(case.inbox), 0)
+        toolset.mailsetup._mail_folder = lambda ns, wanted: wanted
+        toolset.outlook._recent_mail = lambda folder, limit, *a, **k: (list(case.sent), 0) if folder else (case.reads.append(limit) or list(case.inbox), 0)
         toolset.outlook._outlook_is_open = lambda: case.open
         toolset.emailpdf.save_email_file = save
         agent.filing.FIRST_DAYS, ui.commands._MAIL["at"], self.reads = 100000, None, []
@@ -442,7 +443,7 @@ class MailCommandTests(MailCase):
         self.assertIn("It could be more than one project. Add the project's number: /mail yes 1 1 or /mail yes 1 2", self.said("/mail yes 1")[1][0])
         self.assertIn("no such number", self.said("/mail yes 1 9")[1][0])
         _, lines = self.said("/mail yes 1 2")
-        self.assertIn("✓ Filed in Second Floor Wireless: x.msg", lines[0])
+        self.assertIn("✓ Filed in Second Floor Wireless: 02.msg", lines[0])
         self.assertIn("1 Okafor and the cabling (1. Cabling Upgrade; /mail yes 1 or /mail no 1)", " ".join(lines))      # what still waits is listed again, under its new number
         self.assertEqual((self.saved[-1], self.how[-1]), (("02", "Second Floor Wireless"), False))
         self.assertIn("Left alone: Okafor and the cabling. Eustace will not ask about that conversation again", self.said("/mail no 1")[1][0])
@@ -526,6 +527,133 @@ class MailCommandTests(MailCase):
             self.assertFalse(ui.commands._mail_due())                                          # a run with -p has nobody to file for
         finally:
             core_env.HEADLESS = saved
+
+
+class EmailFolderTests(MailCommandTests):
+    """Where in a project a filed email goes, the list of what was filed, and taking one back."""
+
+    def test_a_project_with_no_email_yet_gets_an_emails_folder_and_no_loose_file(self):
+        self.inbox = self.mail(("2026-12-19 09:00:00", "Quote PRC-2026-0417 revised"))
+        self.said("/mail")
+        self.assertEqual(self.where, [os.path.join(self.cabling, "Emails")])
+        self.assertEqual(agent.filing.unfiled(self.cabling), [])      # nothing for the user to file by hand
+
+    def test_it_goes_where_the_project_already_keeps_its_email(self):
+        for name in ("a.msg", "b.msg"):
+            put(os.path.join(self.cabling, "03_Archive", name), "")
+        put(os.path.join(self.cabling, "Notes", "c.msg"), "")
+        put(os.path.join(self.cabling, "loose.msg"), "")
+        held = [os.path.join(self.cabling, *parts) for parts in (("03_Archive", "a.msg"), ("03_Archive", "b.msg"), ("Notes", "c.msg"), ("loose.msg",))]
+        self.assertEqual(agent.filing.email_folder(self.cabling, held), os.path.join(self.cabling, "03_Archive"))
+        self.assertEqual(agent.filing.email_folder(self.cabling, held[3:]), os.path.join(self.cabling, "Emails"))      # the root is never the place
+        self.assertEqual(agent.filing.email_folder(self.cabling, [os.path.join(self.wireless, "x", "d.msg")]), os.path.join(self.cabling, "Emails"))      # another project's email says nothing
+
+    def test_a_folder_already_named_for_email_is_used(self):
+        for name, fits in (("02_Correspondence", True), ("E-mail", True), ("Emails", True), ("mail", True), ("Email drafts", False), ("Mailing list", False)):
+            with self.subTest(name=name):
+                made = os.path.join(self.wireless, name)
+                os.makedirs(made)
+                self.assertEqual(agent.filing.email_folder(self.wireless) == made, fits)
+                os.rmdir(made)
+
+    def test_an_emails_folder_that_cannot_be_made_leaves_the_email_in_the_project(self):
+        put(os.path.join(self.cabling, "Emails"), "a file of that name")
+        self.assertEqual(ui.commands._mail_place(self.cabling), self.cabling)
+
+    def test_what_was_filed_is_listed_newest_first_with_when_outlook_was_checked(self):
+        self.assertIn("Outlook has not been checked yet", " ".join(self.said("/mail filed")[1]))
+        self.inbox = self.mail(("2026-12-19 09:00:00", "Quote PRC-2026-0417 revised"), ("2026-12-19 10:00:00", "Second floor wireless survey results"))
+        self.said("/mail")
+        lines = self.said("/mail filed")[1]
+        self.assertRegex(lines[0], r"^Outlook was last checked at \d\d:\d\d\. 2 emails filed today\.$")
+        self.assertRegex(lines[1], r"^1 .* Second floor wireless survey results +Second Floor Wireless$")
+        self.assertRegex(lines[2], r"^2 .* Quote PRC-2026-0417 revised +Cabling Upgrade$")
+        self.assertEqual([(f["project"]["name"], f["there"]) for f in agent.filing.filed()], [("Second Floor Wireless", True), ("Cabling Upgrade", True)])
+
+    def test_wrong_removes_the_copy_and_leaves_the_conversation_alone_after(self):
+        self.inbox = self.mail(("2026-12-19 09:00:00", "Second floor wireless survey results"))
+        self.said("/mail")
+        made = os.path.join(self.wireless, "Emails", "00.msg")
+        self.assertTrue(os.path.isfile(made))
+        self.assertIn("There is no email 1 in the list", self.said("/mail wrong 1")[1][0])      # not before the list was shown
+        self.said("/mail filed")
+        lines = self.said("/mail wrong 1")[1]
+        self.assertIn("✓ Taken out of Second Floor Wireless: Second floor wireless survey results", lines[0])
+        self.assertFalse(os.path.exists(made))
+        self.assertEqual(agent.filing.filed(), [])
+        self.inbox += [{**self.inbox[0], "entry_id": "09" + "CD" * 10, "received": "2026-12-19 11:00:00", "subject": "RE: Second floor wireless survey results"}]
+        self.said("/mail")
+        self.assertEqual(len(self.saved), 1)      # the reply is not filed, and the first email is not filed again
+        self.assertIn("There is no email 1", self.said("/mail wrong 1")[1][0])      # the numbers of the old list are gone
+
+    def test_wrong_with_a_project_moves_the_copy_and_later_email_follows(self):
+        self.inbox = self.mail(("2026-12-19 09:00:00", "Second floor wireless survey results"))
+        self.said("/mail")
+        self.said("/mail filed")
+        self.assertIn("That is the project it is in", self.said("/mail wrong 1 2")[1][0])
+        self.assertIn("no such number", self.said("/mail wrong 1 9")[1][0])
+        lines = self.said("/mail wrong 1 1")[1]
+        self.assertIn("✓ Moved to Cabling Upgrade: Second floor wireless survey results", lines[0])
+        self.assertEqual((os.listdir(os.path.join(self.wireless, "Emails")), os.listdir(os.path.join(self.cabling, "Emails"))), ([], ["00.msg"]))
+        self.assertEqual([f["project"]["name"] for f in agent.filing.filed()], ["Cabling Upgrade"])
+        self.inbox += [{**self.inbox[0], "entry_id": "09" + "CD" * 10, "received": "2026-12-19 11:00:00", "subject": "RE: Second floor wireless survey results"}]
+        self.said("/mail")
+        self.assertEqual(self.saved[-1], ("09", "Cabling Upgrade"))
+
+    def test_wrong_by_the_emails_own_id_as_the_window_sends_it(self):
+        self.inbox = self.mail(("2026-12-19 09:00:00", "Second floor wireless survey results"))
+        self.said("/mail")
+        self.assertIn("no filing of that email", self.said("/mail wrong " + "ef" * 10)[1][0])
+        self.assertIn("✓ Taken out of", self.said("/mail wrong 00" + "cd" * 10)[1][0])
+
+    def test_a_copy_the_user_changed_or_moved_is_not_touched(self):
+        self.inbox = self.mail(("2026-12-19 09:00:00", "Second floor wireless survey results"), ("2026-12-19 10:00:00", "Quote PRC-2026-0417 revised"))
+        self.said("/mail")
+        put(os.path.join(self.wireless, "Emails", "00.msg"), "an email, and notes the user added to it")
+        os.rename(os.path.join(self.cabling, "Emails", "01.msg"), os.path.join(self.cabling, "kept.msg"))
+        lines = self.said("/mail filed")[1]
+        self.assertIn("Cabling Upgrade (moved since)", lines[1])
+        self.assertIn("could not be taken back: the file was changed after Eustace saved it", self.said("/mail wrong 2")[1][0])
+        self.assertTrue(os.path.isfile(os.path.join(self.wireless, "Emails", "00.msg")))
+        self.assertIn("✓ Taken out of Cabling Upgrade", self.said("/mail wrong 1")[1][0])      # nothing to remove: the conversation is still settled as no project's
+        self.assertTrue(os.path.isfile(os.path.join(self.cabling, "kept.msg")))
+
+    def test_a_record_that_points_outside_its_project_removes_nothing(self):
+        outside = put(os.path.join(self.kept, "elsewhere.msg"), "x") or os.path.join(self.kept, "elsewhere.msg")
+        item = {"entry_id": "aa" * 10, "subject": "s", "received": "", "folder": self.cabling, "path": outside, "size": 1}
+        self.assertEqual(agent.filing.wrong(item), ("", "that file is not an email in the project it was filed to"))
+        self.assertTrue(os.path.isfile(outside))
+
+    def test_a_yes_is_filed_into_the_email_folder_and_listed(self):
+        self.inbox = self.mail(("2026-12-19 09:00:00", "Okafor and the cabling"))
+        self.said("/mail")
+        self.assertEqual(len(agent.filing.asks()), 1)
+        self.said("/mail yes 1")
+        self.assertEqual(self.where, [os.path.join(self.cabling, "Emails")])
+        self.assertEqual([f["subject"] for f in agent.filing.filed()], ["Okafor and the cabling"])
+
+    def test_sent_items_are_read_too_and_a_mailbox_without_them_is_read_without(self):
+        self.inbox = self.mail(("2026-12-19 09:00:00", "Lunch?"))
+        self.sent = [{"subject": "RE: Quote PRC-2026-0417 revised", "received": "2026-12-19 09:30:00", "entry_id": "5e" + "CD" * 10, "unread": False}]
+        lines = self.said("/mail")[1]
+        self.assertIn("✓ Filed in Cabling Upgrade: RE: Quote PRC-2026-0417 revised", lines[0])
+
+        def folder(ns, wanted):
+            if wanted:
+                raise LookupError("no folder named Sent Items")
+            return wanted
+        with mock.patch.object(toolset.mailsetup, "_mail_folder", folder):
+            self.inbox += self.mail(("", ""), ("2026-12-19 12:00:00", "WO 88123 done"))[1:]
+            self.assertIn("✓ Filed in Cabling Upgrade: WO 88123 done", self.said("/mail")[1][0])
+
+    def test_the_status_says_when_outlook_was_closed_or_filing_is_off(self):
+        self.open = False
+        ui.commands._check_mail(quiet=True)
+        self.assertEqual(agent.filing.status()["said"], "Outlook is not open")
+        self.assertRegex(ui.commands._mail_status(), r"^Outlook was last checked at \d\d:\d\d, and could not be read: Outlook is not open\.$")
+        self.said("/mail off")
+        self.assertEqual((agent.filing.status()["on"], ui.commands._mail_status()), (False, "Eustace is not filing email by itself (/mail on starts it)."))
+        self.said("/mail on")
 
 
 class FileCommandTests(FilingCase):

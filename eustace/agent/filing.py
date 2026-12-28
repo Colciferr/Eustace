@@ -320,6 +320,9 @@ def _shared(projects: list[dict], kind: str) -> set:
 SUBJECT_SHOWN = 160          # an email's subject line where the user decides by it: all of it, within reason
 FIRST_DAYS = 14              # how far back the first check reads
 SEEN_KEPT, SETTLED_KEPT, ASKS_KEPT, SAVED_KEPT = 1000, 600, 20, 1000
+FILED_KEPT = 200             # the emails last filed that the mail room can still name, and take back
+EMAIL_FOLDER = "Emails"      # where a project's email goes when the project has no place for it yet
+_EMAIL_FOLDER_RE = re.compile(r"(e-?)?mails?|correspondence", re.I)
 SAVE_TRIES = 3               # an email that cannot be saved this many checks running is asked about instead
 CHECK_LASTS = 10 * 60        # seconds after which another check's mark is taken to be left over from a run that ended badly
 
@@ -340,8 +343,10 @@ def room() -> dict:
     """What the mail room knows: {"read_to": the time every email up to which a check has dealt with, "seen":
     the last ones' ids, "settled": {a conversation: its project's folder (a list of them when it went to more
     than one), or "" for none}, "saved": the copies made, each [an email's id, the folder], "asks": the emails
-    to ask about, "stuck": {an email's id: the checks it could not be saved in}}."""
-    kept = {"read_to": "", "seen": [], "settled": {}, "saved": [], "asks": [], "stuck": {}}
+    to ask about, "stuck": {an email's id: the checks it could not be saved in}, "filed": the emails last
+    filed (see filed()), "checked": {"at": when Outlook was last checked, "said": why that check could not be
+    made, or ""}}."""
+    kept = {"read_to": "", "seen": [], "settled": {}, "saved": [], "asks": [], "stuck": {}, "filed": [], "checked": {}}
     try:
         with open(_room_path(), encoding="utf-8") as f:
             read = json.load(f)
@@ -356,6 +361,7 @@ def _keep_room(kept: dict) -> None:
     kept["settled"] = dict(list(kept["settled"].items())[-SETTLED_KEPT:])
     kept["saved"] = kept["saved"][-SAVED_KEPT:]
     kept["asks"] = kept["asks"][-ASKS_KEPT:]
+    kept["filed"] = kept["filed"][-FILED_KEPT:]
     try:
         core.config._write_json_atomic(_room_path(), kept)
     except OSError:
@@ -368,6 +374,33 @@ def _recorded() -> tuple[list[dict], list[dict], list[str]]:
     found = [p for p in agent.projects.find_projects()[0] if p["record"]]
     read = [(p, facts) for p in found if isinstance(facts := agent.projects._facts(p["folder"]), dict)]
     return [p for p, _ in read], [keys_of(p["name"], facts["tables"]) for p, facts in read], [p["name"] for p in found if all(p is not q for q, _ in read)]
+
+
+def email_folder(folder: str, held=()) -> str:
+    """Where in the project `folder` an email is filed, so that it is not one more loose file to deal with: the
+    subfolder that holds most of the emails the project already saved (`held`, their paths), else a subfolder
+    named for email, else EMAIL_FOLDER, which the caller makes. Never the project's root."""
+    root, counts = os.path.normcase(os.path.abspath(folder)), {}
+    for path in held:
+        where = os.path.dirname(os.path.abspath(path))
+        if os.path.normcase(where).startswith(root + os.sep):
+            counts[where] = counts.get(where, 0) + 1
+    if counts:
+        return max(sorted(counts), key=counts.get)
+    try:
+        named = sorted(e.name for e in os.scandir(folder) if e.is_dir() and _EMAIL_FOLDER_RE.fullmatch(e.name.strip(" _-.0123456789")))
+    except OSError:
+        named = []
+    return os.path.join(folder, named[0] if named else EMAIL_FOLDER)
+
+
+def _filed(m: dict, folder: str, path: str) -> dict:
+    try:
+        size = os.path.getsize(path) if path else -1
+    except OSError:
+        size = -1
+    return {"entry_id": m["entry_id"], "received": str(m["received"]), "subject": m["subject"], "folder": folder, "path": path, "size": size,
+            "at": f"{datetime.now():%Y-%m-%d %H:%M}"}
 
 
 def _ask(m: dict, folders: list[str], why: str) -> dict:
@@ -459,9 +492,11 @@ def _check(mail: list[dict], save, now: datetime | None, out: dict, look=None) -
                 if [m["entry_id"], folders[n]] in kept["saved"]:
                     continue      # this copy was made in a check that could not finish the email
                 said = save(m, folders[n], shown[n]["mail"]) if look else save(m, folders[n])
+                path, said = said if isinstance(said, tuple) else ("", said)      # a save may say where the file went
                 if said:
                     break
                 kept["saved"].append([m["entry_id"], folders[n]])
+                kept["filed"].append(_filed(m, folders[n], path))
                 keep()      # on file at once: whatever happens next, this copy is not made twice
                 out["filed"].append((m, projects[n]))
             if said:
@@ -500,19 +535,91 @@ def asks() -> list[dict]:
     return [{**a, "projects": [numbered[f] for f in a["folders"] if f in numbered]} for a in room()["asks"]]
 
 
-def answer(entry_id: str, folder: str) -> dict | None:
+def answer(entry_id: str, folder: str, path: str = "") -> dict | None:
     """The user's answer about an email the mail room asked of: `folder` is the project it belongs to, or ""
     for none. The conversation is settled that way from here on. Returns the email as asked (for the caller to
-    save when the answer is a project), or None when no such email waits."""
+    save when the answer is a project), or None when no such email waits. `path` is the file the caller saved
+    it as, when it did: the filing is then one that filed() lists."""
     kept = room()
     ask = next((a for a in kept["asks"] if a["entry_id"] == entry_id), None)
     if ask is None:
         return None
     kept["asks"].remove(ask)
     kept["settled"][topic(ask["subject"])] = folder
+    if path:
+        kept["saved"].append([entry_id, folder])
+        kept["filed"].append(_filed(ask, folder, path))
     _keep_room(kept)
     security.paths.log_event("email_answered", folder=folder or None)
     return ask
+
+
+def filed() -> list[dict]:
+    """The emails last filed, newest first: each as kept ("subject", "received", "folder" its project's, "path"
+    the file, "at" when), with "project" (as agent.projects.find_projects gives it with its number, or None when
+    the project is gone) and "there", whether the file is still where it was put."""
+    numbered = {p["folder"]: {**p, "number": n} for n, p in enumerate(agent.projects.find_projects()[0], start=1)}
+    return [{**f, "project": numbered.get(f.get("folder")), "there": bool(f.get("path")) and os.path.isfile(f["path"])}
+            for f in reversed(room()["filed"]) if isinstance(f, dict) and f.get("entry_id")]
+
+
+def wrong(item: dict, to: str = "", held=()) -> tuple[str, str]:
+    """Takes back one filing (`item` as filed() gives it): the email did not belong to that project. Its file is
+    moved to the project in `to` (into its email folder; `held` as for email_folder), or with no `to` removed:
+    the email itself is in Outlook as before. The conversation is settled the new way. Returns (where the file
+    is now, or "" when it is gone, why it could not be done or ""). A file that was changed since Eustace
+    saved it, or that is no longer in the project it was filed to, is not touched."""
+    kept, path, now = room(), str(item.get("path") or ""), ""
+    if path and os.path.isfile(path):
+        inside = os.path.normcase(os.path.abspath(path)).startswith(os.path.normcase(os.path.abspath(str(item.get("folder") or ""))) + os.sep)
+        if not inside or not path.lower().endswith(".msg"):
+            return "", "that file is not an email in the project it was filed to"
+        if os.path.getsize(path) != item.get("size"):
+            return "", "the file was changed after Eustace saved it, so it is left where it is"
+        try:
+            if to:
+                where = email_folder(to, held)
+                _, err = security.paths._guard_write(where)
+                if err:
+                    return "", err
+                os.makedirs(where, exist_ok=True)
+                now = toolset.emailpdf._unused_path(where, os.path.splitext(os.path.basename(path))[0], ".msg", set())
+                security.checkpoints._checkpoint(now)
+                os.rename(path, now)
+            else:
+                security.checkpoints._checkpoint(path)
+                os.remove(path)
+        except OSError as e:
+            return "", str(e.strerror or e)
+    t, was = topic(item["subject"]), item.get("folder")
+    went = kept["settled"].get(t, "")
+    rest = [f for f in ([went] if isinstance(went, str) else went) if f and f != was and f != to] + ([to] if to else [])
+    kept["settled"].pop(t, None)
+    kept["settled"][t] = "" if not rest else rest[0] if len(rest) == 1 else rest
+    kept["filed"] = [f for f in kept["filed"] if not (isinstance(f, dict) and f.get("entry_id") == item["entry_id"] and f.get("folder") == was)]
+    if to:
+        kept["saved"].append([item["entry_id"], to])
+        kept["filed"].append({**{k: item[k] for k in ("entry_id", "received", "subject")}, "folder": to, "path": now, "size": item.get("size", -1), "at": f"{datetime.now():%Y-%m-%d %H:%M}"})
+    _keep_room(kept)
+    security.paths.log_event("email_filing_taken_back", folder=was, to=to or None)
+    return now, ""
+
+
+def note_check(said: str = "") -> None:
+    """Keeps when Outlook was last checked, and why that check could not be made ("" when it was)."""
+    kept = room()
+    kept["checked"] = {"at": f"{datetime.now():%Y-%m-%d %H:%M}", "said": said}
+    _keep_room(kept)
+
+
+def status() -> dict:
+    """How the mail room stands, for a screen to say: {"on": whether it files by itself, "at": when Outlook was
+    last checked ("" when never), "said": why that check could not be made, "today": how many emails were filed
+    today, "asks": how many wait to be asked about}."""
+    kept, today = room(), f"{datetime.now():%Y-%m-%d}"
+    checked = kept["checked"]
+    return {"on": core.config._read_config().get("file_email", True) is not False, "at": str(checked.get("at", "")), "said": str(checked.get("said", "")),
+            "today": sum(1 for f in kept["filed"] if isinstance(f, dict) and str(f.get("at", "")).startswith(today)), "asks": len(kept["asks"])}
 
 
 def sort_mail(mail: list[dict]) -> list[dict]:

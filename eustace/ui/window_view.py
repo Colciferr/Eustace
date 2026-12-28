@@ -216,7 +216,10 @@ def home_data() -> dict:
     clean = security.paths._visible_controls
     mail = [{"n": n, "id": a["entry_id"] if re.fullmatch(r"[0-9A-Fa-f]{16,}", str(a["entry_id"])) else str(n), "received": str(a["received"])[:16], "subject": clean(agent.projects._cell(a["subject"], agent.filing.SUBJECT_SHOWN)), "why": clean(agent.projects._cell(str(a.get("why", "")), 60)), "projects": [{"number": p["number"], "name": clean(p["name"])} for p in a["projects"]]}
             for n, a in enumerate(agent.filing.asks(), start=1)]
-    return {"today": agent.board.today(meetings=False), "board": agent.board.board(here=here), "greeting": ui.startscreen._greeting(), "mail": mail}
+    return {"today": agent.board.today(meetings=False), "board": agent.board.board(here=here), "greeting": ui.startscreen._greeting(), "mail": mail,
+            "mail_status": agent.filing.status(),
+            "mail_filed": [{"n": n, "id": f["entry_id"] if re.fullmatch(r"[0-9A-Fa-f]{16,}", str(f["entry_id"])) else "", "at": f["at"], "subject": clean(agent.projects._cell(f["subject"], agent.filing.SUBJECT_SHOWN)), "project": clean(f["project"]["name"]) if f["project"] else "", "there": f["there"]}
+                           for n, f in enumerate(agent.filing.filed()[:ui.commands.MAIL_FILED_SHOWN], start=1)]}
 
 
 def project_data(number: int) -> dict | None:
