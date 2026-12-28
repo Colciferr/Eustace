@@ -1,9 +1,12 @@
 """Filing: a project's unfiled files, and which project an email most likely belongs to."""
 
+from datetime import datetime, timedelta
+import json
+import os
 import re
 
 import eustace.agent.memory  # noqa: F401  (the module before this one: see eustace/__init__.py)
-from eustace import agent, security, toolset
+from eustace import agent, core, security, toolset
 
 # =====================================================================
 # FILING
@@ -194,6 +197,106 @@ def _shared(projects: list[dict], kind: str) -> set:
         for key in set(keys[kind]):
             (twice if key in seen else seen).add(key)
     return twice
+
+
+# ---- the mail room: new mail filed with nobody asked ----------------------------------------------------
+#
+# A check takes the mail that came in since the last one (the first looks FIRST_DAYS back), and does with each
+# what triage says: files it, by the `save` it is given, in the project's folder; keeps it to ask the user
+# about; or leaves it be. What it knows from one check to the next is in <home>/mail.json: how far it has
+# read, which conversations are settled (and where each went, or that the user said no), and what it has yet
+# to ask. Nothing in Outlook is changed by any of it.
+
+FIRST_DAYS = 14              # how far back the first check reads
+SEEN_KEPT, SETTLED_KEPT, ASKS_KEPT = 300, 600, 20
+SAVE_TRIES = 3               # an email that cannot be saved this many checks running is passed over
+
+
+def _room_path() -> str:
+    return os.path.join(core.env.EUSTACE_HOME, "mail.json")
+
+
+def room() -> dict:
+    """What the mail room knows: {"read_to": the time of the newest email a check has dealt with, "seen": the
+    last ones' ids, "settled": {a conversation: its project's folder, or "" for none}, "asks": the emails to
+    ask about, "stuck": {an email's id: the checks it could not be saved in}}."""
+    kept = {"read_to": "", "seen": [], "settled": {}, "asks": [], "stuck": {}}
+    try:
+        with open(_room_path(), encoding="utf-8") as f:
+            read = json.load(f)
+        kept.update({k: v for k, v in read.items() if k in kept and type(v) is type(kept[k])})
+    except (OSError, ValueError, AttributeError):
+        pass
+    return kept
+
+
+def _keep_room(kept: dict) -> None:
+    kept["seen"] = kept["seen"][-SEEN_KEPT:]
+    kept["settled"] = dict(list(kept["settled"].items())[-SETTLED_KEPT:])
+    kept["asks"] = kept["asks"][-ASKS_KEPT:]
+    try:
+        core.config._write_json_atomic(_room_path(), kept)
+    except OSError:
+        pass      # the next check reads the same mail again; the settled conversations it has on file stop a second copy
+
+
+def _recorded() -> tuple[list[dict], list[dict]]:
+    """(the projects that have a record, what each gives to match by)."""
+    read = [(p, facts) for p in agent.projects.find_projects()[0] if p["record"] and isinstance(facts := agent.projects._facts(p["folder"]), dict)]
+    return [p for p, _ in read], [keys_of(p["name"], facts["tables"]) for p, facts in read]
+
+
+def check_mail(mail: list[dict], save, now: datetime | None = None) -> dict:
+    """One check of the mail room over `mail` (as toolset.outlook._recent_mail gives it). `save(email, folder)`
+    puts the email in a project's folder and returns "" or why it could not. Returns {"filed": [(the email,
+    the project)], "asks": how many emails now wait to be asked about, "failed": why the check stopped short}."""
+    kept, (projects, keys) = room(), _recorded()
+    since = kept["read_to"] or f"{(now or datetime.now()) - timedelta(days=FIRST_DAYS):%Y-%m-%d %H:%M:%S}"
+    fresh = sorted((m for m in mail if str(m["received"]) >= since and m["entry_id"] not in kept["seen"]), key=lambda m: str(m["received"]))
+    folders = [p["folder"] for p in projects]
+    settled = {t: (folders.index(f) if f in folders else -1) for t, f in kept["settled"].items()}
+    out = {"filed": [], "asks": 0, "failed": ""}
+    for m in fresh if projects else ():
+        verdict, which, why = triage(m["subject"], keys, settled)
+        if verdict == FILE:
+            said = next(filter(None, (save(m, folders[n]) for n in which)), "")
+            if said:
+                tries = kept["stuck"][m["entry_id"]] = kept["stuck"].get(m["entry_id"], 0) + 1
+                if tries < SAVE_TRIES:
+                    out["failed"] = said
+                    break      # read no further: the next check starts again at this one
+                security.paths.log_event("email_not_filed", folder=folders[which[0]], tries=tries)
+            else:
+                out["filed"] += [(m, projects[n]) for n in which]
+                settled[topic(m["subject"])] = which[0]
+                kept["settled"][topic(m["subject"])] = folders[which[0]]
+                security.paths.log_event("email_filed", folder=folders[which[0]], copies=len(which))
+            kept["stuck"].pop(m["entry_id"], None)
+        elif verdict == ASK and not any(topic(a["subject"]) == topic(m["subject"]) for a in kept["asks"]):
+            kept["asks"].append({"entry_id": m["entry_id"], "received": str(m["received"]), "subject": m["subject"], "folders": [folders[n] for n in which], "why": why})
+        kept["read_to"] = max(kept["read_to"], str(m["received"]))
+        kept["seen"].append(m["entry_id"])
+    if not projects and not kept["read_to"]:
+        return out      # nothing is on file about mail until there is a project for it to go to
+    kept["asks"] = [a for a in kept["asks"] if any(f in folders for f in a["folders"])]
+    out["asks"] = len(kept["asks"])
+    _keep_room(kept)
+    return out
+
+
+def answer(entry_id: str, folder: str) -> dict | None:
+    """The user's answer about an email the mail room asked of: `folder` is the project it belongs to, or ""
+    for none. The conversation is settled that way from here on. Returns the email as asked (for the caller to
+    save when the answer is a project), or None when no such email waits."""
+    kept = room()
+    ask = next((a for a in kept["asks"] if a["entry_id"] == entry_id), None)
+    if ask is None:
+        return None
+    kept["asks"].remove(ask)
+    kept["settled"][topic(ask["subject"])] = folder
+    _keep_room(kept)
+    security.paths.log_event("email_answered", folder=folder or None)
+    return ask
 
 
 def sort_mail(mail: list[dict]) -> list[dict]:
