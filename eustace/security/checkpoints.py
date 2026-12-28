@@ -222,7 +222,7 @@ def revert_turns(chosen: list[tuple[str, dict]]) -> tuple[list[str], list[str]] 
                     item["oldest"].get("sha256_before") != entry["sha256_after"]:
                 item["drifted"] = True  # changed between this request and the next one that touched it
             item["oldest"] = entry
-    lines, changed_since = [], 0
+    lines, changed_since, named = [], 0, []
     for item in plan.values():
         now = toolset.textio._read_bytes_or_none(item["path"]) if os.path.isfile(item["path"]) else None
         newest = item["newest"]
@@ -232,6 +232,9 @@ def revert_turns(chosen: list[tuple[str, dict]]) -> tuple[list[str], list[str]] 
         item["exists_now"] = now is not None
         action = ("put back" if item["oldest"]["existed"] else
                   "remove (Eustace created it)" if now is not None else "already gone")
+        base = os.path.basename(item["path"])
+        named.append(("Project notes" if base == toolset.project.PF_NAME else base,
+                      "put back" if item["oldest"]["existed"] else "removed (Eustace made it)" if now is not None else "already gone"))
         lines.append(f"{action:<28} {item['path']}" + ("   [edited since Eustace changed it; those edits will be lost]"
                                                        if item["drifted"] else ""))
     detail = "[dim]" + escape(security.paths._visible_controls("\n".join(lines))) + "[/dim]"
@@ -239,12 +242,16 @@ def revert_turns(chosen: list[tuple[str, dict]]) -> tuple[list[str], list[str]] 
         detail += f"\n[bold yellow]{changed_since} file(s) changed after Eustace wrote them.[/bold yellow]"
     title = (f"Undo changes from {_change_label(chosen[0][1])}" if len(chosen) == 1 else
              f"Go back to before {_change_label(chosen[-1][1])} and the {len(chosen) - 1} newer request(s)")
-    previous_tool = getattr(security.paths.APPROVAL_HANDLER, "current_tool", "")
-    security.paths.APPROVAL_HANDLER.current_tool = ""
+    handler = security.paths.APPROVAL_HANDLER
+    previous_tool, previous_context = getattr(handler, "current_tool", ""), getattr(handler, "context", None)
+    handler.current_tool = ""
+    # the full-screen views ask on their plain card, as for any other change: what goes back, by name, and Undo or not
+    handler.context = {"kind": "undo", "target": None, "command": None, "files": named, "lost": changed_since}
     try:
-        ok = security.paths.APPROVAL_HANDLER.request_approval(title, detail_text=detail, always_ask=True)
+        ok = handler.request_approval(title, detail_text=detail, always_ask=True)
     finally:
-        security.paths.APPROVAL_HANDLER.current_tool = previous_tool
+        handler.current_tool, handler.context = previous_tool, previous_context
+        handler.last_feedback = ""   # nothing typed at this question is for the model
     if not ok:
         return None
 

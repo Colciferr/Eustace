@@ -57,6 +57,11 @@ def _unsend() -> None:
 FAILED_HEADING = "Eustace could not finish this request."
 
 
+def _sentence(text: str) -> str:
+    """With a capital first letter: the service's name is written to stand inside a sentence ("the AI service")."""
+    return text[:1].upper() + text[1:]
+
+
 def _explain_failure(e: Exception) -> str:
     """What went wrong with a request and what to do next, for someone who has never seen an HTTP status. The
     service's own account (service.client._format_api_error) is kept beside it, for whoever supports Eustace."""
@@ -351,9 +356,11 @@ def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
         service.keystatus.note_api_error(e)
         # What happened and what to do next, in plain words; the service's own account goes under Ctrl+O
         core.term.console.print(f"\n  [bold red]■ {FAILED_HEADING}[/bold red]")
-        core.term.console.print(Padding(f"[yellow]{escape(_explain_failure(e))}[/yellow]", (0, 2)))
+        core.term.console.print(Padding(f"[yellow]{escape(_sentence(_explain_failure(e)))}[/yellow]", (0, 2)))
         if ui.view.SCREEN is not None:
-            core.term.console.print("  [dim]The Up key brings your request back. Ctrl+O shows the technical details.[/dim]")
+            # the window has no Ctrl+O: its switch above the conversation shows the same lines
+            core.term.console.print("  [dim]The Up key brings your request back. " + ("Show steps, above, has the technical details."
+                                    if getattr(ui.view.SCREEN, "cards", False) else "Ctrl+O shows the technical details.") + "[/dim]")
             ui.view._detail(f"  [dim]{escape(err_line)}[/dim]")
         else:
             core.term.console.print(f"  [dim]{escape(err_line)}[/dim]")

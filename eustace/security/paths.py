@@ -704,6 +704,12 @@ class CLIApprovalHandler:
             head = "Put this on your clipboard?"
             body.append("Eustace wants to copy the text below, ready for you to paste with Ctrl+V.\n")
             body.append("It takes the place of what you last copied.", style="dim")
+        elif kind == "undo":
+            head = "Undo this?"
+            body.append(action_title.rstrip(".") + ".")
+            lost = self.context.get("lost") or 0
+            if lost:
+                body.append(f"\n{lost} file{'s were' if lost != 1 else ' was'} edited after Eustace changed {'them' if lost != 1 else 'it'}. Those edits will be lost.", style="yellow")
         else:
             head = "Allow this?"
             body.append(action_title)
@@ -732,8 +738,14 @@ class CLIApprovalHandler:
         card = {"head": head, "said": said, "cells": _changed_cells(removed, added, detail_text),
                 "lines": [[mark.strip(), ln[:self.PLAIN_PREVIEW_CHARS]] for mark, ln, _ in shown[:self.PLAIN_PREVIEW_LINES]] if added or removed else [],
                 "counts": [len(added), len(removed)], "more": max(more, 0),
-                "details": "\n".join(part for part in (body.plain, Text.from_markup(detail_text).plain if detail_text else "",
-                                                       _diff_plain(rows)) if part)}
+                # what the card does not already say: the tool's own account and the whole change. (The sentence above
+                # is on the card, and its "press V" belongs to the terminal view.)
+                "details": "\n".join(part for part in (Text.from_markup(detail_text).plain if detail_text else "", _diff_plain(rows)) if part)}
+        if kind == "undo":   # each file by name with what happens to it; the full paths are under Show details
+            card["lines"] = [["", f"{_visible_controls(name)}: {what}"] for name, what in self.context.get("files") or []]
+        left = max(len(removed), len(added)) and _changed_cells(removed, added, detail_text, whole=True)
+        if left and len(left) > len(card["cells"]):   # a long table is cut: said under it, never left to be assumed whole
+            card["cells_more"] = len(left) - len(card["cells"])
         if ui.view.SCREEN is not None and ui.view.SCREEN.show_card("approval", card):
             # a view that draws the card itself (the window): the printed card and its warnings stay in the
             # conversation, one click away, and the card shows all of it under "Show details"
@@ -773,6 +785,12 @@ class CLIApprovalHandler:
             return "rule"
         return "yes" if answer in ("y", "yes") else "no"
 
+    @staticmethod
+    def _not_done(kind) -> str:
+        """What is left in the conversation after a no, in the words of the question that was asked."""
+        return {"write": "Not saved", "write_many": "Not saved", "write_instructions": "Not saved", "shell": "Not run",
+                "web_search": "Not searched", "open_file": "Not opened", "clipboard_write": "Not copied"}.get(kind, "Not allowed")
+
     def _ask_menu(self, can_approve_all: bool, can_view: bool, rule: str | None = None) -> str:
         """Arrow-key menu. Choosing "tell Eustace what to do instead" denies the action and records the user's
         words in last_feedback, which the agent loop passes to the model with the tool result."""
@@ -780,11 +798,16 @@ class CLIApprovalHandler:
         kind = (self.context or {}).get("kind")
         yes = {"write": "Yes, save it", "write_instructions": "Yes, save it", "shell": "Yes, run it",
                "web_search": "Yes, search"}.get(kind, "Yes") if plain else "Yes"
+        if kind == "undo":
+            yes = "Yes, undo it"
         options = [("yes", yes)]
         if can_approve_all:
             options.append(("all", "Yes, and don't ask again for this kind of change this session" if plain
                             else f"Yes, and don't ask again for {self.current_tool} this session"))
-        options.append(("tell", "No, and tell Eustace what to do instead"))
+        if kind == "undo":   # nothing reads what would be typed: an undo is the person's own, not a step of Eustace's to steer
+            options.append(("no", "No, keep everything"))
+        else:
+            options.append(("tell", "No, and tell Eustace what to do instead"))
         notes = None
         if rule:  # last, so the numbers of the existing choices never move (3 stays "No" where it was)
             options.append(("rule", self._rule_in_words(rule) if plain else f"Yes, and always allow {_visible_controls(rule)}"))
@@ -793,11 +816,14 @@ class CLIApprovalHandler:
         choice = ui.widgets._ask_menu("Do you want to proceed?", options, allow_view=can_view, notes=notes)
         if choice == "tell":
             self.last_feedback = ui.widgets._ask_line("What should Eustace do instead? ")
-            core.term.console.print(f"  [dim]× Denied{': ' + escape(_sanitize_for_display(self.last_feedback)) if self.last_feedback else ''}[/dim]")
+            said = self._not_done(kind) if plain else "Denied"
+            core.term.console.print(f"  [dim]× {said}{'. You said: ' + escape(_sanitize_for_display(self.last_feedback)) if self.last_feedback else ''}[/dim]")
             return "no"
         every = "this kind of change for the rest of this session" if plain else f"further {self.current_tool} calls this session"
         core.term.console.print({"yes": "  [dim green]✓ Approved[/dim green]", "all": f"  [dim green]✓ Approved, and for {escape(every)}[/dim green]",
-                       "view": "", None: "  [dim]× Denied[/dim]"}.get(choice, ""))
+                       "view": "", "no": "", None: "" if kind == "undo" else f"  [dim]× {self._not_done(kind) if plain else 'Denied'}[/dim]"}.get(choice, ""))
+        if choice == "no":
+            return "no"
         return choice or "no"
 
 
@@ -818,7 +844,7 @@ def _diff_plain(rows: list[tuple]) -> str:
     return "\n".join(out[:CARD_DIFF_LINES] + ([f"... and {more} more lines"] if more > 0 else []))
 
 
-def _changed_cells(removed: list[str], added: list[str], detail_text: str = "") -> list[list[str]]:
+def _changed_cells(removed: list[str], added: list[str], detail_text: str = "", whole: bool = False) -> list[list[str]]:
     """Only what changed in a table's rows, for an approval card: [column, before, after] for each cell that
     differs. A row of a tracker is shown in a diff as its cells joined by " | "; when every removed line has an
     added line with as many cells, the cells are compared one by one. The column's heading comes from the
@@ -843,7 +869,7 @@ def _changed_cells(removed: list[str], added: list[str], detail_text: str = "") 
             if before != after:
                 column = heads[at] if len(heads) == len(old) else f"Column {at + 1}"
                 cells.append([f"{row}  {column}".strip() if len(pairs) > 1 else column, before, after])
-    return cells[:40]
+    return cells if whole else cells[:40]
 
 
 DIFF_PREVIEW_LINES = 100

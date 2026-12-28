@@ -979,7 +979,7 @@ class _WindowView(ui.view.View):
         sink = core.term.Console(file=io.StringIO(), width=self.columns, **_SINK)
         with sink.capture() as capture:
             sink.print(*objects, **kwargs)
-        printed = ui.status._sym(capture.get().replace("\r", ""))
+        printed = capture.get().replace("\r", "")   # the page has fonts of its own: the marks stay whatever the console's font lacks (ui.status._sym)
         whole = printed.endswith("\n") and str(kwargs.get("end", "\n")).endswith("\n")
         text = Text.from_ansi(printed[:-1] if whole else printed)
         return text_html(text), text.plain + ("\n" if whole else "")
@@ -1115,6 +1115,7 @@ class _WindowView(ui.view.View):
                               "cells": [[clean(str(part)) for part in cell[:3]] for cell in data.get("cells") or []],
                               "lines": [[str(mark), clean(str(line))] for mark, line in data.get("lines") or []],
                               "counts": list(data.get("counts") or [0, 0]), "more": int(data.get("more") or 0),
+                              "cells_more": int(data.get("cells_more") or 0),
                               "details": clean(str(data.get("details", "")))[:CARD_DETAIL_CHARS]}
                 return True
             if kind in ("saved", "tip"):
@@ -2266,6 +2267,7 @@ function approvalCard(ask, shownAt) {
     for (const h of ["", "Before", "After"]) head.appendChild(el("th", "", h));
     table.appendChild(head);
     for (const [column, was, now] of card.cells) { const tr = el("tr"); tr.appendChild(el("th", "", column)); tr.appendChild(el("td", "was", was || "(empty)")); tr.appendChild(el("td", "now", now || "(empty)")); table.appendChild(tr); }
+    if (card.cells_more) { const tr = el("tr"), td = el("td", "", "and " + card.cells_more + " more changed " + (card.cells_more === 1 ? "cell" : "cells") + " under Show details"); td.colSpan = 3; tr.appendChild(td); table.appendChild(tr); }
     body.appendChild(table);
   } else if (card.lines.length) {
     const pre = el("pre", "mono");
@@ -2273,7 +2275,7 @@ function approvalCard(ask, shownAt) {
     if (card.more) pre.appendChild(el("div", "", "... and " + card.more + " more " + (card.more === 1 ? "line" : "lines") + " under Show details"));
     body.appendChild(pre);
   }
-  const verb = /save/i.test(label("yes")) ? "Save" : /run/i.test(label("yes")) ? "Run" : /search/i.test(label("yes")) ? "Search" : "Allow";
+  const verb = /undo/i.test(label("yes")) ? "Undo" : /save/i.test(label("yes")) ? "Save" : /run/i.test(label("yes")) ? "Run" : /search/i.test(label("yes")) ? "Search" : "Allow";
   const again = keys.filter(k => k === "all" || k === "rule");
   let pick = null, box = null;
   const answer = key => { if (performance.now() - Math.max(shownAt, uncovered) >= GRACE) post("answer", {id: ask.id, key}); };
