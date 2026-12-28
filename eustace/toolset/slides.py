@@ -475,6 +475,66 @@ def _pptx_delete_slide(prs, index: int) -> None:
     prs.part.drop_rel(entry.rId)
 
 
+_R_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+_PPTX_OWN_RELS = ("/slideLayout", "/notesSlide", "/comments")      # a copy gets its own layout link and notes, and no review comments
+
+
+def _pptx_duplicate_slide(prs, index: int) -> None:
+    """Adds a copy of the slide at a zero-based position to the end of the deck (the library has no call for this):
+    everything on it, its background, transition and animations, and its speaker notes. Pictures and media are
+    shared with the original, as PowerPoint does; a chart gets its own copy with its own data, so that changing
+    one slide's chart leaves the other alone."""
+    from pptx.opc.package import Part
+    from pptx.opc.packuri import PackURI
+    source = prs.slides[index]
+    new = prs.slides.add_slide(source.slide_layout)
+    package = prs.part.package
+
+    def own_copy(part):
+        """A chart with its embedded workbook, as parts of their own."""
+        name = PackURI(package.next_partname(re.sub(r"\d*(\.\w+)$", r"%d\1", part.partname)))
+        copied = part.__class__.load(name, part.content_type, package, part.blob) if hasattr(part, "_element") else Part(name, part.content_type, package, part.blob)
+        for rel in part.rels.values():
+            if rel.is_external:
+                copied.rels.get_or_add_ext_rel(rel.reltype, rel.target_ref)
+            else:
+                inner = rel._target
+                copied.rels._add_relationship(rel.reltype, own_copy(inner) if rel.reltype.endswith("/package") else inner)
+        return copied
+
+    renamed = {}
+    for rid, rel in source.part.rels.items():
+        if rel.reltype.endswith(_PPTX_OWN_RELS):
+            continue
+        if rel.is_external:
+            renamed[rid] = new.part.relate_to(rel.target_ref, rel.reltype, is_external=True)
+        else:
+            renamed[rid] = new.part.relate_to(own_copy(rel._target) if rel.reltype.endswith("/chart") else rel._target, rel.reltype)
+    element = new._element
+    for child in list(element):
+        element.remove(child)
+    for child in source._element:
+        element.append(copy.deepcopy(child))
+    for node in element.iter():
+        for name, value in list(node.attrib.items()):
+            if name.startswith(_R_NS) and value in renamed:
+                node.set(name, renamed[value])
+    if source.has_notes_slide and source.notes_slide.notes_text_frame is not None and source.notes_slide.notes_text_frame.text.strip():
+        new.notes_slide.notes_text_frame.text = source.notes_slide.notes_text_frame.text
+
+
+def _pptx_table_rows(shape) -> list:
+    return list(shape._element.iter(_A + "tr"))
+
+
+def _pptx_resize_table(prs, shape, by: int) -> str:
+    """Makes a table's frame taller or shorter by a row's height, and says so when the table now runs off the slide."""
+    shape.height = max(shape.height + by, 0)
+    over = shape.top + shape.height - prs.slide_height
+    return (f" The table now ends {over / 914400:.1f} in below the bottom edge of the slide: shorten it, make its rows less tall, "
+            "or put the rest on another slide.") if over > 0 else ""
+
+
 def _pptx_move_slide(prs, index: int, to: int) -> None:
     id_list = prs.slides._sldIdLst
     entry = id_list[index]
@@ -675,8 +735,11 @@ _PPTX_OPS = {
     "set_text": ({"slide", "shape", "text"}, {"row", "col"}),
     "set_notes": ({"slide", "text"}, set()),
     "add_slide": (set(), {"at"} | _PPTX_SLIDE_KEYS),
+    "duplicate_slide": ({"slide"}, {"to"}),
     "delete_slide": ({"slide"}, set()),
     "move_slide": ({"slide", "to"}, set()),
+    "add_row": ({"slide", "shape", "values"}, {"after"}),
+    "delete_row": ({"slide", "shape", "row"}, set()),
 }
 
 
@@ -743,6 +806,43 @@ def _pptx_apply(prs, op, image: str | None) -> str:
         at = position("at", len(slides) + 1) if "at" in op else len(slides)
         _pptx_add_slide(prs, spec, "the new slide", image)
         _pptx_move_slide(prs, len(slides), at)
+    elif kind == "duplicate_slide":
+        source = position("slide", len(slides))
+        to = position("to", len(slides) + 1) if "to" in op else source + 1
+        _pptx_duplicate_slide(prs, source)
+        _pptx_move_slide(prs, len(slides), to)
+        return f"duplicate_slide: slide {source + 1} copied; the copy is slide {to + 1}."
+    elif kind in ("add_row", "delete_row"):
+        slide = slides[position("slide", len(slides))]
+        shape = next((s for s, _ in _pptx_iter_shapes(slide.shapes) if str(s.shape_id) == str(op["shape"]).strip().strip("[]")), None)
+        if shape is None or not getattr(shape, "has_table", False):
+            raise ValueError(f"no table with id {op['shape']!r} on that slide (ids are the [numbers] in the outline)")
+        rows = _pptx_table_rows(shape)
+        if kind == "delete_row":
+            row = rows[position("row", len(rows))]
+            if len(rows) == 1:
+                raise ValueError("that is the table's only row; delete the slide's table by editing it in PowerPoint")
+            if any(cell.get("vMerge") or int(cell.get("rowSpan", "1")) > 1 for cell in row.findall(_A + "tc")):
+                raise ValueError(f"row {op['row']} has a cell merged with the row above or below it; change that table in PowerPoint")
+            row.getparent().remove(row)
+            return f"delete_row: row {op['row']} removed." + _pptx_resize_table(prs, shape, -int(row.get("h", "0")))
+        values = op["values"]
+        if not isinstance(values, list) or not values:
+            raise ValueError("'values' must be the list of the new row's cell texts, left to right")
+        like = rows[position("after", len(rows)) if "after" in op else len(rows) - 1]
+        new = copy.deepcopy(like)
+        cells = [cell for cell in new.findall(_A + "tc") if not cell.get("hMerge")]
+        if len(values) > len(cells):
+            raise ValueError(f"'values' has {len(values)} texts and the row it is modeled on has {len(cells)} cells")
+        like.addnext(new)
+        for cell in new.findall(_A + "tc"):
+            for merged in ("rowSpan", "vMerge"):
+                cell.attrib.pop(merged, None)       # the new row's cells are their own
+        from pptx.table import _Cell
+        for at, cell in enumerate(cells):
+            text = "" if at >= len(values) or values[at] is None else str(values[at])
+            _pptx_set_paragraphs(_Cell(cell, new).text_frame, text.split("\n"))
+        return f"add_row: added as row {rows.index(like) + 2}." + _pptx_resize_table(prs, shape, int(new.get("h", "0")))
     elif kind == "delete_slide":
         _pptx_delete_slide(prs, position("slide", len(slides)))
     elif kind == "move_slide":
@@ -764,15 +864,19 @@ def _pptx_apply(prs, op, image: str | None) -> str:
             "their formatting, so repeat the lines that stay and change only the ones that change); "
             "set_notes {slide, text}; "
             "add_slide {at?, layout?, title?, subtitle?, bullets?, notes?, table?, image_path?, chart?}; "
-            "delete_slide {slide}; move_slide {slide, to}."
+            "duplicate_slide {slide, to?} copies a slide with everything on it (the copy goes right after it, or to position 'to'), "
+            "the way to add a slide that looks like an existing one; "
+            "delete_slide {slide}; move_slide {slide, to}; "
+            "add_row {slide, shape, values, after?} adds a table row formatted like the last row (or the row given); "
+            "delete_row {slide, shape, row}."
         ),
         "items": {"type": "object", "properties": {"op": {"type": "string", "enum": list(_PPTX_OPS)}}, "required": ["op"]},
     },
 )
 def edit_pptx(path: str, operations: list[dict]) -> str:
     """Change an existing PowerPoint (.pptx) presentation: replace text, set a shape's or table cell's text, set
-    speaker notes, and add, delete or reorder slides. Read the file first: read_file shows each slide's layout
-    and every shape's [id]."""
+    speaker notes, add, copy, delete or reorder slides, and add or remove table rows. Read the file first:
+    read_file shows each slide's layout and every shape's [id]."""
     try:
         toolset.files._need("pptx", PPTX_FEATURE)
         target, err = security.paths._guard_write(path, ext=(".pptx",))

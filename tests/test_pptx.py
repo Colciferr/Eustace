@@ -634,6 +634,73 @@ class NothingIsLostTests(unittest.TestCase):
             self.assertIn("open in PowerPoint", result)
             self.assertNotIn("Errno", result)
 
+class CopySlidesAndTableRowsTests(unittest.TestCase):
+    def setUp(self):
+        self.approval = RecordingApproval(default=True)
+        ctx = sandbox(approval=self.approval)
+        ctx.__enter__()
+        self.addCleanup(ctx.__exit__, None, None, None)
+        _png("pic.png")
+        self.assertIn("Success", toolset.slides.write_pptx("d.pptx", [
+            {"title": "Status", "bullets": ["On track", "  Sub point"], "notes": "Say hello"},
+            {"title": "Costs", "table": [["Item", "Cost"], ["Survey", "1200"], ["Permit", "300"]]},
+            {"title": "Trend", "chart": {"type": "bar", "labels": ["Q1", "Q2"], "series": [{"name": "Orders", "values": [3, 5]}]}},
+            {"title": "Site", "image_path": "pic.png"}]))
+
+    def edit(self, *operations):
+        return toolset.slides.edit_pptx("d.pptx", list(operations))
+
+    def test_a_copy_has_everything_the_slide_has_and_stands_on_its_own(self):
+        said = self.edit({"op": "duplicate_slide", "slide": 1}, {"op": "duplicate_slide", "slide": 4}, {"op": "duplicate_slide", "slide": 6, "to": 1})
+        self.assertIn("slide 1 copied; the copy is slide 2.", said)
+        self.assertIn("slide 6 copied; the copy is slide 1.", said)
+        prs = _open("d.pptx")
+        self.assertEqual([s.shapes.title.text for s in prs.slides], ["Site", "Status", "Status", "Costs", "Trend", "Trend", "Site"])
+        self.assertEqual([s.notes_slide.notes_text_frame.text for s in (prs.slides[1], prs.slides[2])], ["Say hello", "Say hello"])
+        self.assertIsNot(prs.slides[1].notes_slide.part, prs.slides[2].notes_slide.part)
+        first, second = (next(sh for sh in prs.slides[n].shapes if sh.has_chart).chart for n in (4, 5))
+        self.assertIsNot(first.part, second.part)                                       # each chart has its own data
+        self.assertNotEqual(first.part.chart_workbook.xlsx_part.partname, second.part.chart_workbook.xlsx_part.partname)
+        pictures = [next(sh for sh in prs.slides[n].shapes if sh.shape_type == 13) for n in (0, 6)]
+        self.assertEqual(pictures[0].image.blob, pictures[1].image.blob)
+        with zipfile.ZipFile("d.pptx") as z:
+            names = z.namelist()
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual(len([n for n in names if n.startswith("ppt/media/")]), 1)      # the picture is stored once
+        # Changing the copy leaves the original alone.
+        self.assertIn("Success", self.edit({"op": "set_text", "slide": 3, "shape": 3, "text": "Late\n  Sub point"}, {"op": "set_notes", "slide": 3, "text": "New notes"}))
+        prs = _open("d.pptx")
+        self.assertEqual([s.placeholders[1].text_frame.text for s in (prs.slides[1], prs.slides[2])], ["On track\nSub point", "Late\nSub point"])
+        self.assertEqual(prs.slides[1].notes_slide.notes_text_frame.text, "Say hello")
+
+    def test_a_table_row_is_added_in_the_look_of_its_neighbor_and_removed(self):
+        prs = _open("d.pptx")
+        table = next(sh for sh in prs.slides[1].shapes if sh.has_table)
+        height, shape_id = table.height, table.shape_id
+        said = self.edit({"op": "add_row", "slide": 2, "shape": shape_id, "values": ["Trench", "4500"]},
+                         {"op": "add_row", "slide": 2, "shape": f"[{shape_id}]", "values": ["First"], "after": 1},
+                         {"op": "delete_row", "slide": 2, "shape": shape_id, "row": 4})
+        self.assertIn("add_row: added as row 4.", said)
+        self.assertIn("add_row: added as row 2.", said)
+        prs = _open("d.pptx")
+        table = next(sh for sh in prs.slides[1].shapes if sh.has_table)
+        self.assertEqual([[c.text for c in row.cells] for row in table.table.rows], [["Item", "Cost"], ["First", ""], ["Survey", "1200"], ["Trench", "4500"]])
+        self.assertGreater(table.height, height)
+        self.assertEqual(table.table.cell(3, 0).text_frame.paragraphs[0].runs[0].font.size, table.table.cell(2, 0).text_frame.paragraphs[0].runs[0].font.size)
+        self.assertIn("    Trench | 4500", self.approval.calls[-1][2])
+
+    def test_what_cannot_be_done_is_said(self):
+        prs = _open("d.pptx")
+        shape_id = next(sh for sh in prs.slides[1].shapes if sh.has_table).shape_id
+        for operation, problem in (({"op": "duplicate_slide", "slide": 9}, "'slide' must be a whole number from 1 to 4"),
+                                   ({"op": "add_row", "slide": 1, "shape": 3, "values": ["a"]}, "no table with id 3 on that slide"),
+                                   ({"op": "add_row", "slide": 2, "shape": shape_id, "values": ["a", "b", "c"]}, "'values' has 3 texts and the row it is modeled on has 2 cells"),
+                                   ({"op": "delete_row", "slide": 2, "shape": shape_id, "row": 7}, "'row' must be a whole number from 1 to 3")):
+            with self.subTest(operation=operation):
+                self.assertIn(problem, self.edit(operation))
+        rows = [{"op": "add_row", "slide": 2, "shape": shape_id, "values": [f"r{n}", "1"]} for n in range(14)]
+        self.assertIn("below the bottom edge of the slide", self.edit(*rows))
+
 
 if __name__ == "__main__":
     unittest.main()
