@@ -1134,6 +1134,57 @@ class QuestionTests(WindowCase):
         page.post("send", {"text": "/exit"})
         self.ended()
 
+    def test_take_back_puts_what_waits_into_the_box(self):
+        go = threading.Event()
+
+        def work(view):
+            view.read_input()
+            go.wait(5)
+            view.read_input()
+
+        view, page = self.start(work)
+        page.until(lambda s: s["mode"] == "input")
+        page.post("send", {"text": "first"})
+        page.until(lambda s: s["mode"] == "busy")
+        page.post("send", {"text": "a second thought"})
+        page.until(lambda s: s["queued"] == ["a second thought"])
+        page.post("unqueue", {})
+        page.until(lambda s: not s["queued"])
+        self.assertEqual(page.box, ["a second thought"])                                        # not thrown away
+        go.set()
+        page.until(lambda s: s["mode"] == "input")
+        page.post("send", {"text": "/exit"})
+        self.ended()
+
+    def test_the_page_says_how_things_stand_while_eustace_works_or_asks(self):
+        page = wv.PAGE
+        bar = page.split("function drawBar()")[1].split("function fitBar()")[0]
+        self.assertIn('S.mode === "busy" && asked && !S.ended', bar)                             # "Working" needs no status text: the hub sends an unchanged bar only once
+        self.assertIn('asking ? "Needs you"', bar)
+        self.assertIn('"bar" in event.set || "status" in event.set', page)
+        state = page.split("function drawState()")[1].split("\nfunction apply")[0]
+        self.assertIn('document.title = waiting ? "Eustace is asking" : "Eustace"', state)       # a question is said on every screen and in the taskbar
+        self.assertIn('document.body.classList.toggle("busy", busy || waiting)', state)
+        self.assertIn('$("keyesc").hidden = !(mode === "busy" || menu || line)', state)          # Esc is named only while it does something
+        self.assertIn("Sending when Eustace is done: ", state)                                   # what waits behind a typed command does not go at the next step
+        self.assertIn('back.id = "unqueue"', state)
+
+    def test_a_tall_card_keeps_its_buttons_in_reach(self):
+        page = wv.PAGE
+        self.assertIn("#card.on{display:block;max-height:calc(100vh - 250px);overflow-y:auto}", page)
+        self.assertIn("#card.approval #choices{position:sticky;", page)
+        self.assertIn('!$("card").contains(document.activeElement)', page)                       # Tab reaches the checkbox, the list and the links under the buttons
+
+    def test_a_message_that_was_not_taken_is_not_lost(self):
+        page = wv.PAGE
+        send = page.split("function send(text, stay)")[1].split("\n}\n")[0]
+        self.assertIn("if (r && r.ok) return;", send)
+        self.assertIn("box.value = text", send)
+        self.assertIn(f"const SENT_LIMIT = {wv.SENT_LIMIT};", page)
+        keys = page.split('$("box").addEventListener("keydown"')[1].split('$("go")')[0]
+        self.assertIn("box.value === sent[sentAt]", keys)                                        # Up never replaces something typed, and passes a message of several lines
+        self.assertNotIn('!box.value.includes("\\n")', keys)
+
     def test_stop_ends_the_step_under_way_once(self):
         got = []
 

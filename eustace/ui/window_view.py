@@ -1380,10 +1380,8 @@ class _WindowView(ui.view.View):
                     pass
                 elif self._mode in ("menu", "line"):
                     self._finish(None if self._mode == "menu" else "")
-        elif what == "unqueue":
-            with self._lock:
-                self.queued.clear()
-                self.hub.set(queued=[])
+        elif what == "unqueue":   # Take back: what waits goes back into the box
+            self.unsend()
         elif what == "size":
             number = lambda value: isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value < 100_000
             columns = data.get("columns")
@@ -1734,9 +1732,10 @@ button.entry:hover{background:var(--raised)}
 .item.saved{margin:10px 0;border:1px solid color-mix(in srgb,var(--green) 55%,var(--line));border-radius:12px;background:var(--panel);padding:8px 12px}
 .item.saved h6{margin:0 0 4px;font-size:13px;color:var(--green);font-weight:600;display:flex;align-items:center;gap:8px}
 .item.saved h6 button{margin-left:auto}
-.savedfile{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:3px 0}
-.savedfile b{color:var(--strong);font-weight:600;overflow-wrap:anywhere}
-.savedfile small{color:var(--dim);font-size:13px;margin-right:auto}
+.savedfile{display:flex;gap:8px;align-items:center;padding:3px 0}
+.savedfile b{color:var(--strong);font-weight:600;overflow-wrap:anywhere;flex:0 1 auto;min-width:0}
+.savedfile small{color:var(--dim);font-size:13px;margin-right:auto;flex:1 1 0;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.savedfile button{flex:none}
 .item.saved button{padding:1px 10px;font-size:13px}
 .item.saved.old button{display:none}
 .item.tip{margin:8px 0;color:var(--dim);font-size:13px}
@@ -1963,8 +1962,11 @@ body.home #foot{display:none}
 #status canvas{color:var(--blue);margin:-7px 0 3px}
 #queued div{color:var(--dim);padding:0 2px 6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #queued span{color:var(--text)}
+#queued button.link{border:0;padding:0 2px 6px;color:var(--blue);font-size:13px}
 #card{display:none;border:1px solid var(--yellow);border-radius:12px;padding:14px 16px;margin:0 0 10px;background:var(--panel)}
-#card.on{display:block}
+#card.on{display:block;max-height:calc(100vh - 250px);overflow-y:auto}
+#card.approval #choices{position:sticky;bottom:-14px;z-index:1;background:var(--panel);padding:8px 0 14px;margin-bottom:-14px}
+#note:empty{display:none}
 #question{white-space:pre-wrap;color:var(--strong);font-weight:600;margin-bottom:10px}
 #choices{display:flex;flex-direction:column;align-items:flex-start;gap:8px}
 #card.approval #choices{flex-direction:row;flex-wrap:wrap;align-items:center}
@@ -2060,7 +2062,7 @@ max-height:260px;overflow-y:auto;box-shadow:0 6px 24px rgba(0,0,0,.35);z-index:5
     <button id="stop" hidden>Stop</button>
     <button id="go" class="main">Send</button>
   </div>
-  <div id="keys"><span><b>Enter</b> sends</span><span><b>Shift+Enter</b> new line</span><span><b>Esc</b> stops Eustace</span></div>
+  <div id="keys"><span><b>Enter</b> sends</span><span><b>Shift+Enter</b> new line</span><span id="keyesc" hidden><b>Esc</b> stops Eustace</span></div>
 </div>
 <button id="working" title="Go to the conversation"><canvas id="bow2" aria-hidden="true"></canvas><span></span><small>Show</small></button>
 </div>
@@ -2087,7 +2089,10 @@ let S = {items: [], status: null, preview: "", mode: "busy", ask: null, queued: 
 let opened = false;   // the first screen has been chosen
 let shownAsk = 0, sent = [], sentAt = -1, draft = "", pick = -1, lost = false;
 const GRACE = 400;   // milliseconds
+const SENT_LIMIT = __SENT_LIMIT__;
 let lastMode = "", readAt = "";
+let filled = "";      // the request last put back into the box (/undo)
+let asked = false;   // Eustace has waited for a message at least once: before that it is starting, not working
 
 function post(what, data) {
   return fetch(base + "api/" + what, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(data || {})}).catch(() => {});
@@ -2229,10 +2234,11 @@ function drawBar() {
   const badges = $("badges"); badges.textContent = "";
   for (const badge of b.badges || []) badges.appendChild(el("span", "badge", badge));
   // one word says how things stand; the rest (model, size, credits, key, folder) is behind a click on it
-  const busy = S.mode === "busy" && !!S.status && !S.ended, word = b.word || ["Ready", "ok"];
+  // "Working" for as long as a request runs, between its steps too; a waiting question outranks everything
+  const busy = S.mode === "busy" && asked && !S.ended, asking = (S.mode === "menu" || S.mode === "line") && !S.ended, word = b.word || ["Ready", "ok"];
   $("stateproject").textContent = b.project || "";
-  $("stateword").textContent = busy && word[1] === "ok" ? "Working" : word[0];
-  $("state").className = busy && word[1] === "ok" ? "busy" : word[1] === "ok" ? "" : word[1];
+  $("stateword").textContent = asking ? "Needs you" : busy && word[1] === "ok" ? "Working" : word[0];
+  $("state").className = asking ? "warn" : busy && word[1] === "ok" ? "busy" : word[1] === "ok" ? "" : word[1];
   const panel = $("statepanel"); panel.textContent = "";
   for (const [label, text, cls] of [["Project", b.project, ""], ["Folder", b.folder, ""], ["Model", b.model, ""], ["Conversation", b.tokens, ""],
                                     ["Credits", b.credits, b.credits_state], ["API key", b.api, b.api_state]])
@@ -2295,13 +2301,20 @@ function approvalCard(ask, shownAt) {
 }
 function drawState() {
   const mode = S.ended ? "ended" : S.mode;
-  $("status").classList.toggle("on", !!S.status && !S.ended);
+  if (mode === "input") asked = true;
+  // the line that says what Eustace is doing gives way to its question: the card says what is asked
+  $("status").classList.toggle("on", !!S.status && !S.ended && mode !== "menu" && mode !== "line");
   working(!!S.status && !S.ended);
   $("status").lastElementChild.textContent = S.status || "";
   const q = $("queued"); q.textContent = "";
-  for (const text of (S.queued || []).slice(0, 3)) {
-    const row = el("div", "", "Sending at the next step: "); row.appendChild(el("span", "", text.replace(/\s+/g, " "))); q.appendChild(row);
-  }
+  const waits = S.queued || [];
+  // a typed command is not a note for the work under way: it runs when that is done, and what was sent after it follows it
+  const held = waits.findIndex(text => /^\s*\//.test(text));
+  waits.slice(0, 3).forEach((text, at) => {
+    const row = el("div", "", held >= 0 && at >= held ? "Sending when Eustace is done: " : "Sending at the next step: "); row.appendChild(el("span", "", text.replace(/\s+/g, " "))); q.appendChild(row);
+  });
+  if (waits.length > 3) q.appendChild(el("div", "", "and " + (waits.length - 3) + " more"));
+  if (waits.length) { const back = el("button", "link", "Take back"); back.id = "unqueue"; back.title = "Puts what is waiting back in the box"; q.appendChild(back); }
   const ask = S.ask || {};
   const menu = mode === "menu", line = mode === "line";
   $("card").classList.toggle("on", menu || line);
@@ -2337,18 +2350,25 @@ function drawState() {
   }
   if (mode === "input" && ask.id !== shownAsk) {
     shownAsk = ask.id;
-    if (ask.prefill && !$("box").value) { $("box").value = ask.prefill; grow(); }
+    if (ask.prefill && (!$("box").value || $("box").value === filled)) { $("box").value = filled = ask.prefill; grow(); }   // over nothing, or over the last request put back and left as it was
     $("box").focus();
   }
   $("stop").hidden = mode !== "busy";
   $("box").placeholder = menu ? "Answer with the buttons above (what you type here is sent afterward)"
+    : line ? "Type your answer here or in the box above"
     : mode === "busy" ? "Eustace is working. What you send now joins at its next step" : "Ask Eustace";
+  // Esc is named only while it does something, and for what it does then
+  $("keyesc").hidden = !(mode === "busy" || menu || line);
+  $("keyesc").lastChild.textContent = mode === "busy" ? " stops Eustace" : " answers no";
   for (const b of [$("newtalk"), $("earlier"), $("paneopen"), $("updatenow")]) b.disabled = mode !== "input";
   if ((menu || line) && document.body.classList.contains("home")) show("talk");
   // away from the conversation there is no message box: one slim row says what Eustace is doing, and leads back
-  const busy = mode === "busy" && !!S.status;
-  document.body.classList.toggle("busy", busy);
-  $("working").children[1].textContent = S.status || "";
+  // ... and a question that waits there is said on every screen, in the window's title too (the taskbar shows it)
+  const busy = mode === "busy" && !!S.status, waiting = menu || line;
+  document.body.classList.toggle("busy", busy || waiting);
+  $("working").children[1].textContent = waiting ? "Eustace has a question for you" : S.status || "";
+  $("working").lastElementChild.textContent = waiting ? "Answer" : "Show";
+  document.title = waiting ? "Eustace is asking" : "Eustace";
   if (mode === "input" && lastMode !== "input" && document.body.classList.contains("home")) loadHome();
   else if (document.body.classList.contains("map") && busy && S.status !== readAt && /^Reading \d+ of \d+/.test(S.status)) loadMap();   // each document's facts land on the map as it is read
   readAt = S.status;
@@ -2378,7 +2398,7 @@ function apply(event) {
   else if (event.t === "set") {
     Object.assign(S, event.set);
     if ("preview" in event.set) drawPreview();
-    if ("bar" in event.set) drawBar();
+    if ("bar" in event.set || "status" in event.set) drawBar();
     if ("side" in event.set || "pane" in event.set || "side_has" in event.set) drawSide();
     drawState();
   }
@@ -2392,7 +2412,13 @@ function send(text, stay) {
   if (text === $("box").value) { $("box").value = ""; grow(); }
   sent.push(text); if (sent.length > 200) sent.shift();
   sentAt = -1; hideSuggest();
-  post("send", {text}); if (!stay && document.body.classList.contains("home")) show("talk"); toEnd();
+  // a message Eustace did not take (too long, or the page lost it) goes back into the box: nothing typed is lost unsaid
+  post("send", {text}).then(r => {
+    if (r && r.ok) return;
+    const box = $("box"); if (!box.value) { box.value = text; grow(); }
+    toast(text.length > SENT_LIMIT ? "That message is too long to send. Shorten it, or save it as a file and ask Eustace to read the file." : "That message was not sent. Try again.");
+  });
+  if (!stay && document.body.classList.contains("home")) show("talk"); toEnd();
 }
 // A button's command. It was not typed, so the conversation does not show it as typed. With stay, what it says
 // comes back as a short note on this screen (the "did" event) and nothing moves; without, it runs in the conversation.
@@ -2451,16 +2477,17 @@ $("box").addEventListener("keydown", e => {
   } else if (open && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
     e.preventDefault(); pick = (pick + (e.key === "ArrowDown" ? 1 : -1) + found.length + (pick < 0 && e.key === "ArrowUp" ? 1 : 0)) % found.length; drawSuggest();
   } else if (open && e.key === "Tab") { e.preventDefault(); box.value = (found[Math.max(pick, 0)] || [box.value])[0] + " "; hideSuggest(); }
-  else if (e.key === "ArrowUp" && !box.value.includes("\n") && (sentAt >= 0 || !box.value) && sent.length) {
+  else if (e.key === "ArrowUp" && sent.length && (!box.value || (sentAt >= 0 && box.value === sent[sentAt]))) {   // only over an empty box or a recalled message left as it was: never over something typed
     e.preventDefault(); if (sentAt < 0) { draft = box.value; sentAt = sent.length; }
     sentAt = Math.max(sentAt - 1, 0); box.value = sent[sentAt]; grow();
-  } else if (e.key === "ArrowDown" && sentAt >= 0) {
+  } else if (e.key === "ArrowDown" && sentAt >= 0 && box.value === sent[sentAt]) {
     e.preventDefault(); sentAt += 1;
     if (sentAt >= sent.length) { sentAt = -1; box.value = draft; } else box.value = sent[sentAt]; grow();
   }
 });
 $("go").addEventListener("click", () => { send(); $("box").focus(); });
 $("stop").addEventListener("click", () => post("stop"));
+$("queued").addEventListener("click", e => { if (e.target.id === "unqueue") post("unqueue"); });
 $("lineok").addEventListener("click", () => post("line", {id: (S.ask || {}).id, text: $("line").value}));
 $("line").addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); $("lineok").click(); } });
 $("choices").addEventListener("keydown", e => {
@@ -2471,7 +2498,7 @@ $("choices").addEventListener("keydown", e => {
 document.addEventListener("keydown", e => {
   // a question with buttons is open and the focus is somewhere else (a click in the conversation): the arrow keys
   // and Enter go back to its buttons. Enter then only puts the focus there, so nothing is approved by a stray key.
-  if (S.mode === "menu" && !S.ended && !$("choices").contains(document.activeElement) && (document.activeElement !== $("box") || !$("box").value)
+  if (S.mode === "menu" && !S.ended && !$("card").contains(document.activeElement) && (document.activeElement !== $("box") || !$("box").value)
       && ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Enter", "Tab"].includes(e.key)) {
     const first = $("choices").children[(S.ask || {}).index || 0];
     if (first) { e.preventDefault(); first.focus(); }
@@ -3644,4 +3671,4 @@ function listen() {
 drawAll(); measure(); listen(); $("box").focus();
 </script></body></html>
 """
-PAGE = PAGE.replace("__LOGO__", _page_logo()).replace("__ICON__", base64.b64encode(ui.logo.ico()).decode("ascii"))
+PAGE = PAGE.replace("__SENT_LIMIT__", str(SENT_LIMIT)).replace("__LOGO__", _page_logo()).replace("__ICON__", base64.b64encode(ui.logo.ico()).decode("ascii"))
