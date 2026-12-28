@@ -353,7 +353,7 @@
     "type": "function",
     "function": {
       "name": "insert_tracker_row",
-      "description": "Add one or more rows to a table in an existing Excel workbook, such as a project tracker, without disturbing what is around the table. No row numbers are needed: the table is found by its column headers. New rows go at the end of the table or in date order, above any blank spacer row and CUI footer banner, and take the formatting of the row beside them; everything below moves down intact. The result lists the exact row numbers written. Use this instead of update_excel whenever a sheet has a banner, a footer or anything else below the table.",
+      "description": "Add one or more rows to a table in an existing Excel workbook, such as a project tracker, without disturbing what is around the table. No row numbers are needed: the table is found by its column headers. New rows go at the end of the table or in date order, above any totals row, blank spacer row and footer banner, and take the formatting of the row beside them; everything below moves down intact. The result lists the exact row numbers written, and totals that add up the table are stretched over the new rows. Use this instead of update_excel whenever a sheet has a totals row, a banner, a footer or anything else below the table.",
       "parameters": {
         "type": "object",
         "properties": {
