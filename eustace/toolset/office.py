@@ -1,5 +1,6 @@
 """Word and Excel: write_docx, fill_docx_template, update_excel."""
 
+import io
 import os
 import re
 from rich.markup import escape
@@ -312,13 +313,53 @@ def fill_docx_template(template_path: str, output_path: str, replacements: dict)
     except Exception as e:
         return f"Error filling Word template: {e}"
 
+_XL_CELL_REF_RE = re.compile(r"\$?([A-Z]{1,3})\$?([1-9]\d{0,6})")
+_XL_SHEET_NAME_BAD = re.compile(r"[\[\]:*?/\\]")
+_XL_CARD_CELLS = 60        # cells listed one by one on the approval; more are summed up by column
+
+
+def _xl_pick_sheet(wb, sheet_name: str):
+    """(worksheet or None for a sheet to make, its name, error). A name is matched the way people mean it: case,
+    outer spaces and quotes do not count. With no name the workbook must have one sheet to choose from."""
+    wanted = sheet_name.strip().strip("'\"").strip()
+    if not wanted:
+        shown = [ws for ws in wb.worksheets if ws.sheet_state == "visible"] or wb.worksheets
+        if len(shown) == 1:
+            return shown[0], shown[0].title, None
+        return None, "", ("Error: this workbook has several sheets (" + ", ".join(wb.sheetnames) + "). Pass sheet_name to say which "
+                          "one to change. No changes were made.")
+    match = next((n for n in wb.sheetnames if n == wanted), None) or next((n for n in wb.sheetnames if n.strip().casefold() == wanted.casefold()), None)
+    if match:
+        return wb[match], match, None
+    if len(wanted) > 31 or _XL_SHEET_NAME_BAD.search(wanted):
+        return None, "", (f"Error: '{wanted}' cannot be a sheet name: Excel allows 31 characters and none of [ ] : * ? / \\. "
+                          f"The workbook's sheets: {', '.join(wb.sheetnames)}. No changes were made.")
+    return None, wanted, None
+
+
+def _xl_like(rows: dict, column: int, above: int):
+    """A value that shows what the column holds (a date, a number or text), from the rows above `above` without the
+    top one, which is the header; and the row it stands in. (None, 0) for a column with nothing to go by."""
+    filled = [r for r in sorted(rows) if r < above and column in rows[r]]
+    kinds = {}
+    for r in filled[1:][-12:]:
+        value = rows[r][column]
+        kind = "date" if hasattr(value, "strftime") else "number" if isinstance(value, (int, float)) and not isinstance(value, bool) else "text"
+        kinds.setdefault(kind, []).append(r)
+    if not kinds:
+        return None, 0
+    row = max(kinds.values(), key=len)[-1]
+    return rows[row][column], row
+
+
 toolset.registry.OWN_SHAPES.add("update_excel.chart")   # read by toolset.files._office_chart, as loosely as the chart tool reads its own
 @toolset.registry.tool(
     "Updating Excel workbook",
     path="Path to the .xlsx file (created automatically if it does not exist).",
-    sheet_name="Optional target worksheet name (defaults to active sheet, or creates sheet if missing).",
-    append_rows="Optional list of rows (each row is a list of cell values) to append to the bottom of the sheet.",
-    cell_updates="Optional dictionary mapping cell coordinates (like 'A1', 'C5') to new values.",
+    sheet_name="The worksheet to change, by its name (needed when the workbook has several sheets; a name the workbook does not have makes a new sheet).",
+    append_rows="Optional list of rows (each row is a list of cell values) to add under the last row that holds anything. "
+                "Numbers may be sent as numbers; write dates as YYYY-MM-DD.",
+    cell_updates="Optional dictionary mapping single cell coordinates (like 'A1', 'C5') to new values. Send numbers as numbers and dates as YYYY-MM-DD.",
     formulas={"type": "array", "items": {"type": "string"},
               "description": "Only when the user asks for a formula: the coordinates in cell_updates whose values are Excel "
                              "formulas (each starts with '='). Text in every other cell stays text, also when it starts with '='."},
@@ -334,20 +375,32 @@ def update_excel(
     formulas: list[str] | None = None,
 ) -> str:
     """Create a new Excel (.xlsx) workbook or update an existing one by appending rows to a sheet, setting
-    specific cell coordinates (e.g. {'B4': 'Complete', 'C4': 100}), and/or adding a chart. For a table with a
-    banner, a footer or anything else below it, such as a project tracker, use insert_tracker_row and
+    specific cell coordinates (e.g. {'B4': 'Complete', 'C4': 100}), and/or adding a chart. A value is stored the
+    way its column holds values: a number in a number column, a date in a date column. For a table with a title
+    row, a totals row, a footer or anything else below it, such as a project tracker, use insert_tracker_row and
     update_tracker_row instead."""
     try:
         openpyxl = toolset.files._need("openpyxl", "Excel support")
+        wrong = toolset.tracker._xl_wrong_type(path)
+        if wrong:
+            return wrong
         target, err = security.paths._guard_write(path, ext=(".xlsx", ".xlsm"))
         if err:
             return err
 
+        # Everything that can be wrong with the call is found before the user is asked anything.
+        sheet_name, append_rows = str(sheet_name or ""), [list(row) for row in append_rows or []]
+        cells_in = {str(ref).strip().upper().replace("$", ""): val for ref, val in (cell_updates or {}).items()}
+        bad = [ref for ref in cells_in if not _XL_CELL_REF_RE.fullmatch(ref)
+               or openpyxl.utils.column_index_from_string(_XL_CELL_REF_RE.fullmatch(ref).group(1)) > toolset.tracker.XL_MAX_COLUMN
+               or int(_XL_CELL_REF_RE.fullmatch(ref).group(2)) > toolset.tracker.XL_MAX_ROW]
+        if bad:
+            return (f"Error: cell_updates takes single cells such as 'B4'; {', '.join(repr(ref) for ref in bad[:10])} "
+                    f"{'is' if len(bad) == 1 else 'are'} not. Name each cell of a range on its own. No changes were made.")
         # Text is stored as text. A formula is one only where the call says so, cell by cell, and those cells lead
         # the approval: a value that merely starts with "=" (copied from an email, say) never becomes a live one.
-        cell_updates = {str(ref).strip().upper(): val for ref, val in (cell_updates or {}).items()}
-        formula_cells = list(dict.fromkeys(str(ref).strip().upper() for ref in formulas or []))
-        wrong = [ref for ref in formula_cells if not str(cell_updates.get(ref, "")).startswith("=") or not isinstance(cell_updates[ref], str)]
+        formula_cells = list(dict.fromkeys(str(ref).strip().upper().replace("$", "") for ref in formulas or []))
+        wrong = [ref for ref in formula_cells if not str(cells_in.get(ref, "")).startswith("=") or not isinstance(cells_in[ref], str)]
         if wrong:
             return (f"Error: formulas names {', '.join(wrong)}, but cell_updates gives no value starting with '=' for "
                     f"{'it' if len(wrong) == 1 else 'them'}. No changes were made.")
@@ -363,41 +416,99 @@ def update_excel(
             drawn, err = toolset.files._office_chart(chart, "chart")
             if err:
                 return err
-        if exists and (append_rows or drawn):
-            # Appending puts rows after the last row that holds anything, which on a tracker is the CUI footer.
-            peek = openpyxl.load_workbook(target)
-            last_sheet = peek[sheet_name] if sheet_name in peek.sheetnames else None if sheet_name else peek.active
-            rows = toolset.tracker._xl_rows(last_sheet) if last_sheet is not None else {}
-            if rows and toolset.tracker._xl_is_banner(rows[max(rows)]):
-                return (f"Error: the sheet ends with a banner row (row {max(rows)}: {toolset.tracker._xl_text(next(iter(rows[max(rows)].values())))}), and "
-                        "appended rows would land below it. Use insert_tracker_row, which adds rows to the table above the "
-                        "banner" + (", and put the chart on a sheet of its own with sheet_name" if drawn else "") + ". No changes were made.")
-        preview = [f"Workbook: {target} ({'existing' if exists else 'new file'})"]
+        if exists and not (append_rows or cells_in or drawn):
+            return "Error: nothing to change: give append_rows, cell_updates or a chart. No changes were made."
+
+        before, risk, made_sheet = None, [], False
         if exists:
-            preview.append(
-                "Note:     the whole workbook is rewritten. Content the library does not model (shapes, form "
-                "controls, some formatting) can be lost; keep a copy of anything important."
-            )
-        if sheet_name:
-            preview.append(f"Sheet:    {sheet_name}")
+            opened = toolset.tracker._xl_open(target, None, limit=False)
+            if isinstance(opened, str):
+                return opened
+            _, before, wb, _, risk = opened
+            ws, title, err = _xl_pick_sheet(wb, sheet_name)
+            if err:
+                return err
+            if ws is None:
+                ws, made_sheet = wb.create_sheet(title=title), True
+        else:
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            wanted = sheet_name.strip().strip("'\"").strip()
+            if wanted:
+                if len(wanted) > 31 or _XL_SHEET_NAME_BAD.search(wanted):
+                    return f"Error: '{wanted}' cannot be a sheet name: Excel allows 31 characters and none of [ ] : * ? / \\. No changes were made."
+                ws.title = wanted
+
+        rows = toolset.tracker._xl_rows(ws)
+        last = max(rows, default=0)
+        if exists and (append_rows or drawn) and rows and toolset.tracker._xl_is_banner(rows[last]):
+            # Appending puts rows after the last row that holds anything, which on a tracker is its footer.
+            return (f"Error: the sheet ends with a footer row (row {last}: {toolset.tracker._xl_text(next(iter(rows[last].values())))}), and "
+                    "appended rows would land below it. Use insert_tracker_row, which adds rows to the table above the "
+                    "footer" + (", and put the chart on a sheet of its own with sheet_name" if drawn else "") + ". No changes were made.")
+        if append_rows and rows and toolset.tracker._xl_is_totals(rows[last]):
+            return (f"Error: the sheet ends with a totals row (row {last}), and appended rows would land below it and stay out of the "
+                    "totals. Use insert_tracker_row, which adds rows to the table above it. No changes were made.")
+        tables = [t for t in ws.tables.values() if openpyxl.worksheet.cell_range.CellRange(t.ref).max_row == last] if append_rows else []
+        if any(t.totalsRowCount for t in tables):
+            return (f"Error: the table on this sheet ends with a totals row (row {last}), and appended rows would land below it, outside "
+                    "the table. Use insert_tracker_row, which adds rows inside the table. No changes were made.")
+
+        # The cells to write: (row, column) -> (value as stored, whether it is a formula).
+        try:
+            writes, olds = {}, {}
+            for n, row in enumerate(append_rows, start=last + 1):
+                for column, raw in enumerate(row, start=1):
+                    like, like_row = _xl_like(rows, column, last + 1)
+                    writes[(n, column)] = (toolset.tracker._xl_value(raw, like), False, like_row)
+            for ref, raw in cells_in.items():
+                column, row = openpyxl.utils.column_index_from_string(_XL_CELL_REF_RE.fullmatch(ref).group(1)), int(_XL_CELL_REF_RE.fullmatch(ref).group(2))
+                held = next((m for m in ws.merged_cells.ranges if m.min_row <= row <= m.max_row and m.min_col <= column <= m.max_col), None)
+                if held is not None:
+                    row, column = held.min_row, held.min_col      # a merged block keeps its value in its first cell
+                old = rows.get(row, {}).get(column)
+                olds[(row, column)] = old
+                if ref in formula_cells:
+                    writes[(row, column)] = (raw, True, 0)
+                    continue
+                like, like_row = (old, 0) if old is not None and not (isinstance(old, str) and old.startswith("=")) else _xl_like(rows, column, row)
+                writes[(row, column)] = (toolset.tracker._xl_value(raw, like), False, like_row)
+        except ValueError as e:
+            return f"Error: {e}. No changes were made."
+
+        show = toolset.tracker._xl_text
+        where = lambda key: f"{openpyxl.utils.get_column_letter(key[1])}{key[0]}"
+        preview = [f"Workbook: {target} ({'existing' if exists else 'new file'})",
+                   f"Sheet:    {ws.title}" + (" (a new sheet)" if made_sheet else "")]
+        preview += toolset.tracker._xl_risk_notes(risk)
         if append_rows:
-            preview.append(f"\nRows to append ({len(append_rows)}):")
-            for r in append_rows[:15]:
-                preview.append("  + | " + " | ".join(str(c) for c in r) + " |")
+            span = f"row {last + 1}" if len(append_rows) == 1 else f"rows {last + 1} to {last + len(append_rows)}"
+            preview.append(f"\nRows to add ({len(append_rows)}), as {span}:")
+            for n in range(last + 1, last + 1 + min(len(append_rows), 15)):
+                preview.append("  + | " + " | ".join(show(writes[(n, c)][0]) for c in range(1, len(append_rows[n - last - 1]) + 1)) + " |")
             if len(append_rows) > 15:
                 preview.append(f"  ... (+{len(append_rows) - 15} more rows)")
-        if formula_cells:
-            preview.append(f"\nFormulas, which Excel works out when the workbook opens ({len(formula_cells)}):")
-            preview += [f"  {ref} := {cell_updates[ref]}" for ref in formula_cells[:25]]
-            if len(formula_cells) > 25:
-                preview.append(f"  ... (+{len(formula_cells) - 25} more formulas)")
-        cell_items = [(ref, val) for ref, val in cell_updates.items() if ref not in formula_cells]
-        if cell_items:
-            preview.append(f"\nCell updates ({len(cell_items)}):")
-            for cell_ref, val in cell_items[:25]:
-                preview.append(f"  {cell_ref} := {val}")
-            if len(cell_items) > 25:
-                preview.append(f"  ... (+{len(cell_items) - 25} more cells)")
+        formula_keys = [key for key in olds if writes[key][1]]
+        if formula_keys:
+            preview.append(f"\nFormulas, which Excel works out when the workbook opens ({len(formula_keys)}):")
+            preview += [f"  {where(key)}: {show(olds[key]) or '(empty)'}  ->  {writes[key][0]}" for key in formula_keys[:25]]
+            if len(formula_keys) > 25:
+                preview.append(f"  ... (+{len(formula_keys) - 25} more formulas)")
+        cell_keys = [key for key in olds if not writes[key][1]]
+        if cell_keys:
+            preview.append(f"\nCells to change ({len(cell_keys)}), old value -> new value:")
+            preview += [f"  {where(key)}: {show(olds[key]) or '(empty)'}  ->  {show(writes[key][0]) or '(empty)'}" for key in cell_keys[:_XL_CARD_CELLS]]
+            rest = cell_keys[_XL_CARD_CELLS:]
+            if rest:
+                by_column = {}
+                for key in rest:
+                    by_column.setdefault(key[1], []).append(key)
+                preview.append(f"  ... and {len(rest)} more: " + "; ".join(
+                    f"{len(keys)} in column {openpyxl.utils.get_column_letter(column)} (rows {min(k[0] for k in keys)} to {max(k[0] for k in keys)})"
+                    for column, keys in sorted(by_column.items())))
+            overwritten = [where(key) for key in cell_keys if isinstance(olds[key], str) and olds[key].startswith("=")]
+            if overwritten:
+                preview.append(f"  Replaces the formula in: {', '.join(overwritten[:20])}")
         if drawn:
             preview.append(f"\nChart to add: {drawn['type']}, \"{drawn['title']}\", with its numbers under the sheet's rows:")
             preview += ["  | " + " | ".join("" if c is None else str(c) for c in row) + " |" for row in toolset.files._chart_table(drawn)[:15]]
@@ -408,57 +519,63 @@ def update_excel(
         )
         if err:
             return err
+        if exists and toolset.textio._read_bytes_or_none(target) != before:
+            return "Security Error: file changed between preview and write; nothing was saved. Re-run to see the new diff."
 
-        if exists:
-            # Without keep_vba the macro project is dropped and the file is saved as a plain workbook under an
-            # .xlsm name, which Excel then refuses to open.
-            wb = openpyxl.load_workbook(target, keep_vba=is_macro)
-            if sheet_name:
-                ws = wb[sheet_name] if sheet_name in wb.sheetnames else wb.create_sheet(title=sheet_name)
+        for (row, column), (value, is_formula, like_row) in writes.items():
+            cell = ws.cell(row, column)
+            plain = not cell.has_style or cell.number_format == "General"
+            if is_formula:
+                cell.value = value
             else:
-                ws = wb.active
-        else:
-            wb = openpyxl.Workbook()
-            ws = wb.active
-            if sheet_name:
-                ws.title = sheet_name
-
-        rows_added = 0
-        if append_rows:
-            for row in append_rows:
-                ws.append(list(row))
-                for column, value in enumerate(row, start=1):
-                    if isinstance(value, str):
-                        toolset.tracker._xl_set(ws.cell(row=ws.max_row, column=column), value)
-                rows_added += 1
-
-        cells_changed = 0
-        for cell_ref, val in cell_updates.items():
-            if cell_ref in formula_cells:
-                ws[cell_ref] = val
-            else:
-                toolset.tracker._xl_set(ws[cell_ref], val)
-            cells_changed += 1
-        as_text = sum(isinstance(v, str) and v.startswith("=") for r in append_rows or [] for v in r) \
-            + sum(isinstance(v, str) and v.startswith("=") and ref not in formula_cells for ref, v in cell_updates.items())
+                toolset.tracker._xl_set(cell, value)
+                if like_row and plain and ws.cell(like_row, column).has_style:
+                    cell.number_format = ws.cell(like_row, column).number_format      # a date shows as the dates above it do
+                elif hasattr(value, "strftime") and plain:
+                    cell.number_format = "yyyy-mm-dd" if (value.hour, value.minute, value.second) == (0, 0, 0) else "yyyy-mm-dd hh:mm"
+        for table in tables:      # a table that ended on the last row takes the new rows in, as it does when typed under in Excel
+            grown = openpyxl.worksheet.cell_range.CellRange(table.ref)
+            if max((len(row) for row in append_rows), default=0) <= grown.max_col:
+                grown.max_row = last + len(append_rows)
+                table.ref = grown.coord
+                if table.autoFilter is not None and table.autoFilter.ref:
+                    table.autoFilter.ref = grown.coord
+        if not exists and append_rows:
+            # A new workbook is handed over the way a person would leave it: a bold header that stays in view, columns wide enough to read.
+            for cell in ws[1]:
+                cell.font = openpyxl.styles.Font(bold=True)
+            ws.freeze_panes = "A2"
+            for column in range(1, max(len(row) for row in append_rows) + 1):
+                longest = max((len(show(writes[(n, column)][0])) for n in range(1, len(append_rows) + 1) if (n, column) in writes), default=0)
+                ws.column_dimensions[openpyxl.utils.get_column_letter(column)].width = min(max(longest + 2, 9), 60)
+        rows_added, cells_changed = len(append_rows), len(olds)
+        as_text = sum(isinstance(value, str) and value.startswith("=") and not is_formula for value, is_formula, _ in writes.values())
 
         charted = toolset.files._xl_add_chart(openpyxl, ws, drawn) if drawn else ""
 
-        os.makedirs(os.path.dirname(target), exist_ok=True)
-        wb.save(target)
+        buf = io.BytesIO()
+        wb.save(buf)
         wb.close()
-        security.paths._mark_of_the_web(target)
+        try:
+            toolset.textio._swap_in(buf.getvalue(), target)
+        except PermissionError:
+            return (f"Error: '{target}' could not be saved because it is open in Excel or marked read-only. Nothing was changed. "
+                    "Ask the user to close it there, then try again.")
 
         core.term.console.print(
             f"[bold green]✓ Excel updated ({rows_added} rows appended, {cells_changed} cells set"
             f"{', 1 chart added' if charted else ''}): {escape(target)}[/bold green]\n"
         )
+        placed = "" if not rows_added else f" as row {last + 1}" if rows_added == 1 else f" as rows {last + 1} to {last + rows_added}"
         return (
-            f"Success: Workbook '{target}' (sheet '{ws.title}') updated "
-            f"({rows_added} rows appended, {cells_changed} cells updated{'; chart added: ' + charted if charted else ''})."
+            f"Success: Workbook '{target}' (sheet '{ws.title}'{', a new sheet' if made_sheet else ''}) updated "
+            f"({rows_added} rows appended{placed}, {cells_changed} cells updated{'; chart added: ' + charted if charted else ''})."
             + (f" {as_text} value{'s' if as_text != 1 else ''} starting with '=' {'were' if as_text != 1 else 'was'} stored as text, "
                "not as a formula. If the user asked for formulas, set those cells with cell_updates and name them in formulas."
                if as_text else "")
+            + "".join(" " + line for line in toolset.tracker._xl_dropped(risk))
         )
+    except toolset.files.ToolUnavailable as e:
+        return f"Error: {e}"
     except Exception as e:
         return f"Error updating Excel file '{path}': {e}"

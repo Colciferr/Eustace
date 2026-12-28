@@ -261,7 +261,7 @@
     "type": "function",
     "function": {
       "name": "update_excel",
-      "description": "Create a new Excel (.xlsx) workbook or update an existing one by appending rows to a sheet, setting specific cell coordinates (e.g. {'B4': 'Complete', 'C4': 100}), and/or adding a chart. For a table with a banner, a footer or anything else below it, such as a project tracker, use insert_tracker_row and update_tracker_row instead.",
+      "description": "Create a new Excel (.xlsx) workbook or update an existing one by appending rows to a sheet, setting specific cell coordinates (e.g. {'B4': 'Complete', 'C4': 100}), and/or adding a chart. A value is stored the way its column holds values: a number in a number column, a date in a date column. For a table with a title row, a totals row, a footer or anything else below it, such as a project tracker, use insert_tracker_row and update_tracker_row instead.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -271,7 +271,7 @@
           },
           "sheet_name": {
             "type": "string",
-            "description": "Optional target worksheet name (defaults to active sheet, or creates sheet if missing)."
+            "description": "The worksheet to change, by its name (needed when the workbook has several sheets; a name the workbook does not have makes a new sheet)."
           },
           "append_rows": {
             "type": "array",
@@ -281,11 +281,11 @@
                 "type": "string"
               }
             },
-            "description": "Optional list of rows (each row is a list of cell values) to append to the bottom of the sheet."
+            "description": "Optional list of rows (each row is a list of cell values) to add under the last row that holds anything. Numbers may be sent as numbers; write dates as YYYY-MM-DD."
           },
           "cell_updates": {
             "type": "object",
-            "description": "Optional dictionary mapping cell coordinates (like 'A1', 'C5') to new values."
+            "description": "Optional dictionary mapping single cell coordinates (like 'A1', 'C5') to new values. Send numbers as numbers and dates as YYYY-MM-DD."
           },
           "formulas": {
             "type": "array",

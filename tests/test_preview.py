@@ -685,13 +685,13 @@ class FeedTests(unittest.TestCase):
             self.assertIsNone(p._WATCH["path"])          # reading alone does not bring the pane up
             other = deck(os.path.join(ws, "d.pptx"))
             p.watch(other)
-            result = toolset.office.update_excel("t.xlsx", cell_updates={"D4": "Complete"})
+            result = toolset.office.update_excel("t.xlsx", sheet_name="Tracker", cell_updates={"D4": "Complete"})
             self.assertIn("Success", result)
             self.assertEqual(p._WATCH["path"], path)
             kept = p._BEFORE[os.path.normcase(path)]
             self.assertTrue(kept.startswith(os.path.join(home, "checkpoints")))
             self.assertEqual(fed(p.Feed())["changed"], {"cells": {"Tracker": {(4, 4)}}})
-            toolset.office.update_excel("t.xlsx", cell_updates={"D5": "Complete"})    # the same request: still against its start
+            toolset.office.update_excel("t.xlsx", sheet_name="Tracker", cell_updates={"D5": "Complete"})    # the same request: still against its start
             self.assertEqual(p._BEFORE[os.path.normcase(path)], kept)
             self.assertEqual(fed(p.Feed())["changed"], {"cells": {"Tracker": {(4, 4), (5, 4)}}})
             toolset.office.update_excel("made.xlsx", cell_updates={"A1": "x"})

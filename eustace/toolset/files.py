@@ -201,8 +201,48 @@ def _need(module: str, feature: str):
 EXCEL_OVERVIEW_ROWS = 500   # rows per sheet when no sheet or range is named
 
 
-def _excel_row(row) -> str:
-    return " | ".join("" if cell is None else str(cell).strip() for cell in row)
+EXCEL_FORMULA_PASS_BYTES = 8 * 1024 * 1024   # up to this size a second pass finds the formulas that have no stored result
+
+
+def _excel_cell(cell, formula=None) -> str:
+    """One cell as the model reads it: a date as a date, a percentage as one, a formula with no stored result as its
+    own text, and a line break inside a cell as ' / ' so a row stays one line."""
+    value = cell.value
+    if value is None:
+        return formula if isinstance(formula, str) and formula.startswith("=") else ""
+    if hasattr(value, "strftime"):
+        if not hasattr(value, "hour"):
+            return value.strftime("%Y-%m-%d")
+        if not hasattr(value, "year"):
+            return value.strftime("%H:%M" if not value.second else "%H:%M:%S")
+        return value.strftime("%Y-%m-%d" if (value.hour, value.minute, value.second) == (0, 0, 0) else "%Y-%m-%d %H:%M")
+    if isinstance(value, float) and "%" in str(getattr(cell, "number_format", "") or ""):
+        return f"{round(value * 100, 6):g}%"
+    return " / ".join(part.strip() for part in str(value).strip().splitlines()) if isinstance(value, str) else str(value)
+
+
+def _excel_row(row, formulas=None) -> str:
+    cells = [_excel_cell(cell, getattr(formulas[i], "value", None) if formulas is not None and i < len(formulas) else None)
+             for i, cell in enumerate(row)]
+    while cells and not cells[-1]:
+        cells.pop()      # a stray formatted cell far to the right does not pad every row
+    return " | ".join(cells)
+
+
+def _excel_rows(ws, formula_ws, bounds: dict):
+    """(row number, the row as text) for every row of a sheet that holds something."""
+    first = bounds.get("min_row", 1)
+    plain = ws.iter_rows(**bounds)
+    computed = formula_ws.iter_rows(**bounds) if formula_ws is not None else None
+    for n, row in enumerate(plain, start=first):
+        formulas = next(computed, None) if computed is not None else None
+        text = _excel_row(row, formulas)
+        if text.replace("|", "").strip():
+            yield n, text
+
+
+_EXCEL_FORMULA_NOTE = ("[A cell shown as a formula (=...) has no stored result yet: Excel works it out the next time the workbook "
+                       "is opened and saved there.]")
 
 
 def _excel_sheet_name(wb, sheet: str) -> str:
@@ -215,47 +255,53 @@ def _excel_sheet_name(wb, sheet: str) -> str:
 
 
 def _read_excel(target: str, sheet: str = "", cells: str = "") -> str:
-    """Sheets and rows of an .xlsx file as Markdown-style tables. With no sheet and no range: every sheet, up to
-    EXCEL_OVERVIEW_ROWS rows each. With either: that sheet (default the first) in full or just the range, each row
-    led by its number (R12), so empty rows that are left out do not shift what the model counts."""
+    """Sheets and rows of an .xlsx file as Markdown-style tables, each row led by its number in the sheet (R12), so
+    empty rows that are left out do not shift what the model counts. With no sheet and no range: every sheet, up to
+    EXCEL_OVERVIEW_ROWS rows each. With either: that sheet (default the first) in full or just the range."""
     openpyxl = _need("openpyxl", "Excel support")
     wb = openpyxl.load_workbook(target, data_only=True, read_only=True)
+    # A workbook saved by anything but Excel holds its formulas without their results; a second look gives their text.
+    formulas = openpyxl.load_workbook(target, read_only=True) if os.path.getsize(target) <= EXCEL_FORMULA_PASS_BYTES else None
+
+    def title(name: str, extra: str = "") -> str:
+        state = getattr(wb[name], "sheet_state", "visible")
+        return f"### Sheet: {name}" + extra + (" (a hidden sheet)" if state != "visible" else "")
+
     try:
+        out = []
         if not sheet and not cells:
-            out = []
             for sheet_name in wb.sheetnames:
-                ws = wb[sheet_name]
-                out.append(f"### Sheet: {sheet_name}")
+                out.append(title(sheet_name))
                 rows_added = 0
-                for row in ws.iter_rows(values_only=True):
-                    if any(cell is not None for cell in row):
-                        out.append(_excel_row(row))
-                        rows_added += 1
-                        if rows_added >= EXCEL_OVERVIEW_ROWS:
-                            out.append(f"... [Sheet cut off at {EXCEL_OVERVIEW_ROWS} rows. To read further, call read_file "
-                                       f"with sheet=\"{sheet_name}\" and a range such as \"A{EXCEL_OVERVIEW_ROWS + 1}:Z{EXCEL_OVERVIEW_ROWS * 2}\".]")
-                            break
+                for n, text in _excel_rows(wb[sheet_name], formulas[sheet_name] if formulas else None, {}):
+                    out.append(f"R{n}: {text}")
+                    rows_added += 1
+                    if rows_added >= EXCEL_OVERVIEW_ROWS:
+                        out.append(f"... [Sheet cut off at {EXCEL_OVERVIEW_ROWS} rows. To read further, call read_file "
+                                   f"with sheet=\"{sheet_name}\" and a range such as \"A{n + 1}:{openpyxl.utils.get_column_letter(max(wb[sheet_name].max_column or 26, 26))}{n + EXCEL_OVERVIEW_ROWS}\".]")
+                        break
                 out.append("")
-            return "\n".join(out)
-        match = _excel_sheet_name(wb, sheet)
-        ws = wb[match]
-        bounds = {}
-        if cells.strip():
-            try:
-                min_col, min_row, max_col, max_row = openpyxl.utils.cell.range_boundaries(cells.strip().upper())
-            except Exception:
-                raise ValueError(f"'{cells}' is not a cell range. Write it like A1:F200.") from None
-            bounds = {k: v for k, v in (("min_col", min_col), ("min_row", min_row), ("max_col", max_col), ("max_row", max_row)) if v}
-        first = bounds.get("min_row", 1)
-        out = [f"### Sheet: {match}" + (f" (range {cells.strip().upper()})" if cells.strip() else "")]
-        for n, row in enumerate(ws.iter_rows(values_only=True, **bounds), start=first):
-            if any(cell is not None for cell in row):
-                out.append(f"R{n}: {_excel_row(row)}")
-        if len(out) == 1:
-            out.append("(no values there)")
+        else:
+            match = _excel_sheet_name(wb, sheet)
+            bounds = {}
+            if cells.strip():
+                try:
+                    min_col, min_row, max_col, max_row = openpyxl.utils.cell.range_boundaries(cells.strip().upper())
+                except Exception:
+                    raise ValueError(f"'{cells}' is not a cell range. Write it like A1:F200.") from None
+                bounds = {k: v for k, v in (("min_col", min_col), ("min_row", min_row), ("max_col", max_col), ("max_row", max_row)) if v}
+            first_column = openpyxl.utils.get_column_letter(bounds.get("min_col", 1))
+            out.append(title(match, f" (range {cells.strip().upper()}" + (f"; the first value of each row is column {first_column})" if first_column != "A" else ")") if cells.strip() else ""))
+            out += [f"R{n}: {text}" for n, text in _excel_rows(wb[match], formulas[match] if formulas else None, bounds)]
+            if len(out) == 1:
+                out.append("(no values there)")
+        if formulas is not None and any(re.search(r"(^R\d+: | \| )=", line) for line in out):
+            out.append(_EXCEL_FORMULA_NOTE)
         return "\n".join(out)
     finally:
         wb.close()
+        if formulas is not None:
+            formulas.close()
 
 
 def _parse_pages(spec: str, total: int) -> list[int]:

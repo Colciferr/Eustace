@@ -297,7 +297,7 @@ class InsertIntoTrackerTests(TrackerCase):
         title, detail, diff = self.approval.calls[0]
         self.assertIn("Add 1 row to sheet 'Timeline & History'", title)
         self.assertIn("+ R6: 2026-11-15 | CE meeting", detail)
-        self.assertIn("rewritten", detail)
+        self.assertNotIn("Note:", detail)     # nothing in this workbook is lost by a save, so nothing is said
         self.assertIn("\n+2026-11-15 | CE meeting |  |  | \n", diff)
         self.assertEqual([line for line in diff.splitlines() if line.startswith("-") and not line.startswith("---")], [])
         with open("tracker.xlsx", "rb") as f:
@@ -611,7 +611,7 @@ class AppendBelowAFooterTests(TrackerCase):
         with open("tracker.xlsx", "rb") as f:
             before = f.read()
         result = toolset.office.update_excel("tracker.xlsx", "Timeline & History", append_rows=[["2026-12-05", "Award"]])
-        self.assertIn("ends with a banner row (row 8: CUI)", result)
+        self.assertIn("ends with a footer row (row 8: CUI)", result)
         self.assertIn("insert_tracker_row", result)
         self.assertEqual(self.approval.calls, [])
         with open("tracker.xlsx", "rb") as f:

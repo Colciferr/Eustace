@@ -2,6 +2,7 @@
 
 import copy
 from datetime import datetime
+import importlib.util
 import io
 import json
 import math
@@ -88,9 +89,28 @@ def _xl_date(value) -> datetime | None:
     return None
 
 
+_XL_PLAIN_NUMBER_RE = re.compile(r"-?(0|[1-9]\d{0,14})(\.\d+)?")           # no leading zeros ("00123" is an ID) and no more digits than Excel keeps
+_XL_MONEY_RE = re.compile(r"(-?)\(?[$€£¥]?\s?(-?)(\d{1,3}(,\d{3})+|\d+)(\.\d+)?\s?(%?)\)?")
+_XL_ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}([ T]\d{1,2}:\d{2}(:\d{2})?)?")
+
+
+def _xl_number(text: str):
+    """The number a person means by '1,200', '$1,200.50', '45%' or '(300)', or None."""
+    m = _XL_MONEY_RE.fullmatch(text.strip())
+    if not m:
+        return None
+    digits = m.group(3).replace(",", "") + (m.group(5) or "")
+    value = float(digits) if m.group(5) else int(digits)
+    if m.group(1) or m.group(2) or (text.strip().startswith("(") and text.strip().endswith(")")):
+        value = -value
+    return value / 100 if m.group(6) else value
+
+
 def _xl_value(new, like=None):
-    """What to store for a value the model sent, typed like the cell it replaces or sits under: a date where that
-    one holds a date, a number where it holds a number, otherwise text. Empty text is an empty cell."""
+    """What to store for a value the model sent, the way Excel takes what a person types: a date where the cell it
+    replaces or sits under holds a date, a number where that one holds a number ('$1,200' and '45%' included),
+    and text where it holds text. Where there is nothing to go by, a plain number is a number and a date written
+    2026-12-07 is a date; '00123' and everything else stays text. Empty text is an empty cell."""
     if new is None or isinstance(new, (bool, int, float)):
         return new
     text = new if isinstance(new, str) else json.dumps(new, ensure_ascii=False)
@@ -101,8 +121,12 @@ def _xl_value(new, like=None):
         raise ValueError(f"a cell holds at most {XL_MAX_CELL_CHARS} characters; one value has {len(text)}")
     if isinstance(like, datetime) and _xl_date(text):
         return _xl_date(text)
-    if isinstance(like, (int, float)) and not isinstance(like, bool) and re.fullmatch(r"-?\d+(\.\d+)?", text.strip()):
+    if isinstance(like, (int, float)) and not isinstance(like, bool) and _xl_number(text) is not None:
+        return _xl_number(text)
+    if like is None and _XL_PLAIN_NUMBER_RE.fullmatch(text.strip()):
         return float(text) if "." in text else int(text)
+    if like is None and _XL_ISO_DATE_RE.fullmatch(text.strip()) and _xl_date(text.strip()):
+        return _xl_date(text.strip())
     return text
 
 
@@ -122,12 +146,12 @@ def _xl_same(held, wanted) -> bool:
 
 
 def _xl_rows(ws) -> dict:
-    """{row: {column: value}} for every cell of a sheet that holds something."""
+    """{row: {column: value}} for every cell of a sheet that holds something. Only the cells the file has are looked
+    at: a sheet formatted down to its last row costs no more than its values do."""
     rows: dict = {}
-    for row in ws.iter_rows():
-        for cell in row:
-            if cell.value is not None and str(cell.value).strip():
-                rows.setdefault(cell.row, {})[cell.column] = cell.value
+    for (row, column), cell in sorted(ws._cells.items()):
+        if cell.value is not None and str(cell.value).strip():
+            rows.setdefault(row, {})[column] = cell.value
     return rows
 
 
@@ -143,6 +167,18 @@ def _xl_is_banner(cells: dict, banner: str = "") -> bool:
         return False
     text = _xl_norm(next(iter(cells.values())))
     return bool(_XL_BANNER_RE.fullmatch(text)) or (bool(banner) and text == banner)
+
+
+_XL_TOTAL_WORD_RE = re.compile(r"(grand |sub)?totals?\b|sum\b", re.IGNORECASE)
+_XL_TOTAL_FORMULA_RE = re.compile(r"\b(SUM|SUBTOTAL|AGGREGATE|COUNT[A-Z]*|AVERAGE[A-Z]*)\(", re.IGNORECASE)
+
+
+def _xl_is_totals(cells: dict) -> bool:
+    """A row that sums up the rows above it: it adds them up with a formula, and is not itself one of them."""
+    texts = [v for _, v in sorted(cells.items()) if isinstance(v, str)]
+    adds_up = any(v.startswith("=") and _XL_TOTAL_FORMULA_RE.search(v) for v in texts)
+    return adds_up and (len(cells) <= 2 or any(_XL_TOTAL_WORD_RE.match(v.strip()) for v in texts if not v.startswith("=")) or
+                        sum(v.startswith("=") and bool(_XL_TOTAL_FORMULA_RE.search(v)) for v in texts) >= 2)
 
 
 def _xl_line(table: _XlTable, cells: dict) -> str:
@@ -440,11 +476,70 @@ def _xl_problems(old: dict, new: dict, changes: dict) -> list[str]:
     return problems
 
 
-def _xl_open(path: str, sheet: str | None):
-    """Opens an existing workbook for one of the tracker tools: (target, the file's bytes, workbook, worksheet,
-    what the library said it cannot keep), or the error to hand to the model. With sheet None the worksheet is
-    None and every sheet has to pass the size check."""
+_XL_WRONG_TYPE = {".xls": "an old-format Excel file (.xls)", ".xlsb": "a binary Excel file (.xlsb)", ".ods": "an OpenDocument sheet (.ods)",
+                  ".xltx": "an Excel template (.xltx)", ".xltm": "an Excel template (.xltm)", ".csv": "a text file (.csv)",
+                  ".tsv": "a text file (.tsv)"}
+
+
+def _xl_wrong_type(path: str) -> str | None:
+    """The error for a path that names a file these tools cannot change (they would otherwise make 'x.xls.xlsx')."""
+    kind = _XL_WRONG_TYPE.get(os.path.splitext(str(path).strip())[1].lower())
+    if kind is None:
+        return None
+    if kind.startswith("a text file"):
+        return f"Error: '{path}' is {kind}, not a workbook. Change it with edit_file or write_file, or name an .xlsx file to make a workbook."
+    return (f"Error: '{path}' is {kind}, which this tool cannot change. Ask the user to open it in Excel and save it as "
+            "an Excel Workbook (.xlsx) with File > Save As, then work on that copy. No changes were made.")
+
+
+def _xl_at_risk(data: bytes, warned: list[str]) -> list[str]:
+    """What in this workbook a save by the library drops, in the user's words: from what the library said as it
+    loaded the file, and from a look at the file's parts. Empty for a workbook that loses nothing."""
+    said = " ".join(warned).lower()
+    risk = [what for mark, what in (("slicer", "slicers"), ("sparkline", "sparklines"),
+                                    ("data validation extension", "dropdown lists that take their choices from another sheet"),
+                                    ("conditional formatting extension", "icon sets and some data bars (conditional formatting)"))
+            if mark in said]
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            names = z.namelist()
+            drawings = b"".join(z.read(n) for n in names if n.startswith("xl/drawings/drawing") and n.endswith(".xml"))
+            strings = z.read("xl/sharedStrings.xml") if "xl/sharedStrings.xml" in names else b""
+    except Exception:
+        return risk
+    if b"<xdr:sp>" in drawings or b"<xdr:sp " in drawings or b"<xdr:cxnSp" in drawings or b"<xdr:grpSp" in drawings:
+        risk.append("text boxes and drawn shapes")
+    if any(n.startswith("xl/media/") for n in names) and importlib.util.find_spec("PIL") is None:
+        risk.append("pictures")
+    if any(n.startswith("xl/ctrlProps/") for n in names):
+        risk.append("buttons, check boxes and other form controls")
+    if any(n.startswith("xl/threadedComments/") for n in names):
+        risk.append("comment threads (their text stays as plain notes)")
+    if b"<r>" in strings:
+        risk.append("mixed formatting inside a cell, such as one bold word in a sentence (the text stays)")
+    if any(n.startswith("docMetadata/") for n in names):
+        risk.append("the sensitivity label")
+    return risk
+
+
+def _xl_dropped(risk: list[str]) -> list[str]:
+    """The same for the model, after the save: so it can tell the user."""
+    return ["The save dropped these from the workbook, as the user was told before approving: " + "; ".join(risk) + "."] if risk else []
+
+
+def _xl_risk_notes(risk: list[str]) -> list[str]:
+    """The line for the approval card: only for a workbook that would really lose something, and naming it."""
+    return ["Note:     saving will drop these from the workbook: " + "; ".join(risk) + ". Everything else is kept. "
+            "Keep a copy if they matter."] if risk else []
+
+
+def _xl_open(path: str, sheet: str | None, limit: bool = True):
+    """Opens an existing workbook for one of the Excel tools: (target, the file's bytes, workbook, worksheet,
+    what a save would drop from it (_xl_at_risk)), or the error to hand to the model. With sheet None the worksheet
+    is None and every sheet has to pass the size check (limit)."""
     openpyxl = toolset.files._need("openpyxl", XL_FEATURE)
+    if _xl_wrong_type(path):
+        return _xl_wrong_type(path)
     target, err = security.paths._guard_write(path, ext=(".xlsx", ".xlsm"))
     if err:
         return err
@@ -455,6 +550,9 @@ def _xl_open(path: str, sheet: str | None):
             before = f.read()
     except PermissionError:
         return f"Error: '{target}' cannot be written. It is open in Excel or marked read-only: close it there and try again."
+    if not before.startswith(b"PK"):
+        return (f"Error: '{target}' is not a workbook this tool can open: it is protected with a password, or it is an old-format "
+                "file with a new name. Ask the user to save an unprotected .xlsx copy from Excel (File > Save As).")
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         wb = openpyxl.load_workbook(io.BytesIO(before), keep_vba=target.lower().endswith(".xlsm"))
@@ -468,10 +566,10 @@ def _xl_open(path: str, sheet: str | None):
         ws = None if sheet is None else wb[toolset.files._excel_sheet_name(wb, sheet)]
     except ValueError as e:
         return f"Error: {e}"
-    for each in wb.worksheets if ws is None else [ws]:
-        if each.max_row > XL_MAX_SCAN_ROWS:
+    for each in (wb.worksheets if ws is None else [ws]) if limit else []:
+        if max((r for r, _ in each._cells), default=0) > XL_MAX_SCAN_ROWS and each.max_row > XL_MAX_SCAN_ROWS:
             return f"Error: sheet '{each.title}' has {each.max_row} rows, more than this tool handles ({XL_MAX_SCAN_ROWS})."
-    return target, before, wb, ws, list(dict.fromkeys(str(w.message) for w in caught))[:5]
+    return target, before, wb, ws, _xl_at_risk(before, [str(w.message) for w in caught])
 
 
 def _xl_checked(wb, old: dict, changes: dict) -> tuple[bytes, dict]:
@@ -498,10 +596,7 @@ def _xl_approve_and_save(wb, ws, target: str, before: bytes, old: dict, expect: 
         data, new = _xl_checked(wb, old, {ws.title: (expect, moved)})
     except ValueError as e:
         return f"Error: {e}. No changes were made."
-    detail = [f"Workbook: {target}", f"Sheet:    {ws.title}", *detail,
-              "Note:     the whole workbook is rewritten. Content the library does not model (shapes, form controls, "
-              "some formatting) can be lost; keep a copy of anything important.",
-              *(f"Note:     {text}" for text in lost)]
+    detail = [f"Workbook: {target}", f"Sheet:    {ws.title}", *detail, *_xl_risk_notes(lost)]
     err = security.paths._approve_and_recheck(target, action, "[cyan]" + escape(security.paths._visible_controls("\n".join(detail))) + "[/cyan]",
                                security.paths.build_unified_diff(_xl_sheet_text(old[ws.title][0]), _xl_sheet_text(new[ws.title][0]), target))
     if err:
@@ -632,7 +727,8 @@ def insert_tracker_row(path: str, sheet: str, rows: list[dict], order_by: str = 
         core.term.console.print(f"[bold green]✓ {len(rows)} row{'s' if len(rows) != 1 else ''} added to '{escape(ws.title)}': {escape(target)}[/bold green]\n")
         return "\n".join([f"Success: added {len(rows)} row(s) to sheet '{ws.title}' of {target}, {how}.", *lines,
                           *notes,
-                          "Checked before saving: every other row, the merged cells and the other sheets are as they were."])
+                          "Checked before saving: every other row, the merged cells and the other sheets are as they were.",
+                          *_xl_dropped(lost)])
     except toolset.files.ToolUnavailable as e:
         return f"Error: {e}"
     except Exception as e:
@@ -710,7 +806,8 @@ def update_tracker_row(path: str, sheet: str, updates: list[dict], section: str 
             return err
         core.term.console.print(f"[bold green]✓ {count} updated on '{escape(ws.title)}': {escape(target)}[/bold green]\n")
         return "\n".join([f"Success: updated {count} ({len(expect)} cells) on sheet '{ws.title}' of {target}.", *lines,
-                          "Checked before saving: every other cell, the merged cells and the other sheets are as they were."])
+                          "Checked before saving: every other cell, the merged cells and the other sheets are as they were.",
+                          *_xl_dropped(lost)])
     except toolset.files.ToolUnavailable as e:
         return f"Error: {e}"
     except Exception as e:
