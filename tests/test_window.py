@@ -1006,6 +1006,37 @@ class CardTests(WholeSittingTests):
         self.assertNotIn(".focus()", draw)                                           # nothing is highlighted: Enter alone approves nothing
         self.assertIn(">= GRACE) post(\"answer\"", draw)                             # nor does a click meant for what was there before
 
+    def test_undo_keeps_the_closing_line_and_saved_card_of_the_requests_before(self):
+        client = ScriptedClient([call("write_file", json.dumps({"path": "one.txt", "content": "1"}), id="a")], [text("First.")],
+                                [call("write_file", json.dumps({"path": "two.txt", "content": "2"}), id="b")], [text("Second.")])
+        with sandbox(client=client, approval=RecordingApproval(default=True)) as (ws, _):
+            view, page = self.sitting()
+            page.until(lambda s: s["mode"] == "input")
+            page.post("send", {"text": "make one"})
+            page.until(lambda s: s["mode"] == "input" and "First." in page.html())
+            page.post("send", {"text": "make two"})
+            page.until(lambda s: s["mode"] == "input" and "Second." in page.html())
+            page.post("send", {"text": "/undo"})
+            asked = page.until(lambda s: s["mode"] == "menu")["ask"]                 # which request to go back to before
+            page.post("answer", {"id": asked["id"], "key": asked["options"][0][0]})
+            state = page.until(lambda s: s["mode"] == "input" and "Took back" in page.html())
+            self.assertFalse(os.path.exists(os.path.join(ws, "two.txt")))
+            kinds = [i["kind"] for i in state["items"]]
+            summary = next(i for i in state["items"] if i["kind"] == "summary")
+            self.assertEqual(summary["data"]["text"], "1 action")                    # the first request is closed as it was
+            self.assertTrue(all(i["fold"] == summary["n"] for i in state["items"] if i["kind"] in ("tool", "detail")))
+            saved = [i for i in state["items"] if i["kind"] == "saved"]
+            self.assertEqual([f["name"] for f in saved[0]["data"]["files"]], ["one.txt"])
+            self.assertLess(kinds.index("summary"), kinds.index("saved"))
+            self.assertEqual(security.checkpoints._LAST_RESULT, [os.path.join(ws, "one.txt")])   # what its Open button opens
+            said = view.plain_text()
+            self.assertIn("Removed two.txt", said)
+            self.assertNotIn(ws, said.split("Second.")[-1])                          # a name, not a path
+            self.assertIn("under Earlier conversations", said)
+            self.assertNotIn("/resume", said)
+            page.post("send", {"text": "/exit"})
+            self.ended()
+
     def test_only_the_cells_that_differ_are_named_with_their_column(self):
         cells = security.paths._changed_cells
         detail = "[cyan]Table:    header row 1: Action ID | Task | Status | Next Step[/cyan]"

@@ -503,6 +503,27 @@ def _file_name(path: str) -> str:
     return security.paths._visible_controls(os.path.basename(path.rstrip("\\/")) or path)
 
 
+SIDE_WIDTH_RANGE = (240, 4000)   # the widths of the side column a person can have set, in the page's pixels
+
+
+def kept_side(changes: dict | None = None) -> dict:
+    """How this person left the side column, from one start to the next: {"on", "side", "pane"} (shown or not, its
+    width alone and with the preview in it; None is the page's own width). The page cannot keep this itself: its
+    address has another port at every start, and a browser's storage goes by the address. With changes, what the
+    page reports is checked, merged in and saved."""
+    def checked(found) -> dict:
+        found = found if isinstance(found, dict) else {}
+        width = lambda v: int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and SIDE_WIDTH_RANGE[0] <= v <= SIDE_WIDTH_RANGE[1] else None
+        return {"on": found.get("on") is not False, "side": width(found.get("side")), "pane": width(found.get("pane"))}
+    kept = checked(core.config._read_config().get("window_side"))
+    if changes:
+        merged = checked({**kept, **{k: v for k, v in changes.items() if k in kept}})
+        if merged != kept:
+            core.config._update_config(window_side=merged)
+        kept = merged
+    return kept
+
+
 def side_data() -> dict:
     """What the side panel says, top to bottom as in the terminal: Eustace's progress on the plan, its notes, the
     files of this request, the user's own list. Lists are copied first: the request's thread writes them while
@@ -516,7 +537,7 @@ def side_data() -> dict:
         else:
             notes.append({"name": clean(str(name)), "text": str(text)})
     using, changed = _request_files()
-    return {"tasks": [{"text": clean(str(t["text"])), "status": str(t["status"])} for t in list(toolset.plan._TASKS)],
+    return {"tasks": [{"text": clean(str(t["text"])), "status": str(t["status"])} for t in ([] if toolset.plan.finished_earlier() else list(toolset.plan._TASKS))],
             "notes": [] if toolset.notes.pad_hidden() else notes, "notes_hidden": bool(notes) and toolset.notes.pad_hidden(),
             "using": [{"at": at, "name": _file_name(path), "see": ui.preview.kind_of(path) is not None} for at, path in enumerate(using)][-SIDE_FILES:],
             "using_earlier": max(len(using) - SIDE_FILES, 0),
@@ -642,7 +663,7 @@ class _Hub:
         self.lock = threading.RLock()
         self.state: dict = {"items": [], "status": None, "preview": "", "mode": "busy", "ask": None, "queued": [],
                             "bar": {}, "ended": False, "commands": [], "start": "talk", "side": None, "side_has": False, "pane": None,
-                            "side_min": SIDE_MIN_PIXELS}
+                            "side_min": SIDE_MIN_PIXELS, "kept": kept_side()}
         self.pages: list[queue.Queue] = []
         self.ever = False            # a page has connected at some point
         self.empty_since = 0.0       # when the last page went
@@ -929,7 +950,7 @@ class _WindowView(ui.view.View):
     def _panel_has(self) -> bool:
         """Whether the side panel has something to show, by the terminal view's rule: a plan's steps, notes, files of
         this request, or the user's list (before the first message, only a list with something left to do)."""
-        return bool(toolset.plan._TASKS or toolset.notes._PAD or security.checkpoints._ACTIVITY["using"] or security.checkpoints._ACTIVITY["changed"]
+        return bool((toolset.plan._TASKS and not toolset.plan.finished_earlier()) or toolset.notes._PAD or security.checkpoints._ACTIVITY["using"] or security.checkpoints._ACTIVITY["changed"]
                     or toolset.todo.todo_open() or (self.started and toolset.todo.todo_items()))
 
     def _panel_up(self) -> bool:
@@ -942,7 +963,7 @@ class _WindowView(ui.view.View):
         """The rows Eustace's notes have, which decides whether a chart goes among them (toolset.charts): those of
         the whole side column, since the panel scrolls under the preview pane and nothing in it is ever cut."""
         rows = max(self.pixels[1] - 110, 0) // ROW_PIXELS
-        tasks, todos = len(toolset.plan._TASKS), len(toolset.todo.todo_items())
+        tasks, todos = 0 if toolset.plan.finished_earlier() else len(toolset.plan._TASKS), len(toolset.todo.todo_items())
         return rows - (tasks + 3 if tasks else 0) - min(todos + 2 if todos else 0, TODO_ROWS_KEPT) - 2
 
     def _look(self, poll: bool = False) -> None:
@@ -1195,7 +1216,8 @@ class _WindowView(ui.view.View):
             tokens = security.checkpoints._TURN["tokens"]
             credits_state = "ok" if percent is None or percent > low else "warn" if percent > lower else "bad"
             # one word for the whole of it, worst first: the page shows it with a dot, and the rest behind a click
-            word = (["Key problem", "bad"] if state == "locked" else ["Low credits", credits_state] if credits_state != "ok"
+            word = (["Key problem", "bad"] if state == "locked" else ["Out of credits", "bad"] if left and left[0] <= 0
+                    else ["Low credits", credits_state] if credits_state != "ok"
                     else ["Service not reached", "warn"] if state == "unreachable" else ["Key expires soon", "warn"] if state == "ok" and service.limits.key_expiry()
                     else ["Ready", "ok"])
             return {"word": word, "folder": ui.commands._short_folder(), "project": _project_name(),
@@ -1397,6 +1419,8 @@ class _WindowView(ui.view.View):
             self._look()
         elif what == "pane":
             return self._pane_asked(data)
+        elif what == "keep":   # the side column as the person left it, for the next start
+            self.hub.state["kept"] = kept_side(data)
         elif what == "todo":
             # a click on an item of the user's list ticks it, or opens it again: it names the item and what it is to become
             n, done = data.get("n"), data.get("done")
@@ -2243,8 +2267,13 @@ function drawBar() {
   const panel = $("statepanel"); panel.textContent = "";
   for (const [label, text, cls] of [["Project", b.project, ""], ["Folder", b.folder, ""], ["Model", b.model, ""], ["Conversation", b.tokens, ""],
                                     ["Credits", b.credits, b.credits_state], ["API key", b.api, b.api_state]])
-    if (text) { panel.appendChild(el("span", "", label)); panel.appendChild(el("div", cls || "", text)); }
+    if (text) { panel.appendChild(el("span", "", label)); panel.appendChild(el("div", cls || "", unlabelled(label, text))); }
   fitBar();
+}
+function unlabelled(label, text) {
+  // a row says its label once: "API key: Locked", not "API key: API key locked"; "Credits: 41% left"
+  const rest = label === "API key" ? text.replace(/^(Checking )?API key /, "$1") : label === "Credits" ? text.replace(" credits left", " left") : text;
+  return rest === "OK" ? rest : rest.charAt(0).toUpperCase() + rest.slice(1);
 }
 function fitBar() {
   // A top row with more to say than it has room for: the project's name gives way first, then the letters of
@@ -2383,7 +2412,7 @@ function drawState() {
 function apply(event) {
   const stick = nearEnd();
   if (event.t === "all") {
-    S = event.state; lost = false; drawAll(); drawBar(); drawState(); drawSide(); toEnd();
+    S = event.state; lost = false; if (!opened) { useKept(); measure(); } drawAll(); drawBar(); drawState(); drawSide(); toEnd();
     // Eustace opens on Home when there are projects, unless a question is already waiting in the conversation
     if (!opened) { opened = true; if (S.start === "home" && S.mode !== "menu" && S.mode !== "line" && !S.ended) show("home"); }
     return;
@@ -2475,7 +2504,9 @@ $("box").addEventListener("keydown", e => {
   const box = $("box"), open = $("suggest").classList.contains("on"), found = open ? matches() : [];
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
     e.preventDefault();
-    if (open && pick >= 0 && found[pick]) { box.value = found[pick][0] + " "; hideSuggest(); } else send();
+    // the list is open: Enter takes the row picked, or the first when what is typed is only part of a command's name
+    const whole = found.some(([name]) => name === box.value), take = pick >= 0 ? found[pick] : whole ? null : found[0];
+    if (open && take) { box.value = take[0] + " "; hideSuggest(); } else send();
   } else if (open && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
     e.preventDefault(); pick = (pick + (e.key === "ArrowDown" ? 1 : -1) + found.length + (pick < 0 && e.key === "ArrowUp" ? 1 : 0)) % found.length; drawSuggest();
   } else if (open && e.key === "Tab") { e.preventDefault(); box.value = (found[Math.max(pick, 0)] || [box.value])[0] + " "; hideSuggest(); }
@@ -3404,7 +3435,11 @@ $("zoomfit").addEventListener("click", () => frame(null, true));
 
 let told = 0;
 let sideOn = true, toldAll = "";
-try { sideOn = localStorage.getItem("eustace-side") !== "off"; } catch (e) {}
+function useKept() {   // the side column as it was left at the last start (Eustace keeps it: the page's address changes)
+  const kept = S.kept || {};
+  sideOn = kept.on !== false;
+  for (const name of ["pane", "side"]) if (kept[name] > 0) document.documentElement.style.setProperty("--" + name + "-width", kept[name] + "px");
+}
 function measure() {
   // the conversation's width in characters (kept as it was while another screen is shown), the window's size, and
   // whether the side column is wanted: Eustace decides from these what goes beside the conversation
@@ -3640,7 +3675,7 @@ $("panel").addEventListener("click", e => {
   const file = e.target.closest("[data-list]");
   if (file) post("pane", {show: {list: file.dataset.list, at: Number(file.dataset.at), name: file.dataset.name}});
 });
-function sideSwitch() { sideOn = !sideOn; try { localStorage.setItem("eustace-side", sideOn ? "on" : "off"); } catch (e) {} drawSide(); }
+function sideSwitch() { sideOn = !sideOn; post("keep", {on: sideOn}); drawSide(); }
 $("sidetoggle").addEventListener("click", sideSwitch);
 document.addEventListener("keydown", e => {
   if (!e.ctrlKey || e.altKey || e.shiftKey || e.metaKey) return;
@@ -3651,17 +3686,17 @@ document.addEventListener("keydown", e => {
 function sideWidth(px) {
   const name = document.body.classList.contains("pane") ? "pane" : "side", root = document.documentElement.style;
   if (px == null) root.removeProperty("--" + name + "-width"); else root.setProperty("--" + name + "-width", Math.round(px) + "px");
-  try { if (px == null) localStorage.removeItem("eustace-" + name + "-width"); else localStorage.setItem("eustace-" + name + "-width", String(Math.round(px))); } catch (e) {}
+  return {[name]: px == null ? null : Math.round(px)};
 }
-try { for (const name of ["pane", "side"]) { const px = Number(localStorage.getItem("eustace-" + name + "-width")); if (px > 0) document.documentElement.style.setProperty("--" + name + "-width", px + "px"); } } catch (e) {}
 $("divider").addEventListener("pointerdown", e => {
   e.preventDefault(); $("divider").setPointerCapture(e.pointerId); $("divider").classList.add("drag");
-  const move = m => sideWidth(Math.max(240, innerWidth - m.clientX));
-  const done = () => { $("divider").classList.remove("drag"); $("divider").removeEventListener("pointermove", move); measure(); };
+  let set = null;
+  const move = m => { set = sideWidth(Math.max(240, innerWidth - m.clientX)); };
+  const done = () => { $("divider").classList.remove("drag"); $("divider").removeEventListener("pointermove", move); if (set) post("keep", set); measure(); };
   $("divider").addEventListener("pointermove", move);
   $("divider").addEventListener("pointerup", done, {once: true}); $("divider").addEventListener("pointercancel", done, {once: true});
 });
-$("divider").addEventListener("dblclick", () => { sideWidth(null); measure(); });
+$("divider").addEventListener("dblclick", () => { post("keep", sideWidth(null)); measure(); });
 addEventListener("pagehide", () => { navigator.sendBeacon(base + "api/bye", new Blob(["{}"], {type: "application/json"})); });
 
 function listen() {

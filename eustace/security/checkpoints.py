@@ -199,7 +199,9 @@ def undo_changes(count: int, history: list[tuple[str, dict]] | None = None) -> s
 def _print_reverted(done: list[str], failed: list[str]) -> None:
     for line in done:
         verb, _, path = line.partition(" ")
-        shown = ("put back " if verb == "restored" else "removed ") + path
+        if getattr(ui.view.SCREEN, "cards", False):   # the window: the file by its name, as its Saved card named it
+            path = "Project notes" if os.path.basename(path) == "PROJECT.md" else os.path.basename(path)
+        shown = ("Put back " if verb == "restored" else "Removed ") + path
         core.term.console.print(f"  [green]✓ {escape(security.paths._visible_controls(shown))}[/green]")
     for line in failed:
         core.term.console.print(f"  [bold red]× {escape(security.paths._visible_controls(line))}[/bold red]")
@@ -306,17 +308,30 @@ def changed_files_note(turn: int) -> str | None:
 _LAST_RESULT: list[str] = []   # the files the newest request changed, for /open and /show
 
 
+def _saved_card(turn_dir: str) -> list[dict] | None:
+    """Shows the files the request recorded in turn_dir changed as the view's Saved card, and makes them the
+    ones /open and /show mean. The files still there, or None when the view draws no cards (or none is left)."""
+    manifest = _load_manifest(turn_dir)
+    files = [e for e in (manifest or {}).get("files", []) if os.path.isfile(e["path"])]
+    if not files:
+        return None
+    shown = [{"n": n, "name": security.paths._visible_controls(os.path.basename(e["path"])), "new": not e["existed"],
+              "folder": security.paths._visible_controls(_friendly_folder(os.path.dirname(e["path"])))} for n, e in enumerate(files[:6], 1)]
+    if ui.view.SCREEN is None or not ui.view.SCREEN.show_card("saved", {"files": shown, "more": max(len(files) - 6, 0)}):
+        return None
+    _LAST_RESULT[:] = [e["path"] for e in files]
+    return files
+
+
 def _print_result_card(turn: int) -> None:
     """After a request that changed files (full-screen view): each file, where it is, and what can be done next."""
+    if _saved_card(_turn_dir(turn)):
+        return   # the view draws each file with its own Open, Show in folder and Undo buttons
     manifest = _load_manifest(_turn_dir(turn))
     files = [e for e in (manifest or {}).get("files", []) if os.path.isfile(e["path"])]
     if not files:
         return
     _LAST_RESULT[:] = [e["path"] for e in files]
-    shown = [{"n": n, "name": security.paths._visible_controls(os.path.basename(e["path"])), "new": not e["existed"],
-              "folder": security.paths._visible_controls(_friendly_folder(os.path.dirname(e["path"])))} for n, e in enumerate(files[:6], 1)]
-    if ui.view.SCREEN is not None and ui.view.SCREEN.show_card("saved", {"files": shown, "more": max(len(files) - 6, 0)}):
-        return   # the view draws each file with its own Open, Show in folder and Undo buttons
     body = Text()
     for n, entry in enumerate(files[:6], 1):
         name, folder = os.path.basename(entry["path"]), _friendly_folder(os.path.dirname(entry["path"]))

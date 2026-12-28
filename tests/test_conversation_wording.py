@@ -7,11 +7,47 @@ import unittest
 from unittest import mock
 
 from _harness import sandbox
-from eustace import agent, security, ui
+from eustace import agent, core, security, service, toolset, ui
 import eustace.ui.window_view as wv
 
 
 class WordingTests(unittest.TestCase):
+    def test_no_credits_left_is_not_called_low(self):
+        with sandbox(), mock.patch.dict(service.limits.SERVICE, {"credits_left": 0, "credits_limit": 1000, "credits_reset": None}):
+            self.assertEqual(wv._WindowView._bar(mock.Mock())["word"], ["Out of credits", "bad"])
+        with sandbox(), mock.patch.dict(service.limits.SERVICE, {"credits_left": 30, "credits_limit": 1000, "credits_reset": None}):
+            self.assertEqual(wv._WindowView._bar(mock.Mock())["word"][0], "Low credits")
+        self.assertIn('label === "API key" ? text.replace(/^(Checking )?API key /, "$1")', wv.PAGE)   # a row says its label once
+
+    def test_a_list_an_earlier_request_finished_leaves_the_side_panel(self):
+        with sandbox(), mock.patch.dict(security.checkpoints._TURN, {"id": 4}):
+            toolset.plan.set_tasks([{"text": "a", "status": "done"}, {"text": "b", "status": "done"}])
+            self.assertFalse(toolset.plan.finished_earlier())             # finished by the request under way: shown, done
+            self.assertEqual(len(wv.side_data()["tasks"]), 2)
+            security.checkpoints._TURN["id"] = 5                          # the next request begins
+            self.assertTrue(toolset.plan.finished_earlier())
+            self.assertEqual(wv.side_data()["tasks"], [])
+            toolset.plan.set_tasks([{"text": "a", "status": "done"}, {"text": "c", "status": "in_progress"}])
+            security.checkpoints._TURN["id"] = 6
+            self.assertEqual(len(wv.side_data()["tasks"]), 2)             # one with work left stays
+            toolset.plan.set_tasks([])
+
+    def test_the_side_column_is_kept_from_one_start_to_the_next(self):
+        with sandbox():
+            self.assertEqual(wv.kept_side(), {"on": True, "side": None, "pane": None})
+            self.assertEqual(wv.kept_side({"on": False, "pane": 512.4, "other": 1}), {"on": False, "side": None, "pane": 512})
+            self.assertEqual(core.config._read_config()["window_side"], {"on": False, "side": None, "pane": 512})   # the next start reads it
+            self.assertEqual(wv._Hub().state["kept"], {"on": False, "side": None, "pane": 512})
+            self.assertEqual(wv.kept_side({"side": 99999, "pane": "wide"}), {"on": False, "side": None, "pane": None})   # not a width: the page's own
+            core.config._update_config(window_side="nonsense")
+            self.assertEqual(wv.kept_side(), {"on": True, "side": None, "pane": None})
+        self.assertNotIn("localStorage", wv.PAGE)   # a browser keeps that by address, and the port is new at every start
+
+    def test_a_conversation_is_dated_by_the_twelve_hour_clock(self):
+        from datetime import datetime
+        today = datetime.now().replace(hour=14, minute=5, second=0)
+        self.assertEqual(ui.startscreen._session_when({"updated_at": f"{today:%Y-%m-%d %H:%M:%S}"}), "Today 2:05 PM")
+
     def test_a_search_is_named_by_what_it_looks_for(self):
         said = agent.calls._summarize_args("search_files", {"path": ".", "query": "DP-1187"}, plain=True)
         self.assertIn("DP-1187", said)

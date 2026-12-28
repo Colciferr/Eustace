@@ -17,6 +17,7 @@ MAX_PLAN_TEXT = 300
 TASK_STATUSES = ("pending", "in_progress", "done")
 TASK_MARKS = {"pending": ("·", "dim"), "in_progress": ("❯", "bold cyan"), "done": ("✓", "green")}
 _TASKS: list[dict] = []           # the current checklist: [{"text", "status"}]
+_TASKS_SET = {"turn": 0}          # the request (security.checkpoints._TURN["id"]) that last set the checklist
 _PLAN_GRANT = {"turn": None}      # the turn in which the user approved a plan without per-file prompts
 PLAN_GRANT_KINDS = {"write", "read_outside"}  # never shell, Outlook, the clipboard, or instruction files
 
@@ -106,6 +107,13 @@ def task_progress() -> str:
 
 def set_tasks(tasks: list[dict]) -> None:
     _TASKS[:] = [dict(t) for t in tasks]
+    _TASKS_SET["turn"] = security.checkpoints._TURN["id"]
+
+
+def finished_earlier() -> bool:
+    """Whether the checklist is one an earlier request finished: every step done, and not touched by the request
+    under way. The window's side panel leaves such a list out, so "Progress: done" is never read as this request's."""
+    return bool(_TASKS) and all(t.get("status") == "done" for t in _TASKS) and _TASKS_SET["turn"] != security.checkpoints._TURN["id"]
 
 
 def tasks_from_messages(messages: list[dict]) -> list[dict]:

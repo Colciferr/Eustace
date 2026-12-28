@@ -21,6 +21,9 @@ def _request_label(messages: list[dict]) -> str:
     return ""
 
 
+SUMMARY_MARK = "▸"   # starts the line that closes a request; the window folds the request's steps under it
+
+
 def _turn_summary(actions: int, seconds: float) -> str:
     """The line that closes a request in the full-screen view: how many things Eustace did, how many files it
     read or changed, and how long it ran. Each action is under Ctrl+O; the files are in the side panel."""
@@ -30,7 +33,7 @@ def _turn_summary(actions: int, seconds: float) -> str:
     parts = [f"{actions} action{'' if actions == 1 else 's'}"]
     if files:
         parts.append(f"{files} file{'' if files == 1 else 's'}")
-    return "▸ " + " · ".join(parts + [took])
+    return SUMMARY_MARK + " " + " · ".join(parts + [took])
 
 
 UNKNOWN_TOOL = "a tool Eustace does not have"

@@ -1489,10 +1489,27 @@ def _replay_conversation(messages: list[dict]) -> None:
         earlier = len(asked) - REPLAY_REQUESTS
         core.term.console.print(f"  [dim]{earlier} earlier request{'' if earlier == 1 else 's'} in this conversation "
                       f"{'is' if earlier == 1 else 'are'} not shown. Eustace still has {'it' if earlier == 1 else 'them'}.[/dim]")
+    cards = getattr(ui.view.SCREEN, "cards", False)   # the window closes each request the way it was closed when held
+    steps, record = 0, None
+
+    def close() -> None:
+        """The line a request's steps fold under and the card of the files it saved, as when it was held."""
+        if steps:
+            core.term.console.print(f"  [dim]{agent.loop.SUMMARY_MARK} {steps} action{'' if steps == 1 else 's'}[/dim]")
+        if record:
+            security.checkpoints._saved_card(record)
+
+    if cards:
+        security.checkpoints._LAST_RESULT.clear()   # /open and /show mean this conversation's newest files
     for m in messages[first:]:
         role, text = m.get("role"), _message_text(m)
         if role == "user":
             typed = agent.sessions._typed_request(m)
+            mark = m.get(agent.cost.MARK) if isinstance(m.get(agent.cost.MARK), dict) else {}
+            if typed and cards and not mark.get("steer"):
+                close()
+                key = mark.get("turn") if isinstance(mark.get("turn"), str) else ""
+                steps, record = 0, os.path.join(security.checkpoints._checkpoints_base(), *key.split("/")) if _TURN_KEY.fullmatch(key) else None
             if typed:
                 _show_user_message(typed)
             elif text.startswith(agent.sessions.COMPACTED_MARK):
@@ -1510,10 +1527,13 @@ def _replay_conversation(messages: list[dict]) -> None:
                 if name in agent.calls.SELF_DESCRIBING_TOOLS:
                     continue
                 args = args if isinstance(args, dict) else {}
+                steps += 1
                 if ui.view.SCREEN is None:
                     core.term.console.print(f"  [yellow]●[/yellow] {agent.calls._summarize_args(name, args)}")
                 else:
                     ui.view._detail(f"  [yellow]●[/yellow] {agent.calls._summarize_args(name, args, plain=True)}")
+    if cards:
+        close()
 
 
 def _open_conversation(state: dict, messages: list[dict]) -> None:
@@ -1815,7 +1835,8 @@ def _rewind(state: dict, points: list[dict]) -> None:
     core.term.console.print(f"  [dim cyan]✓ Took back {'your last request' if n == 1 else f'your last {n} requests'}: Eustace no "
                   f"longer remembers {'it' if n == 1 else 'them'}. "
                   + ("What you typed is back in the box to change or send again. " if _can_pick() else "")
-                  + "The conversation as it was is saved: /resume lists it.[/dim cyan]")
+                  + ("The conversation as it was is under Earlier conversations." if getattr(ui.view.SCREEN, "cards", False)
+                     else "The conversation as it was is saved: /resume lists it.") + "[/dim cyan]")
 
 
 def _cmd_undo(state: dict, arg: str) -> None:
