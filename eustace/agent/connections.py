@@ -39,6 +39,7 @@ MAX_READ = 40                # documents read by one /connections read
 READ_VERSION = 2             # what READ_REQUEST asks for: a document read under an earlier one can be read again for the rest
 MAX_LOGGED, MAX_ROWS = 12, 16      # the record's own facts: its newest history lines, and the rows of one two-column table
 TIGHT_DAYS = 3               # an earliest date this close to its deadline is worth a line; so is something due this soon
+BOOKED_DAYS = 14             # a need shorter than this is a booking: two of them in two projects on the same days are worth a line
 STALE_DAYS = 30              # something a document said was due longer ago than this is taken as dealt with: no line for it
 KINDS = {"amount": ("of", "v"), "away": ("who", "from", "to", "why"), "need": ("who", "from", "to", "why"), "deadline": ("of", "by", "why"),
          "earliest": ("of", "on", "why"), "due": ("of", "by"), "news": ("of", "on", "says"), "fact": ("about", "says")}
@@ -559,17 +560,63 @@ def links(found: list[dict] | None = None, today: date | None = None) -> list[di
             held = pair[not later]
             if held is None or (c[when] > held[0][when] if later else c[when] < held[0][when]):
                 pair[not later] = (c, it)
-    for first, last in binding.values():
+    said = set()        # what already has a line for its earliest date
+    for key, (first, last) in binding.items():
         if first and last:
             (e, eit), (d, dit) = first, last
             slack = (date.fromisoformat(d["by"]) - date.fromisoformat(e["on"])).days
             if slack > TIGHT_DAYS:
                 continue
+            said.add(key)
             title = f"{e['of']} comes {_days(-slack)} too late" if slack < 0 else f"No spare days for {e['of']}" if slack == 0 else f"Only {_days(slack)} to spare for {e['of']}"
             push("clash" if slack < 0 else "tight", title[0].upper() + title[1:],
                  f"The earliest it can happen is {_day_text(e['on'])}: {e['why'] or 'no reason given'} ({_named(eit)}). "
                  f"The latest is {_day_text(d['by'])}: {d['why'] or 'no reason given'} ({_named(dit)}).",
                  [(e, eit), (d, dit)], f"Move {e['of']} earlier or get the deadline moved: there " + ("is no room" if slack <= 0 else f"are only {_days(slack)}") + ".")
+
+    # A step or an action the record plans for before the earliest day a document allows
+    for it in found:
+        if it["doc"]:
+            continue
+        for c in it["claims"]:
+            step = re.match(r"step 0*(\d{1,3}), (.*)", c.get("why", "")) if c["k"] == "need" else re.fullmatch(r"Step 0*(\d{1,3})", c.get("about", "")) if c.get("label") == "Step" else None
+            if step:
+                name, key, day = f"step {int(step.group(1))}", f"{it['number']}:step {int(step.group(1))}", c.get("from") or c.get("on")
+                plan = f"The schedule has {name}, {step.group(2) if c['k'] == 'need' else c['says']}, " + ("on " if (c.get("to") or day) == day else "from ") + _span(day, c.get("to") or day) if day else ""
+                fix = f"Move {name} in the schedule to %s or later, and what follows it."
+            elif c["k"] in ("state", "fact") and c.get("by") and (c.get("of") or c.get("about", "")).lower() in it["ids"]:
+                name = c.get("of") or c["about"]
+                key, day = f"{it['number']}:{name.lower()}", c["by"]
+                plan = f"The tracker has {name}, {c['says']}, due {_day_text(day)}"
+                fix = f"Move the due date of {name} to %s or later."
+            else:
+                continue
+            first = binding.get(key, [None, None])[0]
+            if not day or first is None or key in said or first[0]["on"] <= day:
+                continue
+            e, eit = first
+            title = f"{name} is planned before it can happen" if step else f"{name} is due before it can happen"
+            push("clash", title[0].upper() + title[1:], f"{plan}. The earliest it can happen is {_day_text(e['on'])}: {e['why'] or 'no reason given'} ({_named(eit)}).",
+                 [(c, it), (e, eit)], fix.replace("%s", _day_text(e["on"])))
+
+    # Someone or somewhere needed by two projects on the same days (short stretches only: a name on a months-long step is not a booking)
+    booked: dict[str, list] = {}
+    for need, it in every("need"):
+        if (date.fromisoformat(need["to"]) - date.fromisoformat(need["from"])).days < BOOKED_DAYS:
+            booked.setdefault(_who_key(need["who"]), []).append((need, it))
+    for key, group in list(booked.items()):      # two people of one surname are not one person
+        given = {_given(need["who"]) for need, _ in group} - {""}
+        if len(given) > 1:
+            del booked[key]
+            for one in group:
+                booked.setdefault(f"{key} {_given(one[0]['who'])}", []).append(one)
+    for group in booked.values():
+        both = [pair for pair in group if any(other[1]["number"] != pair[1]["number"] and other[0]["from"] <= pair[0]["to"] and pair[0]["from"] <= other[0]["to"] for other in group)]
+        if both:
+            who = max((need["who"] for need, _ in both), key=len)
+            times = list(dict.fromkeys(f"{_span(need['from'], need['to'])}, {need['why'] or 'work is planned'} ({_named(it)})" for need, it in both))
+            push("tight", f"{who} is needed on two projects at once", "Needed " + "; ".join(times[:4]) + (f"; and {len(times) - 4} more" if len(times) > 4 else "") + ".",
+                 both, f"Ask {who} which comes first, and move the other.")
 
     # The tracker behind a document
     for s, sit in every("state"):

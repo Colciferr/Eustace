@@ -461,6 +461,39 @@ class LinkTests(ConnectionsCase):
         many = [early("the award", "2026-12-10"), early("the award", "2026-12-18"), dead("the award", "2026-12-18"), dead("the award", "2026-12-30")]
         self.assertEqual(self.titles([self.item(1, *many)]), [("tight", "No spare days for the award")])      # one link: the latest start against the first deadline
 
+    def test_a_plan_earlier_than_a_document_allows(self):
+        early = lambda of, on: {"k": "earliest", "of": of, "on": on, "why": "4 weeks after award"}
+        record = lambda *claims: self.item(1, *claims, ids=["step 5", "step 6", "u-07"], doc="")
+        note = lambda *claims: self.item(1, *claims, ids=["step 5", "step 6", "u-07"], doc="call.txt")
+        step = {"k": "need", "who": "Mr. Brandt", "from": "2027-01-21", "to": "2027-01-22", "why": "step 5, Equipment delivery"}
+        (link,) = C.links([record(step), note(early("step 5", "2027-02-18"))], TODAY)
+        self.assertEqual((link["kind"], link["title"]), ("clash", "Step 5 is planned before it can happen"))
+        self.assertEqual(link["why"], "The schedule has step 5, Equipment delivery, from 21 to 22 Jan 2027. The earliest it can happen is 18 Feb 2027: 4 weeks after award (call.txt).")
+        self.assertEqual(link["task"], "Move step 5 in the schedule to 18 Feb 2027 or later, and what follows it.")
+        self.assertEqual(len(link["claims"]), 2)
+        self.assertEqual(C.links([record(step), note(early("step 5", "2027-01-21"))], TODAY), [])            # it can start on the day planned
+        self.assertEqual(C.links([record(step), self.item(2, early("step 5", "2027-02-18"), ids=["step 5"])], TODAY), [])   # another project's step 5
+        unowned = {"k": "fact", "about": "Step 6", "says": "Cutover", "on": "2027-01-23", "to": "", "label": "Step"}
+        (link,) = C.links([record(unowned), note(early("Step 6: Cutover", "2027-02-06"))], TODAY)
+        self.assertIn("The schedule has step 6, Cutover, on 23 Jan 2027.", link["why"])
+        action = {"k": "state", "of": "U-07", "as_of": "2026-12-01", "says": "Disconnect the feeder", "who": "Mr. Greer", "by": "2027-01-23"}
+        (link,) = C.links([record(action), note(early("U-07", "2027-01-30"))], TODAY)
+        self.assertEqual((link["title"], link["task"]), ("U-07 is due before it can happen", "Move the due date of U-07 to 30 Jan 2027 or later."))
+        # a document's own deadline for it already gives a line: not a second one for the same date
+        dead = {"k": "deadline", "of": "U-07", "by": "2027-01-24", "why": "window ends"}
+        self.assertEqual(self.titles([record(action), note(early("U-07", "2027-01-30"), dead)]), [("clash", "U-07 comes 6 days too late")])
+
+    def test_one_person_needed_on_two_projects_at_once(self):
+        need = lambda who, a, b, why="work": {"k": "need", "who": who, "from": a, "to": b, "why": why}
+        crew = [self.item(1, need("Prairie Ridge crew", "2027-01-12", "2027-01-15", "Gate 3 trench")), self.item(2, need("Prairie Ridge crew", "2027-01-14", "2027-01-20", "cabling"))]
+        (link,) = C.links(crew, TODAY)
+        self.assertEqual((link["kind"], link["title"], link["projects"]), ("tight", "Prairie Ridge crew is needed on two projects at once", ["P1", "P2"]))
+        self.assertEqual(link["why"], "Needed 12 to 15 Jan 2027, Gate 3 trench (a.txt, P1); 14 to 20 Jan 2027, cabling (a.txt, P2).")
+        self.assertEqual(C.links([crew[0], self.item(1, need("Prairie Ridge crew", "2027-01-14", "2027-01-20"), doc="b.txt")], TODAY), [])       # one project: its own business
+        self.assertEqual(C.links([crew[0], self.item(2, need("Prairie Ridge crew", "2027-01-16", "2027-01-20"))], TODAY), [])                    # one after the other
+        self.assertEqual(C.links([crew[0], self.item(2, need("Prairie Ridge crew", "2026-11-12", "2027-01-13"))], TODAY), [])                    # a name on a months-long step is not a booking
+        self.assertEqual(C.links([self.item(1, need("Ann Holt", "2027-01-12", "2027-01-13")), self.item(2, need("Wes Holt", "2027-01-12", "2027-01-13"))], TODAY), [])
+
     def test_an_action_id_means_that_projects_action_only(self):
         state = {"k": "state", "of": "A-01", "as_of": "2026-11-01", "says": "waiting"}
         news = {"k": "news", "of": "A-01", "on": "2026-12-01", "says": "answered"}
