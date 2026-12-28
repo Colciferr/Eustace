@@ -10,6 +10,9 @@ try:
     import truststore
 except ImportError as _error:
     truststore, TRUSTSTORE_ERROR = None, _error
+# A start of an install that cannot load the rest of Eustace says so in plain words (cli.py). The check's
+# second Python switches this off: it wants the error itself, to say what is missing and fetch it.
+PLAIN_START_ERRORS = True
 
 # cli.py, the file Eustace is started through, lies beside this package. Code that asks where Eustace is
 # installed, or what lies beside it in a source checkout, asks about that file.

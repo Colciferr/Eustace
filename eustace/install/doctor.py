@@ -45,6 +45,8 @@ import json, sys
 folder, modules = sys.argv[1], sys.argv[2:]
 sys.argv = sys.argv[:1]   # what is left is read as Eustace's own command line
 sys.path.insert(0, folder)
+import eustace.core.base
+eustace.core.base.PLAIN_START_ERRORS = False   # the error itself, not the words a person is shown
 import cli
 from urllib.parse import urlsplit
 from eustace import core, program

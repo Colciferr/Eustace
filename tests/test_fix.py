@@ -699,11 +699,12 @@ class StartsWithoutALibraryTests(unittest.TestCase):
              "            raise ModuleNotFoundError('No module named %r' % GONE, name=GONE)\n"
              "sys.meta_path.insert(0, B())\n")
 
-    def _start(self, gone, args, installed=True):
+    def _start(self, gone, args, installed=True, probe=False):
         code = (f"GONE = {gone!r}\n" + self.BLOCK + f"sys.argv = ['eustace'] + {list(args)!r}\n"
                 "import eustace.install.startcmd as s\n"
                 f"s._is_installed = lambda: {installed}\n"
-                "import cli\n")
+                + ("import eustace.core.base as b\nb.PLAIN_START_ERRORS = False\n" if probe else "")
+                + "import cli\n")
         done = subprocess.run([sys.executable, "-c", code], cwd=REPO, stdin=subprocess.DEVNULL, capture_output=True,
                               text=True, timeout=120, env=dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path)))
         return done.returncode, done.stdout, done.stderr
@@ -730,6 +731,12 @@ class StartsWithoutALibraryTests(unittest.TestCase):
             self.assertEqual(install.doctor._cannot_start(ImportError("x"), wait=True), 1)
             self.assertEqual(install.doctor._cannot_start(ImportError("x"), wait=False), 1)
         self.assertEqual(waited, ["\nPress Enter to close this window."])
+
+    def test_the_checks_own_look_gets_the_error_itself_as_its_last_line(self):
+        code, _, err = self._start("rich", [], probe=True)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(err.strip().splitlines()[-1], "ModuleNotFoundError: No module named 'rich'")
+        self.assertIn("eustace.core.base.PLAIN_START_ERRORS = False", install.doctor._WHOLE_PROGRAM)
 
     def test_a_folder_of_source_code_keeps_its_traceback(self):
         code, _, err = self._start("rich", [], installed=False)

@@ -17,8 +17,8 @@ try:
         raise _flags.core.base.TRUSTSTORE_ERROR
     import eustace.program.main as _program  # the last module: importing it loads all the others, in order
 except ImportError as _error:
-    if not _flags.install.startcmd._is_installed():
-        raise   # a folder of source code: whoever works on it wants the whole traceback
+    if not _flags.core.base.PLAIN_START_ERRORS or not _flags.install.startcmd._is_installed():
+        raise   # the check's own look, or a folder of source code: both want the error itself
     raise SystemExit(_flags.install.doctor._cannot_start(_error, "--window" in _sys.argv[1:]))
 
 
