@@ -134,7 +134,10 @@ def _ensure_rescue() -> bool:
 
 
 def _remove_rescue() -> bool:
-    """For --uninstall. True when the file was there."""
+    """For --uninstall. True when the file was there and was this install's to remove: one that starts another
+    copy of Eustace still on this PC stays."""
+    if install.startcmd._file_is_another_installs(_rescue_path()):
+        return False
     try:
         os.remove(_rescue_path())
         return True

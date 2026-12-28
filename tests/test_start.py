@@ -1138,7 +1138,7 @@ class UninstallRemovesStartTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as home, contextlib.ExitStack() as stack:
             for name, value in (("_UPDATE_HOME", home), ("_remove_star_font", lambda: 0),
                                 ("_installed_font_files", lambda: []), ("_on_windows", lambda: True),
-                                ("_remove_start_command", removal), ("_uninstall_command", lambda: (["py", "-m", "x"], "hint"))):
+                                ("_is_installed", lambda: True), ("_remove_start_command", removal), ("_uninstall_command", lambda: (["py", "-m", "x"], "hint"))):
                 stack.enter_context(mock.patch.object(owner(name), name, value))
             popen = stack.enter_context(mock.patch.object(subprocess, "Popen"))
             out = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
@@ -1194,6 +1194,7 @@ class UninstallRemovesStartTests(unittest.TestCase):
     def test_answering_no_removes_nothing(self):
         called = []
         with mock.patch.object(install.startcmd, "_remove_start_command", lambda later=None: called.append(1) or []), \
+                mock.patch.object(install.startcmd, "_is_installed", lambda: True), \
                 mock.patch("builtins.input", lambda *a: "n"), contextlib.redirect_stdout(io.StringIO()):
             install.uninstall._uninstall(["--uninstall"])
         self.assertEqual(called, [])

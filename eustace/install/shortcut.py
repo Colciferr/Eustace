@@ -168,10 +168,26 @@ def _is_ours(path: str) -> bool:
         return False
 
 
-def _mark(write: bool = False) -> bool:
-    """Whether a shortcut was made or taken away on purpose before. write=True records that now."""
+def _is_another_installs(path: str) -> bool:
+    """Whether one of Eustace's shortcuts starts another copy of Eustace that is still on this PC. Such a
+    shortcut is that copy's: an uninstall of this one leaves it."""
+    try:
+        program = _read_link(path)["program"]
+    except Exception:
+        return False
+    return bool(program) and os.path.isfile(program) and not install.font._same_path(program, sys.executable)
+
+
+def _mark(write: bool = False, forget: bool = False) -> bool:
+    """Whether a shortcut was made or taken away on purpose before. write=True records that now. forget=True
+    (the uninstall) takes the record away: Eustace installed again is a first start again, and makes its shortcut."""
     mark = os.path.join(install.update._UPDATE_HOME, _SHORTCUT_MARK)
-    if write:
+    if forget:
+        try:
+            os.remove(mark)
+        except OSError:
+            pass
+    elif write:
         try:
             os.makedirs(install.update._UPDATE_HOME, exist_ok=True)
             with open(mark, "w", encoding="utf-8") as f:
@@ -245,19 +261,19 @@ def _shortcut_command() -> int:
     return 0 if made else 1
 
 
-def _remove_shortcuts() -> list[str]:
+def _remove_shortcuts(ours_only: bool = False) -> list[str]:
     """Deletes the shortcuts Eustace made. Returns lines saying what was removed, for --remove-shortcut and
-    --uninstall."""
+    --uninstall. ours_only (the uninstall): a shortcut that starts another copy of Eustace still on this PC stays."""
     removed = []
     for where, path in _shortcut_paths():
-        if os.path.lexists(path) and _is_ours(path):
+        if os.path.lexists(path) and _is_ours(path) and not (ours_only and _is_another_installs(path)):
             try:
                 os.remove(path)
                 removed.append(f"[ok] Removed the Eustace shortcut from {where}")
             except OSError as e:
                 removed.append(f"[!!] Could not remove {path} ({e}); delete it yourself.")
     fix = _fix_shortcut_path()
-    if fix and os.path.lexists(fix) and _is_ours(fix):
+    if fix and os.path.lexists(fix) and _is_ours(fix) and not (ours_only and _is_another_installs(fix)):
         try:
             os.remove(fix)
         except OSError as e:
@@ -288,7 +304,8 @@ def _ensure_shortcuts() -> None:
         first = not _mark()
         made, problems = _make_shortcuts(only_existing=not first)
         if first:
-            _mark(write=True)
+            if made or not problems:   # a first start that could not write one tries again at the next
+                _mark(write=True)
             if made:
                 NOTICE["text"] = (f"New: Eustace is on {' and in '.join(made)} now, so a double click starts it. "
                                   "eustace --remove-shortcut takes it away.")

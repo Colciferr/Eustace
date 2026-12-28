@@ -212,8 +212,10 @@ def _remove_outside_the_program(leftovers: list[str]) -> None:
         print(f"[!!] Could not remove the start command ({e}); carrying on with the program.")
     try:
         if install.startcmd._on_windows():
-            for line in install.shortcut._remove_shortcuts():
+            for line in install.shortcut._remove_shortcuts(ours_only=True):
                 print(line)
+            # the record that a shortcut was made once goes too: Eustace installed again makes its shortcut again
+            install.shortcut._mark(forget=True)
     except Exception as e:
         print(f"[!!] Could not remove the shortcut ({e}); carrying on with the program.")
     try:
@@ -255,6 +257,11 @@ def _installer_removal() -> int:
 def _uninstall(args: list[str]) -> int:
     """eustace --uninstall [--yes]: removes the star font and the program. The settings folder (API key, config,
     saved sessions, audit log) is never deleted. Returns the exit code."""
+    if not install.startcmd._is_installed():
+        # a folder of source code has nothing to remove, and what is outside it belongs to an install, if there is one
+        print("This copy of Eustace is a folder of source code that is run where it lies, not an install, so "
+              "there is nothing to uninstall. To remove an installed Eustace, run its own  --uninstall .")
+        return 1
     if "--yes" not in args:
         try:
             answer = input(f"Uninstall Eustace v{core.base.VERSION} and its font? Your settings folder is kept\n"

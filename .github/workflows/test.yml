@@ -583,6 +583,7 @@ jobs:
           if (-not (Select-String -Path $log -Pattern "exit=0" -Quiet)) { exit 1 }
           if (Test-Path $apps) { Write-Host "Eustace is still listed among the installed apps."; exit 1 }
           if (Test-Path "$([Environment]::GetFolderPath('Desktop'))\Eustace.lnk") { Write-Host "The shortcut is still on the desktop."; exit 1 }
+          if (Test-Path "$env:USERPROFILE\.eustace\shortcut-made") { Write-Host "The uninstall kept the record that a shortcut was made, so Eustace installed again would make none."; exit 1 }
           & $python -P -c "import importlib.util, sys; sys.exit(importlib.util.find_spec('cli') is not None or importlib.util.find_spec('eustace') is not None)"
           if ($LASTEXITCODE -ne 0) { Write-Host "Eustace is still importable."; exit 1 }
           if (Test-Path $font) { Write-Host "The font file is still there."; exit 1 }
@@ -884,6 +885,7 @@ jobs:
           if (Test-Path $venv) { Write-Host "Eustace's program folder is still there."; exit 1 }
           if (Test-Path $apps) { Write-Host "Eustace is still listed among the installed apps."; exit 1 }
           if (Test-Path "$([Environment]::GetFolderPath('Desktop'))\Eustace.lnk") { Write-Host "The shortcut is still on the desktop."; exit 1 }
+          if (Test-Path "$env:USERPROFILE\.eustace\shortcut-made") { Write-Host "The uninstall kept the record that a shortcut was made, so Eustace installed again would make none."; exit 1 }
           if (Test-Path "$env:USERPROFILE\.eustace\bin\eustace.cmd") { Write-Host "The typed command is still there."; exit 1 }
           if (-not (Test-Path "$env:USERPROFILE\.eustace\mine.txt")) { Write-Host "The settings folder was touched."; exit 1 }
 

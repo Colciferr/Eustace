@@ -45,6 +45,7 @@ def _patched(answer="y", popen_error=None, font_error=None):
         stack.enter_context(mock.patch.object(install.startcmd, "_remove_start_command", lambda later=None: []))
         stack.enter_context(mock.patch.object(install.font, "_installed_font_files", lambda: list(fonts)))
         stack.enter_context(mock.patch.object(install.update, "_UPDATE_HOME", settings))
+        stack.enter_context(mock.patch.object(install.startcmd, "_is_installed", lambda: True))
         stack.enter_context(mock.patch("builtins.input", fake_input))
         out = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
         yield NS(settings=settings, popen=popen, removed=removed, asked=asked, out=out, fonts=fonts)
@@ -370,12 +371,124 @@ class InstalledAppsTests(unittest.TestCase):
     def test_every_start_checks_the_entry_and_the_uninstall_removes_it(self):
         source = program_source()
         self.assertIn("install.uninstall._ensure_listed()", source)
-        with self.machine() as registry, _patched() as p, mock.patch.object(install.shortcut, "_remove_shortcuts", lambda: []), \
+        with self.machine() as registry, _patched() as p, mock.patch.object(install.shortcut, "_remove_shortcuts", lambda ours_only=False: []), \
                 mock.patch.object(install.doctor, "_remove_rescue", lambda: False):
             install.uninstall._ensure_listed()
             self.assertEqual(install.uninstall._uninstall(["--uninstall"]), 0)
             self.assertEqual(registry.keys, {})
             self.assertIn("Removed Eustace from Windows' list of installed apps", p.out.getvalue())
+
+
+class TwoCopiesTests(unittest.TestCase):
+    """One settings folder can serve two copies of Eustace (an older one from pip beside a new one). Removing one
+    leaves the other its way in, and a folder of source code removes nothing at all."""
+
+    def test_a_source_folder_uninstalls_nothing(self):
+        with _patched() as p, mock.patch.object(install.startcmd, "_is_installed", lambda: False):
+            self.assertEqual(install.uninstall._uninstall(["--uninstall", "--yes"]), 1)
+            self.assertEqual((p.removed, p.popen.call_count, p.asked), ([], 0, []))
+            self.assertIn("folder of source code", p.out.getvalue())
+
+    def test_lines_that_start_another_python_that_is_still_there_are_the_other_copys(self):
+        other = os.path.realpath(sys.executable)
+        with mock.patch.object(sys, "executable", os.path.join(tempfile.gettempdir(), "this", "python.exe")):
+            for line, expected in ((f'"{other}" -P -m eustace %*', True),
+                                   (f"function eustace {{ & '{other}' -P -m eustace @args }}", True),
+                                   (f'"{sys.executable}" -P -m eustace %*', False),          # this copy's own
+                                   (r'"C:\Gone\python.exe" -P -m eustace --fix %*', False),  # a Python that is gone: stale, ours to clear
+                                   ("echo nothing of the kind", False)):
+                self.assertEqual(install.startcmd._another_installs(line), expected, line)
+
+    def test_the_typed_command_and_fix_file_of_another_copy_stay(self):
+        other = os.path.realpath(sys.executable)
+        with tempfile.TemporaryDirectory() as home, mock.patch.object(install.update, "_UPDATE_HOME", home), \
+                mock.patch.object(sys, "executable", os.path.join(home, "this", "python.exe")), \
+                mock.patch.object(install.startcmd, "_user_path_set", lambda folder, where: True) as _:
+            os.makedirs(os.path.join(home, "bin"))
+            shim, fix = os.path.join(home, "bin", "eustace.cmd"), os.path.join(home, "fix.cmd")
+            for path, line in ((shim, f'@echo off\r\n"{other}" -P -m eustace %*\r\n'),
+                               (fix, f'@echo off\r\n"{other}" -P -m eustace --fix %*\r\n')):
+                with open(path, "w", encoding="ascii", newline="") as f:
+                    f.write(line)
+            with open(os.path.join(home, "start.json"), "w", encoding="utf-8") as f:
+                json.dump({"python": other, "kind": "cmd", "profiles": []}, f)
+            with mock.patch.object(install.startcmd, "_start_shells", lambda: []):
+                self.assertEqual(install.startcmd._remove_start_command([]), [])
+            self.assertFalse(install.doctor._remove_rescue())
+            self.assertTrue(all(map(os.path.isfile, (shim, fix, os.path.join(home, "start.json")))))
+            # the same files once they name this copy: removed as before
+            for path in (shim, fix):
+                with open(path, "w", encoding="ascii", newline="") as f:
+                    f.write(f'@echo off\r\n"{sys.executable}" -P -m eustace %*\r\n')
+            with open(os.path.join(home, "start.json"), "w", encoding="utf-8") as f:
+                json.dump({"python": sys.executable, "kind": "cmd", "profiles": []}, f)
+            with mock.patch.object(install.startcmd, "_start_shells", lambda: []):
+                self.assertEqual(len(install.startcmd._remove_start_command()), 1)
+            self.assertTrue(install.doctor._remove_rescue())
+            self.assertFalse(any(map(os.path.exists, (shim, fix, os.path.join(home, "start.json")))))
+
+    def test_a_profile_function_of_another_copy_stays(self):
+        other = os.path.realpath(sys.executable)
+        with tempfile.TemporaryDirectory() as home:
+            profile = os.path.join(home, "profile.ps1")
+            block = (f"{install.startcmd._START_BLOCK_BEGIN} x\r\nfunction eustace {{ & '{other}' -P -m eustace @args }}\r\n"
+                     f"{install.startcmd._START_BLOCK_END}\r\n")
+            with open(profile, "w", encoding="ascii", newline="") as f:
+                f.write("Set-Alias ll ls\r\n" + block)
+            with mock.patch.object(sys, "executable", os.path.join(home, "this", "python.exe")):
+                self.assertFalse(install.startcmd._remove_start_block(profile, ours_only=True))
+                self.assertIn("function eustace", install.startcmd._read_profile(profile)[0])
+            with mock.patch.object(sys, "executable", other):   # this copy's own
+                self.assertTrue(install.startcmd._remove_start_block(profile, ours_only=True))
+            self.assertNotIn("function eustace", install.startcmd._read_profile(profile)[0])
+
+    def test_a_shortcut_that_starts_another_copy_stays_and_ours_goes(self):
+        other = os.path.realpath(sys.executable)
+        with tempfile.TemporaryDirectory() as home:
+            links = {os.path.join(home, "Desktop", "Eustace.lnk"): other,
+                     os.path.join(home, "Start", "Eustace.lnk"): os.path.join(home, "this", "python.exe")}
+            for path in links:
+                os.makedirs(os.path.dirname(path))
+                open(path, "wb").close()
+            read = lambda path: {"program": links[path], "arguments": install.shortcut.SHORTCUT_ARGUMENTS, "folder": ""}
+            with mock.patch.object(install.shortcut, "_read_link", read), \
+                    mock.patch.object(install.shortcut, "_shortcut_paths", lambda: [("your desktop", p) if "Desktop" in p else ("the Start menu", p) for p in links]), \
+                    mock.patch.object(install.shortcut, "_fix_shortcut_path", lambda: ""), \
+                    mock.patch.object(install.shortcut, "_tell_windows", lambda: None), \
+                    mock.patch.object(sys, "executable", os.path.join(home, "this", "python.exe")):
+                removed = install.shortcut._remove_shortcuts(ours_only=True)
+                self.assertEqual(len(removed), 1)
+                self.assertEqual([os.path.exists(p) for p in links], [True, False])
+                install.shortcut._remove_shortcuts()   # --remove-shortcut: the person asked, so every one of Eustace's goes
+                self.assertEqual([os.path.exists(p) for p in links], [False, False])
+
+
+class InstalledAgainTests(unittest.TestCase):
+    """Uninstall, then install again: the first start is a first start, and puts the shortcut back."""
+
+    def test_the_uninstall_forgets_that_a_shortcut_was_made_and_remove_shortcut_does_not(self):
+        with _patched() as p, mock.patch.object(install.startcmd, "_on_windows", lambda: True), \
+                mock.patch.object(install.shortcut, "_remove_shortcuts", lambda ours_only=False: []), \
+                mock.patch.object(install.doctor, "_remove_rescue", lambda: False), \
+                mock.patch.object(install.uninstall, "_unlist", lambda: False):
+            install.shortcut._mark(write=True)
+            self.assertTrue(install.shortcut._mark())
+            install.shortcut._remove_shortcut_command()
+            self.assertTrue(install.shortcut._mark())    # taken away on purpose: never made again by itself
+            self.assertEqual(install.uninstall._uninstall(["--uninstall", "--yes"]), 0)
+            self.assertFalse(install.shortcut._mark())   # installed again, the first start makes it
+
+    def test_a_first_start_that_could_not_write_a_shortcut_tries_again_next_time(self):
+        with _patched(), mock.patch.object(install.startcmd, "_on_windows", lambda: True):
+            with mock.patch.object(install.shortcut, "_make_shortcuts", lambda only_existing=False: ([], ["Could not write"])), \
+                    self.assertLogs(install.font._LOG, "WARNING"):
+                install.shortcut._ensure_shortcuts()
+            self.assertFalse(install.shortcut._mark())
+            seen = []
+            with mock.patch.object(install.shortcut, "_make_shortcuts", lambda only_existing=False: (seen.append(only_existing) or ["your desktop"], [])):
+                install.shortcut._ensure_shortcuts()
+            self.assertEqual(seen, [False])
+            self.assertTrue(install.shortcut._mark())
 
 
 if __name__ == "__main__":

@@ -255,6 +255,29 @@ def _exe_candidates() -> list[str]:
     return found
 
 
+_STARTS_EUSTACE_RE = re.compile(r"""["'](.+?)["'] -P -m eustace""")
+
+
+def _another_installs(text: str) -> bool:
+    """Whether these lines (eustace.cmd, fix.cmd, the function in a profile) start another copy of Eustace that
+    is still on this PC: they name a Python that is there and is not this one. Two copies can share one settings
+    folder (an older one from pip beside a new one), and what belongs to the other copy is not this one's to
+    take away. Lines that name this Python, or one that is gone, are this copy's to remove."""
+    for found in _STARTS_EUSTACE_RE.finditer(text):
+        python = found.group(1).replace("%%", "%").replace("''", "'")
+        if os.path.isfile(python) and not install.font._same_path(python, sys.executable):
+            return True
+    return False
+
+
+def _file_is_another_installs(path: str) -> bool:
+    try:
+        with open(path, "rb") as f:
+            return _another_installs(_decode_console(f.read()))
+    except OSError:
+        return False
+
+
 def _shim_dir() -> str:
     return os.path.join(install.update._UPDATE_HOME, "bin")
 
@@ -315,6 +338,8 @@ def _remove_shim(later: list | None = None) -> bool:
     goes back to a .cmd file after each line of it, and complains when the file it is running has gone."""
     was = False
     shim = os.path.join(_shim_dir(), "eustace.cmd")
+    if _file_is_another_installs(shim):
+        return False   # another copy's way in, with its folder on the PATH: left as it is
     try:
         if later is not None and os.path.isfile(shim):
             later.append(shim)
@@ -478,14 +503,28 @@ def _write_start_block(path: str) -> None:
     _save_profile(path, text + _start_block(), encoding)
 
 
-def _remove_start_block(path: str) -> bool:
-    """Takes our lines out of a profile. A profile that then holds nothing is deleted. True if they were there."""
+def _start_blocks(text: str) -> list[str]:
+    """The lines of every block of ours in the text."""
+    lines, inside, out = text.splitlines(keepends=True), False, []
+    for line in lines:
+        if line.lstrip().startswith(_START_BLOCK_BEGIN):
+            inside = True
+        if inside:
+            out.append(line)
+        if line.lstrip().startswith(_START_BLOCK_END):
+            inside = False
+    return out
+
+
+def _remove_start_block(path: str, ours_only: bool = False) -> bool:
+    """Takes our lines out of a profile. A profile that then holds nothing is deleted. True if they were there.
+    ours_only (the uninstall): lines that start another copy of Eustace still on this PC are left."""
     try:
         text, encoding = _read_profile(path)
     except (OSError, UnicodeError):
         return False
     rest = _without_start_block(text)
-    if rest == text:
+    if rest == text or (ours_only and _another_installs("".join(_start_blocks(text)))):
         return False
     if rest.strip():
         _save_profile(path, rest, encoding)
@@ -748,13 +787,16 @@ def _remove_start_command(later: list | None = None) -> list[str]:
     candidates.update(profile for _, _, profile in _start_shells() if profile)
     for profile in sorted(candidates):
         try:
-            if _remove_start_block(profile):
+            if _remove_start_block(profile, ours_only=True):
                 removed.append(f'[ok] Removed the "eustace" function from {profile}')
         except OSError as e:
             removed.append(f'[!!] Could not remove the "eustace" function from {profile} ({e}); delete the lines '
                            f"between {_START_BLOCK_BEGIN} and {_START_BLOCK_END} yourself.")
     if _remove_shim(later):
         removed.append(f"[ok] Removed {os.path.join(_shim_dir(), 'eustace.cmd')} and its PATH entry")
+    other = record.get("python")
+    if isinstance(other, str) and os.path.isfile(other) and not install.font._same_path(other, sys.executable):
+        return removed   # the record and the command folder are another copy's, which started last
     shutil.rmtree(_shell_shim_dir(), ignore_errors=True)
     try:
         os.remove(os.path.join(install.update._UPDATE_HOME, _START_RECORD))
