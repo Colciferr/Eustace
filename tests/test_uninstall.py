@@ -200,13 +200,19 @@ class HelperWindowTests(unittest.TestCase):
         # the tests' own Python is named nowhere in what the helper is given, so nothing may be said or started
         r = self.run_helper(0, python=os.path.join(tempfile.gettempdir(), "Python314-eustace"))
         self.assertEqual(r.code, 0)
-        self.assertNotIn("fetched for Eustace", r.out)
+        self.assertNotIn("came with Eustace", r.out)
         helper = install.uninstall._UNINSTALL_HELPER
         self.assertIn("os.path.normcase(os.path.dirname(sys.executable)) == os.path.normcase(fetched)", helper)
-        # and never after a failed uninstall; cmd.exe and ping.exe by their full paths, after the window's last wait
+        # and never after a failed uninstall; cmd.exe and ping.exe by their full paths. It is started before the
+        # window's last wait, so closing the window with its X removes the folder as Enter does.
         self.assertIn("if not (code == 0 and fetched and", helper)
-        self.assertLess(helper.index("Press Enter to close this window"), helper.index("subprocess.Popen(clean"))
-        self.assertIn('os.path.join(system, "cmd.exe"), os.path.join(system, "ping.exe")', helper)
+        self.assertLess(helper.index("subprocess.Popen(clean"), helper.index("Press Enter to close this window"))
+        self.assertIn('os.path.join(system, "cmd.exe"), running, running, os.path.join(system, "ping.exe"), fetched', helper)
+
+    def test_the_last_words_say_what_the_settings_folder_holds_and_how_to_remove_it(self):
+        r = self.run_helper(0)
+        self.assertIn("[ok] Eustace is uninstalled.", r.out)
+        self.assertIn("It holds your API key and your saved conversations. To remove those too, delete that folder.", r.out)
 
 
 class FetchedPythonTests(unittest.TestCase):
@@ -238,8 +244,10 @@ class FetchedPythonTests(unittest.TestCase):
                 self.assertEqual(self.fetched(tmp, **change)[0], "", change)
 
     def test_the_question_is_asked_after_the_first_and_only_yes_removes_it(self):
-        for answers, yes_flag, want in ((["y", "y"], False, "FOLDER"), (["y", "n"], False, ""), (["y", ""], False, ""),
-                                        (["y", EOFError()], False, ""), ([], True, "")):
+        # Enter means yes: the folder is Eustace's own and nothing else uses it. --yes is yes to this too.
+        for answers, yes_flag, want in ((["y", "y"], False, "FOLDER"), (["y", "n"], False, ""), (["y", ""], False, "FOLDER"),
+                                        (["y", "no"], False, ""), (["y", "what?"], False, ""),
+                                        (["y", EOFError()], False, ""), ([], True, "FOLDER")):
             with _patched() as p, mock.patch.object(install.uninstall, "_fetched_python", lambda: "FOLDER"), \
                     mock.patch.object(install.uninstall, "_pipx_environment", lambda: "VENV"):
                 left = list(answers)
@@ -256,9 +264,17 @@ class FetchedPythonTests(unittest.TestCase):
                 self.assertEqual(len(p.asked), len(answers))
                 if answers:
                     self.assertIn("FOLDER", p.asked[1])
-                    self.assertIn("Say no if you use that Python for anything else", p.asked[1])
+                    self.assertIn("put its own copy of Python on this PC. Nothing else uses it", p.asked[1])
+                    self.assertIn("[Y/n]", p.asked[1])
                 env = p.popen.call_args.kwargs["env"]
                 self.assertEqual((env["EUSTACE_UNINSTALL_PYTHON"], env["EUSTACE_UNINSTALL_VENV"]), (want, "VENV"), answers)
+
+    def test_from_windows_list_of_apps_a_no_waits_to_be_read_and_typed_it_does_not(self):
+        for args, waits in ((["--uninstall", "--window"], 1), (["--uninstall"], 0)):
+            with _patched("n") as p:
+                self.assertEqual(install.uninstall._uninstall(args), 0)
+                self.assertEqual([q for q in p.asked if "Press Enter to close" in q], ["\nPress Enter to close this window."] * waits)
+                self.assertIn("Nothing was changed. Eustace is still installed.", p.out.getvalue())
 
     def test_no_to_the_first_question_asks_no_second(self):
         with _patched("n") as p, mock.patch.object(install.uninstall, "_fetched_python", lambda: "FOLDER"):
@@ -323,7 +339,7 @@ class InstalledAppsTests(unittest.TestCase):
             install.uninstall._ensure_listed()
             (sub, values), = registry.keys.items()
             self.assertEqual(sub, r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Eustace")
-            self.assertEqual(values["UninstallString"], (f'"{sys.executable}" -P -m eustace --uninstall', "sz"))
+            self.assertEqual(values["UninstallString"], (f'"{sys.executable}" -P -m eustace --uninstall --window', "sz"))
             self.assertNotRegex(values["UninstallString"][0], r"(?i)eustace\.exe|pipx|pip\b|msiexec")
             self.assertEqual(values["DisplayName"], ("Eustace", "sz"))
             from eustace import core

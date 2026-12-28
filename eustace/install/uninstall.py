@@ -19,8 +19,9 @@ from eustace import core, install
 # Two things reach it through the environment, each "" when it does not apply. EUSTACE_UNINSTALL_VENV is the pipx
 # environment: by the time this runs the shortcut and the typed command are gone, so a pipx that fails would leave
 # a program nobody can start; the folder, which holds Eustace and nothing else, is then deleted directly.
-# EUSTACE_UNINSTALL_PYTHON is the Python the install block fetched, when the user said to remove it too. This
-# script is running under that Python, so cmd.exe deletes the folder a few seconds after the window has closed.
+# EUSTACE_UNINSTALL_PYTHON is the Python the install block fetched, when it is to go too. This script is running
+# under that Python, so cmd.exe deletes the folder once the window has closed, however it is closed: it is
+# started before the last wait, and tries python.exe, which cannot be deleted while it runs, until that goes.
 _UNINSTALL_HELPER = r"""
 import ctypes, datetime, json, os, shutil, subprocess, sys, time
 pid, command, fonts, hint = int(sys.argv[1]), json.loads(sys.argv[2]), sys.argv[3], sys.argv[4]
@@ -66,24 +67,26 @@ except OSError:
     pass
 print()
 if code == 0:
-    print("[ok] Eustace is uninstalled. Your settings folder was kept:", os.getcwd())
-    if fetched:
-        print("     The Python that was fetched for Eustace goes when this window closes:", fetched)
+    print("[ok] Eustace is uninstalled.")
+    print("     Your settings folder was kept:", os.getcwd())
+    print("     It holds your API key and your saved conversations. To remove those too, delete that folder.")
 else:
     print("[!!] The uninstall command failed. " + hint)
+if fetched:
+    system = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
+    running = os.path.join(fetched, os.path.basename(sys.executable))
+    clean = ('"%s" /d /s /c "(for /l %%i in (1,1,3600) do @if exist "%s" (del /f /q "%s" >nul 2>&1 & "%s" -n 3 127.0.0.1 >nul))'
+             ' & rmdir /s /q "%s""') % (os.path.join(system, "cmd.exe"), running, running, os.path.join(system, "ping.exe"), fetched)
+    try:
+        subprocess.Popen(clean, cwd=os.getcwd(), creationflags=0x08000000, close_fds=True)  # no window
+        print("     The copy of Python that came with Eustace goes when this window closes:", fetched)
+    except OSError as e:
+        print("[..] Could not remove", fetched, "(%s). Delete the folder yourself." % e)
 if not os.environ.get("EUSTACE_UPDATE_NO_PAUSE"):
     try:
         input("\nPress Enter to close this window.")
-    except EOFError:
+    except (EOFError, KeyboardInterrupt):
         pass
-if fetched:
-    system = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
-    clean = '"%s" /d /s /c ""%s" -n 4 127.0.0.1 >nul & rmdir /s /q "%s""' % (
-        os.path.join(system, "cmd.exe"), os.path.join(system, "ping.exe"), fetched)
-    try:
-        subprocess.Popen(clean, cwd=os.getcwd(), creationflags=0x08000000, close_fds=True)  # no window
-    except OSError as e:
-        print("[..] Could not remove", fetched, "(%s). Delete the folder yourself." % e)
 sys.exit(code)
 """
 
@@ -139,7 +142,7 @@ _APPS_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Eustace"
 
 def _apps_entry() -> dict:
     entry = {"DisplayName": "Eustace", "DisplayVersion": core.base.VERSION, "InstallLocation": sys.prefix,
-             "UninstallString": f'"{sys.executable}" -P -m eustace --uninstall', "NoModify": 1, "NoRepair": 1}
+             "UninstallString": f'"{sys.executable}" -P -m eustace --uninstall --window', "NoModify": 1, "NoRepair": 1}
     icon = install.shortcut._icon_path()
     if icon:
         entry["DisplayIcon"] = icon
@@ -254,6 +257,13 @@ def _installer_removal() -> int:
     return 0
 
 
+def _wait_to_be_read() -> None:
+    try:
+        input("\nPress Enter to close this window.")
+    except (EOFError, KeyboardInterrupt):
+        pass
+
+
 def _uninstall(args: list[str]) -> int:
     """eustace --uninstall [--yes]: removes the star font and the program. The settings folder (API key, config,
     saved sessions, audit log) is never deleted. Returns the exit code."""
@@ -262,6 +272,9 @@ def _uninstall(args: list[str]) -> int:
         print("This copy of Eustace is a folder of source code that is run where it lies, not an install, so "
               "there is nothing to uninstall. To remove an installed Eustace, run its own  --uninstall .")
         return 1
+    # Windows' list of installed apps starts this in a window that closes with it (--window), so whatever ends
+    # it here, before the uninstall window opens, waits to be read.
+    wait = _wait_to_be_read if "--window" in args else (lambda: None)
     if "--yes" not in args:
         try:
             answer = input(f"Uninstall Eustace v{core.base.VERSION} and its font? Your settings folder is kept\n"
@@ -269,21 +282,22 @@ def _uninstall(args: list[str]) -> int:
         except EOFError:
             answer = ""
         if answer.strip().lower() not in ("y", "yes"):
-            print("Nothing was changed.")
+            print("Nothing was changed. Eustace is still installed.")
+            wait()
             return 0
     record = install.update._installer_record()
     if record:
         return _uninstall_by_installer(record)
+    # The copy of Python the install fetched goes too unless the person says no. It is only ever this one folder,
+    # which Eustace put there and nothing else uses (_fetched_python), so the answer most people mean is yes.
     fetched = _fetched_python()
-    if fetched and "--yes" in args:
-        fetched = ""   # nobody was asked, so it stays
-    elif fetched:
+    if fetched and "--yes" not in args:
         try:
-            answer = input(f"\nA Python was fetched for Eustace when it was installed:\n{fetched}\n"
-                           "Remove it too? Say no if you use that Python for anything else. [y/N] ")
+            answer = input("\nInstalling Eustace also put its own copy of Python on this PC. Nothing else uses it:\n"
+                           f"{fetched}\nRemove it as well? (Enter for yes) [Y/n] ")
         except EOFError:
-            answer = ""
-        if answer.strip().lower() not in ("y", "yes"):
+            answer = "n"   # nobody is there to answer: what was not asked about stays
+        if answer.strip().lower() not in ("", "y", "yes"):
             fetched = ""
     fonts = "|".join(install.font._installed_font_files())
     leftovers: list[str] = []  # deleted by the uninstall window, once this process is gone
@@ -297,6 +311,7 @@ def _uninstall(args: list[str]) -> int:
             env={**os.environ, "EUSTACE_UNINSTALL_VENV": _pipx_environment(), "EUSTACE_UNINSTALL_PYTHON": fetched})
     except OSError as e:
         print(f"Uninstall failed: the uninstaller could not be started ({e}). {hint}")
+        wait()
         return 1
     print("Uninstalling in a new window. Close any other Eustace windows.\n"
           f"Your settings folder is kept: {install.update._UPDATE_HOME}")
