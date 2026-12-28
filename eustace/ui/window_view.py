@@ -469,6 +469,7 @@ def connections_data() -> dict:
         items.append({"project": card["number"], "record": not card["doc"], "kind": kind, "text": clean(line), "title": clean(card["title"]), "doc": clean(card["doc"]),
                       "date": card["date"], "on": one(card).get("on") or "", "loose": card["loose"], "source": sources.setdefault(id(card["source"]), len(sources))})
     return {"today": toolset.project._pf_today(), "projects": list(projects.values()), "left_out": len(cards) - len(shown),
+            "not_set_up": [clean(p["name"]) for p in agent.projects.find_projects()[0] if not p["record"]][:12],
             "most_read": agent.connections.MAX_READ, "near": agent.connections.nearness(shown), "items": items,
             "not_read": [{"doc": clean(os.path.basename(doc)), "why": clean(why)} for doc, why in agent.connections.FAILED[:6]], "not_read_count": len(agent.connections.FAILED),
             "links": [{"key": link["key"], "kind": link["kind"], "title": clean(link["title"]), "why": clean(link["why"]), "task": clean(link["task"]),
@@ -1946,6 +1947,10 @@ padding:5px 8px;text-align:left;overflow:hidden;font-size:12.5px;line-height:1.3
 .find button.title{display:block;border:0;padding:0;background:none;color:var(--strong);font-weight:600;text-align:left;margin:2px 0;white-space:normal}
 .find>button.main{margin-top:8px}
 .find p{margin:4px 0 6px;font-size:.92em;overflow-wrap:anywhere;max-height:12em;overflow:hidden}
+.factlines{display:flex;flex-direction:column;gap:5px;margin-top:8px}
+.factlines button{display:block;text-align:left;border-left:3px solid var(--c);padding:3px 8px;white-space:normal;font-size:.9em}
+.factlines small{display:block;color:var(--dim);font-size:.88em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.factlines .more{color:var(--dim);font-size:.85em}
 .chips{display:flex;flex-wrap:wrap;gap:5px}
 .chips button{font-size:.82em;padding:1px 8px;border-left:3px solid var(--c);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .find .task{margin-top:8px;padding-top:8px;border-top:1px solid var(--line);font-size:.92em}
@@ -2038,7 +2043,7 @@ max-height:260px;overflow-y:auto;box-shadow:0 6px 24px rgba(0,0,0,.35);z-index:5
 <div id="home"><div id="homein"></div></div>
 <div id="map">
   <div id="mapbar"><span id="mapprojects"></span><input id="mapsearch" type="search" placeholder="Find in the facts" autocomplete="off" spellcheck="false">
-    <button id="maplinked" aria-pressed="false" title="Show only the facts a connection touches">Linked only</button>
+    <button id="maplinked" aria-pressed="false" title="Show only the facts a connection joins, large enough to read">Connected only</button>
     <button id="maprecent" aria-pressed="false" title="Show only facts from documents dated in the last 30 days">Last 30 days</button>
     <span id="mapcount"></span>
     <span class="hint"><button title="How to read the map" aria-label="How to read the map">?</button><div>Each box is one fact, from a tracker or from a document Eustace has read. Facts that share words sit near each other. A red number on a box counts its conflicts, a yellow one its other connections. Drag to move, scroll to zoom.</div></span></div>
@@ -3081,7 +3086,8 @@ const KIND = {clash: ["Conflict", "var(--red)"], tight: ["No room", "var(--yello
 const HUES = ["var(--blue)", "var(--magenta)", "var(--green)", "var(--cyan)", "var(--yellow)"];
 const CW = 172, CH = 92, FAR = 0.5, NS = "http://www.w3.org/2000/svg";
 const M = {data: null, sig: "", Y: [], slot: [], cols: 0, rows: 0, k: 1, x: 0, y: 0, fit: 1, off: new Set(), query: "", linked: false, recent: false,
-           pick: null, item: null, cells: [], of: [], asked: 0, kind: ""};
+           pick: null, item: null, cells: [], of: [], asked: 0, kind: "", chose: false};
+const CROWDED = 60;   // with more facts than this a map of all of them is too small to read: it opens on the connected ones
 function seeded(a) { return () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
 // Places n points in the plane so that near ones in the given distances stay near (t-SNE, the exact small-n form).
 function tsne(dist, n, perplexity, steps) {
@@ -3133,12 +3139,19 @@ function projectOf(number) { return M.data.projects.find(p => p.number === numbe
 function hue(number) { return HUES[Math.max(0, M.data.projects.findIndex(p => p.number === number)) % HUES.length]; }
 function label(it) { return it.text; }
 function from(it) { return it.record ? projectOf(it.project).name + ": the tracker" : it.title; }
-function place() {   // each item's spot between 0 and 1 both ways, from how near the items are, then one cell each
-  const n = M.data.items.length, view = $("mapview"), W = view.clientWidth || 800, H = view.clientHeight || 500;
+function tie() {   // which connections each fact is in, and whether the map opens on the connected facts alone
+  const d = M.data; M.of = d.items.map(() => []);
+  for (const link of d.links) for (const i of link.items) M.of[i].push(link);
+  if (!M.chose) M.linked = d.items.length > CROWDED && M.of.some(of => of.length);
+  const b = $("maplinked"); b.classList.toggle("on", M.linked); b.setAttribute("aria-pressed", String(M.linked));
+}
+function place() {   // each fact on the map gets a spot between 0 and 1 both ways, from how near they are, then one cell each
+  const all = M.data.items.map((_, i) => i), tied = all.filter(i => M.of[i].length), ids = M.linked && tied.length ? tied : all;
+  const n = ids.length, view = $("mapview"), W = view.clientWidth || 800, H = view.clientHeight || 500;
   if (n < 4) M.Y = Array.from({length: n}, (_, i) => [n > 1 ? i / (n - 1) : 0.5, 0.5]);
   else {
     const dist = new Float64Array(n * n);
-    for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) dist[i * n + j] = 1 - near(i, j) / 100;
+    for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) dist[i * n + j] = 1 - near(ids[i], ids[j]) / 100;
     const Y = tsne(dist, n, Math.max(2, Math.min(8, (n - 1) / 3)), n > 150 ? 350 : 600);
     let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
     for (let i = 0; i < n; i++) { x0 = Math.min(x0, Y[2 * i]); x1 = Math.max(x1, Y[2 * i]); y0 = Math.min(y0, Y[2 * i + 1]); y1 = Math.max(y1, Y[2 * i + 1]); }
@@ -3146,16 +3159,17 @@ function place() {   // each item's spot between 0 and 1 both ways, from how nea
   }
   M.cols = Math.max(1, Math.min(n, Math.round(Math.sqrt(n * (W / H) * (CH / CW))) || 1)); M.rows = Math.ceil(n / M.cols) || 1;
   const cells = M.cols * M.rows;
-  M.slot = n ? assign(M.Y.map(([x, y]) => Array.from({length: cells}, (_, c) => { const dx = x * (M.cols - 1) - c % M.cols, dy = y * (M.rows - 1) - Math.floor(c / M.cols); return dx * dx + dy * dy; }))) : [];
+  const got = n ? assign(M.Y.map(([x, y]) => Array.from({length: cells}, (_, c) => { const dx = x * (M.cols - 1) - c % M.cols, dy = y * (M.rows - 1) - Math.floor(c / M.cols); return dx * dx + dy * dy; }))) : [];
+  M.slot = all.map(() => -1); ids.forEach((i, at) => { M.slot[i] = got[at]; });      // -1: a fact that is not on the map as it is laid out now
 }
+function relay() { place(); build(); frame(null, false); paint(); }
 function build() {   // the cells, where place() put them
   const stage = $("stage"), d = M.data; stage.textContent = "";
   const svg = document.createElementNS(NS, "svg"); svg.id = "lines"; stage.appendChild(svg);
   stage.style.width = M.cols * CW + "px"; stage.style.height = M.rows * CH + "px";
-  M.of = d.items.map(() => []);
-  for (const link of d.links) for (const i of link.items) M.of[i].push(link);
   M.cells = d.items.map((it, i) => {
-    const s = M.slot[i], c = el("button", "cell" + (M.of[i].length ? " has" : "")); c.dataset.item = i; c.style.setProperty("--c", hue(it.project));
+    const s = M.slot[i]; if (s < 0) return null;
+    const c = el("button", "cell" + (M.of[i].length ? " has" : "")); c.dataset.item = i; c.style.setProperty("--c", hue(it.project));
     it.cx = (s % M.cols) * CW + CW / 2; it.cy = Math.floor(s / M.cols) * CH + CH / 2;
     c.style.left = (it.cx - CW / 2 + 4) + "px"; c.style.top = (it.cy - CH / 2 + 4) + "px";
     const k = el("div", "k"); k.appendChild(el("span", "", it.kind));
@@ -3180,7 +3194,7 @@ function frame(items, glide) {   // the view moved so that these items fill it; 
   let x0 = 0, y0 = 0, x1 = M.cols * CW, y1 = M.rows * CH, below = 44;      // room at the bottom for the note and the zoom buttons
   if (items) {
     below = 0;
-    const its = items.map(i => M.data.items[i]), pad = 36;
+    const its = items.filter(i => M.slot[i] >= 0).map(i => M.data.items[i]), pad = 36; if (!its.length) return;
     x0 = Math.min(...its.map(it => it.cx)) - CW / 2 - pad; x1 = Math.max(...its.map(it => it.cx)) + CW / 2 + pad;
     y0 = Math.min(...its.map(it => it.cy)) - CH / 2 - pad; y1 = Math.max(...its.map(it => it.cy)) + CH / 2 + pad;
   }
@@ -3194,8 +3208,7 @@ function zoom(by, px, py) {
 }
 function seen(i) {   // whether the filters leave this item in
   const it = M.data.items[i];
-  if (M.off.has(it.project)) return false;
-  if (M.linked && !M.of[i].length) return false;
+  if (M.slot[i] < 0 || M.off.has(it.project)) return false;
   if (M.recent && !it.record && !(it.date && (new Date(M.data.today + "T12:00:00") - new Date(it.date + "T12:00:00")) / 864e5 <= 30)) return false;
   const q = M.query.trim().toLowerCase();
   return !q || [label(it), it.kind, it.title, it.doc].join(" ").toLowerCase().includes(q);
@@ -3206,6 +3219,7 @@ function paint() {
   const lit = active ? new Set(active.flatMap(l => l.items)) : null; if (lit && M.item != null) lit.add(M.item);
   const ok = d.items.map((_, i) => seen(i));
   M.cells.forEach((c, i) => {
+    if (!c) return;
     c.classList.toggle("dim", !ok[i] || (lit ? !lit.has(i) : false));
     c.classList.toggle("sel", M.item === i); c.classList.toggle("ring", !!lit && lit.has(i) && M.item !== i);
   });
@@ -3223,7 +3237,8 @@ function paint() {
   }
   $("stage").classList.toggle("focus", !!active);
   const shown = ok.filter(Boolean).length;
-  $("mapcount").textContent = (shown === d.items.length ? shown + (shown === 1 ? " fact" : " facts") : shown + " of " + d.items.length + " facts")
+  $("mapcount").textContent = (shown === d.items.length ? shown + (shown === 1 ? " fact" : " facts") : shown + (M.linked && M.slot.includes(-1) ? " connected" : "") + " of " + d.items.length + " facts")
+
     + (d.left_out ? "  \u00b7  " + d.left_out + " older ones are not on the map" : "");
   panel(ok);
 }
@@ -3236,10 +3251,14 @@ function card(link) {
   const rows = el("div", "factrows"); rows.appendChild(el("span", "", "Found")); rows.appendChild(el("div", "", link.why));
   if (link.task) { rows.appendChild(el("span", "", "Next step")); rows.appendChild(el("div", "", link.task)); }
   c.appendChild(rows);
-  const chips = el("div", "chips");
-  for (const i of link.items.slice(0, 6)) { const b = el("button", "", label(d.items[i])); b.dataset.item = i; b.style.setProperty("--c", hue(d.items[i].project)); chips.appendChild(b); }
-  if (link.items.length > 6) chips.appendChild(el("span", "more", "and " + (link.items.length - 6) + " more"));
-  c.appendChild(chips);
+  const lines = el("div", "factlines");   // the facts it rests on, each with where it came from: two that read alike are told apart
+  for (const i of link.items.slice(0, 8)) {
+    const it = d.items[i], b = el("button"); b.dataset.item = i; b.style.setProperty("--c", hue(it.project)); b.title = "Show this fact on the map";
+    b.appendChild(el("small", "", it.kind + " \u00b7 " + (it.record ? "the tracker" : it.title) + (link.projects.length > 1 ? " \u00b7 " + projectOf(it.project).name : "")));
+    b.appendChild(el("span", "", label(it))); lines.appendChild(b);
+  }
+  if (link.items.length > 8) lines.appendChild(el("span", "more", "and " + (link.items.length - 8) + " more"));
+  c.appendChild(lines);
   if (link.task) {
     const here = link.items.length && projectOf(d.items[link.items[0]].project).here;
     if (link.kind !== "unlogged") { const b = el("button", "main", "Add to tracker"); b.dataset.command = "/connections task " + link.key; b.title = "Eustace proposes the task and asks before it saves"; c.appendChild(b); }
@@ -3272,6 +3291,8 @@ function panel(ok) {
       for (const f of d.not_read) u.appendChild(el("div", "", (f.doc ? f.doc + ": " : "") + f.why));
       root.appendChild(u);
     }
+    if (d.not_set_up && d.not_set_up.length) root.appendChild(el("div", "unread", (d.not_set_up.length === 1 ? "1 project folder has" : d.not_set_up.length + " project folders have")
+      + " no record yet, so nothing from " + (d.not_set_up.length === 1 ? "it" : "them") + " is here: " + d.not_set_up.join(", ") + ". Set " + (d.not_set_up.length === 1 ? "it" : "them") + " up from Home."));
     if (!list.length) root.appendChild(el("div", "empty", d.links.length ? "Nothing among the facts shown." : "No connections found in the facts on record."));
     for (const link of list) root.appendChild(card(link));
   } else {
@@ -3293,7 +3314,7 @@ function panel(ok) {
       root.appendChild(chips);
     }
     if (others.length) {
-      root.appendChild(el("h6", "", "Nearest by shared words"));
+      root.appendChild(el("h6", "", "Related facts"));
       const chips = el("div", "chips"); for (const i of others) { const b = el("button", "", label(d.items[i])); b.dataset.item = i; b.style.setProperty("--c", hue(d.items[i].project)); chips.appendChild(b); } root.appendChild(chips);
     }
   }
@@ -3313,6 +3334,7 @@ function drawMap(data) {
   empty.classList.remove("on"); $("map").classList.remove("none");
   const sig = JSON.stringify([data.items.map(it => [it.project, it.doc, it.text]), data.near]), fresh = sig !== M.sig;
   M.data = data;
+  tie();
   if (fresh) { M.sig = sig; M.pick = null; M.item = null; place(); }
   else { if (!data.links.some(l => l.key === M.pick)) M.pick = null; if (M.item != null && M.item >= data.items.length) M.item = null; }
   build();
@@ -3332,7 +3354,11 @@ $("mapbar").addEventListener("click", e => {
   const hint = e.target.closest(".hint > button"); if (hint) { e.stopPropagation(); hint.parentNode.classList.toggle("on"); return; }
   const b = e.target.closest("button"); if (!b || !M.data) return;
   if (b.dataset.toggle) { const n = Number(b.dataset.toggle); if (M.off.has(n)) M.off.delete(n); else M.off.add(n); b.setAttribute("aria-pressed", String(!M.off.has(n))); }
-  else if (b.id === "maplinked") { M.linked = !M.linked; b.classList.toggle("on", M.linked); b.setAttribute("aria-pressed", String(M.linked)); }
+  else if (b.id === "maplinked") {   // the map is laid out again with the connected facts alone, or with all of them
+    M.linked = !M.linked; M.chose = true; b.classList.toggle("on", M.linked); b.setAttribute("aria-pressed", String(M.linked));
+    if (M.item != null && M.linked && !M.of[M.item].length) M.item = null;
+    return relay();
+  }
   else if (b.id === "maprecent") { M.recent = !M.recent; b.classList.toggle("on", M.recent); b.setAttribute("aria-pressed", String(M.recent)); }
   paint();
 });
@@ -3345,7 +3371,13 @@ $("mappanel").addEventListener("click", e => {
   if (kind) { M.kind = kind.dataset.kind; M.pick = null; return paint(); }
   if (e.target.closest("#mapback")) { M.item = null; M.pick = null; return paint(); }
   const item = e.target.closest("[data-item]");
-  if (item) { M.item = Number(item.dataset.item); M.pick = null; paint(); return frame([M.item], true); }
+  if (item) {
+    M.item = Number(item.dataset.item); M.pick = null;
+    if (M.slot[M.item] < 0) {   // a fact that is not on the map of connected facts: the map of all of them, at this one
+      M.linked = false; M.chose = true; $("maplinked").classList.remove("on"); $("maplinked").setAttribute("aria-pressed", "false"); place(); build(); move(false);
+    }
+    paint(); return frame([M.item], true);
+  }
   const found = e.target.closest("[data-link]"), link = found && M.data.links.find(l => l.key === found.dataset.link);
   if (link) { M.pick = M.pick === link.key ? null : link.key; M.item = null; paint(); if (M.pick && link.items.length) frame(link.items, true); }
 });

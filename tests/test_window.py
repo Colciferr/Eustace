@@ -591,8 +591,11 @@ class ConnectionsScreenTests(WholeSittingTests):
         found = [item(n, linked=n in (7, 9)) for n in range(12)]
         with sandbox(client=ScriptedClient()), mock.patch.object(wv.agent.connections, "items", lambda: found), \
                 mock.patch.object(wv.agent.connections, "MAP_ITEMS", 5), mock.patch.object(wv.agent.connections, "waiting", lambda: []), \
-                mock.patch.object(wv.toolset.project, "_pf_today", lambda: __import__("datetime").date(2026, 12, 4)):
+                mock.patch.object(wv.toolset.project, "_pf_today", lambda: __import__("datetime").date(2026, 12, 4)), \
+                mock.patch.object(wv.agent.projects, "find_projects", lambda: ([{"name": "P", "record": "/p/PROJECT.md"}, {"name": "New \x1b[31mone", "record": ""}], [])):
             got = wv.connections_data()
+        self.assertEqual(len(got["not_set_up"]), 1)                                      # a folder with no record yet is named, and nothing hidden in its name
+        self.assertNotIn("\x1b", got["not_set_up"][0])
         docs = [it["doc"] for it in got["items"]]
         self.assertEqual((len(docs), got["left_out"]), (5, 7))
         self.assertTrue({"007.txt", "009.txt"} <= set(docs))
@@ -623,6 +626,14 @@ class ConnectionsScreenTests(WholeSittingTests):
             self.assertIn(command, script)
         self.assertIn('if (S.mode === "input") run(command.dataset.command, command.dataset.stay === "1")', script)
         self.assertIn("function label(it) { return it.text; }", script)              # a box is a fact, in its own words
+        # with more facts than can be read at once the map opens on the connected ones, laid out by themselves; the button lays out all of them
+        self.assertIn("if (!M.chose) M.linked = d.items.length > CROWDED && M.of.some(of => of.length);", script)
+        self.assertIn("ids = M.linked && tied.length ? tied : all", script)
+        self.assertIn('M.linked = !M.linked; M.chose = true;', script)
+        self.assertIn('if (M.slot[M.item] < 0) {', script)                              # a fact that is not on that map is shown on the map of all
+        self.assertIn('it.kind + " \\u00b7 " + (it.record ? "the tracker" : it.title)', script)   # a connection's facts each say where they came from
+        self.assertIn(">Connected only</button>", wv.PAGE)
+        self.assertIn("no record yet, so nothing from", script)
         self.assertNotIn("it.facts", script)
         self.assertIn('clash: ["Conflict", "var(--red)"]', script)                    # one plain word, not CLASH
         self.assertEqual(script.count("fetch("), 1)                                    # one address is read, none is written

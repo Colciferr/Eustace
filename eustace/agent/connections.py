@@ -464,7 +464,11 @@ def links(found: list[dict] | None = None, today: date | None = None) -> list[di
         while any(link["key"] == key for link in out):       # two links alike in all of that still go by different keys
             nth += 1
             key = hashlib.sha256(f"{name}\n{nth}".encode("utf-8", "replace")).hexdigest()[:8]
-        out.append({"kind": kind, "key": key, "title": title, "why": why, "items": its, "claims": claims, "projects": sorted({it["project"] for it in its}), "task": task})
+        projects = sorted({it["project"] for it in its})
+        if len(projects) == 1:       # all in one project, which the link is shown under: its sources go without the project's name
+            short = lambda text: text.replace(f"the {projects[0]} tracker", "the tracker").replace(f", {projects[0]})", ")").replace(f", {projects[0]}.", ".").replace(f", {projects[0]} and ", " and ").replace(f", {projects[0]}:", ":").replace(f", {projects[0]};", ";")
+            why, task = short(why), short(task)
+        out.append({"kind": kind, "key": key, "title": title, "why": why, "items": its, "claims": claims, "projects": projects, "task": task})
 
     # Two amounts for one thing
     groups: dict[str, list] = {}
@@ -552,7 +556,7 @@ def links(found: list[dict] | None = None, today: date | None = None) -> list[di
             push("behind", f"The tracker is behind on {s['of']}",
                  f"The tracker last moved on {s['of']} ({s['says']}) on {_day_text(s['as_of'])}. Since then: "
                  + "; ".join(f"{_day_text(n['on'])}, {n['says']} ({_named(nit)})" for n, nit in news[:4]) + ".",
-                 [(s, sit)] + news, f"Update {s['of']} in the tracker from {_named(news[0][1])}.")
+                 [(s, sit)] + news, f"Update {s['of']} in the tracker from {news[0][1]['title']}.")
 
     # Something a document says is due that the tracker does not hold
     for c, it in every("due"):
@@ -643,7 +647,8 @@ def claim_lines(item: dict) -> list[tuple[str, str]]:
             out.append(("Open action", f"{c['of']} {c['says']}" + _held(c) + f" (last moved {_day_text(c['as_of'])})"))
         elif k == "fact":
             when = f" ({_span(c['on'], c['to'])})" if c.get("on") and c.get("to") else f" ({_day_text(c['on'])})" if c.get("on") else ""
-            out.append((c.get("label") or "Fact", (f"{c['about']}: {c['says']}" if c["says"] else c["about"]) + _held(c) + when))
+            told = c["says"].lower().startswith(c["about"].lower()) and not c.get("label")      # "Wes Holt: Wes Holt will witness the test" says it once
+            out.append((c.get("label") or "Fact", (c["says"] if told else f"{c['about']}: {c['says']}" if c["says"] else c["about"]) + _held(c) + when))
     return out
 
 

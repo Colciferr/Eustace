@@ -343,6 +343,11 @@ class TheRecordsOwnFactsTests(ConnectionsCase):
                           {"k": "fact", "about": "Step 3", "says": "No owner", "on": "2026-12-22", "to": "2026-12-23", "label": "Step"}])
         self.assertEqual(C.claim_lines({"claims": C._record_claims(agent.projects._facts(beta))[1:]}), [("Step", "Step 3: No owner (22 to 23 Dec)")])
 
+    def test_a_fact_that_opens_with_what_it_is_about_says_it_once(self):
+        fact = lambda about, says: {"claims": [{"k": "fact", "about": about, "says": says, "on": ""}]}
+        self.assertEqual(C.claim_lines(fact("Wes Holt", "Wes Holt will witness the test")), [("Fact", "Wes Holt will witness the test")])
+        self.assertEqual(C.claim_lines(fact("Wes Holt", "He will witness the test")), [("Fact", "Wes Holt: He will witness the test")])
+
     def test_a_schedule_without_step_numbers_gives_each_step_by_its_name(self):
         beta = make_project(self.kept, "Beta", text="---\nproject: {name}\n---\n\n## Schedule\n| Start | Description | End |\n| --- | --- | --- |\n"
                             "| 2026-10-19 | Quote Received | 2026-10-19 |\n| 2027-01-11 | Install Window | 2027-01-25 |\n")
@@ -368,11 +373,11 @@ class LinkTests(ConnectionsCase):
             ("unlogged", "2 items in the folder are not in the tracker")])
         amounts, greer, award, behind, due, loose = found
         # the quote goes by the number the amount is for, so it is the one believed, and the task says which way to correct
-        self.assertEqual(amounts["why"], "$48,750.00 in Quotation PRC-2026-0417, Alpha. $46,750.00 in the Alpha tracker.")
-        self.assertEqual(amounts["task"], "Correct the amount for PRC-2026-0417 in the Alpha tracker: $48,750.00, not $46,750.00.")
+        self.assertEqual(amounts["why"], "$48,750.00 in Quotation PRC-2026-0417. $46,750.00 in the tracker.")
+        self.assertEqual(amounts["task"], "Correct the amount for PRC-2026-0417 in the tracker: $48,750.00, not $46,750.00.")
         self.assertEqual([it["doc"] for it in amounts["items"]], ["", "01_Docs/funding.txt", "01_Docs/quote.txt"])
         self.assertIn("That leaves 10 of 20 working days.", greer["why"])
-        self.assertIn("The earliest it can happen is 18 Dec: funds by 11 Dec, then 5 working days (RE: Funding Request, Alpha). The latest is 18 Dec: the quote expires", award["why"])
+        self.assertIn("The earliest it can happen is 18 Dec: funds by 11 Dec, then 5 working days (RE: Funding Request). The latest is 18 Dec: the quote expires", award["why"])
         self.assertEqual(len({link["key"] for link in found}), len(found))
         self.assertIn("on 5 Nov. Since then: 3 Dec, needs a work request signed by the facility manager", behind["why"])
         self.assertEqual(due["task"], "Add an action to the tracker: Answer on closet 2B power status, due 2026-12-04.")
