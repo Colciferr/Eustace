@@ -69,7 +69,7 @@ ROLES = (
     ("Funding and Procurement", ("budget", "financ", "funding", "resource advis", "contracting", "contracts", "buyer", "purchas", "procure", "accounts payable", "comptroller")),
     ("Compliance and Permits", ("permit", "safety", "inspect", "compliance", "legal", "environment", "access control", "security")),
     ("Facilities and Site", ("facility", "facilities", "building manager", "site manager", "property", "protocol", "schedules", "scheduling")),
-    ("Leadership and Approval", ("director", "commander", "chief", "president", "executive", "sponsor", "head of", "approves", "approval", "signs", "principal", "superintendent")),
+    ("Leadership and Approval", ("director", "commander", "chief", "president", "sponsor", "head of", "approves", "approval", "signs", "principal", "superintendent")),
     ("Implementation", ("technic", "engineer", "install", "electric", "crew", "estimator", "lead", "shop", "developer", "analyst", "specialist", "cable", "network", "operations")),
 )
 VENDOR_ROLE, INFORMED_ROLE, OTHER_ROLE = "Vendors and Contractors", "Informed", "Other Contacts"
@@ -78,13 +78,14 @@ ROLE_ORDER = ("Leadership and Approval", "Customer", "Funding and Procurement", 
 _HEADS = (("director", "president", "chief", "head of", "commander", "owner", "principal", "superintendent"), ("manager", "supervisor", "lead", "foreman", "chair"))
 
 _MAIL_RE = re.compile(r"[A-Za-z0-9._%+'-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
-_PHONE_RE = re.compile(r"(?:\+?\d[\d ().-]{5,}\d)(?:\s*(?:x|ext\.?)\s*\d+)?", re.I)
+_PHONE_RE = re.compile(r"(?:[+(]?\d[\d ().-]{5,}\d)(?:\s*(?:x|ext\.?)\s*\d+)?", re.I)
 _QUOTED_RE = re.compile(r"\s*(?:-{2,}\s*(?:Original|Forwarded) Message|From:\s|Sent:\s|On .{5,80} wrote:\s*$|_{8,}|>)", re.I)
-_NAME_WORD_RE = re.compile(r"[A-Za-z][A-Za-z'’-]*\.?")
+_NAME_WORD_RE = re.compile(r"[^\W\d_](?:[^\W\d_]|['’-])*\.?")
 _STYLE_RE = re.compile(r"[A-Z][A-Za-z0-9]{1,4}\.?")      # a form of address in front of a name: Mr., Dr., a rank
 # How a text speaks of someone: a short word, a surname, and perhaps where they sit, in brackets after it
 _SAID_RE = re.compile(r"(?<![\w.@-])([A-Z][A-Za-z0-9]{1,4}\.?)[ \t]+([A-Z][a-z'’-]{2,24})\b(?![ \t]*@)(?:[ \t]*\(([^()\r\n]{2,40})\))?")
 _NOT_SURNAMES = frozenset("poc pocs rep reps tbd tba liaison contact contacts".split())      # "Vendor POC" is a part someone plays, not a name
+_NOT_JOBS = frozenset("out away back call see ask email only left on in at until via cc copy send needs wants prefers".split())      # how a note on someone opens, where a title would not
 _ORG_COLS = ("organization", "organisation", "org", "company", "office", "unit", "department", "dept", "agency", "firm", "employer")
 _ROLE_COLS = ("role", "notes", "title", "position", "responsibility", "remarks")
 _REACH_COLS = ("email", "mail", "phone", "contact", "reach")
@@ -107,7 +108,7 @@ def _is_style(word: str, styles=frozenset()) -> bool:
     to be one (`styles`, lower case with no full stop), or a short word that is not written like a name."""
     bare = word.lower().strip(".")
     return bare in agent.filing._TITLES or bare in styles \
-        or (len(word) <= 5 and word.isalpha() and not agent.filing._NAME_WORD_RE.fullmatch(word) and not word.isupper())
+        or (len(word) <= 5 and word.isalpha() and not (word[:1].isupper() and word[1:].islower()) and not word.isupper())
 
 
 def name_parts(shown: str, styles=frozenset()) -> dict:
@@ -188,8 +189,8 @@ def signature(text: str, given: str, surname: str) -> dict:
     at = None
     for n in range(len(lines) - 1, -1, -1):
         low = lines[n].lower()
-        words = re.findall(r"[a-z'’-]+", low)
-        if sur and all(w in words for w in sur.split()) and len(lines[n]) <= 70 and not low.endswith((".", "?", "!", ":")) \
+        words = re.findall(r"[^\W\d_'’-]+|['’-]+", low)
+        if sur and not _MAIL_RE.search(lines[n]) and all(w in words for w in sur.split()) and len(lines[n]) <= 70 and not low.endswith((".", "?", "!", ":")) \
                 and (not first or first[0] in words or first[0][:1] in words):
             at = n
             break
@@ -202,7 +203,8 @@ def signature(text: str, given: str, surname: str) -> dict:
             break
         phone = _PHONE_RE.search(line)
         if phone and sum(ch.isdigit() for ch in phone.group(0)) >= 7 and not _MAIL_RE.search(line):
-            out["phone"] = _cell(line if len(line) <= 40 else phone.group(0))
+            label = re.sub(r"[^A-Za-z]", "", line.replace(phone.group(0), ""))
+            out["phone"] = _cell(line if len(line) <= 40 and len(label) <= 8 else phone.group(0))
             break
         if _MAIL_RE.search(line) or re.search(r"https?://|www\.", line, re.I):
             continue
@@ -402,7 +404,7 @@ def _row_of(t, person: dict):
         if person["mail"] and mail is not None and row[mail].strip().lower() == person["mail"]:
             return row
     for row in t.rows:
-        if name is not None and (mail is None or not row[mail].strip() or not person["mail"]) and _same_name(name_parts(row[name]), person):
+        if name is not None and (mail is None or not row[mail].strip()) and _same_name(name_parts(row[name]), person):
             return row
     return None
 
@@ -411,7 +413,7 @@ def _same_name(parts: dict, person: dict) -> bool:
     if not parts["person"] or parts["surname"].lower() != person["surname"].lower():
         return False
     a, b = parts["given"].lower().rstrip("."), person["given"].lower().rstrip(".")
-    return not a or not b or a == b or (min(len(a), len(b)) == 1 and a[0] == b[0]) or a.split()[0] == b.split()[0]
+    return not a or not b or a == b or (min(len(a), len(b)) == 1 and a[0] == b[0]) or (a.split()[0] == b.split()[0] and (len(a.split()) == 1 or len(b.split()) == 1 or min(len(a.split()[1]), len(b.split()[1])) == 1))
 
 
 def set_field(person: dict, header: str, value: str) -> str:
@@ -434,9 +436,10 @@ def set_field(person: dict, header: str, value: str) -> str:
 
 def confirm(person: dict) -> str:
     """Keeps a person as they are shown now: their row of PEOPLE_FILE gets every detail it does not have yet,
-    so a later find changes none of them. Returns "" or why not."""
+    so a later find changes none of them. Who they answer to is kept only when the user said it: a guess from
+    titles is not made the user's word by a button that says nothing of it. Returns "" or why not."""
     shown = {"Name": person["name"], "Title": person["title"], "Office": person["office"], "Organization": person["org"] if not person["inside"] else "",
-             "Reports to": person["reports_name"], "Email": person["mail"], "Phone": person["phone"]}
+             "Reports to": person["reports_name"] if person["reports_sure"] else "", "Email": person["mail"], "Phone": person["phone"]}
 
     def edit(tables):
         t = _table(tables, PEOPLE_TABLE, PEOPLE_HEADERS)
@@ -514,6 +517,8 @@ class _Found:
         if parts["person"]:
             same = [p for p in self.all if not p["box"] and _same_name(parts, p) and (not mail or not p["mail"])]
             exact = [p for p in same if p["given"] and parts["given"] and p["given"].lower() == parts["given"].lower()] or same
+            if len(exact) > 1 and not mail and len([p for p in exact if not p['mail']]) == 1:
+                exact = [p for p in exact if not p['mail']]
             if len(exact) == 1:
                 p = exact[0]
                 if mail:
@@ -542,8 +547,18 @@ def _best(counter: collections.Counter) -> str:
     return max(counter, key=lambda k: (counter[k], len(k)), default="")
 
 
+def _phone(seen: collections.Counter) -> str:
+    """The phone number most often given, as its fullest writing: "DSN 555-0126" in a signature and "555-0126"
+    in a tracker are one number, counted together and shown with its label."""
+    by = collections.defaultdict(list)
+    for text in seen:
+        by["".join(ch for ch in text if ch.isdigit())[-10:]].append(text)
+    forms = max(by.values(), key=lambda forms: (sum(seen[f] for f in forms), max(map(len, forms))), default=[])
+    return max(forms, key=lambda f: (len(f), seen[f]), default="")
+
+
 def _tokens(text: str) -> list[str]:
-    return re.findall(r"[a-z0-9]+", text.lower())
+    return [w for w in re.findall(r"[a-z0-9]+", text.lower()) if w != "and"]
 
 
 def _style(p: dict, word: str, counts: int, when: str) -> None:
@@ -555,6 +570,8 @@ def _job(text: str) -> str:
     """What a tracker's words on someone open with, when that reads as a title: "Budget analyst. Funding
     requests go to her." gives Budget analyst, and "Estimator for the quote" Estimator."""
     first = re.split(r"[.;:](?:\s|$)|\s[-–]\s|\sfor\s", text.strip(), maxsplit=1)[0].strip()
+    if first.lower().split()[:1] and first.lower().split()[0] in _NOT_JOBS or first.lower() in ("tbd", "tba", "n/a", "na", "none"):
+        return ""       # "Out until Jan 5", "Call after 3 pm", "See Dana", "TBD" are notes on someone
     return _cell(first) if 3 <= len(first) <= JOB_CHARS and len(first.split()) <= 6 else ""
 
 
@@ -651,6 +668,11 @@ def _read_together(people: list[dict], mail: list[dict]) -> frozenset:
                     _style(p, w, 2, when)
                     break
     known |= {text for p in people for text in p["tails"]}
+    solid = {text for p in people for text in [*p["offices"], *p["orgs"], *p["tails"], (p["row"] or {}).get("Office", "")] if text}
+    shared = collections.Counter(agent.filing._flat(text) for p in people for text in p["noted"])
+    for p in people:        # a note after a name is an office when it is one known from elsewhere, or two people carry it
+        for text in [t for t in p["noted"] if shared[agent.filing._flat(t)] < 2 and not any(_agree(t, k) for k in solid)]:
+            del p["noted"][text]
     for p, word, when, noted in _mentions(people, mail):
         if word.lower().strip(".") in words:
             _style(p, word, 1, when)
@@ -707,7 +729,7 @@ def _same_offices(people: list[dict]) -> None:
     for form in sorted(forms, key=lambda f: (f not in said, -forms[f], len(f), f)):
         mine = _tokens(form)
         ends = lambda other: bool(mine and other) and (mine[-len(other):] == other or other[-len(mine):] == mine)
-        to[form] = next((h for h in heads if ends(_tokens(h))), form)
+        to[form] = next((h for h in heads if ends(_tokens(h)) and (_tokens(h) == mine or re.search(r'[/\-–(]', h + form))), form)
         if to[form] == form:
             heads.append(form)
     for p in inside:
@@ -726,11 +748,13 @@ def _rank(title: str) -> int:
 
 
 def role_of(person: dict, project: int) -> str:
-    """The part a person plays in one project, as one of ROLE_ORDER."""
-    said = (person["roles"].get(project, "") + " " + person["title"]).lower()
-    for label, words in ROLES:
-        if any(w in said for w in words) and not (label == "Implementation" and not person["inside"] and person["org"]):
-            return label
+    """The part a person plays in one project, as one of ROLE_ORDER. What the project's own tracker says of them
+    comes before their title, which is the same in every project; a word of ROLES counts where a word starts
+    with it ("lead" in Team Lead and Leader, not in Misleading)."""
+    for said in (person["roles"].get(project, "").lower(), person["title"].lower()):
+        for label, words in ROLES:
+            if any(re.search(rf"\b{re.escape(w)}", said) for w in words) and not (label == "Implementation" and not person["inside"] and person["org"]):
+                return label
     if not person["inside"] and person["org"]:
         return VENDOR_ROLE
     return INFORMED_ROLE if person["cc"] > person["from"] + person["to"] else OTHER_ROLE
@@ -901,11 +925,12 @@ def _settle(p: dict, home: str, me: dict | None, styles: frozenset = frozenset()
     p["me"] = p is me
     if row.get("Name"):
         parts = name_parts(row["Name"], styles)
+        p["box"] = False
         if parts["person"]:
             p["name"], p["given"], p["surname"], p["box"] = " ".join(filter(None, [parts["given"], parts["surname"]])), parts["given"], parts["surname"], False
             p["style"] = parts["style"] or p["style"]
     p["title"] = row.get("Title") or _best(p["titles"]) or _best(collections.Counter({job: n for job, n in p["jobs"].items() if job}))
-    p["phone"] = row.get("Phone") or _best(p["phones"])
+    p["phone"] = row.get("Phone") or _phone(p["phones"])
     p["notes"] = row.get("Notes", "")
     p["reports_said"] = row.get("Reports to", "")
     domain = _domain(p["mail"])
