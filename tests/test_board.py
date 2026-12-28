@@ -306,6 +306,62 @@ project: {name}
 """
 
 
+TWICE = """---
+project: {name}
+---
+
+## Action Tracker
+| Action ID | Action Owner | Task | Assigned To | Due | Status | Opened |
+| --- | --- | --- | --- | --- | --- | --- |
+| A-01 | WAITING ON INTERNAL | Dedicated 20 A circuit in closet 2B | Tomas Greer | 2026-12-04 | Open | 2026-11-05 |
+| A-02 | MY ACTION (Jordan Avery) | Call the fire marshal | | 2026-12-11 | Open | 2026-12-01 |
+| A-03 | WAITING ON VENDOR | Ship the switch | Wes Holt | 2026-12-30 | Open | 2026-11-20 |
+
+## Schedule
+| Step | Name | Owner | Start | End | Done |
+| --- | --- | --- | --- | --- | --- |
+| 1 | Dedicated circuit, closet 2B | Tomas Greer | 2026-11-30 | 2026-12-04 | No |
+| 2 | Write the handover | Jordan Avery | 2026-12-08 | 2026-12-11 | No |
+| 3 | Dedicated circuit, closet 2B | Elliot Brandt | 2026-11-30 | 2026-12-04 | No |
+| 4 | Ship the switch to site | Wes Holt | 2027-01-04 | 2027-01-08 | No |
+"""
+
+
+class CoveredTests(BoardCase):
+    """An action and the schedule step for the same work, named in different words, are one thing to do."""
+
+    def setUp(self):
+        super().setUp()
+        make_project(self.kept, "Alpha", text=TWICE)
+        self.day = dt.date(2026, 12, 10)
+
+    def test_a_step_an_action_stands_for_is_listed_once(self):
+        found = agent.board.today(self.day, meetings=False)
+        late = [(i["code"], i["also"]) for i in found["overdue"]]
+        self.assertIn(("A-01", ["Step 1"]), late)
+        self.assertNotIn("Step 1", [code for code, _ in late])
+
+    def test_the_same_words_with_another_owner_are_another_thing(self):
+        self.assertIn("Step 3", [i["code"] for i in agent.board.today(self.day, meetings=False)["overdue"]])
+
+    def test_the_same_owner_and_day_with_other_words_are_another_thing(self):
+        self.assertIn("Step 2", [i["code"] for i in agent.board.today(self.day, meetings=False)["week"]])
+
+    def test_the_same_words_outside_the_steps_days_are_another_thing(self):
+        self.assertEqual(agent.board._covers(agent.board.digests(self.day)[0][0]["digest"]), {0: 0})
+
+    def test_the_row_and_the_chart_count_it_once(self):
+        row = agent.board.board(self.day)["rows"][0]
+        self.assertEqual((row["overdue"], row["late"]), (1, 2))      # A-01 with step 1, and step 3
+        days = {d["date"]: d for d in agent.board.ahead(self.day)["days"]}
+        self.assertEqual(days[dt.date(2026, 12, 11)], {"date": dt.date(2026, 12, 11), "mine": 2, "others": 0})
+
+    def test_a_long_wait_that_is_overdue_is_a_wait_too(self):
+        found = agent.board.today(self.day, meetings=False)
+        self.assertEqual([(i["code"], i["days"], i["late"]) for i in found["waits"]], [("A-01", 35, 6), ("A-03", 20, 0)])
+        self.assertEqual([i["code"] for i in found["waiting"]], ["A-03"])      # /today's text says an overdue one once, under Overdue
+
+
 class WhoseTests(BoardCase):
     """Whose move a thing is, and who to chase: what Home's lists and chart are sorted and colored by."""
 
@@ -337,7 +393,8 @@ class WhoseTests(BoardCase):
     def test_a_step_the_user_owns_is_the_users(self):
         make_project(self.kept, "Alpha", text=OURS)
         week = agent.board.today(DAY, meetings=False)["week"]
-        self.assertEqual([(i["code"], i["mine"]) for i in week if i["kind"] == "step"], [("Step 1", True), ("Step 2", True), ("Step 3", False)])
+        self.assertEqual([(i["code"], i["mine"]) for i in week if i["kind"] == "step"], [("Step 2", True), ("Step 3", False)])      # step 1 is A-02's work: the action is listed, with the step beside it
+        self.assertEqual([i["also"] for i in week if i["code"] == "A-02"], [["Step 1"]])
         days = {d["date"].day: (d["mine"], d["others"]) for d in agent.board.ahead(DAY)["days"] if d["mine"] or d["others"]}
         self.assertEqual(days, {8: (1, 0), 9: (1, 0), 10: (1, 0), 11: (0, 1), 15: (1, 0)})      # step 1 and A-02 are one thing; step 2 is the user's
 

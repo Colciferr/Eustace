@@ -218,7 +218,7 @@ def home_data() -> dict:
     except Exception:
         folders = []
     return {"today": agent.board.today(meetings=False), "board": agent.board.board(here=here), "ahead": agent.board.ahead(),
-            "greeting": ui.startscreen._greeting(), "folders": folders}
+            "greeting": ui.startscreen._greeting(), "folders": folders, "wait_days": agent.board.STALE_WAIT_DAYS}
 
 
 def project_data(number: int) -> dict | None:
@@ -1817,9 +1817,10 @@ button.entry:hover{background:var(--raised)}
 #home{display:none;flex:1 1 auto;overflow-y:auto;padding:22px 0 14px}
 body.home #home{display:block}
 body.home #scroll{display:none}
-#homein{width:min(1100px,calc(100% - 36px));margin:0 auto}
+#homein{width:min(1400px,calc(100% - 36px));margin:0 auto}
 #homein h1{font-size:24px;line-height:1.25;color:var(--strong);margin:0 0 4px}
 #homein .sub{color:var(--dim);margin-bottom:18px;font-size:13px}
+#homein h1.hello{font-size:13px;line-height:1.5;font-weight:400;color:var(--dim);margin:0 0 12px}
 .cols{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,6fr);gap:16px;align-items:start}
 .cols.due{grid-template-columns:minmax(0,6fr) minmax(0,5fr)}
 @media (max-width:900px){.cols,.cols.due{grid-template-columns:1fr}}
@@ -1848,7 +1849,7 @@ button.row:hover{background:var(--raised);border-color:var(--line)}
 .card>h2 span{margin-left:auto;font-weight:400;letter-spacing:0;text-transform:none;display:flex;gap:14px;flex-wrap:wrap;justify-content:flex-end}
 .first{display:flex;flex-direction:column;border-color:color-mix(in srgb,var(--blue) 45%,var(--line));background:color-mix(in srgb,var(--blue) 7%,var(--panel))}
 .first.overdue{border-color:color-mix(in srgb,var(--red) 45%,var(--line));background:color-mix(in srgb,var(--red) 7%,var(--panel))}
-.first .task{font-size:22px;line-height:1.25;font-weight:600;color:var(--strong);margin:2px 0 8px;overflow-wrap:anywhere}
+.first .task{font-size:24px;line-height:1.25;font-weight:600;color:var(--strong);margin:2px 0 8px;overflow-wrap:anywhere}
 .first .meta{color:var(--text);display:flex;gap:6px 10px;flex-wrap:wrap;align-items:center;margin-bottom:14px}
 .first .meta span:not(:last-child):not(.tag)::after{content:"\00b7";margin-left:10px;color:var(--dim);font-weight:400}
 .first .say{color:var(--text);margin:-6px 0 14px}
@@ -1881,6 +1882,9 @@ background:color-mix(in srgb,var(--c,var(--quiet)) 22%,transparent);border:1px s
 .days14{display:grid;grid-template-columns:repeat(var(--n,14),minmax(0,1fr));margin-top:4px;font-size:12px;color:var(--dim);text-align:center;line-height:1.3;font-variant-numeric:tabular-nums}
 .days14 div.off{opacity:.6}
 .days14 div.now{color:var(--strong);font-weight:600}
+.col14.late{border-right:1px dashed var(--line);cursor:pointer}
+.col14 i.cut{background:linear-gradient(var(--c) 0 8px,transparent 8px 11px,var(--c) 11px)}
+.days14 div.late{color:var(--red);font-weight:600}
 .days14 small{display:block;font-size:11px}
 .chartnone{grid-column:1/-1;align-self:center;text-align:center;color:var(--dim);font-size:13px}
 .plan{margin-bottom:16px;padding-bottom:8px}
@@ -1912,6 +1916,13 @@ background:color-mix(in srgb,var(--c,var(--quiet)) 22%,transparent);border:1px s
 .planrow .go{justify-self:end;visibility:hidden;font-size:13px;padding:1px 10px;background:var(--raised);white-space:nowrap}
 .planrow:hover .go,.planrow:focus-within .go{visibility:visible}
 @media (max-width:900px){.planrow,.planhead{grid-template-columns:200px minmax(0,1fr)}.planlines{left:216px;right:0}.planrow .go{display:none}}
+.solo{padding:8px 14px 10px;border-bottom:1px solid var(--line)}
+.solo .planhead,.solo .planrow{grid-template-columns:minmax(0,1fr)}
+.solo .planhead{position:static}
+.solo .planrow{cursor:default;border-top:0;padding:6px 0}
+.solo .planrow:hover{background:none}
+.solo .planlines{left:0;right:0}
+.solo .keys{display:flex;gap:14px;flex-wrap:wrap;margin-top:6px}
 .tabs{display:flex;gap:4px;flex-wrap:wrap;margin:-2px 0 8px}
 .tabs button{border-color:transparent;border-radius:999px;padding:2px 12px;color:var(--dim)}
 .tabs button small{margin-left:6px;color:var(--dim)}
@@ -2053,6 +2064,8 @@ table.plain th{color:var(--dim);font-weight:600;font-size:.88em;border-top:0}
 table.plain td.n{white-space:nowrap}
 table.plain td.when{min-width:9.5em}
 table.plain td.late small{display:block;font-size:13px}
+table.plain tr[data-example]{cursor:pointer}
+table.plain tr[data-example]:hover td,table.plain tr[data-example]:focus-visible td{background:color-mix(in srgb,var(--raised) 60%,transparent)}
 #home:focus{outline:none}
 #map{display:none;flex:1 1 auto;min-height:0;grid-template-columns:minmax(0,1fr) 380px;grid-template-rows:auto minmax(0,1fr)}
 body.map #map{display:grid}
@@ -2726,7 +2739,7 @@ function merged(items) {
       if (first.kind === "step" && item.kind === "action") Object.assign(first, item, {codes: first.codes});   // the action says whose move it is and how late; the step gave its place in the list
       continue;
     }
-    const row = Object.assign({}, item, {codes: item.code ? [item.code] : []}); seen.set(key, row); out.push(row);
+    const row = Object.assign({}, item, {codes: [item.code, ...(item.also || [])].filter(Boolean)}); seen.set(key, row); out.push(row);   // "also": the schedule step this action stands for
   }
   return out;
 }
@@ -2736,8 +2749,7 @@ function itemRow(item, kind) {
   if (item.codes && item.codes.length) what.appendChild(el("span", "code", item.codes.join(" \u00b7 ")));
   row.appendChild(what);
   const more = el("div", "more");
-  const said = kind === "overdue" ? days(item.days) + " late" : kind === "waiting" ? "Waiting " + days(item.days) : kind === "due_today" ? "Due today" : "Due " + day(item.date);
-  more.appendChild(el("span", kind === "overdue" ? "late" : kind === "week" ? "" : "soon", said));
+  more.appendChild(el("span", kind === "overdue" ? "late" : kind === "week" ? "" : "soon", said(item, kind)));
   more.appendChild(document.createTextNode("  \u00b7  " + item.project + (item.who ? "  \u00b7  " + owner(item) : "")));
   row.appendChild(more);
   return row;
@@ -2755,13 +2767,12 @@ let dueTab = "";   // the list shown under the charts: "" is the first that has 
 const DAY = 86400000, dayNo = text => Math.round(Date.parse(String(text).slice(0, 10) + "T00:00:00Z") / DAY), dayText = n => new Date(n * DAY).toISOString().slice(0, 10);
 function tag(kind, text) { return el("span", "tag " + kind, text); }
 function key(color, text) { const k = el("span", "key"); const i = el("i"); i.style.setProperty("--c", color); k.appendChild(i); k.appendChild(document.createTextNode(text)); return k; }
-function said(item, kind) { return kind === "overdue" ? days(item.days) + " late" : kind === "waiting" ? "Waiting " + days(item.days) : kind === "due_today" ? "Due today" : "Due " + day(item.date); }
+function said(item, kind) { return kind === "overdue" ? days(item.days) + " late" : kind === "waiting" ? "Waiting " + days(item.days) + (item.late ? ", " + days(item.late) + " late" : "") : kind === "due_today" ? "Due today" : "Due " + day(item.date); }
 function firstThings(lists) {
-  // what to start with: the user's own work before what waits on someone else, the latest of it first
-  const all = [["overdue", lists.overdue], ["due_today", lists.due_today], ["week", lists.week]], out = [];
-  for (const mine of [true, false]) for (const [kind, items] of all) for (const item of items) if (!!item.mine === mine && (mine || kind !== "week")) out.push([kind, item]);
-  for (const item of lists.week) if (!item.mine) out.push(["week", item]);
-  return out;
+  // what to start with: what the user has late, what the user has due today, what someone else has late (it needs a
+  // nudge before the user's own work of later this week), then the user's week, then the rest of other people's
+  const pick = (kind, mine) => lists[kind].filter(i => !!i.mine === mine).map(i => [kind, i]);
+  return [...pick("overdue", true), ...pick("due_today", true), ...pick("overdue", false), ...pick("week", true), ...pick("due_today", false), ...pick("week", false)];
 }
 function firstCard(lists, t, rows) {
   const things = firstThings(lists), card = el("div", "card first");
@@ -2787,9 +2798,9 @@ function firstCard(lists, t, rows) {
   meta.appendChild(el("span", "", item.project)); if (item.who) meta.appendChild(el("span", "", owner(item)));
   if (item.codes && item.codes.length) meta.appendChild(el("span", "", item.codes.join(", ")));
   card.appendChild(meta);
-  const acts = el("div", "acts"), open = el("button", "main", "Open project"); open.dataset.command = "/project " + item.number;
-  open.title = "Work in this project: the conversation moves to its folder";
-  const see = el("button", "", "See the project"); see.dataset.project = item.number;
+  const acts = el("div", "acts"), open = el("button", "main", "Work on this"); open.dataset.command = "/project " + item.number;
+  open.title = "The conversation moves to this project's folder";
+  const see = el("button", "", "View project"); see.dataset.project = item.number; see.title = "This project's page: its actions, schedule, and files";
   acts.appendChild(open); acts.appendChild(see); card.appendChild(acts);
   if (things.length > 1) {
     const then = el("div", "then"); then.appendChild(el("h4", "", "Then"));
@@ -2801,7 +2812,7 @@ function firstCard(lists, t, rows) {
   }
   return card;
 }
-const DUE_TABS = [["overdue", "Overdue", "var(--red)", "Overdue"], ["due_today", "Due today", "var(--yellow)", "Due today"], ["week", "Next 7 days", "", "Next 7 days"], ["waiting", "Waiting on others", "", "Long waits"]];
+const DUE_TABS = [["overdue", "Overdue", "var(--red)", "Overdue"], ["due_today", "Due today", "var(--yellow)", "Due today"], ["week", "Next 7 days", "", "Next 7 days"], ["waiting", "Waiting 14+ days", "", "Waiting 14+ days"]];   // the tile and the tab say the same thing; drawHome puts in the number of days
 function shownDue(lists) { return lists[dueTab] && lists[dueTab].length ? dueTab : (DUE_TABS.find(([name]) => lists[name].length) || [""])[0]; }
 function aheadCard(lists, ahead) {
   const card = el("div", "card"), tiles = el("div", "tiles"), shown = shownDue(lists);
@@ -2814,25 +2825,33 @@ function aheadCard(lists, ahead) {
   }
   card.appendChild(tiles);
   const h = el("h2", "", "Due in the next " + ahead.days.length + " days"), keys = el("span");
-  keys.appendChild(key("var(--blue)", "Yours")); keys.appendChild(key("var(--quiet)", "Waiting on others")); h.appendChild(keys); card.appendChild(h);
-  const most = Math.max(1, ...ahead.days.map(d => d.mine + d.others)), unit = Math.min(22, 84 / most);
-  const cols = el("div", "cols14"), names = el("div", "days14"); cols.style.setProperty("--n", ahead.days.length); names.style.setProperty("--n", ahead.days.length);
+  keys.appendChild(key("var(--blue)", "Yours")); keys.appendChild(key("var(--quiet)", "Others")); h.appendChild(keys); card.appendChild(h);
+  // what is overdue now stands left of Today: a chart of only what is to come looks calm beside 25 late things. It is on
+  // the days' scale up to twice their tallest; past that its bar is full height with a break in it, and its number says the rest
+  const late = lists.overdue.length, lateMine = lists.overdue.filter(i => i.mine).length, split = (mine, others) => [mine ? mine + " yours" : "", others ? others + " others" : ""].filter(Boolean).join(", ");
+  const tallest = Math.max(1, ...ahead.days.map(d => d.mine + d.others)), most = Math.max(tallest, Math.min(late, tallest * 2)), unit = Math.min(22, 84 / most);
+  const cols = el("div", "cols14"), names = el("div", "days14"); cols.style.setProperty("--n", ahead.days.length + (late ? 1 : 0)); names.style.setProperty("--n", ahead.days.length + (late ? 1 : 0));
   cols.setAttribute("role", "img");
   const spoken = [];
+  if (late) {
+    const col = el("div", "col14 late"); col.dataset.due = "overdue"; col.dataset.tip = "Overdue now\n" + split(lateMine, late - lateMine);
+    col.appendChild(el("em", "", String(late))); const bar = el("i", late > most ? "cut" : ""); bar.style.height = Math.max(4, Math.min(late, most) * unit - 2) + "px"; bar.style.setProperty("--c", "var(--red)"); col.appendChild(bar); cols.appendChild(col);
+    const name = el("div", "late", "Late"); name.appendChild(el("small", "", "\u00a0")); names.appendChild(name);
+  }
   ahead.days.forEach((d, n) => {
     const date = new Date(d.date + "T12:00:00"), total = d.mine + d.others, col = el("div", "col14"), off = [0, 6].includes(date.getDay());
     const full = date.toLocaleDateString(undefined, {weekday: "long", month: "long", day: "numeric"});
-    col.dataset.tip = (n ? full : "Today, " + full) + "\n" + (total ? [d.mine ? d.mine + " yours" : "", d.others ? d.others + " waiting on others" : ""].filter(Boolean).join(", ") : "Nothing due");
-    if (total) { col.appendChild(el("em", "", String(total))); spoken.push((n ? full : "Today") + ": " + [d.mine ? d.mine + " yours" : "", d.others ? d.others + " waiting on others" : ""].filter(Boolean).join(", ")); }
+    col.dataset.tip = (n ? full : "Today, " + full) + "\n" + (total ? split(d.mine, d.others) : "Nothing due");
+    if (total) { col.appendChild(el("em", "", String(total))); spoken.push((n ? full : "Today") + ": " + split(d.mine, d.others)); }
     for (const [count, color] of [[d.others, "var(--quiet)"], [d.mine, "var(--blue)"]]) if (count) { const bar = el("i"); bar.style.height = Math.max(4, count * unit - 2) + "px"; bar.style.setProperty("--c", color); col.appendChild(bar); }
     cols.appendChild(col);
     // a weekend with nothing due is dimmed; the first of a month says the month, so "31, 1" is not read as one month
     const name = el("div", (off && !total ? "off" : "") + (n ? "" : " now"), n ? date.toLocaleDateString(undefined, {weekday: "short"}).slice(0, 2) : "Today");
     name.appendChild(el("small", "", n && date.getDate() === 1 ? date.toLocaleDateString(undefined, {month: "short"}) + " 1" : String(date.getDate()))); names.appendChild(name);
   });
-  cols.setAttribute("aria-label", "Things due on each of the next " + ahead.days.length + " days. " + (spoken.join("; ") || "Nothing is due."));
+  cols.setAttribute("aria-label", (late ? "Overdue now: " + split(lateMine, late - lateMine) + ". " : "") + "Things due on each of the next " + ahead.days.length + " days. " + (spoken.join("; ") || "Nothing is due."));
   names.setAttribute("aria-hidden", "true");
-  if (!spoken.length) { cols.textContent = ""; cols.style.alignItems = "center"; cols.appendChild(el("div", "chartnone", "Nothing is due in the next " + ahead.days.length + " days.")); }
+  if (!spoken.length && !late) { cols.textContent = ""; cols.style.alignItems = "center"; cols.appendChild(el("div", "chartnone", "Nothing is due in the next " + ahead.days.length + " days.")); }
   card.appendChild(cols); card.appendChild(names);
   return card;
 }
@@ -2846,31 +2865,66 @@ function lanes(steps) {   // steps that run at the same time go on rows of their
   return rows;
 }
 const FLAG_SAYS = {RED: "Needs attention", AMBER: "Slipping", YELLOW: "Slipping", GREEN: "On track"};
-function planCard(rows, plans, today) {
-  const card = el("div", "card plan"), now = dayNo(today), of = new Map(plans.map(p => [p.number, p]));
-  const h = el("h2", "", "Projects"), keys = el("span");
-  const steps = plans.flatMap(p => p.steps.map(s => Object.assign({}, s, {from: dayNo(s.start), to: Math.max(dayNo(s.end), dayNo(s.start))})));
-  if (steps.length) for (const [c, t] of [["var(--quiet)", "Done"], ["var(--blue)", "Under way"], ["color-mix(in srgb,var(--blue) 55%,var(--panel))", "To come"], ["var(--red)", "Late"]]) keys.appendChild(key(c, t));
-  h.appendChild(keys); card.appendChild(h);
+const PLAN_KEYS = [["var(--quiet)", "Done"], ["var(--blue)", "Under way"], ["color-mix(in srgb,var(--blue) 55%,var(--panel))", "To come"], ["var(--red)", "Late"]];
+// A schedule as bars on a time line: Home draws every project's on one line, a project's page draws its own.
+function planSteps(steps) {   // the steps that have a day, each with its first and last day as numbers
+  return steps.filter(s => s.start || s.end).map(s => { const start = s.start || s.end, end = s.end || s.start; return Object.assign({}, s, {start, end, from: dayNo(start), to: Math.max(dayNo(end), dayNo(start))}); });
+}
+function planScale(steps, now) {
   // the time line: from six weeks back, or the first step if that is later, to the last step (at least four weeks on, at most six months)
   // a step that starts later than six months on does not stretch the line for everyone: its row says when it starts
   const first = Math.max(Math.min(now - 14, ...steps.map(s => s.from)), now - 42), last = Math.min(Math.max(now + 28, ...steps.filter(s => s.from <= now + 183).map(s => s.to + 1)), now + 183) + 3, span = last - first;
-  const at = n => Math.max(0, Math.min(100, (n - first) / span * 100));
-  const head = el("div", "planhead"); head.appendChild(el("div")); const axis = el("div", "axis"); head.appendChild(axis);
-  const lines = el("div", "planlines");
-  if (steps.length) {
-    for (let d = new Date(dayText(first) + "T00:00:00Z"); dayNo(d.toISOString()) < last; d.setUTCDate(d.getUTCDate() + 1)) {
-      if (d.getUTCDate() !== 1) continue;
-      const x = at(dayNo(d.toISOString()));
-      if (x < 96 && Math.abs(x - at(now)) > 7) { const m = el("span", "", d.toLocaleDateString(undefined, {month: "short", timeZone: "UTC"})); m.style.left = x + "%"; axis.appendChild(m); }
-      const g = el("div", "grid"); g.style.left = x + "%"; lines.appendChild(g);
-    }
-    const t = el("span", "today", "Today"); t.style.left = at(now) + "%"; axis.appendChild(t);
-    const line = el("div", "todayline"); line.style.left = at(now) + "%"; lines.appendChild(line);
-    card.appendChild(head);
+  return {now, first, last, at: n => Math.max(0, Math.min(100, (n - first) / span * 100))};
+}
+function planAxis(scale) {   // the months and Today along the top, and the lines they drop through the rows
+  const {now, first, last, at} = scale, axis = el("div", "axis"), lines = el("div", "planlines");
+  for (let d = new Date(dayText(first) + "T00:00:00Z"); dayNo(d.toISOString()) < last; d.setUTCDate(d.getUTCDate() + 1)) {
+    if (d.getUTCDate() !== 1) continue;
+    const x = at(dayNo(d.toISOString()));
+    if (x < 96 && Math.abs(x - at(now)) > 7) { const m = el("span", "", d.toLocaleDateString(undefined, {month: "short", timeZone: "UTC"})); m.style.left = x + "%"; axis.appendChild(m); }
+    const g = el("div", "grid"); g.style.left = x + "%"; lines.appendChild(g);
   }
-  const body = el("div", "planbody"); body.appendChild(lines);
-  for (const p of rows) {
+  const t = el("span", "today", "Today"); t.style.left = at(now) + "%"; axis.appendChild(t);
+  const line = el("div", "todayline"); line.style.left = at(now) + "%"; lines.appendChild(line);
+  return [axis, lines];
+}
+function planTrack(all, scale) {   // one schedule's bars, or null when none of its steps is in the months shown
+  const {now, first, last, at} = scale, mine = all.filter(s => s.to >= first && s.from <= last);
+  if (!mine.length) return null;
+  const track = el("div", "track"), done = all.filter(s => s.done).length;
+  track.setAttribute("role", "img"); track.setAttribute("aria-label", "Schedule: " + done + " of " + all.length + " steps done. " + all.filter(s => !s.done).map(s => s.name + (s.late ? ", " + days(s.late) + " late" : ", ends " + day(s.end))).join("; "));
+  for (const lane of lanes(mine)) {
+    const l = el("div", "lane");
+    for (const s2 of lane) {
+      const state = s2.done ? "done" : s2.late ? "late" : s2.state === "now" ? "now" : "planned", bar = el("div", "bar " + state);
+      const x = at(s2.from), w = at(s2.to + 1) - x; bar.style.left = x + "%"; bar.style.width = w + "%";
+      bar.dataset.tip = "Step " + s2.n + ": " + s2.name + "\n" + (s2.owner ? s2.owner + "\n" : "") + (s2.start === s2.end ? day(s2.start) : day(s2.start) + " to " + day(s2.end)) + "\n"
+        + (s2.done ? "Done" : s2.late ? days(s2.late) + " late" : s2.state === "now" ? "Under way" : "To come");
+      l.appendChild(bar);
+      if (state === "late" && now > s2.to + 1) { const over = el("div", "bar over"); over.style.left = at(s2.to + 1) + "%"; over.style.width = at(now) - at(s2.to + 1) + "%"; over.dataset.tip = bar.dataset.tip; l.appendChild(over); }
+    }
+    track.appendChild(l);
+  }
+  return track;
+}
+// The projects that need the user come first: needs attention (or cannot be read), then slipping, then on track, then
+// the ones not set up. Inside each they keep the order the board gives them, which is by name.
+const need = p => !p.set_up ? 3 : p.error ? 0 : p.flag === "RED" ? 0 : p.flag === "AMBER" || p.flag === "YELLOW" ? 1 : 2;
+const PLAN_ROWS = 6;   // projects shown before "Show all": more when more than that need attention or are slipping
+function planCard(board, plans, today) {
+  const card = el("div", "card plan"), of = new Map(plans.map(p => [p.number, planSteps(p.steps)]));
+  const rows = board.map((p, n) => [need(p), n, p]).sort((a, b) => a[0] - b[0] || a[1] - b[1]).map(r => r[2]);
+  const h = el("h2", "", "Projects"), keys = el("span");
+  const steps = [...of.values()].flat(), scale = planScale(steps, dayNo(today));
+  if (steps.length) for (const [c, t] of PLAN_KEYS) keys.appendChild(key(c, t));
+  h.appendChild(keys); card.appendChild(h);
+  const body = el("div", "planbody");
+  if (steps.length) {
+    const head = el("div", "planhead"), [axis, lines] = planAxis(scale); head.appendChild(el("div")); head.appendChild(axis);
+    card.appendChild(head); body.appendChild(lines);
+  }
+  const most = Math.max(PLAN_ROWS, rows.filter(p => need(p) < 2).length), cut = rows.length > most + 1 && !openGroups.has("Projects");
+  for (const p of cut ? rows.slice(0, most) : rows) {
     const row = el("div", "planrow"); row.dataset.project = p.number; row.setAttribute("role", "button"); row.tabIndex = 0;
     const ok = p.set_up && !p.error, name = el("div", "planname"), l1 = el("div", "l1");
     const dot = el("span", "dot " + (ok ? p.flag || "" : p.error ? "RED" : "")); l1.appendChild(dot);
@@ -2884,40 +2938,25 @@ function planCard(rows, plans, today) {
     l2.appendChild(document.createTextNode(more + (p.as_of ? "  \u00b7  as of " + day(p.as_of) : "")));
     name.appendChild(l2);
     row.appendChild(name);
-    const track = el("div", "track"), plan = of.get(p.number);
-    const all = plan ? plan.steps.map(s => Object.assign({}, s, {from: dayNo(s.start), to: Math.max(dayNo(s.end), dayNo(s.start))})) : [];
-    const mine = all.filter(s => s.to >= first && s.from <= last);
-    if (mine.length) {
-      const done = plan.steps.filter(s => s.done).length;
-      track.setAttribute("role", "img"); track.setAttribute("aria-label", "Schedule: " + done + " of " + plan.steps.length + " steps done. " + plan.steps.filter(s => !s.done).map(s => s.name + (s.late ? ", " + days(s.late) + " late" : ", ends " + day(s.end))).join("; "));
-      for (const lane of lanes(mine)) {
-        const l = el("div", "lane");
-        for (const s2 of lane) {
-          const state = s2.done ? "done" : s2.late ? "late" : s2.state === "now" ? "now" : "planned", bar = el("div", "bar " + state);
-          const x = at(s2.from), w = at(s2.to + 1) - x; bar.style.left = x + "%"; bar.style.width = w + "%";
-          bar.dataset.tip = "Step " + s2.n + ": " + s2.name + "\n" + (s2.owner ? s2.owner + "\n" : "") + (s2.start === s2.end ? day(s2.start) : day(s2.start) + " to " + day(s2.end)) + "\n"
-            + (s2.done ? "Done" : s2.late ? days(s2.late) + " late" : s2.state === "now" ? "Under way" : "To come");
-          l.appendChild(bar);
-          if (state === "late" && now > s2.to + 1) { const over = el("div", "bar over"); over.style.left = at(s2.to + 1) + "%"; over.style.width = at(now) - at(s2.to + 1) + "%"; over.dataset.tip = bar.dataset.tip; l.appendChild(over); }
-        }
-        track.appendChild(l);
-      }
-    } else {
+    const all = of.get(p.number) || [];
+    let track = planTrack(all, scale);
+    if (!track) {
       // nothing to draw: the row says why, so that an empty line is never read as "nothing planned"
-      const next = all.filter(s => !s.done && s.from > last).sort((a, b) => a.from - b.from)[0], none = el("div", "none");
+      const next = all.filter(s => !s.done && s.from > scale.last).sort((a, b) => a.from - b.from)[0], none = el("div", "none");
       const why = !p.set_up ? "" : p.error ? p.error : next ? "Next step starts " + day(next.start) : all.length && all.every(s => s.done) ? "Every step is done" : all.length ? "No step in these months" : "No schedule yet";
       if (why) { const say = el("span", "", why); say.title = why; none.appendChild(say); }
       if (!p.set_up) { const set = el("button", "", "Set up"); set.dataset.command = "/project " + p.number; set.dataset.then = "/project setup"; set.title = "Eustace writes this project's record from what is in its folder, and asks before it saves"; none.appendChild(set); }
-      track.appendChild(none);
+      track = el("div", "track"); track.appendChild(none);
     }
     row.appendChild(track);
     if (p.set_up && !p.here) {
-      const go = el("button", "go", "Open project"); go.dataset.command = "/project " + p.number; go.title = "Work in this project: the conversation moves to its folder";
+      const go = el("button", "go", "Work here"); go.dataset.command = "/project " + p.number; go.title = "The conversation moves to this project's folder";
       row.appendChild(go);
     }
     body.appendChild(row);
   }
   card.appendChild(body);
+  if (rows.length > most + 1) { const all = el("button", "showall", cut ? "Show all " + rows.length + " projects" : "Show fewer"); all.dataset.all = "Projects"; card.appendChild(all); }
   return card;
 }
 function dueCard(lists) {
@@ -2941,9 +2980,10 @@ function drawHome(data) {
   if (data.error) { root.appendChild(el("div", "empty", "Home could not be read: " + data.error)); return; }
   const t = data.today, b = data.board;
   TODAY = t.day;
-  const lists = {overdue: merged(t.overdue), due_today: merged(t.due_today), week: merged(t.week), waiting: merged(t.waiting)};
-  root.appendChild(el("h1", "", data.greeting || "Today"));
-  root.appendChild(el("div", "sub", [new Date(t.day + "T12:00:00").toLocaleDateString(undefined, {weekday: "long", day: "numeric", month: "long"}),
+  const lists = {overdue: merged(t.overdue), due_today: merged(t.due_today), week: merged(t.week), waiting: merged(t.waits || t.waiting)};
+  DUE_TABS[3][1] = DUE_TABS[3][3] = "Waiting " + (data.wait_days || 14) + "+ days";
+  // one small line: the thing to start with is the largest text on the screen, not the greeting
+  root.appendChild(el("h1", "hello", [data.greeting || "Today", new Date(t.day + "T12:00:00").toLocaleDateString(undefined, {weekday: "long", month: "long", day: "numeric"}),
     b.rows.length ? b.rows.length + (b.rows.length === 1 ? " project" : " projects") : ""].filter(Boolean).join("  \u00b7  ")));
   if (!b.rows.length) {
     // a folder is chosen and nothing in it counts as a project: say so, or the same button would only bring the same screen back
@@ -2976,7 +3016,7 @@ function drawProject(p) {
   const flag = d.error ? "RED" : p.flag || d.flag || "", why = p.why || d.why || "";
   const dot = el("span", "dot " + flag); if (FLAG_SAYS[flag] && !d.error) dot.dataset.tip = FLAG_SAYS[flag] + (why ? "\n" + why.charAt(0).toUpperCase() + why.slice(1) : "");
   const h = el("h1"); h.appendChild(dot); h.appendChild(document.createTextNode(p.name)); head.appendChild(h);
-  if (p.set_up && !p.here) { const open = el("button", "main", "Open project"); open.dataset.command = "/project " + p.number; open.title = "Work in this project: the conversation moves to its folder"; head.appendChild(open); }
+  if (p.set_up && !p.here) { const open = el("button", "main", "Work in this project"); open.dataset.command = "/project " + p.number; open.title = "The conversation moves to this project's folder"; head.appendChild(open); }
   else if (p.here) head.appendChild(el("span", "here", "Open now"));
   root.appendChild(head);
   // why the project has its color comes first: it is what the page is opened for. The folder follows.
@@ -2988,7 +3028,11 @@ function drawProject(p) {
   if (d.error) { root.appendChild(el("div", "empty late", d.error)); return; }
   const cols = el("div", "cols"), left = el("div", "pane"), right = el("div", "pane");
   const acts = el("table", "plain"); cells(acts.appendChild(el("tr")), [["Action"], ["Who"], ["Due"]]).querySelectorAll("td").forEach(td => { const th = el("th", "", td.textContent); td.replaceWith(th); });
-  for (const a of d.actions) cells(acts.appendChild(el("tr")), [[a.id + "  " + a.task], [a.mine ? "Yours" : /^WAITING ON\s/.test(a.who) ? a.who.charAt(0) + a.who.slice(1).toLowerCase() : a.who], [a.overdue ? days(a.overdue) + " late" : a.due ? day(a.due) : "No date", "n " + (a.overdue ? "late" : "")]]);
+  // a row is a way in: it opens the conversation, in this project, with the action named and nothing sent
+  const ask = (tr, what) => { tr.dataset.example = "About " + what + ": "; if (!p.here) tr.dataset.open = "/project " + p.number; tr.tabIndex = 0; tr.setAttribute("role", "button"); tr.title = "Ask Eustace about this"; return tr; };
+  // what is late comes first, the latest at the top; then by the day it is due; what has no day is last
+  const order = d.actions.map((a, n) => [a, n]).sort(([a, i], [c, j]) => (c.overdue || 0) - (a.overdue || 0) || (a.due || "9999").localeCompare(c.due || "9999") || i - j).map(r => r[0]);
+  for (const a of order) ask(cells(acts.appendChild(el("tr")), [[a.id + "  " + a.task], [a.mine ? "Yours" : /^WAITING ON\s/.test(a.who) ? a.who.charAt(0) + a.who.slice(1).toLowerCase() : a.who], [a.overdue ? days(a.overdue) + " late" : a.due ? day(a.due) : "No date", "n " + (a.overdue ? "late" : "")]]), (a.id + " (" + a.task + ")").trim());
   const ag = group("Open actions", d.actions.length, [], d.actions.length ? null : "No open actions."); if (d.actions.length) ag.appendChild(acts); left.appendChild(ag);
   const todo = d.steps.filter(s => !s.done);
   if (d.steps.length) {
@@ -2997,10 +3041,18 @@ function drawProject(p) {
     const hold = text => text.replace(/ /g, "\u00a0"), span = s2 => !s2.start || !s2.end || s2.start === s2.end ? hold(day(s2.end || s2.start)) : hold(day(s2.start)) + " to " + hold(day(s2.end));
     const whole = openGroups.has("Schedule");
     for (const s2 of whole ? todo : todo.slice(0, 12)) {
-      const tr = cells(st.appendChild(el("tr")), [[s2.n + "  " + s2.name], [s2.mine ? "Yours" : s2.owner], [span(s2), "when " + (s2.late ? "late" : "")]]);
+      const tr = ask(cells(st.appendChild(el("tr")), [[s2.n + "  " + s2.name], [s2.mine ? "Yours" : s2.owner], [span(s2), "when " + (s2.late ? "late" : "")]]), "step " + s2.n + " (" + s2.name + ")");
       if (s2.late) tr.lastChild.appendChild(el("small", "", days(s2.late) + " late"));
     }
-    const sg = group("Schedule", todo.length ? todo.length + " of " + d.steps.length + " to go" : "all " + d.steps.length + " done", [], todo.length ? null : "Every step is done."); if (todo.length) sg.appendChild(st);
+    const sg = group("Schedule", todo.length ? todo.length + " of " + d.steps.length + " to go" : "all " + d.steps.length + " done", [], todo.length ? null : "Every step is done.");
+    // the schedule as Home draws it, above its table: the whole of it, done steps too
+    const all = planSteps(d.steps), scale = planScale(all, dayNo(String(p.day || TODAY))), track = all.length && planTrack(all, scale);
+    if (track) {
+      const solo = el("div", "solo"), head = el("div", "planhead"), [axis, lines] = planAxis(scale), body = el("div", "planbody"), row = el("div", "planrow"), keys = el("div", "keys");
+      head.appendChild(axis); solo.appendChild(head); body.appendChild(lines); row.appendChild(track); body.appendChild(row); solo.appendChild(body);
+      for (const [c, t] of PLAN_KEYS) keys.appendChild(key(c, t)); solo.appendChild(keys); sg.appendChild(solo);
+    }
+    if (todo.length) sg.appendChild(st);
     if (todo.length > 12) { const all = el("button", "showall", whole ? "Show fewer" : "Show all " + todo.length); all.dataset.all = "Schedule"; sg.appendChild(all); }
     left.appendChild(sg);
   }
@@ -3278,8 +3330,9 @@ $("homein").addEventListener("click", e => {
   const hint = e.target.closest(".hint > button"); if (hint) { e.stopPropagation(); hint.parentNode.classList.toggle("on"); return; }
   const all = e.target.closest("[data-all]"); if (all) { if (!openGroups.delete(all.dataset.all)) openGroups.add(all.dataset.all); return loadHome(); }
   const due = e.target.closest("[data-due]");
-  if (due) { dueTab = due.dataset.due; const tile = due.classList.contains("tile"); loadHome(); if (tile) setTimeout(() => { const card = $("due"); if (card) card.scrollIntoView({block: "nearest", behavior: still.matches ? "auto" : "smooth"}); }, 150); return; }
+  if (due) { dueTab = due.dataset.due; const tile = due.classList.contains("tile") || due.classList.contains("col14"); loadHome(); if (tile) setTimeout(() => { const card = $("due"); if (card) card.scrollIntoView({block: "nearest", behavior: still.matches ? "auto" : "smooth"}); }, 150); return; }
   const example = e.target.closest("[data-example]");
+  if (example && example.dataset.open && S.mode === "input") run(example.dataset.open);   // a row of a project's page: the conversation goes to that project first
   if (example) { show("talk"); const box = $("box"); box.value = example.dataset.example; grow(); box.focus(); box.setSelectionRange(box.value.length, box.value.length); return; }
   if (e.target.closest("#earliercancel")) return show("talk");
   if (screen === "people" && PP.data) {

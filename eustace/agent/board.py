@@ -115,6 +115,42 @@ def _is_me(owner: str, me: set[str]) -> bool:
     return bool(who) and (who in me or bool(toolset.project._PF_MINE_RE.fullmatch(who)) or bool(re.fullmatch(r"my action\b.*", who)))
 
 
+_SMALL_WORDS = frozenset("a an and at by for from in of on the to with".split())
+
+
+def _words(name: str) -> set[str]:
+    return set(re.findall(r"[a-z0-9]+", str(name).lower())) - _SMALL_WORDS
+
+
+def _covers(digest: dict) -> dict[int, int]:
+    """Which schedule steps an open action already stands for: {the step's place in digest["steps"]: the action's
+    place in digest["actions"]}. A tracker and a schedule often name one piece of work twice, in different words
+    ("Dedicated 20 A circuit in closet 2B", "Dedicated circuit, closet 2B"), and a list that showed both would
+    count the work twice. A step is covered when an action has its name and its last day; or when an action is on
+    the same side (the user's, or the same other person's), is due inside the step's days, and shares most of its
+    words. Sharing a day and an owner is not enough: two different things can be due together."""
+    acts, out = digest.get("actions") or [], {}
+    for i, s in enumerate(digest.get("steps") or []):
+        if s["done"]:
+            continue
+        name, words, first, last = s["name"].strip().lower(), _words(s["name"]), _day(s["start"]) or _day(s["end"]), _day(s["end"]) or _day(s["start"])
+        for j, a in enumerate(acts):
+            due = _day(a["due"])
+            if a["task"].strip().lower() == name and a["due"] == s["end"]:
+                out[i] = j
+                break
+            if not (due and first and first <= due <= last) or bool(a["mine"]) != bool(s.get("mine", False)):
+                continue
+            who, owner = " ".join(a["who"].split()).lower(), " ".join(s["owner"].split()).lower()
+            if not a["mine"] and who and owner and who != owner:
+                continue
+            both, fewer = words & _words(a["task"]), min(len(words), len(_words(a["task"])))
+            if len(both) >= 2 and len(both) * 5 >= fewer * 3:
+                out[i] = j
+                break
+    return out
+
+
 def digests(day: date | None = None) -> tuple[list[dict], list[str]]:
     """_digests, one caller at a time: the view in a window asks from its own threads while the session may be
     asking too, and both keep what they read in the same table."""
@@ -212,8 +248,8 @@ def board(day: date | None = None, here: str = "") -> dict:
                "chats": chats.get(os.path.normcase(os.path.abspath(p["folder"])), 0)}
         if p["digest"] and not row["error"]:
             acts = d["actions"]
-            late = [(a["task"].strip().lower(), a["due"]) for a in acts if a["overdue"]]
-            steps = [s for s in d["steps"] if s["late"] and (s["name"].strip().lower(), s["end"]) not in late]      # the step an overdue action is for counts once, as in Today's lists
+            late, covered = [a for a in acts if a["overdue"]], _covers(d)
+            steps = [s for i, s in enumerate(d["steps"]) if s["late"] and i not in covered]      # the step an open action is for counts once, as in Today's lists
             flag, why = d["flag"], d["why"]
             if steps and flag == "GREEN":      # the record's flag looks at actions and the log; a schedule step past its end is late too
                 worst = max(steps, key=lambda s: s["late"])
@@ -244,12 +280,14 @@ def meetings_today() -> list[str] | None:
 def today(day: date | None = None, meetings: bool = True) -> dict:
     """What needs the user today, across all their projects. Lists of items, each naming its project (name,
     number, folder), what it is, whose move it is and its day: "overdue" (most days first), "due_today",
-    "waiting" (with someone else for STALE_WAIT_DAYS or more and not yet overdue, longest first), "week" (due
-    in the next WEEK_DAYS days, soonest first). Then "unfiled" ((project, how many loose files)), "problems"
+    "waiting" (with someone else for STALE_WAIT_DAYS or more and not yet overdue, longest first), "waits" (the same
+    with the overdue ones kept, each with "late", its days overdue: the list a screen shows as "Waiting 14+ days"),
+    "week" (due in the next WEEK_DAYS days, soonest first). A schedule step that an open action stands for (see
+    _covers) is not listed: the action is, with the step's number in "also". Then "unfiled" ((project, how many loose files)), "problems"
     ((project, why its record could not be read)), "not_set_up" (names), "credits" (what the service last said
     is left, or ""), and "meetings" (see meetings_today; None when not asked for or not to be had)."""
     day = day or toolset.project._pf_today()
-    out = {"day": day, "overdue": [], "due_today": [], "waiting": [], "week": [], "unfiled": [], "problems": [], "not_set_up": [],
+    out = {"day": day, "overdue": [], "due_today": [], "waiting": [], "waits": [], "week": [], "unfiled": [], "problems": [], "not_set_up": [],
            "credits": service.limits.credits_label(), "meetings": meetings_today() if meetings else None}
     for p in digests(day)[0]:
         d = p["digest"]
@@ -262,24 +300,31 @@ def today(day: date | None = None, meetings: bool = True) -> dict:
         if d.get("error"):
             out["problems"].append((p["name"], d["error"]))
             continue
-        def item(what, who, mine, when, days, kind, code="", task=""):
+        covered = _covers(d)
+        also = {}
+        for i, j in covered.items():
+            also.setdefault(j, []).append(f"Step {d['steps'][i]['n']}")
+
+        def item(what, who, mine, when, days, kind, code="", task="", also=(), late=0):
             # "code" and "task" are the two halves of "what": an action's number or a step's, and what is to be done
             return {"project": p["name"], "number": p["number"], "folder": p["folder"], "what": what, "code": code, "task": task or what,
-                    "who": who, "mine": mine, "date": when, "days": days, "kind": kind}
+                    "who": who, "mine": mine, "date": when, "days": days, "kind": kind, "also": list(also), "late": late}
 
-        for a in d["actions"]:
-            what, due = f"{a['id']} {a['task']}".strip(), _day(a["due"])
+        for j, a in enumerate(d["actions"]):
+            what, due, steps = f"{a['id']} {a['task']}".strip(), _day(a["due"]), also.get(j, ())
             if a["overdue"]:
-                out["overdue"].append(item(what, a["who"], a["mine"], due, a["overdue"], "action", a["id"], a["task"]))
+                out["overdue"].append(item(what, a["who"], a["mine"], due, a["overdue"], "action", a["id"], a["task"], steps))
             elif due == day:
-                out["due_today"].append(item(what, a["who"], a["mine"], due, 0, "action", a["id"], a["task"]))
+                out["due_today"].append(item(what, a["who"], a["mine"], due, 0, "action", a["id"], a["task"], steps))
             elif due and day < due <= day + timedelta(days=WEEK_DAYS):
-                out["week"].append(item(what, a["who"], a["mine"], due, (due - day).days, "action", a["id"], a["task"]))
-            if not a["mine"] and not a["overdue"] and (a["waiting"] or 0) >= STALE_WAIT_DAYS:
-                out["waiting"].append(item(what, a["who"], False, due, a["waiting"], "action", a["id"], a["task"]))
-        for s in d["steps"]:
+                out["week"].append(item(what, a["who"], a["mine"], due, (due - day).days, "action", a["id"], a["task"], steps))
+            if not a["mine"] and (a["waiting"] or 0) >= STALE_WAIT_DAYS:
+                out["waits"].append(item(what, a["who"], False, due, a["waiting"], "action", a["id"], a["task"], steps, a["overdue"]))
+                if not a["overdue"]:
+                    out["waiting"].append(item(what, a["who"], False, due, a["waiting"], "action", a["id"], a["task"], steps))
+        for i, s in enumerate(d["steps"]):
             what, end = f"Step {s['n']}, {s['name']}", _day(s["end"])
-            if s["done"] or not end:
+            if s["done"] or not end or i in covered:
                 continue
             if s["late"]:
                 out["overdue"].append(item(what, s["owner"], s.get("mine", False), end, s["late"], "step", f"Step {s['n']}", s["name"]))
@@ -292,6 +337,7 @@ def today(day: date | None = None, meetings: bool = True) -> dict:
     out["overdue"].sort(key=lambda i: (-i["days"], not i["mine"]))      # of two things as late as each other, the user's own is first
     out["due_today"].sort(key=lambda i: not i["mine"])
     out["waiting"].sort(key=lambda i: -i["days"])
+    out["waits"].sort(key=lambda i: -i["days"])
     out["week"].sort(key=lambda i: (i["days"], not i["mine"]))
     return out
 
@@ -301,7 +347,7 @@ def ahead(day: date | None = None, days: int = AHEAD_DAYS) -> dict:
     first, with how many things are due that day that are the user's ("mine") and someone else's ("others"),
     "plans": one entry per project that has a schedule, with its board number, name and steps (number, name,
     owner, first and last day, whether it is done, how many days late, state)}. An action and the schedule step
-    for the same work on the same day count once, as on Today's lists. Projects that cannot be read now are left out."""
+    for the same work count once, as on Today's lists (see _covers). Projects that cannot be read now are left out."""
     day = day or toolset.project._pf_today()
     counts = {day + timedelta(days=n): {"mine": 0, "others": 0} for n in range(days)}
     plans = []
@@ -310,7 +356,8 @@ def ahead(day: date | None = None, days: int = AHEAD_DAYS) -> dict:
         if p["as_of"] or d is None or d.get("error"):
             continue
         seen = set()
-        due = [(a["task"], _day(a["due"]), a["mine"]) for a in d["actions"]] + [(s["name"], _day(s["end"]), s.get("mine", False)) for s in d["steps"] if not s["done"]]
+        covered = _covers(d)
+        due = [(a["task"], _day(a["due"]), a["mine"]) for a in d["actions"]] + [(s["name"], _day(s["end"]), s.get("mine", False)) for i, s in enumerate(d["steps"]) if not s["done"] and i not in covered]
         for task, when, mine in due:
             key = (task.strip().lower(), when)      # a task that comes round again ("Send the weekly report") is due each time
             if when in counts and key not in seen:
