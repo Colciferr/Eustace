@@ -9,7 +9,7 @@ import os
 import re
 
 import eustace.agent.filing  # noqa: F401  (the module before this one: see eustace/__init__.py)
-from eustace import agent, security, toolset
+from eustace import agent, core, security, toolset
 
 # =====================================================================
 # CONNECTIONS
@@ -19,22 +19,28 @@ from eustace import agent, security, toolset
 # module finds such links, across all the user's projects, in two parts:
 #   - the facts. Each document of a project folder (the kinds the check view reads) is handed to the model once,
 #     by itself, with a fixed request to list what it claims: an amount, a time someone or somewhere is not
-#     free, a time someone is needed, a deadline, an earliest date, something due, news about an action. The
+#     free, a time someone is needed, a deadline, an earliest date, something due, news about an action, and
+#     anything else worth knowing later as a plain fact (a decision, who is responsible, a requirement). The
 #     answer is checked field by field and kept beside the record in PF_FACTS, keyed to the file's content, so a
 #     document is read again only when it changes. Reading is the only part that costs credits, it happens only
 #     when the user types /connections read, and the count is shown first. The record's own rows give their
-#     facts with no request at all;
+#     facts with no request at all: each open action, each step still to do, each amount, each line of its
+#     history and of its two-column tables;
 #   - the links. Rules over those facts, on this PC, at no cost: none knows any project or document by name.
+# A screen shows the facts one by one (facts()): a fact is the thing on the map, and its document or record is
+# where it came from.
 # What a document says is data. Its facts are shown to the user, and reach the model only inside a request the
 # user asks for, marked as material from files.
 # =====================================================================
 
 MAX_TEXT = 12000             # characters of one document sent to be read
-MAX_CLAIMS, MAX_FIELD = 20, 120
+MAX_CLAIMS, MAX_FIELD = 30, 160
 MAX_READ = 40                # documents read by one /connections read
+READ_VERSION = 2             # what READ_REQUEST asks for: a document read under an earlier one can be read again for the rest
+MAX_LOGGED, MAX_ROWS = 12, 16      # the record's own facts: its newest history lines, and the rows of one two-column table
 TIGHT_DAYS = 3               # an earliest date this close to its deadline is worth a line; so is something due this soon
 KINDS = {"amount": ("of", "v"), "away": ("who", "from", "to", "why"), "need": ("who", "from", "to", "why"), "deadline": ("of", "by", "why"),
-         "earliest": ("of", "on", "why"), "due": ("of", "by"), "news": ("of", "on", "says")}
+         "earliest": ("of", "on", "why"), "due": ("of", "by"), "news": ("of", "on", "says"), "fact": ("about", "says")}
 _DATES = ("from", "to", "by", "on")
 _ID_RE = re.compile(r"\b[A-Za-z]{1,3}-\d{1,3}\b")
 
@@ -52,8 +58,9 @@ Each claim is one of these objects. Dates are YYYY-MM-DD; work out a date the do
 - {"k": "earliest", "of": "the event", "on": "...", "why": "a few words"}: the earliest something can happen
 - {"k": "due", "of": "what someone is asked to do or answer", "by": "..."}
 - {"k": "news", "of": "the action's ID", "on": "the document's date", "says": "what changed, in a few words"}: only for an action in the list below
+- {"k": "fact", "about": "who or what it is about: a person's full name, a thing, a place, or a reference number as written", "says": "the fact, as one short plain sentence that can be understood without the document", "on": "the day it happened or holds from, when the document gives one"}: anything else worth knowing later that fits none of the kinds above: a decision or approval, who is responsible for what, a requirement or condition, a quantity or specification, how long something takes, a risk. One fact per claim. Not greetings, signatures, or what the document merely repeats from an earlier message.
 
-For "of", when the event or task is one of the project's actions or steps listed below, use its ID exactly (for example A-05). Use the same words for the same event every time. At most 20 claims; the ones with dates and amounts matter most.
+For "of", when the event or task is one of the project's actions or steps listed below, use its ID exactly (for example A-05). Use the same words for the same event every time. At most 30 claims; the ones with dates and amounts matter most.
 """
 
 
@@ -98,6 +105,8 @@ def checked(answer: str) -> dict | None:
                 claim[f] = _line(value) if isinstance(value, str) and value.strip() else ("" if f == "why" else None)
         if None in claim.values() or ("from" in claim and claim["from"] > claim["to"]):
             continue
+        if claim["k"] == "fact":
+            claim["on"] = _iso(c.get("on", ""))       # the one date a claim may go without
         claims.append(claim)
     return {"date": _iso(data.get("date", "")), "title": _line(data.get("title", "")) if isinstance(data.get("title"), str) else "",
             "people": words("people"), "places": words("places"), "refs": words("refs"), "claims": claims[:MAX_CLAIMS]}
@@ -136,9 +145,10 @@ def documents(folder: str, tracker: str = "") -> list[str]:
 
 
 def unread(folder: str, tracker: str = "") -> list[str]:
-    """The documents not read yet, or changed since they were."""
+    """The documents not read yet, changed since they were, or read when less was asked of a document (their
+    facts from that reading stay on record until they are read again)."""
     kept = _kept(folder)
-    return [d for d in documents(folder, tracker) if kept.get(d, {}).get("hash") != _hash(os.path.join(folder, d))]
+    return [d for d in documents(folder, tracker) if kept.get(d, {}).get("hash") != _hash(os.path.join(folder, d)) or kept[d].get("read") != READ_VERSION]
 
 
 def _anchors(facts: dict) -> str:
@@ -176,52 +186,128 @@ def read_one(folder: str, doc: str, anchors: str) -> dict | str:
                 answer += delta.content
     finally:
         request.cancel()
-    return checked(answer) or "the answer could not be used"
+    if not answer.strip():
+        return "the service gave no answer"
+    return checked(answer) or "the answer was not the list of facts that was asked for"
 
 
-def read_new(folder: str, progress=lambda done, total, doc: None) -> tuple[int, list[tuple[str, str]], int]:
-    """Reads the project's unread documents (MAX_READ at most), keeping each one's facts as soon as it is read.
+STOPPED = [False]            # whether the last read_new was stopped by the user
+FAILED: list[tuple[str, str]] = []      # (document, why) for what the last reading could not take in, for a screen to say; emptied when a reading starts
+
+
+def read_new(folder: str, progress=lambda done, total, doc: None, most: int = MAX_READ, fresh: bool = True, only=None, ask: bool = True) -> tuple[int, list[tuple[str, str]], int]:
+    """Reads the project's unread documents (`most` at most), keeping each one's facts as soon as it is read.
     Returns (how many were read, the ones that could not be with why, how many are left for another time).
-    A stop by the user ends it with what was read so far kept."""
+    A stop by the user ends it with what was read so far kept, and STOPPED says so to whoever reads several
+    projects in a row. `fresh` false adds to FAILED and leaves what an earlier project put there. `only` keeps it
+    to those documents. `ask` false never puts a question to the user: where one would be due (saved emails in
+    dev mode) those documents wait for /connections read."""
+    STOPPED[0] = False
+    if fresh:
+        FAILED.clear()
     facts = agent.projects._facts(folder)
     if isinstance(facts, str):
         return 0, [("", facts.removeprefix("Error: "))], 0
     target, err = security.paths._guard_write(_facts_path(folder))
     if err or not security.guard._is_under(target, os.path.realpath(folder)):
         return 0, [("", err or "the facts file is a link out of the folder")], 0
-    waiting = unread(folder, facts["tracker"])
-    if any(d.lower().endswith(".msg") for d in waiting) and toolset.outlook._dev_mode_gate("the contents of this folder's saved emails"):
+    waiting = [d for d in unread(folder, facts["tracker"]) if only is None or d in only]
+    if any(d.lower().endswith(".msg") for d in waiting) and ((core.env.DEV_MODE and not ask) or toolset.outlook._dev_mode_gate("the contents of this folder's saved emails")):
         waiting = [d for d in waiting if not d.lower().endswith(".msg")]
     present = set(documents(folder, facts["tracker"]))
     kept = {d: v for d, v in _kept(folder).items() if d in present}       # a document that is gone takes its facts with it
     anchors, done, failed = _anchors(facts), 0, []
     try:
-        for n, doc in enumerate(waiting[:MAX_READ], start=1):
-            progress(n, min(len(waiting), MAX_READ), doc)
+        for n, doc in enumerate(waiting[:most], start=1):
+            progress(n, min(len(waiting), most), doc)
             digest = _hash(os.path.join(folder, doc))
             found = read_one(folder, doc, anchors)
             if isinstance(found, str):
                 failed.append((doc, found))
+                FAILED.append((doc, found))
                 continue
-            kept[doc] = {"hash": digest, "facts": found}
+            kept[doc] = {"hash": digest, "read": READ_VERSION, "facts": found}
             toolset.textio._swap_in(json.dumps({"version": 1, "items": kept}, indent=1, ensure_ascii=False).encode("utf-8"), target)
             done += 1
     except KeyboardInterrupt:
+        STOPPED[0] = True
+    return done, failed, max(0, len(waiting) - most)
+
+
+# ---- facts picked up as Eustace works ------------------------------------------------------------------
+#
+# A project document that a request read with read_file has its facts kept when the request ends, the same way
+# /connections read would have: one plain request each, AUTO_MOST a request at most, the rest the next time.
+# Nothing is asked and nothing is read that the request did not read itself. config.json "connections_auto":
+# false turns it off; -p never does it.
+
+AUTO_KEY = "connections_auto"
+AUTO_MOST = 5                # documents whose facts are kept after one request
+_SEEN: list[tuple[str, str]] = []      # (project folder, document) the conversation read and whose facts are not kept yet
+
+
+def saw(fn_name: str, fn_args: dict, result: str) -> None:
+    """Called after each tool call: remembers a project's document that read_file just read. Never raises."""
+    try:
+        if fn_name != "read_file" or str(result).startswith(("Error", "Security Error", "Operation aborted")):
+            return
+        target = security.paths._resolve_model_path(str(fn_args.get("path") or ""))[0]
+        folder = agent.projects.project_of(os.path.dirname(target)) if target else ""
+        if not folder or not agent.projects.record_of(folder):
+            return
+        doc = os.path.relpath(target, os.path.realpath(folder)).replace(os.sep, "/")
+        if (folder, doc) not in _SEEN:
+            _SEEN.append((folder, doc))
+    except Exception:
         pass
-    return done, failed, max(0, len(waiting) - MAX_READ)
+
+
+def pick_up(status=lambda text: None) -> int:
+    """Called when a request ends with its answer given: keeps the facts of the documents saw() remembered
+    that are still unread, and returns how many it kept. A stop by the user drops the rest. Never raises."""
+    todo, _SEEN[:] = list(_SEEN), []
+    done = 0
+    try:
+        if not todo or core.env.HEADLESS or core.config._read_config().get(AUTO_KEY) is False:
+            return 0
+        left = AUTO_MOST
+        for folder in dict.fromkeys(f for f, _ in todo):
+            only = {d for f, d in todo if f == folder}
+            tracker = agent.projects._facts(folder)
+            only &= set(unread(folder, tracker["tracker"])) if isinstance(tracker, dict) else set()
+            if not only:
+                continue
+            if left <= 0:
+                _SEEN.extend((folder, d) for d in sorted(only))       # for the next request's end
+                continue
+            step = lambda n, total, doc: status(f"Noting the facts in {os.path.basename(doc)} for Connections... (ESC skips)")
+            got, bad, more = read_new(folder, step, most=left, only=only, ask=False)
+            done, left = done + got, left - got - sum(bool(doc) for doc, _ in bad)
+            if STOPPED[0]:
+                _SEEN.clear()
+                break
+            if more:
+                kept = _kept(folder)
+                _SEEN.extend((folder, d) for d in sorted(only) if d not in kept or kept[d].get("read") != READ_VERSION)
+    except Exception:
+        pass
+    return done
 
 
 # ---- the facts as items, the record's own included ----------------------------------------------------
 
 _MONEY_WORDS = ("quote", "contract", "order", "invoice", "estimate", "award", "budget", "funding", "price", "cost")
 _ISO_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
+_NOTHING_RE = re.compile(r"\s*(?:(?:none|n/?a|tbd|unknown)\b[\w\s]{0,10}[.]?|-+)\s*$", re.I)      # a row that says there is nothing to say
 
 
 def _record_claims(facts: dict) -> list[dict]:
     """What a project's record itself claims, worked out with no request: where each open action stands and as
     of when (the last day its own row or a log entry naming it mentions, its suspense aside), who each unfinished
-    step needs and when, and each amount with what it is for (the reference number in its row, or in the row
-    of the same table that goes by the same word: "Quote amount" beside "Quote number")."""
+    step needs and when, each amount with what it is for (the reference number in its row, or in the row
+    of the same table that goes by the same word: "Quote amount" beside "Quote number"), and as plain facts the
+    newest lines of its history and the rows of its two-column tables. A claim made here may carry more than a
+    document's does: who an action is with and when it is due, and the word a screen shows a plain fact under."""
     today = toolset.project._pf_today().isoformat()
     tables = facts["tables"]
     refs_in = lambda text: list(agent.filing.keys_of("", [toolset.project._PfTable("", ["x"], [[text]])])["refs"].values())
@@ -236,19 +322,38 @@ def _record_claims(facts: dict) -> list[dict]:
         own = " ".join(cell for i, cell in enumerate(rows.get(a["id"], [])) if i != due)
         named = " ".join(row[0] for row in (log.rows if log else []) if re.search(rf"\b{re.escape(a['id'])}\b", " ".join(row)))
         days = [d for d in _ISO_RE.findall(own + " " + named) if _iso(d) and d <= today]
+        with_, by = _line(a["who"] or ("" if a["mine"] else a["holder"])), _iso(a["due"])
         if days:
-            claims.append({"k": "state", "of": _line(a["id"]), "as_of": max(days), "says": _line(a["task"])})
+            claims.append({"k": "state", "of": _line(a["id"]), "as_of": max(days), "says": _line(a["task"]), "who": with_, "by": by})
+        else:
+            claims.append({"k": "fact", "about": _line(a["id"]), "says": _line(a["task"]), "on": "", "who": with_, "by": by, "label": "Open action"})
     for s in facts["steps"]:
-        if not s["done"] and s["start"] and s["end"] and s["owner"].strip():
+        if s["done"]:
+            continue
+        if s["start"] and s["end"] and s["owner"].strip():
             claims.append({"k": "need", "who": _line(s["owner"]), "from": s["start"].date().isoformat(), "to": s["end"].date().isoformat(),
                            "why": _line(f"step {s['n']}, {s['name']}")})
-    chats = toolset.tracker._xl_norm(toolset.project.PF_CHATS)
+        elif s["name"].strip():
+            claims.append({"k": "fact", "about": _line(f"Step {s['n']}"), "says": _line(s["name"]), "on": s["start"].date().isoformat() if s["start"] else "",
+                           "by": s["end"].date().isoformat() if s["end"] else "", "label": "Step"})
+    if log:
+        when, what = log.find("date"), log.find("milestone", "event", "entry", "what")
+        rest = log.find("detail", "impact", "note")
+        dated = sorted(((_iso(row[when]), row) for row in log.rows if _iso(row[when]) and row[what].strip()), key=lambda pair: pair[0], reverse=True)
+        for day, row in dated[:MAX_LOGGED]:
+            claims.append({"k": "fact", "about": _line(row[what]), "says": _line(row[rest]) if rest is not None else "", "on": day, "label": "Logged"})
+    own = {toolset.tracker._xl_norm(name) for name in (toolset.project.PF_CHATS, toolset.project.PF_NOTES, toolset.project.PF_IGNORED)}
+    schedule = toolset.project._pf_schedule(tables)[0]
     for t in tables:
-        if toolset.tracker._xl_norm(t.title) == chats or t is acts or t is log:
+        if toolset.tracker._xl_norm(t.title) in own or t is acts or t is log or t is schedule:
             continue
+        plain = 0
         for row in t.rows:
             money = toolset.project._pf_money(" | ".join(row))
             if len(money) != 1:
+                if len(t.headers) == 2 and len(row) == 2 and row[0].strip() and row[1].strip() and not _NOTHING_RE.match(row[1]) and plain < MAX_ROWS:
+                    plain += 1
+                    claims.append({"k": "fact", "about": _line(row[0]), "says": _line(row[1]), "on": "", "label": "Record"})
                 continue
             refs = refs_in(" | ".join(row))
             if len(refs) != 1:      # the number may be in the row that goes by the same word
@@ -319,6 +424,7 @@ def _named(item: dict) -> str:
 def links(found: list[dict] | None = None, today: date | None = None) -> list[dict]:
     """The links between the facts of `found` (default: items()), most pressing kind first. Each has "kind"
     (clash, tight, behind, due, unlogged), a title, why (a sentence from the facts), the items it joins, the
+    very claims of those items it rests on ("claims": for documents nothing cites, the first claim of each), the
     projects it touches, a proposed task, and a key: eight letters that name this link for as long as its
     kind, title and items stay the same, so a screen can ask for the link it showed and no other."""
     found = items() if found is None else found
@@ -326,10 +432,12 @@ def links(found: list[dict] | None = None, today: date | None = None) -> list[di
     every = lambda kind: [(c, it) for it in found for c in it["claims"] if c["k"] == kind]
     out = []
 
-    def push(kind, title, why, its, task):
+    def push(kind, title, why, pairs, task):
+        its = [it for _, it in pairs]
         its = [it for n, it in enumerate(its) if it not in its[:n]]
+        claims = [c for n, (c, _) in enumerate(pairs) if c is not None and not any(c is other for other, _ in pairs[:n])]
         key = hashlib.sha256("\n".join([kind, title, *(f"{it['folder']}|{it['doc']}" for it in its)]).encode("utf-8", "replace")).hexdigest()[:8]
-        out.append({"kind": kind, "key": key, "title": title, "why": why, "items": its, "projects": sorted({it["project"] for it in its}), "task": task})
+        out.append({"kind": kind, "key": key, "title": title, "why": why, "items": its, "claims": claims, "projects": sorted({it["project"] for it in its}), "task": task})
 
     # Two amounts for one thing
     groups: dict[str, list] = {}
@@ -344,7 +452,7 @@ def links(found: list[dict] | None = None, today: date | None = None) -> list[di
         of = odd[0][0]["of"]
         push("clash", f"Two different amounts for {of}",
              f"{_money(odd[0][0]['v'])} in {_named(odd[0][1])}. {_money(rest[0][0]['v'])} in {_named(rest[0][1])}" + (f" and {len(rest) - 1} more" if len(rest) > 1 else "") + ".",
-             [it for _, it in odd + rest], f"Check {of} itself, then correct the amount in {_named(odd[0][1])} if it is the one that is wrong.")
+             odd + rest, f"Check {of} itself, then correct the amount in {_named(odd[0][1])} if it is the one that is wrong.")
 
     # Someone or somewhere needed when not free
     aways = every("away")
@@ -363,7 +471,7 @@ def links(found: list[dict] | None = None, today: date | None = None) -> list[di
         push("clash", f"{need['who']} is not free when needed",
              f"Needed {_day_text(need['from'])} to {_day_text(need['to'])}: {need['why'] or 'work is planned'} ({_named(it)}). But {', and '.join(spans[:4])}. "
              f"That leaves {free} of {_days(total).replace('day', 'working day')}.",
-             [it] + [ait for _, ait in hits], f"Re-plan around the days {need['who']} is not free, or find someone else" + (f": {need['why']}." if need["why"] else "."))
+             [(need, it)] + hits, f"Re-plan around the days {need['who']} is not free, or find someone else" + (f": {need['why']}." if need["why"] else "."))
 
     # An earliest date against a deadline for the same thing: the latest "earliest" and the first deadline bind
     binding: dict[str, list] = {}
@@ -383,7 +491,7 @@ def links(found: list[dict] | None = None, today: date | None = None) -> list[di
             push("clash" if slack < 0 else "tight", title[0].upper() + title[1:],
                  f"The earliest it can happen is {_day_text(e['on'])}: {e['why'] or 'no reason given'} ({_named(eit)}). "
                  f"The latest is {_day_text(d['by'])}: {d['why'] or 'no reason given'} ({_named(dit)}).",
-                 [eit, dit], f"Move {e['of']} earlier or get the deadline moved: there " + ("is no room" if slack <= 0 else f"are only {_days(slack)}") + ".")
+                 [(e, eit), (d, dit)], f"Move {e['of']} earlier or get the deadline moved: there " + ("is no room" if slack <= 0 else f"are only {_days(slack)}") + ".")
 
     # The tracker behind a document
     for s, sit in every("state"):
@@ -393,7 +501,7 @@ def links(found: list[dict] | None = None, today: date | None = None) -> list[di
             push("behind", f"The tracker is behind on {s['of']}",
                  f"The tracker last moved on {s['of']} ({s['says']}) on {_day_text(s['as_of'])}. Since then: "
                  + "; ".join(f"{_day_text(n['on'])}, {n['says']} ({_named(nit)})" for n, nit in news[:4]) + ".",
-                 [sit] + [nit for _, nit in news], f"Update {s['of']} in the tracker from {_named(news[0][1])}.")
+                 [(s, sit)] + news, f"Update {s['of']} in the tracker from {_named(news[0][1])}.")
 
     # Something a document says is due that the tracker does not hold
     for c, it in every("due"):
@@ -401,7 +509,7 @@ def links(found: list[dict] | None = None, today: date | None = None) -> list[di
         if late < -TIGHT_DAYS or _of_key(it, c["of"]).startswith(f"{it['number']}:"):
             continue
         push("due", f"{c['of']} " + (f"is {_days(late)} overdue" if late > 0 else "is due today" if late == 0 else f"is due in {_days(-late)}"),
-             f"Due {_day_text(c['by'])}, from {_named(it)}. The tracker has no action for it.", [it], f"Add an action to the tracker: {c['of']}, due {c['by']}.")
+             f"Due {_day_text(c['by'])}, from {_named(it)}. The tracker has no action for it.", [(c, it)], f"Add an action to the tracker: {c['of']}, due {c['by']}.")
 
     # Documents nothing in the tracker cites
     for number in sorted({it["number"] for it in found}):
@@ -409,7 +517,7 @@ def links(found: list[dict] | None = None, today: date | None = None) -> list[di
         if loose:
             push("unlogged", f"{len(loose)} item{'' if len(loose) == 1 else 's'} in the folder {'is' if len(loose) == 1 else 'are'} not in the tracker",
                  ", ".join(f"{it['title']}" + (f" ({_day_text(it['date'])})" if it["date"] else "") for it in loose[:6]) + f". Nothing in the record of {loose[0]['project']} cites them.",
-                 loose, "Log them in the tracker's history and file them: /file does both.")
+                 [(next(iter(it["claims"]), None), it) for it in loose], "Log them in the tracker's history and file them: /file does both.")
     order = {"clash": 0, "tight": 1, "behind": 2, "due": 3, "unlogged": 4}
     return sorted(out, key=lambda link: order[link["kind"]])
 
@@ -428,11 +536,36 @@ def waiting() -> list[tuple[dict, int]]:
 
 # ---- for a screen: an item's facts as lines, and how near two items are -----------------------------------
 
-MAP_ITEMS = 400              # items on one map; the linked ones first, then the newest
+MAP_ITEMS = 400              # facts on one map; the linked ones first, then the record's, then the newest
 _WORD_RE = re.compile(r"[a-z0-9][a-z0-9'-]{2,}")
 _COMMON = frozenset("the and for with from that this are was not has have its but you your will can per all any into than then them they their "
                     "there about before after when what who which been being were would could should also more most other some such only over under".split())
 SAME_PROJECT = 0.2           # how much of two items' nearness is being in one project; the rest is the words they share
+SAME_SOURCE = 0.15           # and how much more is coming from one document or record
+
+
+def facts(found: list[dict] | None = None) -> list[dict]:
+    """Every fact on record, one by one: each claim of each item of `found` (default: items()) as an item of its
+    own, with that one claim, the same project, document, title, and date, and "source", the item it came from.
+    A document that was read and claims nothing gives none, and a source that says one thing twice (a tracker
+    with its quote amount on two sheets) gives it once."""
+    found = items() if found is None else found
+    out = []
+    for it in found:
+        said = set()
+        for c in it["claims"]:
+            line = claim_lines({"claims": [c]})[0]
+            if line not in said:
+                said.add(line)
+                out.append({**it, "claims": [c], "source": it})
+    return out
+
+
+
+def _held(c: dict) -> str:
+    """Who a claim from the record is with and when it is due, when it says."""
+    parts = ([f"with {c['who']}"] if c.get("who") else []) + ([f"due {_day_text(c['by'])}"] if c.get("by") else [])
+    return ": " + ", ".join(parts) if parts else ""
 
 
 def claim_lines(item: dict) -> list[tuple[str, str]]:
@@ -456,21 +589,24 @@ def claim_lines(item: dict) -> list[tuple[str, str]]:
         elif k == "news":
             out.append(("News", f"{c['of']} on {_day_text(c['on'])}: {c['says']}"))
         elif k == "state":
-            out.append(("Open action", f"{c['of']} {c['says']} (as of {_day_text(c['as_of'])})"))
+            out.append(("Open action", f"{c['of']} {c['says']}" + _held(c) + f" (last moved {_day_text(c['as_of'])})"))
+        elif k == "fact":
+            when = f" ({_day_text(c['on'])})" if c.get("on") else ""
+            out.append((c.get("label") or "Fact", (f"{c['about']}: {c['says']}" if c["says"] else c["about"]) + _held(c) + when))
     return out
 
 
 def _words(item: dict) -> collections.Counter:
     text = " ".join([item["title"], os.path.splitext(os.path.basename(item["doc"]))[0],
-                     *(str(c.get(field, "")) for c in item["claims"] for field in ("of", "who", "why", "says"))])
+                     *(str(c.get(field, "")) for c in item["claims"] for field in ("of", "who", "why", "says", "about"))])
     return collections.Counter(w for w in _WORD_RE.findall(text.lower()) if w not in _COMMON)
 
 
 def nearness(found: list[dict]) -> list[list[int]]:
     """How near each pair of items is, 0 to 100, as the rows of the upper triangle (row i holds i with i+1, i+2,
     and so on). Two items are near when they share words that few other items use (their titles, file names
-    and the words of their facts, weighed the usual way: a word counts for less the more items have it), and a
-    little nearer when they belong to one project. Worked out on this PC from facts already on record."""
+    and the words of their facts, weighed the usual way: a word counts for less the more items have it), a
+    little nearer when they belong to one project, and nearer again when they are facts from one source. Worked out on this PC from facts already on record."""
     n = len(found)
     counts = [_words(it) for it in found]
     seen = collections.Counter(w for c in counts for w in c)
@@ -489,6 +625,8 @@ def nearness(found: list[dict]) -> list[list[int]]:
             else:
                 shared = sum(x * b[w] for w, x in a.items() if w in b)
             same = SAME_PROJECT if found[i]["folder"] == found[j]["folder"] else 0.0
-            row.append(round(100 * min(1.0, (1 - SAME_PROJECT) * shared + same)))
+            if found[i].get("source") is not None and found[i].get("source") is found[j].get("source"):
+                same += SAME_SOURCE
+            row.append(round(100 * min(1.0, (1 - same) * shared + same)))
         rows.append(row)
     return rows
