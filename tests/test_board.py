@@ -279,6 +279,47 @@ class AheadTests(BoardCase):
         self.assertEqual([(d["mine"], d["others"]) for d in found["days"] if d["date"].day == 12], [(1, 1)])
         self.assertEqual([(s["start"], s["end"]) for s in found["plans"][0]["steps"]], [("2026-12-05", "2026-12-12"), ("2026-12-12", "2026-12-12")])
 
+    def test_a_task_that_comes_round_again_counts_on_each_of_its_days(self):
+        make_project(self.kept, "Alpha", text="---\nproject: {name}\n---\n\n## Action Tracker\n| ID | Task | Action Owner | POC | Suspense | Status | Opened |\n"
+                     "| --- | --- | --- | --- | --- | --- | --- |\n| A-01 | Send weekly report | Me | | 2026-12-09 | Open | 2026-12-01 |\n"
+                     "| A-02 | Send weekly report | Me | | 2026-12-16 | Open | 2026-12-01 |\n"
+                     "| A-03 | Follow up | Me | | 2026-12-10 | Open | 2026-12-01 |\n| A-04 | Follow up | Vendor | J. Doe | 2026-12-10 | Open | 2026-12-01 |\n"
+                     "| A-05 | Purchase order | Me | | 2026-12-11 | Open | 2026-12-01 |\n\n"
+                     "## Schedule\n| Step | Name | Owner | Start | End | Done |\n| --- | --- | --- | --- | --- | --- |\n| 1 | Purchase order | Vendor | 2026-12-05 | 2026-12-14 | No |\n"
+                     "| 2 | follow up | Vendor | 2026-12-08 | 2026-12-10 | No |\n")
+        found = agent.board.ahead(DAY)
+        due = {d["date"].day: (d["mine"], d["others"]) for d in found["days"] if d["mine"] or d["others"]}
+        # the report on both its days; two actions with the same words on the 10th are two, and the step of that name due that day is the same
+        # work as one of them; the purchase order's action on the 11th and its step, which ends on the 14th, are two days' work
+        self.assertEqual(due, {9: (1, 0), 10: (1, 1), 11: (1, 0), 14: (0, 1), 16: (1, 0)})
+        week = agent.board.today(DAY, meetings=False)["week"]            # the lists hold the same things: the page pairs them the same way
+        self.assertEqual(sorted((i["date"].day, i["kind"], i["task"].lower()) for i in week),
+                         [(9, "action", "send weekly report"), (10, "action", "follow up"), (10, "action", "follow up"), (10, "step", "follow up"),
+                          (11, "action", "purchase order"), (14, "step", "purchase order")])
+
+    def test_a_project_that_cannot_be_reached_keeps_its_last_seen_schedule_and_counts_nothing(self):
+        other = os.path.join(self.ws, "Shared")
+        make_project(other, "Zulu", text=BUSY)
+        keep_in(self.kept, other)
+        before = agent.board.ahead(DAY)
+        self.assertEqual([(p["number"], p["as_of"]) for p in before["plans"]], [(1, None)])
+        self.assertTrue(any(d["mine"] or d["others"] for d in before["days"]))
+        real = os.listdir
+
+        def listdir(path="."):
+            if os.path.normcase(str(path)) == os.path.normcase(other):
+                raise OSError("the drive is not connected")
+            return real(path)
+        os.listdir = listdir
+        self.addCleanup(setattr, os, "listdir", real)
+        later = DAY + dt.timedelta(days=2)
+        found = agent.board.ahead(later)
+        self.assertEqual([(d["mine"], d["others"]) for d in found["days"]], [(0, 0)] * agent.board.AHEAD_DAYS)   # what is due there now is not known
+        (plan,) = found["plans"]
+        self.assertEqual((plan["number"], plan["name"], plan["as_of"], len(plan["steps"])), (0, "Zulu", DAY, 4))
+        self.assertEqual(plan["folder"], agent.board.board(later)["rows"][0]["folder"])       # how the page finds the row it belongs to
+        json.dumps(found, default=str)
+
     def test_with_no_projects_the_days_are_there_and_empty(self):
         keep_in()
         found = agent.board.ahead(DAY, days=3)

@@ -264,25 +264,31 @@ def ahead(day: date | None = None, days: int = AHEAD_DAYS) -> dict:
     first, with how many things are due that day that are the user's ("mine") and someone else's ("others"),
     "plans": one entry per project that has a schedule, with its board number, name and steps (number, name,
     owner, first and last day, whether it is done, how many days late, state)}. An action and the schedule step
-    for the same work count once, as on Today's lists. Projects that cannot be read now are left out."""
+    of the same name that fall due on the same day count once, as on Today's lists; a task that comes round again
+    on another day, or two actions with the same words, count each time. A project whose folder cannot be reached
+    now adds nothing to the days (what is due there is not known), but its last-seen schedule is in "plans", with
+    "as_of", the day it is from, and number 0: "folder" tells such plans apart."""
     day = day or toolset.project._pf_today()
     counts = {day + timedelta(days=n): {"mine": 0, "others": 0} for n in range(days)}
     plans = []
     for p in digests(day)[0]:
         d = p["digest"]
-        if p["as_of"] or d is None or d.get("error"):
+        if d is None or d.get("error"):
             continue
-        seen = set()
-        due = [(a["task"], _day(a["due"]), a["mine"]) for a in d["actions"]] + [(s["name"], _day(s["end"]), False) for s in d["steps"] if not s["done"]]
-        for task, when, mine in due:
-            key = task.strip().lower()
-            if when in counts and key not in seen:
-                seen.add(key)
-                counts[when]["mine" if mine else "others"] += 1
+        acted = set()                    # (the words, the day) of each action counted: a step of that name due that day is the same work
+        for a in [] if p["as_of"] else d["actions"]:
+            when = _day(a["due"])
+            if when in counts:
+                acted.add((a["task"].strip().lower(), when))
+                counts[when]["mine" if a["mine"] else "others"] += 1
+        for s in [] if p["as_of"] else d["steps"]:
+            when = _day(s["end"])
+            if not s["done"] and when in counts and (s["name"].strip().lower(), when) not in acted:
+                counts[when]["others"] += 1
         steps = [{"n": s["n"], "name": s["name"], "owner": s["owner"], "start": s["start"] or s["end"], "end": s["end"] or s["start"],
                   "done": bool(s["done"]), "late": s["late"], "state": s["state"]} for s in d["steps"] if s["start"] or s["end"]]
         if steps:
-            plans.append({"number": p["number"], "name": p["name"], "steps": steps})
+            plans.append({"number": p["number"], "name": p["name"], "folder": p["folder"], "as_of": _day(p["as_of"]), "steps": steps})
     return {"day": day, "days": [{"date": when, **n} for when, n in counts.items()], "plans": plans}
 
 
