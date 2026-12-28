@@ -763,14 +763,19 @@ FREE_WRITE_TYPES = (".docx", ".xlsx", ".xlsm", ".pptx", ".pdf", ".txt", ".md", "
 _PROJECTS_SAID = {"told": False}   # the line that explains the first unasked action of a session
 
 
+def _settings_places() -> list:
+    """The folders programs keep their settings in. The temp folder is under one of them, so a folder made there
+    is no place to work unasked either."""
+    return [os.path.join(os.path.expanduser("~"), "AppData"), os.environ.get("APPDATA"), os.environ.get("LOCALAPPDATA")]
+
+
 def _guarded_places() -> list[tuple[str, str]]:
     """(folder, what it is) for the places a projects folder may not be, hold or be inside."""
-    appdata = os.path.join(os.path.expanduser("~"), "AppData")
     named = [(root, "a folder Windows or its programs run from") for root in security.guard.PROTECTED_ROOTS]
     named += [(root, "the Python that Eustace runs on") for root in security.guard.CODE_ROOTS + [sys.prefix, sys.base_prefix]]
     named += [(folder, "a folder where passwords and keys are kept") for folder in security.guard.SENSITIVE_DIRS]
     named += [(folder, "Eustace's own folder") for folder in security.guard.PROTECTED_HOMES + [core.env.EUSTACE_HOME]]
-    named += [(folder, "a folder programs keep their settings in") for folder in (appdata, os.environ.get("APPDATA"), os.environ.get("LOCALAPPDATA"))]
+    named += [(folder, "a folder programs keep their settings in") for folder in _settings_places()]
     named += [(os.environ.get("ProgramData"), "a folder programs keep their data in"), (os.environ.get("PUBLIC"), "the folder every account on this PC shares")]
     return [(os.path.realpath(folder), what) for folder, what in named if folder and os.path.isabs(folder)]
 

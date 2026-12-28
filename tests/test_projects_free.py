@@ -15,6 +15,9 @@ from test_projects import Case, keep_in, make_project, read
 P = security.permissions
 
 
+SETTINGS_PLACES = P._settings_places      # the sandbox sets it aside: the tests' own temp folder is under AppData on Windows
+
+
 @contextlib.contextmanager
 def projects(approval=None, client=None, inside="Alpha"):
     """A sandbox whose working folder is a project (ws/Projects/Alpha) in the folder projects are kept in.
@@ -261,9 +264,14 @@ class FolderTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"PUBLIC": os.path.join(ws, "Public")}):
                 os.makedirs(os.path.join(ws, "Public", "Work"))
                 self.assertIn("every account on this PC shares", P.projects_folder_refusal(os.path.join(ws, "Public", "Work")))
-            with mock.patch.dict(os.environ, {"APPDATA": os.path.join(ws, "AppData", "Roaming")}):
-                os.makedirs(os.path.join(ws, "AppData", "Roaming", "Mine"))
-                self.assertIn("settings", P.projects_folder_refusal(os.path.join(ws, "AppData", "Roaming", "Mine")))
+            person, mine, temp = os.path.join(ws, "Users", "pat"), os.path.join(ws, "AppData", "Roaming", "Mine"), os.path.join(ws, "Users", "pat", "AppData", "Local", "Temp", "x")
+            os.makedirs(mine)
+            os.makedirs(temp)
+            with mock.patch.object(P, "_settings_places", SETTINGS_PLACES), mock.patch.dict(os.environ, {"APPDATA": os.path.join(ws, "AppData", "Roaming"), "LOCALAPPDATA": ""}), \
+                    mock.patch.object(os.path, "expanduser", lambda p: p.replace("~", person, 1) if p.startswith("~") else p):
+                for folder in (mine, temp):     # the temp folder too: it is under AppData
+                    self.assertEqual(P.projects_folder_refusal(folder), "is inside a folder programs keep their settings in")
+                self.assertEqual(P.projects_folder_refusal(kept), "")
             with mock.patch.object(security.guard, "CODE_ROOTS", [os.path.normcase(kept)]):
                 self.assertEqual(P.projects_folder_refusal(kept), "is inside the Python that Eustace runs on")
 
@@ -276,8 +284,6 @@ class FolderTests(unittest.TestCase):
                 self.assertEqual(P.projects_folder_refusal(os.path.dirname(person)), "holds your whole user folder")
                 self.assertEqual(P.projects_folder_refusal(os.path.join(person, "Documents", "Work")), "")
                 self.assertEqual(P.projects_folder_refusal(os.path.join(person, "Documents")), "")
-                os.makedirs(os.path.join(person, "AppData", "Local", "Temp", "p"))
-                self.assertIn("settings", P.projects_folder_refusal(os.path.join(person, "AppData", "Local", "Temp", "p")))
             root = os.path.abspath(os.sep)
             self.assertIn(P.projects_folder_refusal(root), ("is a whole drive", "holds your whole user folder"))
 
