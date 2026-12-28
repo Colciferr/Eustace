@@ -39,10 +39,11 @@ MAX_READ = 40                # documents read by one /connections read
 READ_VERSION = 2             # what READ_REQUEST asks for: a document read under an earlier one can be read again for the rest
 MAX_LOGGED, MAX_ROWS = 12, 16      # the record's own facts: its newest history lines, and the rows of one two-column table
 TIGHT_DAYS = 3               # an earliest date this close to its deadline is worth a line; so is something due this soon
+STALE_DAYS = 30              # something a document said was due longer ago than this is taken as dealt with: no line for it
 KINDS = {"amount": ("of", "v"), "away": ("who", "from", "to", "why"), "need": ("who", "from", "to", "why"), "deadline": ("of", "by", "why"),
          "earliest": ("of", "on", "why"), "due": ("of", "by"), "news": ("of", "on", "says"), "fact": ("about", "says")}
 _DATES = ("from", "to", "by", "on")
-_ID_RE = re.compile(r"\b[A-Za-z]{1,3}-\d{1,3}\b")
+_ID_RE = re.compile(r"\b[A-Za-z]{1,3}-\d{1,3}\b|\bstep \d{1,3}\b", re.I)      # an action's ID, or a schedule step by its number
 
 READ_REQUEST = """You pull facts out of one document from a project folder, for a program that compares them with facts from other documents. Answer with one JSON object and nothing else.
 
@@ -160,7 +161,7 @@ def _anchors(facts: dict) -> str:
     if facts["actions"]:
         lines.append("Its open actions: " + "; ".join(f"{cell(a['id'])} {cell(a['task'])[:60]}" for a in facts["actions"][:30]))
     if facts["steps"]:
-        lines.append("Its schedule steps: " + "; ".join(f"step {cell(s['n'])} {cell(s['name'])[:40]}" for s in facts["steps"][:30]))
+        lines.append("Its schedule steps: " + "; ".join((f"step {cell(s['n'])} " if _numbered(s) else "") + cell(s['name'])[:40] for s in facts["steps"][:30]))
     if keys["refs"]:
         lines.append("Reference numbers it knows: " + ", ".join(list(keys["refs"].values())[:20]))
     return "\n".join(lines)
@@ -301,6 +302,12 @@ _ISO_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
 _NOTHING_RE = re.compile(r"\s*(?:(?:none|n/?a|tbd|unknown)\b[\w\s]{0,10}[.]?|-+)\s*$", re.I)      # a row that says there is nothing to say
 
 
+def _numbered(step: dict) -> bool:
+    """Whether a schedule step goes by a number of its own (a schedule without a number column has the first
+    cell of each row there instead: a date, or the step's name)."""
+    return str(step["n"]).strip().isdigit() and len(str(step["n"]).strip()) <= 3
+
+
 def _record_claims(facts: dict) -> list[dict]:
     """What a project's record itself claims, worked out with no request: where each open action stands and as
     of when (the last day its own row or a log entry naming it mentions, its suspense aside), who each unfinished
@@ -334,8 +341,9 @@ def _record_claims(facts: dict) -> list[dict]:
             claims.append({"k": "need", "who": _line(s["owner"]), "from": s["start"].date().isoformat(), "to": s["end"].date().isoformat(),
                            "why": _line(f"step {s['n']}, {s['name']}")})
         elif s["name"].strip():
-            claims.append({"k": "fact", "about": _line(f"Step {s['n']}"), "says": _line(s["name"]), "on": s["start"].date().isoformat() if s["start"] else "",
-                           "by": s["end"].date().isoformat() if s["end"] else "", "label": "Step"})
+            start, end = (s[key].date().isoformat() if s[key] else "" for key in ("start", "end"))
+            claims.append({"k": "fact", "about": _line(f"Step {s['n']}") if _numbered(s) else _line(s["name"]), "says": _line(s["name"]) if _numbered(s) else "",
+                           "on": start or end, "to": end if start and end > start else "", "label": "Step"})
     if log:
         when, what = log.find("date"), log.find("milestone", "event", "entry", "what")
         rest = log.find("detail", "impact", "note")
@@ -375,7 +383,7 @@ def items() -> list[dict]:
             continue
         base = {"project": p["name"], "number": number, "folder": p["folder"]}
         loose = set(toolset.project._pf_unlogged(facts["tables"], toolset.project._pf_loose(p["folder"], facts["tracker"])))
-        ids = {a["id"].lower() for a in facts["actions"] if a["id"]}
+        ids = {a["id"].lower() for a in facts["actions"] if a["id"]} | {f"step {s['n']}" for s in facts["steps"] if _numbered(s)}
         out.append({**base, "doc": "", "title": "the tracker", "date": "", "loose": False, "claims": _record_claims(facts), "ids": ids})
         present = set(documents(p["folder"], facts["tracker"]))
         for doc, entry in sorted(_kept(p["folder"]).items()):
@@ -393,8 +401,8 @@ def _of_key(item: dict, of: str, own_words: bool = False) -> str:
     project), else a reference number in it, else its words run together. With own_words, words alone mean
     something within their own project only: every tracker has a "Quote amount" and a "Latest update"."""
     for found in _ID_RE.findall(of):
-        if found.lower() in item["ids"]:
-            return f"{item['number']}:{found.lower()}"
+        if " ".join(found.lower().split()) in item["ids"]:
+            return f"{item['number']}:{' '.join(found.lower().split())}"
     refs = agent.filing.keys_of("", [toolset.project._PfTable("", ["x"], [[of]])])["refs"]
     return next(iter(refs)) if refs else (f"{item['number']}:" if own_words else "") + agent.filing._flat(of)
 
@@ -409,6 +417,14 @@ def _day_text(iso: str) -> str:
     return f"{d.day} {d:%b}" + (f" {d.year}" if d.year != toolset.project._pf_today().year else "")
 
 
+def _span(first: str, last: str) -> str:
+    """Two days as a span, saying once what they share: 23 to 24 Jan 2027, 21 Dec to 1 Jan 2027, 14 Jan 2027."""
+    a, b = date.fromisoformat(first), date.fromisoformat(last)
+    if a == b:
+        return _day_text(last)
+    return (str(a.day) if (a.year, a.month) == (b.year, b.month) else f"{a.day} {a:%b}" if a.year == b.year else _day_text(first)) + " to " + _day_text(last)
+
+
 def _days(n: int) -> str:
     return f"{n} day{'' if n == 1 else 's'}"
 
@@ -418,7 +434,14 @@ def _money(v: float) -> str:
 
 
 def _named(item: dict) -> str:
-    return f"{item['title']} ({item['project']})"
+    """A source as a sentence names it: the tracker by its project, a document by its title and its project."""
+    return f"{item['title']}, {item['project']}" if item["doc"] else f"the {item['project']} tracker"
+
+
+def _listed(names: list[str]) -> str:
+    """Up to three names in a row, and how many more there are."""
+    shown = names[:3]
+    return " and ".join(filter(None, ["; ".join(shown[:-1]), shown[-1]])) + (f" and {len(names) - 3} more" if len(names) > 3 else "")
 
 
 def links(found: list[dict] | None = None, today: date | None = None) -> list[dict]:
@@ -436,7 +459,11 @@ def links(found: list[dict] | None = None, today: date | None = None) -> list[di
         its = [it for _, it in pairs]
         its = [it for n, it in enumerate(its) if it not in its[:n]]
         claims = [c for n, (c, _) in enumerate(pairs) if c is not None and not any(c is other for other, _ in pairs[:n])]
-        key = hashlib.sha256("\n".join([kind, title, *(f"{it['folder']}|{it['doc']}" for it in its)]).encode("utf-8", "replace")).hexdigest()[:8]
+        name, nth = "\n".join([kind, title, *(f"{it['folder']}|{it['doc']}" for it in its)]), 0
+        key = hashlib.sha256(name.encode("utf-8", "replace")).hexdigest()[:8]
+        while any(link["key"] == key for link in out):       # two links alike in all of that still go by different keys
+            nth += 1
+            key = hashlib.sha256(f"{name}\n{nth}".encode("utf-8", "replace")).hexdigest()[:8]
         out.append({"kind": kind, "key": key, "title": title, "why": why, "items": its, "claims": claims, "projects": sorted({it["project"] for it in its}), "task": task})
 
     # Two amounts for one thing
@@ -450,28 +477,52 @@ def links(found: list[dict] | None = None, today: date | None = None) -> list[di
         by = sorted(([pair for pair in cs if pair[0]["v"] == v] for v in values), key=len)
         odd, rest = by[0], by[-1]
         of = odd[0][0]["of"]
-        push("clash", f"Two different amounts for {of}",
-             f"{_money(odd[0][0]['v'])} in {_named(odd[0][1])}. {_money(rest[0][0]['v'])} in {_named(rest[0][1])}" + (f" and {len(rest) - 1} more" if len(rest) > 1 else "") + ".",
-             odd + rest, f"Check {of} itself, then correct the amount in {_named(odd[0][1])} if it is the one that is wrong.")
+        named = lambda pairs: _listed(list(dict.fromkeys(_named(it) for _, it in pairs)))
+        # a document that goes by the thing's own number (the quote itself) is the one to believe
+        flat = agent.filing._flat
+        own = [(c, it) for c, it in cs if it["doc"] and len(flat(c["of"])) >= 4 and flat(c["of"]) in flat(it["title"] + " " + os.path.basename(it["doc"]))]
+        if len({c["v"] for c, _ in own}) == 1 and len(values) == 2:
+            right, of = own[0][0]["v"], own[0][0]["of"]      # and it knows how its own number is written
+            wrong = [pair for pair in cs if pair[0]["v"] != right]
+            push("clash", f"Two different amounts for {of}", f"{_money(right)} in {named(own)}. {_money(wrong[0][0]['v'])} in {named(wrong)}.",
+                 wrong + [pair for pair in cs if pair[0]["v"] == right], f"Correct the amount for {of} in {named(wrong)}: {_money(right)}, not {_money(wrong[0][0]['v'])}.")
+            continue
+        push("clash", f"Two different amounts for {of}", f"{_money(odd[0][0]['v'])} in {named(odd)}. {_money(rest[0][0]['v'])} in {named(rest)}.",
+             odd + rest, f"Check {of} itself, then correct the amount wherever it is wrong.")
 
-    # Someone or somewhere needed when not free
+    # Someone or somewhere needed when not free: one link for each of them, however many times they are needed
     aways = every("away")
+    wanted: dict[str, list] = {}
     for need, it in every("need"):
         hits = [(a, ait) for a, ait in aways if _who_key(a["who"]) == _who_key(need["who"]) and a["from"] <= need["to"] and need["from"] <= a["to"]]
-        if not hits:
-            continue
-        free = total = 0
-        day = date.fromisoformat(need["from"])
-        while day <= date.fromisoformat(need["to"]) and total < 400:
-            if day.weekday() < 5:
-                total += 1
-                free += not any(a["from"] <= day.isoformat() <= a["to"] for a, _ in hits)
-            day += timedelta(days=1)
-        spans = list(dict.fromkeys(f"{a['why'] or 'not free'} {_day_text(a['from'])} to {_day_text(a['to'])} ({_named(ait)})" for a, ait in hits))
-        push("clash", f"{need['who']} is not free when needed",
-             f"Needed {_day_text(need['from'])} to {_day_text(need['to'])}: {need['why'] or 'work is planned'} ({_named(it)}). But {', and '.join(spans[:4])}. "
-             f"That leaves {free} of {_days(total).replace('day', 'working day')}.",
-             [(need, it)] + hits, f"Re-plan around the days {need['who']} is not free, or find someone else" + (f": {need['why']}." if need["why"] else "."))
+        if hits:
+            wanted.setdefault(_who_key(need["who"]), []).append((need, it, hits))
+    for group in wanted.values():
+        needs = [(need, it) for need, it, _ in group]
+        hits = [pair for n, (_, _, found_) in enumerate(group) for pair in found_]
+        hits = [pair for n, pair in enumerate(hits) if not any(pair[0] is other for other, _ in hits[:n])]
+        who = max((need["who"] for need, _ in needs), key=len)       # the fullest form of the name
+
+        def left(need) -> str:
+            """How many of the days of one need are free: working days, or all of them when it is a weekend only."""
+            days, day = [], date.fromisoformat(need["from"])
+            while day <= date.fromisoformat(need["to"]) and len(days) < 400:
+                days.append(day)
+                day += timedelta(days=1)
+            working = [d for d in days if d.weekday() < 5]
+            counted = working or days
+            free = sum(not any(a["from"] <= d.isoformat() <= a["to"] for a, _ in hits) for d in counted)
+            return f"{free} of {_days(len(counted)).replace('day', 'working day' if working else 'day')}"
+
+        once = list(dict.fromkeys((need["from"], need["to"]) for need, _ in needs))
+        times = list(dict.fromkeys(f"{_span(need['from'], need['to'])}, {need['why'] or 'work is planned'} ({_named(it)})" + (f", {left(need)} free" if len(once) > 1 else "")
+                                   for need, it in needs))
+        spans = list(dict.fromkeys(f"{a['why'] or 'not free'}, {_span(a['from'], a['to'])} ({_named(ait)})" for a, ait in hits))
+        more = lambda lines: "; ".join(lines[:4]) + (f"; and {len(lines) - 4} more" if len(lines) > 4 else "")
+        why = needs[0][0]["why"] if len(times) == 1 else ""
+        push("clash", f"{who} is not free when needed",
+             f"Needed {more(times)}. Not free: {more(spans)}." + (f" That leaves {left(needs[0][0])}." if len(once) == 1 else ""),
+             needs + hits, f"Re-plan around the days {who} is not free, or find someone else" + (f": {why}." if why else "."))
 
     # An earliest date against a deadline for the same thing: the latest "earliest" and the first deadline bind
     binding: dict[str, list] = {}
@@ -506,10 +557,10 @@ def links(found: list[dict] | None = None, today: date | None = None) -> list[di
     # Something a document says is due that the tracker does not hold
     for c, it in every("due"):
         late = (today - date.fromisoformat(c["by"])).days
-        if late < -TIGHT_DAYS or _of_key(it, c["of"]).startswith(f"{it['number']}:"):
+        if late < -TIGHT_DAYS or late > STALE_DAYS or _of_key(it, c["of"]).startswith(f"{it['number']}:"):
             continue
         push("due", f"{c['of']} " + (f"is {_days(late)} overdue" if late > 0 else "is due today" if late == 0 else f"is due in {_days(-late)}"),
-             f"Due {_day_text(c['by'])}, from {_named(it)}. The tracker has no action for it.", [(c, it)], f"Add an action to the tracker: {c['of']}, due {c['by']}.")
+             f"Due {_day_text(c['by'])}, says {_named(it)}. The tracker has no action for it.", [(c, it)], f"Add an action to the tracker: {c['of']}, due {c['by']}.")
 
     # Documents nothing in the tracker cites
     for number in sorted({it["number"] for it in found}):
@@ -570,7 +621,7 @@ def _held(c: dict) -> str:
 
 def claim_lines(item: dict) -> list[tuple[str, str]]:
     """An item's facts, each as a label and a line, for a person to read."""
-    span = lambda c: f"{_day_text(c['from'])} to {_day_text(c['to'])}"
+    span = lambda c: _span(c["from"], c["to"])
     out = []
     for c in item["claims"]:
         k = c["k"]
@@ -591,7 +642,7 @@ def claim_lines(item: dict) -> list[tuple[str, str]]:
         elif k == "state":
             out.append(("Open action", f"{c['of']} {c['says']}" + _held(c) + f" (last moved {_day_text(c['as_of'])})"))
         elif k == "fact":
-            when = f" ({_day_text(c['on'])})" if c.get("on") else ""
+            when = f" ({_span(c['on'], c['to'])})" if c.get("on") and c.get("to") else f" ({_day_text(c['on'])})" if c.get("on") else ""
             out.append((c.get("label") or "Fact", (f"{c['about']}: {c['says']}" if c["says"] else c["about"]) + _held(c) + when))
     return out
 

@@ -340,7 +340,15 @@ class TheRecordsOwnFactsTests(ConnectionsCase):
                             "| 1 | Survey | Tomas Greer | 2026-12-22 | 2026-12-23 | |\n| 2 | Done already | Tomas Greer | 2026-11-01 | 2026-11-02 | 2026-11-02 |\n| 3 | No owner | | 2026-12-22 | 2026-12-23 | |\n")
         self.assertEqual(C._record_claims(agent.projects._facts(beta)),
                          [{"k": "need", "who": "Tomas Greer", "from": "2026-12-22", "to": "2026-12-23", "why": "step 1, Survey"},
-                          {"k": "fact", "about": "Step 3", "says": "No owner", "on": "2026-12-22", "by": "2026-12-23", "label": "Step"}])
+                          {"k": "fact", "about": "Step 3", "says": "No owner", "on": "2026-12-22", "to": "2026-12-23", "label": "Step"}])
+        self.assertEqual(C.claim_lines({"claims": C._record_claims(agent.projects._facts(beta))[1:]}), [("Step", "Step 3: No owner (22 to 23 Dec)")])
+
+    def test_a_schedule_without_step_numbers_gives_each_step_by_its_name(self):
+        beta = make_project(self.kept, "Beta", text="---\nproject: {name}\n---\n\n## Schedule\n| Start | Description | End |\n| --- | --- | --- |\n"
+                            "| 2026-10-19 | Quote Received | 2026-10-19 |\n| 2027-01-11 | Install Window | 2027-01-25 |\n")
+        facts = agent.projects._facts(beta)
+        self.assertEqual(C.claim_lines({"claims": C._record_claims(facts)}), [("Step", "Quote Received (19 Oct)"), ("Step", "Install Window (11 to 25 Jan 2027)")])
+        self.assertIn("Its schedule steps: Quote Received; Install Window", C._anchors(facts))      # the reading request is not told "step 2026-10-19"
 
 
 class LinkTests(ConnectionsCase):
@@ -359,10 +367,13 @@ class LinkTests(ConnectionsCase):
             ("due", "Answer on closet 2B power status is due today"),
             ("unlogged", "2 items in the folder are not in the tracker")])
         amounts, greer, award, behind, due, loose = found
-        self.assertEqual(amounts["why"], "$46,750.00 in the tracker (Alpha). $48,750.00 in RE: Funding Request (Alpha) and 1 more.")
+        # the quote goes by the number the amount is for, so it is the one believed, and the task says which way to correct
+        self.assertEqual(amounts["why"], "$48,750.00 in Quotation PRC-2026-0417, Alpha. $46,750.00 in the Alpha tracker.")
+        self.assertEqual(amounts["task"], "Correct the amount for PRC-2026-0417 in the Alpha tracker: $48,750.00, not $46,750.00.")
         self.assertEqual([it["doc"] for it in amounts["items"]], ["", "01_Docs/funding.txt", "01_Docs/quote.txt"])
         self.assertIn("That leaves 10 of 20 working days.", greer["why"])
-        self.assertIn("The earliest it can happen is 18 Dec: funds by 11 Dec, then 5 working days (RE: Funding Request (Alpha)). The latest is 18 Dec: the quote expires", award["why"])
+        self.assertIn("The earliest it can happen is 18 Dec: funds by 11 Dec, then 5 working days (RE: Funding Request, Alpha). The latest is 18 Dec: the quote expires", award["why"])
+        self.assertEqual(len({link["key"] for link in found}), len(found))
         self.assertIn("on 5 Nov. Since then: 3 Dec, needs a work request signed by the facility manager", behind["why"])
         self.assertEqual(due["task"], "Add an action to the tracker: Answer on closet 2B power status, due 2026-12-04.")
         self.assertEqual([it["doc"] for it in loose["items"]], ["phone note.txt", "vendor question.txt"])
@@ -375,8 +386,11 @@ class LinkTests(ConnectionsCase):
         C.read_new(self.alpha)
         link = next(link for link in C.links(today=TODAY) if "step 1, Pull cable" in link["why"])
         self.assertEqual((link["title"], link["projects"]), ("Mr. Greer is not free when needed", ["Alpha", "Beta"]))
-        self.assertIn("That leaves 0 of 4 working days.", link["why"])
-        self.assertEqual(link["items"][0]["folder"], beta)
+        # one link for the person, with each time he is needed and how much of it is free
+        self.assertEqual(sum(link["title"] == "Mr. Greer is not free when needed" for link in C.links(today=TODAY)), 1)
+        self.assertIn("28 to 31 Dec, step 1, Pull cable (the Beta tracker), 0 of 4 working days free", link["why"])
+        self.assertIn("(Phone call with Mr. Greer, Alpha), 10 of 20 working days free", link["why"])
+        self.assertIn(beta, [it["folder"] for it in link["items"]])
 
     def item(self, number, *claims, ids=(), doc="a.txt", loose=False):
         return {"project": f"P{number}", "number": number, "folder": f"/p{number}", "doc": doc, "title": doc, "date": "2026-12-01", "loose": loose,
@@ -396,6 +410,17 @@ class LinkTests(ConnectionsCase):
         self.assertEqual(len(self.titles([self.item(1, need("Ann Leeds", "2026-12-07", "2026-12-08")), self.item(2, away("Dr. Leeds", "2026-12-08", "2026-12-08"))])), 1)
         self.assertEqual(self.titles([self.item(1, need("Room 204", "2026-12-07", "2026-12-08")), self.item(2, away("room 204", "2026-12-01", "2026-12-07"))]),
                          [("clash", "Room 204 is not free when needed")])
+        # one person under two forms of the name, needed twice on the same days: one link, and each link its own key
+        twice = [self.item(1, need("SSgt Holt", "2026-12-07", "2026-12-08"), doc=""), self.item(1, need("Wes Holt", "2026-12-07", "2026-12-08"), doc="b.txt"),
+                 self.item(1, away("Wes Holt", "2026-12-08", "2026-12-08"), doc="c.txt")]
+        (link,) = C.links(twice, TODAY)
+        self.assertEqual((link["title"], len(link["claims"])), ("SSgt Holt is not free when needed", 3))
+        self.assertIn("That leaves 1 of 2 working days.", link["why"])
+        weekend = C.links([self.item(1, need("Ann Leeds", "2026-12-05", "2026-12-06"), away("Ann Leeds", "2026-12-01", "2026-12-31"))], TODAY)[0]
+        self.assertIn("That leaves 0 of 2 days.", weekend["why"])          # needed on a Saturday and Sunday: those are the days counted
+        same = [self.item(1, amount("PO 4471", 10), amount("PO 4471", 12)), self.item(1, amount("PO 4471", 10), amount("PO 4471", 12))]
+        keys = [link["key"] for link in C.links(same + [self.item(1, amount("po 4471", 13))], TODAY)]
+        self.assertEqual(len(keys), len(set(keys)))
         early = lambda of, on: {"k": "earliest", "of": of, "on": on, "why": ""}
         dead = lambda of, by: {"k": "deadline", "of": of, "by": by, "why": ""}
         for on, want in (("2026-12-20", [("clash", "The award comes 2 days too late")]), ("2026-12-18", [("tight", "No spare days for the award")]),
@@ -406,6 +431,11 @@ class LinkTests(ConnectionsCase):
         self.assertEqual(self.titles([self.item(1, due("Reply to the vendor", "2026-12-07"))]), [("due", "Reply to the vendor is due in 3 days")])
         self.assertEqual(self.titles([self.item(1, due("Reply to the vendor", "2026-11-30"))]), [("due", "Reply to the vendor is 4 days overdue")])
         self.assertEqual(self.titles([self.item(1, due("A-07", "2026-11-30"), ids=["a-07"])]), [])           # the tracker holds it: Today says it is late
+        self.assertEqual(self.titles([self.item(1, due("Site survey", "2026-09-25"))]), [])                  # months ago: dealt with long since, not "70 days overdue"
+        # a step by its number is that project's step: two projects' "step 6" are not one event
+        six = lambda number, *claims, doc="a.txt": self.item(number, *claims, ids=["step 6"], doc=doc)
+        self.assertEqual(self.titles([six(1, early("step 6", "2026-12-20")), six(2, dead("Step 6", "2026-12-10"))]), [])
+        self.assertEqual(self.titles([six(1, early("step 6", "2026-12-20")), six(1, dead("Step 6", "2026-12-10"), doc="b.txt")]), [("clash", "Step 6 comes 10 days too late")])
         many = [early("the award", "2026-12-10"), early("the award", "2026-12-18"), dead("the award", "2026-12-18"), dead("the award", "2026-12-30")]
         self.assertEqual(self.titles([self.item(1, *many)]), [("tight", "No spare days for the award")])      # one link: the latest start against the first deadline
 
