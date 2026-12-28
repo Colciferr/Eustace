@@ -9,7 +9,7 @@ import os
 import re
 
 import eustace.agent.filing  # noqa: F401  (the module before this one: see eustace/__init__.py)
-from eustace import agent, security, toolset
+from eustace import agent, core, security, toolset
 
 # =====================================================================
 # CONNECTIONS
@@ -195,11 +195,13 @@ STOPPED = [False]            # whether the last read_new was stopped by the user
 FAILED: list[tuple[str, str]] = []      # (document, why) for what the last reading could not take in, for a screen to say; emptied when a reading starts
 
 
-def read_new(folder: str, progress=lambda done, total, doc: None, most: int = MAX_READ, fresh: bool = True) -> tuple[int, list[tuple[str, str]], int]:
+def read_new(folder: str, progress=lambda done, total, doc: None, most: int = MAX_READ, fresh: bool = True, only=None, ask: bool = True) -> tuple[int, list[tuple[str, str]], int]:
     """Reads the project's unread documents (`most` at most), keeping each one's facts as soon as it is read.
     Returns (how many were read, the ones that could not be with why, how many are left for another time).
     A stop by the user ends it with what was read so far kept, and STOPPED says so to whoever reads several
-    projects in a row. `fresh` false adds to FAILED and leaves what an earlier project put there."""
+    projects in a row. `fresh` false adds to FAILED and leaves what an earlier project put there. `only` keeps it
+    to those documents. `ask` false never puts a question to the user: where one would be due (saved emails in
+    dev mode) those documents wait for /connections read."""
     STOPPED[0] = False
     if fresh:
         FAILED.clear()
@@ -209,8 +211,8 @@ def read_new(folder: str, progress=lambda done, total, doc: None, most: int = MA
     target, err = security.paths._guard_write(_facts_path(folder))
     if err or not security.guard._is_under(target, os.path.realpath(folder)):
         return 0, [("", err or "the facts file is a link out of the folder")], 0
-    waiting = unread(folder, facts["tracker"])
-    if any(d.lower().endswith(".msg") for d in waiting) and toolset.outlook._dev_mode_gate("the contents of this folder's saved emails"):
+    waiting = [d for d in unread(folder, facts["tracker"]) if only is None or d in only]
+    if any(d.lower().endswith(".msg") for d in waiting) and ((core.env.DEV_MODE and not ask) or toolset.outlook._dev_mode_gate("the contents of this folder's saved emails")):
         waiting = [d for d in waiting if not d.lower().endswith(".msg")]
     present = set(documents(folder, facts["tracker"]))
     kept = {d: v for d, v in _kept(folder).items() if d in present}       # a document that is gone takes its facts with it
@@ -230,6 +232,66 @@ def read_new(folder: str, progress=lambda done, total, doc: None, most: int = MA
     except KeyboardInterrupt:
         STOPPED[0] = True
     return done, failed, max(0, len(waiting) - most)
+
+
+# ---- facts picked up as Eustace works ------------------------------------------------------------------
+#
+# A project document that a request read with read_file has its facts kept when the request ends, the same way
+# /connections read would have: one plain request each, AUTO_MOST a request at most, the rest the next time.
+# Nothing is asked and nothing is read that the request did not read itself. config.json "connections_auto":
+# false turns it off; -p never does it.
+
+AUTO_KEY = "connections_auto"
+AUTO_MOST = 5                # documents whose facts are kept after one request
+_SEEN: list[tuple[str, str]] = []      # (project folder, document) the conversation read and whose facts are not kept yet
+
+
+def saw(fn_name: str, fn_args: dict, result: str) -> None:
+    """Called after each tool call: remembers a project's document that read_file just read. Never raises."""
+    try:
+        if fn_name != "read_file" or str(result).startswith(("Error", "Security Error", "Operation aborted")):
+            return
+        target = security.paths._resolve_model_path(str(fn_args.get("path") or ""))[0]
+        folder = agent.projects.project_of(os.path.dirname(target)) if target else ""
+        if not folder or not agent.projects.record_of(folder):
+            return
+        doc = os.path.relpath(target, os.path.realpath(folder)).replace(os.sep, "/")
+        if (folder, doc) not in _SEEN:
+            _SEEN.append((folder, doc))
+    except Exception:
+        pass
+
+
+def pick_up(status=lambda text: None) -> int:
+    """Called when a request ends with its answer given: keeps the facts of the documents saw() remembered
+    that are still unread, and returns how many it kept. A stop by the user drops the rest. Never raises."""
+    todo, _SEEN[:] = list(_SEEN), []
+    done = 0
+    try:
+        if not todo or core.env.HEADLESS or core.config._read_config().get(AUTO_KEY) is False:
+            return 0
+        left = AUTO_MOST
+        for folder in dict.fromkeys(f for f, _ in todo):
+            only = {d for f, d in todo if f == folder}
+            tracker = agent.projects._facts(folder)
+            only &= set(unread(folder, tracker["tracker"])) if isinstance(tracker, dict) else set()
+            if not only:
+                continue
+            if left <= 0:
+                _SEEN.extend((folder, d) for d in sorted(only))       # for the next request's end
+                continue
+            step = lambda n, total, doc: status(f"Noting the facts in {os.path.basename(doc)} for Connections... (ESC skips)")
+            got, bad, more = read_new(folder, step, most=left, only=only, ask=False)
+            done, left = done + got, left - got - sum(bool(doc) for doc, _ in bad)
+            if STOPPED[0]:
+                _SEEN.clear()
+                break
+            if more:
+                kept = _kept(folder)
+                _SEEN.extend((folder, d) for d in sorted(only) if d not in kept or kept[d].get("read") != READ_VERSION)
+    except Exception:
+        pass
+    return done
 
 
 # ---- the facts as items, the record's own included ----------------------------------------------------

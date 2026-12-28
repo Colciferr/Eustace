@@ -7,8 +7,10 @@ import os
 import types
 import unittest
 
-from _harness import output, owner, text, typed
-from eustace import agent, toolset, ui
+from unittest import mock
+
+from _harness import ScriptedClient, call, output, owner, text, typed
+from eustace import agent, core, toolset, ui
 from test_projects import Case, keep_in, make_project, new_state, put, read
 
 C = agent.connections
@@ -227,6 +229,83 @@ class ReadingTests(ConnectionsCase):
         for n in range(C.MAX_READ + 3):
             put(os.path.join(self.alpha, "01_Docs", f"note {n:02d}.txt"), f"words {n}")
         self.assertEqual(C.read_new(self.alpha), (C.MAX_READ, [], 3))
+
+
+class PickedUpWhileWorkingTests(ConnectionsCase):
+    """A project document a request reads with read_file has its facts kept when the request ends."""
+
+    def setUp(self):
+        super().setUp()
+        C._SEEN.clear()
+        self.addCleanup(C._SEEN.clear)
+        self.documents()
+        os.chdir(self.alpha)
+
+    def turn(self, *rounds):
+        """One request: the conversation's answers come from `rounds`, a reading request's from the fake model."""
+        talk, reads = ScriptedClient(*rounds), self.model
+
+        def create(**kwargs):
+            reading = kwargs["messages"][0]["content"].startswith(C.READ_REQUEST)
+            return (reads if reading else talk).chat.completions.create(**kwargs)
+        owner("client").client = types.SimpleNamespace(chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create)))
+        messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "what does the note say"}]
+        agent.loop.run_agent_turn(messages)
+        return messages
+
+    def read(self, path, id="r1"):
+        return [call("read_file", json.dumps({"path": path}), id=id)]
+
+    def test_the_documents_a_request_read_have_their_facts_kept_when_it_ends(self):
+        self.turn(self.read("phone note.txt"), self.read(os.path.join(self.alpha, "01_Docs", "quote.txt"), "r2"), [text("It says he is away.")])
+        self.assertEqual(sorted(self.kept_facts()), ["01_Docs/quote.txt", "phone note.txt"])
+        self.assertEqual(len(self.model.requests), 2)                                    # one plain request each, and only for what was read
+        self.assertNotIn("tools", self.model.requests[0])
+        self.assertIn("Kept the facts of 2 documents for Connections.", output())
+        self.assertEqual(sorted(C.unread(self.alpha)), ["01_Docs/funding.txt", "vendor question.txt"])
+        self.assertIn("Tomas Greer, 21 Dec to 1 Jan 2027: on leave", [C.claim_lines(card)[0][1] for card in C.facts()])
+        self.turn(self.read("phone note.txt"), [text("Same as before.")])
+        self.assertEqual(len(self.model.requests), 2)                                    # already on record: nothing is spent
+
+    def test_what_is_no_project_document_is_left_alone(self):
+        put(os.path.join(self.ws, "elsewhere.txt"), "not in a project")
+        put(os.path.join(self.alpha, "data.bin"), "no kind the check reads")
+        self.turn(self.read(os.path.join(self.ws, "elsewhere.txt")), self.read("PROJECT.md", "r2"), self.read("missing.txt", "r3"), self.read("data.bin", "r4"), [text("done")])
+        self.assertEqual(self.model.requests, [])
+        self.assertFalse(os.path.exists(os.path.join(self.alpha, P.PF_FACTS)))
+
+    def test_it_can_be_switched_off_and_a_request_with_no_window_never_does_it(self):
+        core.config._update_config(connections_auto=False)
+        self.turn(self.read("phone note.txt"), [text("done")])
+        self.assertEqual((self.model.requests, C._SEEN), ([], []))
+        core.config._update_config(connections_auto=True)
+        with mock.patch.object(core.env, "HEADLESS", True):
+            self.turn(self.read("phone note.txt"), [text("done")])
+        self.assertEqual(self.model.requests, [])
+
+    def test_no_more_than_a_few_after_one_request_and_the_rest_after_the_next(self):
+        with mock.patch.object(C, "AUTO_MOST", 1):
+            self.turn(self.read("phone note.txt"), self.read("vendor question.txt", "r2"), [text("done")])
+            self.assertEqual((len(self.model.requests), C._SEEN), (1, [(self.alpha, "vendor question.txt")]))
+            self.turn([text("nothing read this time")])
+        self.assertEqual((len(self.model.requests), C._SEEN, sorted(self.kept_facts())), (2, [], ["phone note.txt", "vendor question.txt"]))
+
+    def test_a_stop_or_a_failing_service_ends_the_request_as_usual(self):
+        self.model.answers["phone note.txt"] = KeyboardInterrupt()
+        messages = self.turn(self.read("phone note.txt"), self.read("vendor question.txt", "r2"), [text("The answer.")])
+        self.assertEqual(messages[-1]["content"], "The answer.")
+        self.assertEqual((len(self.model.requests), C._SEEN), (1, []))                   # a stop drops the rest
+        self.model.answers["phone note.txt"] = RuntimeError("the service is down")
+        messages = self.turn(self.read("phone note.txt"), [text("Still answered.")])
+        self.assertEqual(messages[-1]["content"], "Still answered.")
+        self.assertNotIn("Kept the facts", output().split("Still answered.")[-1])
+
+    def test_a_request_that_was_stopped_keeps_nothing(self):
+        C.saw("read_file", {"path": "phone note.txt"}, "the words")
+        C.saw("read_file", {"path": "vendor question.txt"}, "Error: could not be read")
+        C.saw("update_excel", {"path": "phone note.txt"}, "ok")
+        self.assertEqual(C._SEEN, [(self.alpha, "phone note.txt")])
+        self.assertEqual(self.model.requests, [])                                        # remembering costs nothing; only a finished request reads
 
 
 class TheRecordsOwnFactsTests(ConnectionsCase):
