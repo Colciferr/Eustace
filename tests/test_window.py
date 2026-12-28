@@ -442,6 +442,9 @@ class HomeTests(WindowCase):
             late = home["today"]["overdue"]
             self.assertTrue(late and all(item["number"] == 1 for item in late))
             self.assertTrue(home["greeting"])
+            ahead = home["ahead"]                                        # the charts: the next days, and each project's schedule
+            self.assertEqual((ahead["days"][0]["date"], len(ahead["days"])), ("2026-12-07", wv.agent.board.AHEAD_DAYS))
+            self.assertTrue(all(plan["number"] == 1 and plan["steps"] for plan in ahead["plans"]))
             status, project = self.get(view, "project/1")
             self.assertEqual((status, project["name"], project["folder"], project["set_up"]), (200, rows[0]["name"], folder, True))
             self.assertEqual(len(project["digest"]["actions"]), rows[0]["open"])
@@ -453,6 +456,41 @@ class HomeTests(WindowCase):
             page.post("send", {"text": "/exit"})
             self.ended()
 
+    def test_a_saved_rule_is_said_in_words(self):
+        home = os.path.expanduser("~")
+        said = lambda rule: (lambda r: (r["valid"], r["kind"], r["what"], r["target"], r["under"]))(wv.rule_data(1, rule))
+        self.assertEqual(said(f"read({home}/Reference/**)"), (True, "folder", "Read files", "Reference", True))
+        self.assertEqual(said(f"update_tracker_row({home}/Work/Projects/**)"),
+                         (True, "folder", "Update rows of trackers", "~" + os.sep + os.path.join("Work", "Projects"), True))
+        self.assertEqual(said("write_file(./notes.txt)"), (True, "file", "Save files", os.path.join(".", "notes.txt"), False))   # shown the way this PC writes a path
+        self.assertEqual(said("run_powershell(git status)"), (True, "command", "This command", "git status", False))
+        self.assertEqual(said("run_powershell(python *)"), (True, "command", "Commands that start with", "python", True))
+        self.assertEqual(said("some_new_tool(C:/x/**)"), (True, "other", "", "some_new_tool(C:/x/**)", False))   # no words for it: the rule itself
+        self.assertEqual(said("always yes"), (False, "", "", "", False))
+        self.assertEqual(wv.rule_data(3, "read(C:/a\x1b[2J/**)")["rule"], security.paths._visible_controls("read(C:/a\x1b[2J/**)"))
+        with open(os.path.join(os.path.dirname(__file__), "tools_schema.json"), encoding="utf-8") as f:
+            writers = {t["function"]["name"] for t in json.load(f)}
+        self.assertLessEqual(set(wv.RULE_WORDS) - {"read"}, writers)      # every tool it has words for is a tool
+
+    def test_what_is_asked_about_follows_the_mode(self):
+        perms = security.permissions
+        asked = lambda: {row["what"]: (row["asks"], row["rules"]) for row in wv.asks_data()}
+        with mock.patch.object(perms, "PERMISSION_MODE", "default"), mock.patch.object(perms, "ELEVATED", False):
+            now = asked()
+            self.assertEqual(now["Read files in the folder it is working in"], (False, False))
+            self.assertEqual(now["Save or change files"], (True, True))           # a saved rule can cover it
+            self.assertEqual(now["Run any other command"], (True, False))
+            self.assertEqual(sum(asks for asks, _ in now.values()), len(now) - 1)
+        with mock.patch.object(perms, "PERMISSION_MODE", "auto"), mock.patch.object(perms, "ELEVATED", False):
+            now = asked()
+            self.assertEqual([what for what, (asks, _) in now.items() if not asks],
+                             ["Read files in the folder it is working in", "Read files in other folders", "Save or change files", "Run commands that only look things up"])
+            self.assertEqual(now["Read email and the calendar, write draft emails"], (True, False))
+        with mock.patch.object(perms, "PERMISSION_MODE", "auto"), mock.patch.object(perms, "ELEVATED", True):
+            self.assertEqual(sum(asks for asks, _ in asked().values()), len(wv.ASKED_ABOUT) - 1)    # as Administrator nothing is automatic
+        for _, kind in wv.ASKED_ABOUT:                                     # each kind it names is one the permissions know
+            self.assertTrue(not kind or kind in perms.AUTO_KINDS | perms.NEVER_AUTOMATIC_KINDS, kind)
+
     def test_settings_are_read_here_and_changed_only_by_typed_commands(self):
         with sandbox(client=ScriptedClient(), approval=RecordingApproval()):
             core.config._update_config(allow=["shell(git status)", "not a rule <b>"])
@@ -461,7 +499,8 @@ class HomeTests(WindowCase):
             self.assertEqual(page.state["start"], "talk")                # no projects: Eustace opens on the conversation
             status, got = self.get(view, "settings")
             self.assertEqual((status, got["version"], got["model"]), (200, core.base.VERSION, core.models.MODEL))
-            self.assertEqual(got["rules"], [{"n": 1, "rule": "shell(git status)", "valid": True}, {"n": 2, "rule": "not a rule <b>", "valid": False}])
+            self.assertEqual([(r["n"], r["rule"], r["valid"], r["kind"]) for r in got["rules"]],
+                             [(1, "shell(git status)", True, "other"), (2, "not a rule <b>", False, "")])
             self.assertEqual((got["auto"], got["view"]), (False, "textual"))    # the tests name the view in the terminal (tests/_harness.py)
             self.assertEqual(self.get(view, "settings/x")[0], 404)
             self.assertEqual(page.post("settings", {"model": "x"}), 400)       # nothing is changed by an address
@@ -469,7 +508,7 @@ class HomeTests(WindowCase):
             self.ended()
             self.assertIn([core.models.MODEL, got["models"][[m[0] for m in got["models"]].index(core.models.MODEL)][1]], got["models"])
         script = wv.PAGE.split("function drawSettings")[1].split("// ---- help:")[0]
-        for command in ('"/auto"', '"/permissions remove " + rule.n', '"/key"', '"/update"', '"/animation"', '"/tips"', '"/project folder choose"'):
+        for command in ('"/auto " + (on ? "on" : "off")', '"/permissions remove " + rule.n', '"/key"', '"/update"', '"/animation"', '"/tips"', '"/project folder choose"'):
             self.assertIn(command, script)
         self.assertNotIn("innerHTML", script)
         for gone in ("/cost", "What this session used", "Where Eustace opens", "d.config", "themeSwitch", "Commands and keys"):
