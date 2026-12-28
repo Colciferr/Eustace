@@ -315,6 +315,8 @@ class AheadTests(BoardCase):
         later = DAY + dt.timedelta(days=2)
         found = agent.board.ahead(later)
         self.assertEqual([(d["mine"], d["others"]) for d in found["days"]], [(0, 0)] * agent.board.AHEAD_DAYS)   # what is due there now is not known
+        self.assertEqual((found["overdue"], any(d["items"] for d in found["days"])), ({"mine": 0, "others": 0}, False))
+        self.assertTrue(before["overdue"]["others"])
         (plan,) = found["plans"]
         self.assertEqual((plan["number"], plan["name"], plan["as_of"], len(plan["steps"])), (0, "Zulu", DAY, 4))
         self.assertEqual(plan["folder"], agent.board.board(later)["rows"][0]["folder"])       # how the page finds the row it belongs to
@@ -324,6 +326,55 @@ class AheadTests(BoardCase):
         keep_in()
         found = agent.board.ahead(DAY, days=3)
         self.assertEqual(([(d["mine"], d["others"]) for d in found["days"]], found["plans"]), ([(0, 0)] * 3, []))
+        self.assertEqual((found["overdue"], [d["items"] for d in found["days"]]), ({"mine": 0, "others": 0}, [[]] * 3))
+
+    @staticmethod
+    def rows(items):
+        """The rows the page makes of a list (its merged()): an action and the step of the same words due the same day are one row."""
+        seen, out = {}, []
+        for item in items:
+            key = (item["number"], item["task"].strip().lower(), item["date"])
+            if key in seen and seen[key] != item["kind"]:
+                continue
+            seen.setdefault(key, item["kind"])
+            out.append(item)
+        return out
+
+    def test_what_is_overdue_is_counted_as_the_overdue_list_shows_it(self):
+        self.busy()
+        make_project(self.kept, "Bravo", text="---\nproject: {name}\n---\n\n## Action Tracker\n| ID | Task | Action Owner | POC | Suspense | Status | Opened |\n"
+                     "| --- | --- | --- | --- | --- | --- | --- |\n| B-01 | Pour the pad | Me | | 2026-12-01 | Open | 2026-11-01 |\n"
+                     "| B-02 | Chase the permit | Me | | 2026-12-03 | Open | 2026-11-01 |\n| B-03 | Chase the permit | City | C. Lee | 2026-12-03 | Open | 2026-11-01 |\n"
+                     "| B-04 | Old and closed | Me | | 2026-11-01 | Closed | 2026-10-01 |\n\n"
+                     "## Schedule\n| Step | Name | Owner | Start | End | Done |\n| --- | --- | --- | --- | --- | --- |\n| 1 | pour the pad | Vendor | 2026-11-20 | 2026-12-01 | No |\n"
+                     "| 2 | Pour the pad | Vendor | 2026-11-20 | 2026-12-02 | No |\n| 3 | Finished long ago | Vendor | 2026-11-01 | 2026-11-05 | Yes |\n")
+        found, late = agent.board.ahead(DAY), agent.board.today(DAY, meetings=False)["overdue"]
+        # Alpha: A-01 (the vendor's) and step 2. Bravo: B-01 with step 1, which is the same work that day, B-02, B-03 (the city's), and step 2, which ended a day later
+        self.assertEqual(found["overdue"], {"mine": 2, "others": 4})
+        rows = self.rows(late)
+        self.assertEqual((len(late), len(rows)), (7, 6))
+        self.assertEqual(found["overdue"], {"mine": sum(bool(r["mine"]) for r in rows), "others": sum(not r["mine"] for r in rows)})
+        self.assertFalse(any(i["date"] < DAY for d in found["days"] for i in d["items"]))     # what is late is in no day's column
+
+    def test_each_day_holds_the_things_its_column_counts(self):
+        make_project(self.kept, "Alpha", text="---\nproject: {name}\n---\n\n## Action Tracker\n| ID | Task | Action Owner | POC | Suspense | Status | Opened |\n"
+                     "| --- | --- | --- | --- | --- | --- | --- |\n| A-01 | Install | Me | | 2026-12-12 | Open | 2026-12-01 |\n"
+                     "| A-02 | Sign off | Vendor | J. Doe | 2026-12-18 | Open | 2026-12-01 |\n| A-03 | Today's thing | Me | | 2026-12-07 | Open | 2026-12-01 |\n\n"
+                     "## Schedule\n| Step | Name | Owner | Start | End | Done |\n| --- | --- | --- | --- | --- | --- |\n| 1 | install | Vendor | 2026-12-05 | 2026-12-12 | No |\n"
+                     "| 2 | Hand over | Vendor | | 2026-12-12 | No |\n")
+        found, lists = agent.board.ahead(DAY), agent.board.today(DAY, meetings=False)
+        days = {d["date"].day: d for d in found["days"]}
+        for d in found["days"]:
+            self.assertEqual(len(self.rows(d["items"])), d["mine"] + d["others"], d["date"])
+            self.assertTrue(all(i["date"] == d["date"] and i["days"] == (d["date"] - DAY).days for i in d["items"]))
+        # both of a pair are there, the action first, as on Today's lists: the page makes one row of them with both numbers
+        self.assertEqual([(i["code"], i["kind"], i["mine"], i["who"]) for i in days[12]["items"]],
+                         [("A-01", "action", True, "Me"), ("Step 1", "step", False, "Vendor"), ("Step 2", "step", False, "Vendor")])
+        self.assertEqual((days[12]["mine"], days[12]["others"]), (1, 1))
+        self.assertEqual(days[7]["items"], lists["due_today"])                           # made as Today's lists make theirs
+        self.assertEqual(days[12]["items"], lists["week"])
+        self.assertEqual([i["what"] for i in days[18]["items"]], ["A-02 Sign off"])      # a day past the week's list has its things too
+        json.dumps(found, default=str)
 
 
 class BoardTests(BoardCase):

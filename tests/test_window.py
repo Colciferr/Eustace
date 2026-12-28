@@ -445,6 +445,8 @@ class HomeTests(WindowCase):
             ahead = home["ahead"]                                        # the charts: the next days, and each project's schedule
             self.assertEqual((ahead["days"][0]["date"], len(ahead["days"])), ("2026-12-07", wv.agent.board.AHEAD_DAYS))
             self.assertTrue(all(plan["number"] == 1 and plan["steps"] for plan in ahead["plans"]))
+            self.assertEqual(sum(ahead["overdue"].values()), len(late))    # the Overdue column of that chart, and its tile, hold the same things
+            self.assertTrue(all(len(d["items"]) >= d["mine"] + d["others"] and all(i["date"] == d["date"] for i in d["items"]) for d in ahead["days"]))
             status, project = self.get(view, "project/1")
             self.assertEqual((status, project["name"], project["folder"], project["set_up"]), (200, rows[0]["name"], folder, True))
             self.assertEqual(len(project["digest"]["actions"]), rows[0]["open"])
@@ -471,6 +473,27 @@ class HomeTests(WindowCase):
                      '"Nothing new falls due in the next "', '"Other people\\u2019s"', 't.setAttribute("aria-pressed", String(name === shown))', '.title = p.name'):
             self.assertIn(said, home)
         self.assertNotIn('"Waiting on others")); h.appendChild(keys)', home)      # the key of the column chart is not named as the tab that means long waits
+        # what is overdue has a column before the days, set apart from them, counted by agent.board.ahead as the Overdue list's rows are
+        for said in ('const late = ahead.overdue || {mine: 0, others: 0};', 'Math.max(1, late.mine + late.others, ...ahead.days.map(d => d.mine + d.others))',
+                     'column(late, "Overdue", "Nothing is overdue", "overdue", null); cols.firstChild.classList.add("was");', 'names.appendChild(el("div", "was", "Overdue"));',
+                     '"Overdue, and due in the next "'):
+            self.assertIn(said, home)
+        self.assertIn(".col14.was,.days14 div.was{margin-right:18px}", page)
+        self.assertIn("border-bottom:1px solid var(--line);border-radius:0;padding:0;background:none}", page)     # the base line is each column's, so it breaks at that gap
+        # a column with something in it is a button (so the keyboard reaches it, and Enter and Space press it) that says what it holds; an empty one is not
+        for said in ('col = el(total ? "button" : "div", "col14" + (on ? " on" : ""))', 'col.dataset.tip = title + "\\n" + (total ? split + "\\nClick to list "',
+                     'if (total) { col.dataset.day = press; if (on != null) col.setAttribute("aria-pressed", String(on)); col.setAttribute("aria-label", title + ": " + total',
+                     'cols.setAttribute("role", "group");'):
+            self.assertIn(said, home)
+        self.assertNotIn('cols.setAttribute("role", "img")', home)                # buttons inside a picture would not be read out
+        self.assertIn("button.col14:focus-visible{outline-offset:-2px}", page)
+        # pressing a day shows its things alone in the card of lists, says so, and gives the way back; Overdue opens the Overdue list; a tab or tile is a way back too
+        for said in ('const one = dueDay && ahead.days.find(d => d.date === dueDay), shown = one ? "" : dueShown(lists);', '"Showing what is due " + (dueDay === TODAY ? "today" : "on " + day(dueDay))',
+                     'el("button", "", "Back to the lists"); back.dataset.day = "";', 'const items = one ? merged(one.items) : lists[shown]',
+                     'if (dueDay && !data.ahead.days.some(d => d.date === dueDay && d.mine + d.others)) dueDay = "";'):
+            self.assertIn(said, home)
+        for said in ('if (of === "overdue") { dueTab = "overdue"; dueDay = ""; } else dueDay = of === dueDay ? "" : of;', 'if (due) { dueTab = due.dataset.due; dueDay = "";'):
+            self.assertIn(said, page)
         # "To come" is a hollow bar, in the key too; the button of a row stays in the name column, off the bars
         self.assertIn(".bar.planned{background:var(--panel);border:1.5px solid var(--blue);box-sizing:border-box}", page)
         self.assertIn(".key i.hollow{background:none;border:1.5px solid var(--c);box-sizing:border-box}", page)

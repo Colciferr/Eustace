@@ -205,6 +205,13 @@ def meetings_today() -> list[str] | None:
         return None
 
 
+def _item(p: dict, what, who, mine, when, days, kind, code="", task="") -> dict:
+    """One thing that is due, as Today's lists and the chart of the coming days name it. "code" and "task" are the
+    two halves of "what": an action's number or a step's, and what is to be done."""
+    return {"project": p["name"], "number": p["number"], "folder": p["folder"], "what": what, "code": code, "task": task or what,
+            "who": who, "mine": mine, "date": when, "days": days, "kind": kind}
+
+
 def today(day: date | None = None, meetings: bool = True) -> dict:
     """What needs the user today, across all their projects. Lists of items, each naming its project (name,
     number, folder), what it is, whose move it is and its day: "overdue" (most days first), "due_today",
@@ -226,10 +233,8 @@ def today(day: date | None = None, meetings: bool = True) -> dict:
         if d.get("error"):
             out["problems"].append((p["name"], d["error"]))
             continue
-        def item(what, who, mine, when, days, kind, code="", task=""):
-            # "code" and "task" are the two halves of "what": an action's number or a step's, and what is to be done
-            return {"project": p["name"], "number": p["number"], "folder": p["folder"], "what": what, "code": code, "task": task or what,
-                    "who": who, "mine": mine, "date": when, "days": days, "kind": kind}
+        def item(*said):
+            return _item(p, *said)
 
         for a in d["actions"]:
             what, due = f"{a['id']} {a['task']}".strip(), _day(a["due"])
@@ -261,15 +266,20 @@ def today(day: date | None = None, meetings: bool = True) -> dict:
 
 def ahead(day: date | None = None, days: int = AHEAD_DAYS) -> dict:
     """What a chart of the coming days is drawn from: {"days": one entry for each of the next `days` days, today
-    first, with how many things are due that day that are the user's ("mine") and someone else's ("others"),
+    first, with how many things are due that day that are the user's ("mine") and someone else's ("others") and
+    the things themselves ("items", made as Today's lists make theirs, so the day's list can be shown),
+    "overdue": how many things are already late, split the same way (the things themselves are Today's "overdue"),
     "plans": one entry per project that has a schedule, with its board number, name and steps (number, name,
     owner, first and last day, whether it is done, how many days late, state)}. An action and the schedule step
     of the same name that fall due on the same day count once, as on Today's lists; a task that comes round again
-    on another day, or two actions with the same words, count each time. A project whose folder cannot be reached
-    now adds nothing to the days (what is due there is not known), but its last-seen schedule is in "plans", with
+    on another day, or two actions with the same words, count each time. "items" holds both of such a pair, the
+    action first: the page shows them as one row, as it does on Today's lists, so a day's rows are as many as its
+    count. What is late is counted the same way, so "overdue" adds up to the rows of Today's "overdue" list. A
+    project whose folder cannot be reached now adds nothing to the days or to "overdue" (what is due there is not known), but its last-seen schedule is in "plans", with
     "as_of", the day it is from, and number 0: "folder" tells such plans apart."""
     day = day or toolset.project._pf_today()
-    counts = {day + timedelta(days=n): {"mine": 0, "others": 0} for n in range(days)}
+    counts = {day + timedelta(days=n): {"mine": 0, "others": 0, "items": []} for n in range(days)}
+    late = {"mine": 0, "others": 0}
     plans = []
     for p in digests(day)[0]:
         d = p["digest"]
@@ -278,18 +288,28 @@ def ahead(day: date | None = None, days: int = AHEAD_DAYS) -> dict:
         acted = set()                    # (the words, the day) of each action counted: a step of that name due that day is the same work
         for a in [] if p["as_of"] else d["actions"]:
             when = _day(a["due"])
-            if when in counts:
+            if a["overdue"] or when in counts:
                 acted.add((a["task"].strip().lower(), when))
+            if a["overdue"]:             # late is what Today calls late: the tracker's own word for an action, a planned end that has passed for a step
+                late["mine" if a["mine"] else "others"] += 1
+            elif when in counts:
                 counts[when]["mine" if a["mine"] else "others"] += 1
+                counts[when]["items"].append(_item(p, f"{a['id']} {a['task']}".strip(), a["who"], a["mine"], when, (when - day).days, "action", a["id"], a["task"]))
         for s in [] if p["as_of"] else d["steps"]:
             when = _day(s["end"])
-            if not s["done"] and when in counts and (s["name"].strip().lower(), when) not in acted:
-                counts[when]["others"] += 1
+            if s["done"] or not when:
+                continue
+            same = (s["name"].strip().lower(), when) in acted
+            if s["late"]:
+                late["others"] += not same
+            elif when in counts:
+                counts[when]["others"] += not same
+                counts[when]["items"].append(_item(p, f"Step {s['n']}, {s['name']}", s["owner"], False, when, (when - day).days, "step", f"Step {s['n']}", s["name"]))
         steps = [{"n": s["n"], "name": s["name"], "owner": s["owner"], "start": s["start"] or s["end"], "end": s["end"] or s["start"],
                   "done": bool(s["done"]), "late": s["late"], "state": s["state"]} for s in d["steps"] if s["start"] or s["end"]]
         if steps:
             plans.append({"number": p["number"], "name": p["name"], "folder": p["folder"], "as_of": _day(p["as_of"]), "steps": steps})
-    return {"day": day, "days": [{"date": when, **n} for when, n in counts.items()], "plans": plans}
+    return {"day": day, "days": [{"date": when, **n} for when, n in counts.items()], "overdue": late, "plans": plans}
 
 
 def page(folder: str, day: date | None = None) -> dict | None:
