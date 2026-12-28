@@ -565,7 +565,10 @@ jobs:
           # A start lists Eustace in Windows' installed apps (nobody answers its first question, so it ends there).
           # Uninstall is then run the way Windows runs it from that list: the listed command, through cmd.exe.
           $apps = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Eustace"
+          # (it ends with Python's own words on the error stream, which must not end this step)
+          $ErrorActionPreference = "Continue"
           $null = '' | & $python -P -m eustace 2>&1
+          $ErrorActionPreference = "Stop"
           $entry = Get-ItemProperty $apps -ErrorAction SilentlyContinue
           "Listed: $($entry.DisplayName) $($entry.DisplayVersion): $($entry.UninstallString)"
           if ($entry.DisplayName -ne "Eustace" -or "Eustace v$($entry.DisplayVersion)" -ne $env:EUSTACE_WANT) { Write-Host "Eustace is not listed among the installed apps."; exit 1 }
