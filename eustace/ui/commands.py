@@ -2191,7 +2191,8 @@ def _cmd_permissions(state: dict, arg: str) -> None:
               else "" if ui.tips._buttons() else "  [dim](Shift+Tab or /auto to switch)[/dim]")
     core.term.console.print(f"  [dim]Mode:[/dim] {'[bold yellow]auto[/bold yellow]' if security.permissions.PERMISSION_MODE == 'auto' else 'default'}{switch}")
     for folder in agent.projects.projects_folders():
-        core.term.console.print(f"  [dim]Projects folder[/dim] {escape(security.paths._visible_controls(folder))}[dim]: {escape(_projects_free_line(folder).removesuffix(" /permissions says more."))}[/dim]")
+        said = _projects_free_line(folder).removesuffix(" /permissions says more.")   # this is /permissions already
+        core.term.console.print(f"  [dim]Projects folder[/dim] {escape(security.paths._visible_controls(folder))}[dim]: {escape(said)}[/dim]")
     if agent.projects.projects_folders() and not security.permissions.projects_free_off():
         core.term.console.print("  [dim]There it still asks before a command that changes anything, a file that runs, an instruction file, a formula in "
                                 "a workbook, a note it keeps for later conversations, Outlook, the clipboard and the web, and before any "
