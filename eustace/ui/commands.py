@@ -899,7 +899,7 @@ INBOX_USAGE = (
     "/inbox             your newest emails, each beside the project its subject line points to\n"
     "/inbox 3 task      have Eustace propose a task for that project from email 3\n"
     "/inbox 3 pdf       have Eustace save email 3 as a PDF in that project\n"
-    "/inbox 3 save      how to save email 3 itself into the project\n"
+    "/inbox 3 save      save email 3 itself into that project's folder, as a .msg file\n"
     "/inbox 3 task 2    the same for project 2, when the email is beside no project or the wrong one"
 )
 INBOX_SHOWN = 30
@@ -912,12 +912,15 @@ def _cmd_inbox(state: dict, arg: str) -> str | None:
     subject line alone, and hands one email to the model for a task or a PDF. It runs when typed, never by itself."""
     words = arg.lower().split()
     if not words:
+        ui.status._show_status_line("Reading the Outlook inbox...")   # Outlook can take a while to answer, or to start
         try:
             _, ns = toolset.outlook._get_outlook_ns()
             mail, _ = toolset.outlook._recent_mail(toolset.mailsetup._mail_folder(ns, ""), INBOX_SHOWN)
         except Exception as e:
             core.term.console.print(f"  [yellow]The inbox could not be read: {_shown(e)}[/yellow]")
             return None
+        finally:
+            ui.status._clear_status_line()
         _INBOX[:] = agent.filing.sort_mail(mail)
         _INBOX_READ["at"] = datetime.now().strftime("%H:%M")
         if not _INBOX:
@@ -945,11 +948,22 @@ def _cmd_inbox(state: dict, arg: str) -> str | None:
                                     if len(words) == 3 else f"Email {words[0]} is beside no project. Add the project's number: /inbox {words[0]} {words[1]} 2") + "[/dim yellow]")
             return None
         name, folder = _shown(project["name"]), project["folder"]
+        usable = bool(re.fullmatch(r"[0-9A-Fa-f]{16,}", m["entry_id"]))
         if words[1] == "save":
+            ui.status._show_status_line(f"Saving email {words[0]} from Outlook...")
+            try:
+                saved, why = toolset.emailpdf.save_email_file(m["entry_id"], folder) if usable else ("", "Outlook gave no usable id for that email")
+            finally:
+                ui.status._clear_status_line()
+            if saved:
+                core.term.console.print(f"  [green]✓[/green] Email {words[0]} is saved in {name} as [bold]{_shown(os.path.basename(saved))}[/bold]. "
+                                        f"[dim]/file in {name} then has Eustace file it.[/dim]")
+                return None
+            core.term.console.print(f"  [yellow]Eustace could not save email {words[0]} itself: {_shown(why.rstrip('.'))}.[/yellow]")
             core.term.console.print(f"  [dim]Drag the email from Outlook into[/dim] {_shown(folder)} [dim](File Explorer). It arrives as a .msg file, "
                                     f"and /file in {name} then has Eustace file it. /inbox {words[0]} pdf saves a readable copy instead.[/dim]")
             return None
-        if not re.fullmatch(r"[0-9A-Fa-f]{16,}", m["entry_id"]):
+        if not usable:
             core.term.console.print("  [yellow]Outlook gave no usable id for that email.[/yellow]")
             return None
         which = (f"the email in my Outlook inbox received {agent.projects._cell(m['received'])}, EntryID {m['entry_id']} (find it with list_inbox; "
@@ -983,12 +997,15 @@ def _cmd_drafts(state: dict, arg: str) -> None:
     a draft is finished and sent by the user, in Outlook. It runs when typed, never by itself."""
     words = arg.lower().split()
     if not words:
+        ui.status._show_status_line("Reading the Outlook drafts...")
         try:
             _, ns = toolset.outlook._get_outlook_ns()
             mail, _ = toolset.outlook._recent_mail(toolset.mailsetup._mail_folder(ns, "Drafts"), DRAFTS_SHOWN)
         except Exception as e:
             core.term.console.print(f"  [yellow]The drafts could not be read: {_shown(e)}[/yellow]")
             return None
+        finally:
+            ui.status._clear_status_line()
         _DRAFTS[:] = mail
         _DRAFTS_READ["at"] = datetime.now().strftime("%H:%M")
         if not _DRAFTS:

@@ -2846,7 +2846,12 @@ $("homein").addEventListener("click", e => {
   }
   if (e.target.closest("#back")) { homeAt = null; return loadHome(); }
   const tab = e.target.closest("[data-mailtab]"); if (tab) { mailTab = tab.dataset.mailtab; return loadHome(); }
-  if (e.target.closest("#mailread")) { if (S.mode === "input") run("/inbox", true, "/drafts", true); else toast("Eustace is working. Try again when it is done."); return; }
+  const check = e.target.closest("#mailread");
+  if (check) {   // the button says so itself until the screen is drawn again with what Outlook gave
+    if (S.mode === "input") { check.disabled = true; check.textContent = "Checking Outlook\u2026"; run("/inbox", true, "/drafts", true); }
+    else toast("Eustace is working. Try again when it is done.");
+    return;
+  }
   const draft = e.target.closest("[data-draft]");
   if (draft) { if (S.mode === "input" && Number(draft.dataset.draft)) run("/drafts " + Number(draft.dataset.draft), true); return; }     // stays here: the list is drawn again when the command is done
   const mail = e.target.closest("[data-mail]");
