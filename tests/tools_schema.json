@@ -650,7 +650,7 @@
           },
           "operations": {
             "type": "array",
-            "description": "Edits applied in order; slide numbers refer to the deck as it stands at that step. Each is an object with 'op' and its fields: replace_text {find, replace, slide?} replaces text everywhere (or on one slide), keeping formatting; set_text {slide, shape, text, row?, col?} sets a shape's text by the [id] shown in the outline (row and col for a table cell; one paragraph per line, two leading spaces per indent level); set_notes {slide, text}; add_slide {at?, layout?, title?, subtitle?, bullets?, notes?, table?, image_path?, chart?}; delete_slide {slide}; move_slide {slide, to}.",
+            "description": "Edits applied in order; slide numbers refer to the deck as it stands at that step. Each is an object with 'op' and its fields: replace_text {find, replace, slide?} replaces text everywhere, speaker notes included (or on one slide), keeping formatting; capital letters count; set_text {slide, shape, text, row?, col?} sets a shape's text by the [id] shown in the outline (row and col for a table cell; one paragraph per line, two leading spaces per indent level; lines left as they are keep their formatting, so repeat the lines that stay and change only the ones that change); set_notes {slide, text}; add_slide {at?, layout?, title?, subtitle?, bullets?, notes?, table?, image_path?, chart?}; delete_slide {slide}; move_slide {slide, to}.",
             "items": {
               "type": "object",
               "properties": {
