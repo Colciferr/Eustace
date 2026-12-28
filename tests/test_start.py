@@ -1014,7 +1014,8 @@ class UserInstallTests(unittest.TestCase):
 
     def _helper_calls(self, extra):
         calls = []
-        argv = ["-c", "0", "eustace==9.9.9", "1.0.0", "hash"] + extra
+        # the release already installed, asked for again: the one kind of release that takes both pip steps
+        argv = ["-c", "0", "eustace==1.0.0", "1.0.0", "hash"] + extra
         cwd = os.getcwd()
         with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
             os.chdir(tmp)
