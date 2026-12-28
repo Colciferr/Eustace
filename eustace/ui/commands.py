@@ -1279,7 +1279,7 @@ def _cmd_people(state: dict, arg: str) -> str | None:
     trackers, with no request made), shows one, and keeps what the user says of one in agent.people.PEOPLE_FILE."""
     words = arg.split()
     low = [w.lower() for w in words]
-    if low[:1] in (["help"], ["?"]):
+    if low in (["help"], ["?"]):      # the one word alone: "Help Desk" is a mailbox's name
         core.term.console.print(escape(PEOPLE_USAGE))
         return None
     found = agent.people.find()
@@ -1289,7 +1289,9 @@ def _cmd_people(state: dict, arg: str) -> str | None:
     if low in (["project"], ["projects"], ["by", "project"]):
         _print_people_by_project(found)
         return None
-    if low[0] == "me":
+    back = low[-2:] == ["bring", "back"] and len(words) > 2
+    named_me = any(p["name"].lower().split()[:2] == low[:2] for p in found["people"])      # "Me Linh Tran" is somebody's name
+    if low[0] == "me" and not back and not named_me:
         if len(words) < 2:
             me = found["me"]
             core.term.console.print(f"  You are {_shown(me['name'])}. [dim]/people me and a number or a name changes that.[/dim]" if me
@@ -1312,9 +1314,9 @@ def _cmd_people(state: dict, arg: str) -> str | None:
         core.config._update_config(**{agent.people.ME_KEY: person["mail"] or person["name"].lower()})
         core.term.console.print(f"  [green]✓[/green] You are {_shown(person['name'])}. [dim]Their organization is now shown as yours. /people me clear undoes this.[/dim]")
         return None
-    if low[-2:] == ["bring", "back"] and len(words) > 2:      # someone left out is in no list: found by name among those
+    if back:      # someone left out is in no list: found among those by their address (the window sends it), else by name
         asked = [w for w in low[:-2]]
-        gone = [p for p in found["gone"] if all(w in p["name"].lower() for w in asked)]
+        gone = [p for p in found["gone"] if p["mail"] and asked == [p["mail"]]] or [p for p in found["gone"] if all(w in p["name"].lower() for w in asked)]
         if len(gone) != 1:
             core.term.console.print(f"  [dim yellow]{'Nobody' if not gone else 'More than one person'} left out has '{_shown(' '.join(words[:-2]))}' in their name. "
                                     f"The table '{agent.people.LEFT_OUT_TABLE}' in {agent.people.PEOPLE_FILE} names them.[/dim yellow]")
@@ -1324,11 +1326,13 @@ def _cmd_people(state: dict, arg: str) -> str | None:
         return None
     # a person, by number or by name, and perhaps what to do with them
     verbs = ("confirm", "draft", "leave", *agent.people.FIELDS)
-    at = next((i for i, w in enumerate(low) if i and w in verbs), len(words))
-    person = _person_asked(found, " ".join(words[:at]))
-    if isinstance(person, str) and at < len(words):      # a name that has a verb's word in it
-        whole = _person_asked(found, " ".join(words))
-        person, at = (whole, len(words)) if not isinstance(whole, str) else (person, at)
+    cuts = [i for i, w in enumerate(low) if i and w in verbs] + [len(words)]
+    at, person = cuts[0], _person_asked(found, " ".join(words[:cuts[0]]))
+    for cut in reversed(cuts[1:]):      # a name with a verb's word in it ("Paige Draft", "Grace Leave"): the longest name that is somebody's
+        whole = _person_asked(found, " ".join(words[:cut]))
+        if not isinstance(whole, str) and cut <= len(whole["name"].split()):      # "Paige Draft draft" is Paige Draft and a verb, not her name said twice
+            at, person = cut, whole
+            break
     if isinstance(person, str):
         core.term.console.print(f"  [dim yellow]{_shown(person)}[/dim yellow]")
         return None
@@ -1352,6 +1356,8 @@ def _cmd_people(state: dict, arg: str) -> str | None:
         done = f"{name} is left out of the list [dim](/people {name} bring back undoes it)[/dim]"
     elif verb in agent.people.FIELDS:
         header = agent.people.FIELDS[verb]
+        if header == "Email" and rest.lower().startswith("mailto:"):       # an address copied off a link
+            rest = rest[7:].strip()
         if header == "Email" and rest and not agent.people._MAIL_RE.fullmatch(rest):
             core.term.console.print(f"  [dim yellow]'{_shown(rest)}' does not read as an email address.[/dim yellow]")
             return None

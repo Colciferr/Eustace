@@ -1036,6 +1036,79 @@ class CommandTests(PeopleCase):
         self.assertEqual(sorted(os.listdir(self.kept)), ["Closet Cabling"])
 
 
+class EditFlowTests(PeopleCase):
+    """What the People screen's buttons send, with the names and the states that broke them (the edit-flows review)."""
+
+    def setUp(self):
+        super().setUp()
+        import eustace.ui.window_view       # ui.window_view, whichever test runs first
+
+    def odd_names(self):
+        folder = self.project()
+        self.save(folder, "a.msg", sender=ME, to=(("Help Desk", "help@north.example"), ("Linh, Me", "me.linh@north.example"), ("Leave, Grace", "grace.leave@north.example")))
+        self.save(folder, "b.msg", sender=ME, to=(("Reyes, Sam", "sam.reyes@port.example"), ("Reyes, Sam", "sam.reyes@north.example")))
+        return folder
+
+    def test_a_name_that_starts_with_a_command_word_is_still_a_name(self):
+        self.odd_names()
+        for name in ("Help Desk", "Me Linh", "Grace Leave"):
+            with self.subTest(name=name):
+                self.people(*name.split(), "leave", "out")
+                self.assertIn(name, [g["name"] for g in self.find()["gone"]])
+                self.people(*name.split(), "bring", "back")
+                self.assertIn("listed again", output())
+                self.assertNotIn(name, [g["name"] for g in self.find()["gone"]])
+        self.people("Me", "Linh", "title", "Buyer")
+        self.assertEqual(self.who(self.find(), "Me Linh")["title"], "Buyer")
+        self.assertEqual(self.find()["me"]["name"], "Jordan Avery")
+        self.people("help")
+        self.assertIn("/people 7 office Finance", output())
+
+    def test_a_name_with_a_verb_in_it_takes_the_verb_that_follows_it(self):
+        table = "| Name | Organization | Role |\n| --- | --- | --- |\n| Paige Draft | Harbor Electric | Electrician |\n"
+        folder = self.project(text=CONTACTS.format(table=table))
+        self.save(folder, "a.msg", sender=ME, to=(OKAFOR,))
+        self.people("Paige", "Draft", "title", "Lead", "Electrician")
+        self.assertEqual(self.who(self.find(), "Paige Draft")["title"], "Lead Electrician")
+        self.people("Paige", "Draft", "draft")
+        self.assertIn("No address is on record for Paige Draft", output())
+        self.people("Paige", "Draft", "leave", "out")
+        self.assertEqual([g["name"] for g in self.find()["gone"]], ["Paige Draft"])
+        self.people("Dana", "title", "Draft", "Reviewer")           # a verb's word in what is said of someone is theirs to say
+        self.assertEqual(self.who(self.find(), "Dana Okafor")["title"], "Draft Reviewer")
+
+    def test_two_people_of_one_name_left_out_are_each_brought_back_by_address(self):
+        self.odd_names()
+        self.people("sam.reyes@port.example", "leave", "out")
+        self.people("sam.reyes@north.example", "leave", "out")
+        left = ui.window_view.people_data()["left_out"]
+        self.assertEqual(left, [{"name": "Sam Reyes", "key": "sam.reyes@port.example"}, {"name": "Sam Reyes", "key": "sam.reyes@north.example"}])
+        self.people("sam.reyes@north.example", "bring", "back")
+        self.assertEqual([g["mail"] for g in self.find()["gone"]], ["sam.reyes@port.example"])
+        self.assertIn("sam.reyes@north.example", [p["mail"] for p in self.find()["people"]])
+
+    def test_what_the_user_wrote_of_someone_is_not_cut_short(self):
+        self.usual()
+        office = "Deputy Assistant Directorate for Environmental Compliance, Sustainability, Permitting, and Long Range Capital Planning"
+        self.people("greer", "office", office)
+        self.assertEqual(self.who(self.find(), "Tomas Greer")["office"], office)
+        shown = next(p for p in ui.window_view.people_data()["people"] if p["name"] == "Tomas Greer")
+        self.assertEqual(shown["office"], office)                   # the edit form starts from all of it
+
+    def test_an_address_pasted_off_a_link_is_kept_as_the_address(self):
+        table = "| Name | Organization | Role |\n| --- | --- | --- |\n| Hugo Lark | Survey | Surveyor |\n"
+        folder = self.project(text=CONTACTS.format(table=table))
+        self.save(folder, "a.msg", sender=ME, to=(OKAFOR,))
+        self.people("Hugo", "Lark", "email", "mailto:hugo.lark@survey.example")
+        self.assertEqual(self.who(self.find(), "Hugo Lark")["mail"], "hugo.lark@survey.example")
+
+    def test_the_page_keeps_what_is_typed_and_tells_namesakes_apart(self):
+        page = ui.window_view.PAGE
+        self.assertIn("const typed = same && PP.edit", page)                    # a form drawn again keeps its text
+        self.assertIn('PP.edit && e.key === "Escape" && e.target.closest(".pside")', page)
+        self.assertIn("b.dataset.back = g.key", page)
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -1128,7 +1201,7 @@ class ScreenTests(PeopleCase):
         self.assertIn("Cal Reyes <cal@prairieridge.example>", asked)
         self.people("cal@prairieridge.example", "leave", "out")
         d = self.data()
-        self.assertEqual(d["left_out"], ["Cal Reyes"])
+        self.assertEqual(d["left_out"], [{"name": "Cal Reyes", "key": "cal@prairieridge.example"}])
         self.assertNotIn("Cal Reyes", [p["name"] for p in d["people"]])
         self.people("Cal", "Reyes", "bring", "back")
         self.assertEqual(self.data()["left_out"], [])

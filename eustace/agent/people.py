@@ -57,6 +57,7 @@ JOB_CHARS = 48                       # a tracker's first words on someone are th
 WEIGHTS = {"book": (3, 6), "signature": (2, 6), "tracker": (2, 6), "noted": (1, 3)}
 CONTEST = 2
 CELL = 80                            # the most characters of a title, an office or a phone number
+OWN_CELL = 200                       # and of what the user wrote themselves in PEOPLE_FILE: theirs is shown as they wrote it
 ME_SHARE = 0.5                       # the user is on at least this share of the saved emails, and on more than anyone else
 PUBLIC_MAIL = frozenset("gmail.com googlemail.com outlook.com hotmail.com live.com msn.com yahoo.com ymail.com aol.com icloud.com me.com mac.com "
                         "proton.me protonmail.com gmx.com mail.com comcast.net verizon.net att.net".split())      # an address there says nothing of who someone works for
@@ -339,7 +340,7 @@ def _rows(tables: list, title: str, headers: tuple) -> list[dict]:
     if t is None:
         return []
     cols = {h: t.col(h) for h in headers}
-    return [{h: _cell(row[i]) if i is not None else "" for h, i in cols.items()} for row in t.rows]
+    return [{h: agent.projects._cell(row[i])[:OWN_CELL].rstrip() if i is not None else "" for h, i in cols.items()} for row in t.rows]
 
 
 def _edit_file(edit) -> str:

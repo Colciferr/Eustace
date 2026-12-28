@@ -437,7 +437,7 @@ def people_data() -> dict:
     projects = [{"number": proj["number"], "name": text(proj["name"]),
                  "roles": [{"role": label, "people": [at[id(q)] for q in who if id(q) in at]} for label, who in proj["roles"]]} for proj in agent.people.by_project(found)]
     return {"people": people, "orgs": orgs, "projects": projects, "me": text(found["me"]["name"]) if found["me"] else "", "home": text(found["home"]),
-            "mail": found["mail"], "unread": found["unread"], "left_out": [text(g["name"]) for g in found["gone"][:40]], "more": len(found["people"]) - len(shown), "total": len(found["people"]),
+            "mail": found["mail"], "unread": found["unread"], "left_out": [{"name": text(g["name"]), "key": text(g["mail"] or g["name"])} for g in found["gone"][:40]], "more": len(found["people"]) - len(shown), "total": len(found["people"]),
             "file": text(security.checkpoints._friendly_folder(found["file"])), "problem": text(found["problem"]), "fields": list(agent.people.FIELDS)}
 
 
@@ -2840,7 +2840,7 @@ $("homein").addEventListener("input", e => {
 $("homein").addEventListener("keydown", e => {
   const edit = e.target.closest(".pform input");
   if (edit && e.key === "Enter") { e.preventDefault(); return savePerson(); }
-  if (edit && e.key === "Escape") { e.preventDefault(); PP.edit = false; return drawPeople(PP.data); }
+  if (PP.edit && e.key === "Escape" && e.target.closest(".pside")) { e.preventDefault(); PP.edit = false; return drawPeople(PP.data); }   // from Save and Cancel too
   if ((e.key === "Enter" || e.key === " ") && e.target.matches("[role=button], .mailrow")) { e.preventDefault(); e.target.click(); }
 });
 $("homein").addEventListener("change", e => {
@@ -2862,7 +2862,7 @@ $("homein").addEventListener("click", e => {
     if (edit) { PP.edit = edit.dataset.edit === "1"; PP.field = edit.dataset.field || ""; return drawPeople(PP.data); }
     if (save) return savePerson();
     if (act) { peopleCommand(act.dataset.people); return; }
-    if (back) { if (S.mode === "input") run("/people " + back.dataset.back.replace(/\s+/g, " ").trim() + " bring back", true); return; }
+    if (back) { if (S.mode === "input") run("/people " + back.dataset.back.replace(/\s+/g, " ").trim() + " bring back", true); else toast("Eustace is working. Try again when it is done."); return; }
   }
   if (e.target.closest("#back")) { homeAt = null; return loadHome(); }
   const tab = e.target.closest("[data-mailtab]"); if (tab) { mailTab = tab.dataset.mailtab; return loadHome(); }
@@ -2888,7 +2888,7 @@ $("homein").addEventListener("click", e => {
 });
 
 // ---- people: everyone the projects involve, by office and by project, and one person's card ----
-const PP = {data: null, view: "office", query: "", key: "", edit: false, field: ""};
+const PP = {data: null, view: "office", query: "", key: "", name: "", edit: false, field: ""};
 const FIELD = {name: "Name", title: "Title", office: "Office", organization: "Organization", reports: "Reports to", email: "Email", phone: "Phone", notes: "Notes"};
 function plural(n, word) { return n + " " + word + (n === 1 ? "" : "s"); }
 function personSeen(p) {   // every word typed is somewhere in what the card and the panel say of them, in any order
@@ -3024,12 +3024,22 @@ function personPanel() {
 function orgName(org) { return /^[^\s@]+\.[^\s@]+$/.test(org) ? org.toLowerCase() : org; }   // a web domain reads as one; a name from a signature stays as written
 function drawPeople(d) {
   const root = $("homein"), typing = document.activeElement && document.activeElement.id === "pfind", caret = typing ? document.activeElement.selectionStart : 0;
-  const was = root.querySelector(".pside"), kept = was && was.dataset.key === PP.key + "|" + PP.edit ? was.scrollTop : 0;   // the panel of the same person keeps its place
+  const was = root.querySelector(".pside"), same = was && was.dataset.key === PP.key + "|" + PP.edit, kept = same ? was.scrollTop : 0;   // the panel of the same person keeps its place
+  const typed = same && PP.edit ? [...was.querySelectorAll(".pform input")].map(i => [i.dataset.field, i.value]) : [];   // and what is typed in its form, when the page is drawn again under it
+  const inField = document.activeElement && document.activeElement.matches && document.activeElement.matches(".pform input") ? document.activeElement : null;
+  if (same && inField && !PP.field) PP.field = inField.dataset.field;
+  const fieldCaret = inField ? inField.selectionStart : null;
   const held = document.activeElement && document.activeElement.closest && document.activeElement.closest(".pcard, .pseg button");
   const holding = held ? (held.dataset.view ? "[data-view=\"" + held.dataset.view + "\"]" : "card") : "";
   root.textContent = "";
   if (!d || d.error) { root.appendChild(el("div", "empty", "The people could not be shown" + (d ? ": " + d.error : "."))); return; }
   PP.data = d;
+  const open = d.people.find(p => p.key === PP.key);
+  if (open) PP.name = open.name;
+  else if (PP.key && !PP.key.includes("@")) {   // someone with no address is known by their name until one is kept for them: the panel follows them to it
+    const now = d.people.filter(p => p.name === PP.name && p.key.includes("@"));
+    if (now.length === 1) PP.key = now[0].key;
+  }
   const todo = d.people.filter(p => p.review).length;
   const head = el("div", "head"); head.appendChild(el("h1", "", "People"));
   if (!d.people.length && !d.left_out.length) {
@@ -3082,16 +3092,20 @@ function drawPeople(d) {
   if (PP.view !== "review" && d.people.length && !main.querySelector(".pcard")) main.appendChild(el("div", "empty", "Nobody matches \u201c" + PP.query.trim() + "\u201d."));
   if (d.left_out.length) {
     const out = el("div", "pout"); out.appendChild(el("span", "", "Left out: "));
-    for (const name of d.left_out) { const b = el("button", "plink", name); b.dataset.back = name; b.title = "List " + name + " again"; out.appendChild(b); }
+    for (const g of d.left_out) {   // two of one name are told apart by their addresses
+      const twin = d.left_out.some(x => x !== g && x.name === g.name), b = el("button", "plink", twin && g.key !== g.name ? g.name + " (" + g.key + ")" : g.name);
+      b.dataset.back = g.key; b.title = "List " + g.name + " again"; out.appendChild(b);
+    }
     main.appendChild(out);
   }
   const side = personPanel(); side.dataset.key = PP.key + "|" + PP.edit;
   wrap.appendChild(main); wrap.appendChild(side); root.appendChild(wrap);
   side.scrollTop = kept;
+  for (const [field, value] of typed) { const i = side.querySelector(".pform input[data-field=\"" + field + "\"]"); if (i) i.value = value; }
   if (typing) { const f = $("pfind"); f.focus(); f.setSelectionRange(caret, caret); }
   else if (holding) { const f = holding === "card" ? root.querySelector(".pcard.on") : root.querySelector(holding); if (f) f.focus({preventScroll: true}); }   // a card opened from the keyboard keeps the keyboard
   const editing = root.querySelector(".pform input[data-field=\"" + (PP.field || "") + "\"]") || root.querySelector(".pform input"); PP.field = "";
-  if (editing && !typing && document.activeElement === document.body) editing.focus();
+  if (editing && !typing && document.activeElement === document.body) { editing.focus(); if (same && fieldCaret !== null) editing.setSelectionRange(fieldCaret, fieldCaret); }
 }
 function peopleCommand(rest) {   // the command /people, with the person's address (or name) where a number would go; the screen is drawn again when it is done
   const p = PP.data && PP.data.people.find(x => x.key === PP.key);
