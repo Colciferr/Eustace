@@ -475,12 +475,18 @@ class HomeTests(WindowCase):
     def test_what_is_asked_about_follows_the_mode(self):
         perms = security.permissions
         asked = lambda: {row["what"]: (row["asks"], row["rules"]) for row in wv.asks_data()}
-        with mock.patch.object(perms, "PERMISSION_MODE", "default"), mock.patch.object(perms, "ELEVATED", False):
+        with sandbox(), mock.patch.object(perms, "PERMISSION_MODE", "default"), mock.patch.object(perms, "ELEVATED", False):
             now = asked()
             self.assertEqual(now["Read files in the folder it is working in"], (False, False))
-            self.assertEqual(now["Save or change files"], (True, True))           # a saved rule can cover it
+            self.assertEqual(now["Save or change files"], (True, False))          # no rule is saved, so none is named
             self.assertEqual(now["Run any other command"], (True, False))
             self.assertEqual(sum(asks for asks, _ in now.values()), len(now) - 1)
+            core.config._update_config(allow=["write_file(C:/a/**)", "run_powershell(git status)"])
+            now = asked()
+            self.assertEqual((now["Save or change files"], now["Read files in other folders"]), ((True, True), (True, False)))
+            self.assertEqual((now["Run any other command"], now["Run commands that only look things up"]), ((True, True), (True, True)))
+            with mock.patch.object(perms, "ELEVATED", True):                       # as Administrator no rule is in force
+                self.assertFalse(any(rules for _, rules in asked().values()))
         with mock.patch.object(perms, "PERMISSION_MODE", "auto"), mock.patch.object(perms, "ELEVATED", False):
             now = asked()
             self.assertEqual([what for what, (asks, _) in now.items() if not asks],
@@ -488,6 +494,14 @@ class HomeTests(WindowCase):
             self.assertEqual(now["Read email and the calendar, write draft emails"], (True, False))
         with mock.patch.object(perms, "PERMISSION_MODE", "auto"), mock.patch.object(perms, "ELEVATED", True):
             self.assertEqual(sum(asks for asks, _ in asked().values()), len(wv.ASKED_ABOUT) - 1)    # as Administrator nothing is automatic
+        # auto mode's own exceptions are said, and text from outside takes the commands back
+        note = lambda: {row["what"]: (row["asks"], row["note"]) for row in wv.asks_data()}
+        with sandbox(), mock.patch.object(perms, "PERMISSION_MODE", "auto"), mock.patch.object(perms, "ELEVATED", False):
+            self.assertEqual(note()["Save or change files"], (False, "Except files that hold Eustace\u2019s instructions"))
+            self.assertEqual(note()["Run commands that only look things up"][0], False)
+            with mock.patch.dict(perms._UNTRUSTED, {"sources": ["an email"]}):
+                self.assertEqual(note()["Run commands that only look things up"], (True, "Not now: this conversation holds text someone else wrote"))
+                self.assertEqual(perms.decide("shell", "run_powershell", command="Get-ChildItem")[0], "ask")
         for _, kind in wv.ASKED_ABOUT:                                     # each kind it names is one the permissions know
             self.assertTrue(not kind or kind in perms.AUTO_KINDS | perms.NEVER_AUTOMATIC_KINDS, kind)
 
@@ -508,7 +522,7 @@ class HomeTests(WindowCase):
             self.ended()
             self.assertIn([core.models.MODEL, got["models"][[m[0] for m in got["models"]].index(core.models.MODEL)][1]], got["models"])
         script = wv.PAGE.split("function drawSettings")[1].split("// ---- help:")[0]
-        for command in ('"/auto " + (on ? "on" : "off")', '"/permissions remove " + rule.n', '"/key"', '"/update"', '"/animation"', '"/tips"', '"/project folder choose"'):
+        for command in ('"/auto " + (on ? "on" : "off")', '"/permissions remove " + rule.n', '"/key"', '"/update"', '"/update check"', '"/animation"', '"/tips"', '"/project folder choose"'):
             self.assertIn(command, script)
         self.assertNotIn("innerHTML", script)
         for gone in ("/cost", "What this session used", "Where Eustace opens", "d.config", "themeSwitch", "Commands and keys"):
@@ -949,7 +963,7 @@ class ButtonTests(WholeSittingTests):
                 self.assertEqual(page.post("do", {"text": "/auto on", "stay": True}), 200)
                 page.until(lambda s: any(e.get("t") == "did" for e in page.events), "the note for the screen")
                 said = next(e for e in page.events if e.get("t") == "did")["said"]
-                self.assertTrue(said.startswith("Auto mode on."), said)
+                self.assertEqual(said, "Auto mode is on until Eustace closes.")
                 self.assertLessEqual(len(said), wv.DID_CHARS + 3)
                 page.until(lambda s: s["mode"] == "input")
                 self.assertEqual(security.permissions.PERMISSION_MODE, "auto")

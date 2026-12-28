@@ -1698,11 +1698,26 @@ def _cmd_update(state: dict, arg: str) -> None:
         else:
             install.update.start_update_check(_update_changed)
         core.term.console.print("  [dim]Eustace looks for a new release once a day and says when there is one.[/dim]" if word == "on" else
+                      "  [dim]Eustace no longer looks for new releases by itself.[/dim]" if ui.tips._buttons() else
                       "  [dim]Eustace no longer looks for new releases. /update still installs the newest; /update on brings the notice back.[/dim]")
     elif word == "later":
         install.update._put_off_update()
+    elif word == "check":   # the window's "Check for updates": it looks and says, and installs nothing
+        ui.status._show_status_line("Looking for the newest release...")
+        try:
+            newest = install.update._look_for_update()
+        finally:
+            ui.status._clear_status_line()
+        if newest is None:
+            core.term.console.print("  Could not look for a new release just now. Try again in a few minutes.", markup=False, highlight=False)
+        elif install.update._release_key(newest) <= install.update._release_key(core.base.VERSION):
+            install.update.NOTICE["version"] = ""
+            core.term.console.print(f"  Eustace {core.base.VERSION} is the newest release.", markup=False, highlight=False)
+        else:
+            install.update.NOTICE["version"] = newest
+            core.term.console.print(f"  Eustace {newest} is available.", markup=False, highlight=False)
     elif word:
-        core.term.console.print("[dim yellow]Usage: /update, /update later, /update off, or /update on[/dim yellow]")
+        core.term.console.print("[dim yellow]Usage: /update, /update check, /update later, /update off, or /update on[/dim yellow]")
         return
     else:
         ui.status._show_status_line("Looking for the newest release...")
@@ -1728,6 +1743,7 @@ def _cmd_animation(state: dict, arg: str) -> None:
     if word in ("off", "on"):
         core.config._update_config(startup_animation=word == "on")
         core.term.console.print("  [dim]The cat washes a paw at the first start of each day, and the name types out at later ones.[/dim]" if word == "on" else
+                      "  [dim]Eustace now opens without the animation.[/dim]" if ui.tips._buttons() else
                       "  [dim]Eustace now opens without the animation. /animation on brings it back.[/dim]")
     elif word:
         core.term.console.print("[dim yellow]Usage: /animation, /animation off, or /animation on[/dim yellow]")
@@ -1755,10 +1771,13 @@ AUTO_MODE_SUMMARY = (
 def _cmd_auto(state: dict, arg: str) -> None:
     a = arg.strip().lower()
     if a not in ("", "on", "off"):
-        core.term.console.print("[dim yellow]Usage: /auto [on|off][/dim yellow]")
+        core.term.console.print("[dim yellow]Usage: /auto \\[on|off][/dim yellow]")
         return
     wanted = ("default" if security.permissions.PERMISSION_MODE == "auto" else "auto") if not a else "auto" if a == "on" else "default"
     if not security.permissions.set_permission_mode(wanted) and core.policy.POLICY["no_auto"]:
+        if ui.tips._buttons():
+            core.term.console.print(f"  [yellow]{core.policy.POLICY_SAYS} switched auto mode off.[/yellow]")
+            return
         core.term.console.print(f"[bold yellow]{core.policy.POLICY_SAYS} switched auto mode off on this PC.[/bold yellow]\n"
                       "[dim]Approvals, \"approve all this session\", and allow rules still work as usual.[/dim]")
         return
@@ -1768,7 +1787,10 @@ def _cmd_auto(state: dict, arg: str) -> None:
                       "Approvals and \"approve all this session\" still work as usual; saved allow rules are off too.[/dim]")
         return
     if security.permissions.PERMISSION_MODE == "auto":
-        core.term.console.print(f"[bold yellow]Auto mode on.[/bold yellow] [dim]{AUTO_MODE_SUMMARY}[/dim]")
+        core.term.console.print("  [bold yellow]Auto mode is on until Eustace closes.[/bold yellow]" if ui.tips._buttons() else
+                                f"[bold yellow]Auto mode on.[/bold yellow] [dim]{AUTO_MODE_SUMMARY}[/dim]")
+    elif ui.tips._buttons():
+        core.term.console.print("  [dim cyan]Eustace asks first again.[/dim cyan]")
     else:
         core.term.console.print("[dim cyan]Auto mode off: Eustace asks before writes and commands again.[/dim cyan]")
 
@@ -1920,9 +1942,10 @@ def _cmd_key(state: dict, arg: str) -> None:
         if service.limits.credits_label():
             core.term.console.print(f"  [dim]{escape(service.limits.credits_label())}[/dim]")
     else:
-        core.term.console.print(f"  [bold yellow]● {escape(label)}[/bold yellow]" + (f" [dim]({escape(detail)})[/dim]" if detail else ""))
+        core.term.console.print(f"  [bold yellow]● {escape(label)}[/bold yellow]" + (f" [dim]({escape(detail)})[/dim]" if detail and not ui.tips._buttons() else "."  if ui.tips._buttons() else ""))
         if found == "locked":
-            core.term.console.print(f"  [yellow]{escape(service.keystatus.locked_help())}[/yellow]")
+            help_text = service.keystatus.locked_help()
+            core.term.console.print(f"  [yellow]{escape(help_text.replace('then type /key to check it again', 'then choose Check now again') if ui.tips._buttons() else help_text)}[/yellow]")
 
 
 def _cmd_tasks(state: dict, arg: str) -> None:
@@ -2124,12 +2147,21 @@ def _cmd_todo(state: dict, arg: str) -> None:
 def _cmd_permissions(state: dict, arg: str) -> None:
     word, _, rest = arg.strip().partition(" ")
     if word.lower() == "remove":
-        if not rest.strip().isdigit():
+        # the window sends the number and the rule as its screen shows it: a list that changed since the screen was
+        # drawn (a second click, another window, a hand edit) must not lose the rule that now has that number
+        number, _, shown = rest.strip().partition(" ")
+        if not number.isdigit():
             core.term.console.print("[dim yellow]Usage: /permissions remove <number>[/dim yellow]")
             return
-        removed = security.permissions.remove_allow_rule(int(rest.strip()))
+        rules = security.permissions._config_list("allow")
+        if shown.strip() and not (1 <= int(number) <= len(rules) and security.paths._visible_controls(rules[int(number) - 1]) == shown.strip()):
+            core.term.console.print("  [yellow]Nothing was removed: the list changed. Look again and choose Remove once more.[/yellow]")
+            return
+        removed = security.permissions.remove_allow_rule(int(number))
         if removed is None:
             core.term.console.print("[bold red]No rule with that number.[/bold red] [dim]/permissions lists them.[/dim]")
+        elif ui.tips._buttons():
+            core.term.console.print("  [dim cyan]✓ Removed. Eustace asks about this again.[/dim cyan]")
         else:
             core.term.console.print(f"[dim cyan]✓ Removed {escape(security.paths._visible_controls(removed))}[/dim cyan]")
         return
@@ -2153,10 +2185,10 @@ def _cmd_permissions(state: dict, arg: str) -> None:
                                 else f"  [dim cyan]✓ While you work in your projects folder, Eustace {PROJECTS_FREE}.[/dim cyan]")
         return
     if word:
-        core.term.console.print("[dim yellow]Usage: /permissions, /permissions remove <number>, /permissions projects [on|off], or /permissions replay[/dim yellow]")
+        core.term.console.print("[dim yellow]Usage: /permissions, /permissions remove <number>, /permissions projects \\[on|off], or /permissions replay[/dim yellow]")
         return
     switch = ("  [red](auto mode unavailable: running as Administrator)[/red]" if security.permissions.ELEVATED
-              else "  [dim](Shift+Tab or /auto to switch)[/dim]")
+              else "" if ui.tips._buttons() else "  [dim](Shift+Tab or /auto to switch)[/dim]")
     core.term.console.print(f"  [dim]Mode:[/dim] {'[bold yellow]auto[/bold yellow]' if security.permissions.PERMISSION_MODE == 'auto' else 'default'}{switch}")
     for folder in agent.projects.projects_folders():
         core.term.console.print(f"  [dim]Projects folder[/dim] {escape(security.paths._visible_controls(folder))}[dim]: {escape(_projects_free_line(folder))}[/dim]")

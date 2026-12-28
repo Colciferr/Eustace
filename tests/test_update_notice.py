@@ -317,5 +317,19 @@ class WindowBarTests(WindowCase):
             self.assertIn(part, wv.PAGE, part)
 
 
+class CheckOnlyTests(unittest.TestCase):
+    def test_check_for_updates_looks_and_installs_nothing(self):
+        """Settings' "Check for updates" sends /update check: a newer release is said and offered, never installed."""
+        with notice(), mock.patch.object(install.update, "_look_for_update", return_value="3.12.0"), \
+                mock.patch.object(install.update, "_start_update_window", side_effect=AssertionError("installed")) as started:
+            ui.commands._cmd_update({}, "check")
+            self.assertFalse(started.called)
+            self.assertEqual(install.update.NOTICE["version"], "3.12.0")
+            self.assertIn("Eustace 3.12.0 is available.", said())
+        with notice(), mock.patch.object(install.update, "_look_for_update", return_value=None):
+            ui.commands._cmd_update({}, "check")
+            self.assertIn("Could not look for a new release", said())
+
+
 if __name__ == "__main__":
     unittest.main()

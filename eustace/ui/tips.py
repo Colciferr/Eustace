@@ -185,6 +185,7 @@ def _cmd_tips(state: dict, arg: str) -> None:
     if word in ("off", "on"):
         core.config._update_config(tips=word == "on")
         core.term.console.print("  [dim]Eustace will mention a feature under a reply when it fits, once each.[/dim]" if word == "on" else
+                      "  [dim]No more tips under replies.[/dim]" if _buttons() else
                       "  [dim]No more tips under replies. /tips still lists everything; /tips on brings them back.[/dim]")
         return
     if word:

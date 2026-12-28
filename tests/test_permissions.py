@@ -340,6 +340,32 @@ class AllowRuleTests(unittest.TestCase):
             ui.commands._cmd_permissions({}, "remove 9")
             self.assertIn("No rule with that number", output())
 
+    def test_a_remove_from_a_screen_that_is_out_of_date_removes_nothing(self):
+        """The window sends the number and the rule as it shows it: after the list moved, the number is another rule's."""
+        with sandbox() as (_, home):
+            write_config(home, allow=["run_powershell(git status)", "run_powershell(git log)", "read(C:/a/**)"])
+            ui.commands._cmd_permissions({}, "remove 1 run_powershell(git status)")
+            self.assertEqual(read_config(home)["allow"], ["run_powershell(git log)", "read(C:/a/**)"])
+            ui.commands._cmd_permissions({}, "remove 1 run_powershell(git status)")      # the same click again
+            self.assertEqual(read_config(home)["allow"], ["run_powershell(git log)", "read(C:/a/**)"])
+            self.assertIn("Nothing was removed", output())
+            ui.commands._cmd_permissions({}, "remove 7 read(C:/a/**)")
+            self.assertEqual(len(read_config(home)["allow"]), 2)
+
+    def test_a_usage_line_keeps_its_options(self):
+        with sandbox():
+            ui.commands._cmd_auto({}, "maybe")
+            ui.commands._cmd_permissions({}, "nonsense")
+            self.assertIn("/auto [on|off]", output())
+            self.assertIn("/permissions projects [on|off]", output())
+
+    def test_the_start_screen_names_a_command_that_exists(self):
+        with sandbox() as (_, home):
+            write_config(home, allow=["run_powershell(git status)"])
+            line = ui.startscreen._standing_rules_line()
+            self.assertIn("/permissions", line)
+            self.assertNotIn("/allow", line)
+
 
 class ModeSwitchTests(unittest.TestCase):
     def test_shift_tab_switches_auto_mode_in_the_input_box(self):

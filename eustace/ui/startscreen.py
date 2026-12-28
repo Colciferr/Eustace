@@ -39,7 +39,7 @@ def _standing_rules_line() -> str:
         return ""
     shown = ", ".join(rules[:3]) + (f", and {len(rules) - 3} more" if len(rules) > 3 else "")
     return (f"[yellow]Runs without asking ({len(rules)} saved rule{'s' if len(rules) != 1 else ''}):[/yellow] "
-            f"{escape(shown)} [dim]· /allow lists and removes them[/dim]")
+            f"{escape(shown)} [dim]· /permissions lists and removes them[/dim]")
 
 
 def _print_start_screen() -> None:

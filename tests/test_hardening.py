@@ -942,7 +942,7 @@ class StandingRulesTests(unittest.TestCase):
             self.assertIn("Runs without asking (4 saved rules)", line)
             self.assertIn("run_powershell(git status)", line)
             self.assertIn("and 1 more", line)
-            self.assertIn("/allow", line)
+            self.assertIn("/permissions", line)
             ui.startscreen._print_start_screen()
             self.assertIn("Runs without asking (4 saved rules)", output())
 

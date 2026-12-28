@@ -70,7 +70,7 @@ SIDE_FILES = 8                   # the newest files of the request the side pane
 DONE_MARK = "✓"                  # a line that starts with this, under an action, is that action's result
 SUMMARY_MARK = "▸"               # the line that closes a request (eustace/agent/loop.py, _turn_summary)
 THEN_MOST = 8                    # commands one button may ask for after its first (a form's fields, saved one by one)
-DID_CHARS = 180                  # of what a button's command said, for the note on its screen
+DID_CHARS = 260                  # of what a button's command said, for the note on its screen
 CARD_DETAIL_CHARS = 60_000       # of an approval card's details
 TOOL_MARK = "●"                  # a detail line that starts with this names an action (eustace/agent/loop.py prints it)
 _SINK = dict(force_terminal=True, color_system="truecolor", legacy_windows=False, highlight=False)
@@ -239,6 +239,13 @@ RULE_WORDS = {security.permissions.READ_RULE_NAME: "Read files", "write_file": "
               "chart": "Save charts"}
 
 
+# The same for a tool allowed until the conversation ends ("Yes, and don't ask again in this conversation") that
+# is no writer of files.
+SESSION_WORDS = {"create_draft": "Write draft emails", "list_inbox": "Read the inbox", "get_calendar": "Read the calendar",
+                 "read_clipboard": "Read the clipboard", "write_clipboard": "Copy to the clipboard", "open_file": "Open files in their program",
+                 "list_drafts": "Read draft emails", "open_email": "Open emails on screen"}
+
+
 def rule_data(n: int, rule: str) -> dict:
     """One saved rule for the Settings screen: its number for /permissions remove, the rule as saved, whether it
     is one Eustace follows, and what it covers in words: "kind" ("folder", "file", "command", or "other" for a rule
@@ -275,15 +282,41 @@ ASKED_ABOUT = (("Read files in the folder it is working in", None), ("Read files
 
 
 def asks_data() -> list[dict]:
-    """For the Settings screen: each thing Eustace may do, and whether it asks first as things stand now. Auto mode
-    covers only the kinds in AUTO_KINDS that are not in NEVER_AUTOMATIC_KINDS; a saved rule covers single folders
-    and commands of those kinds, which the screen lists beside this."""
+    """For the Settings screen: each thing Eustace may do, whether it asks first as things stand now, and in
+    "note" the one exception worth a line, so that no row says more than security.permissions.decide does.
+    Auto mode covers only the kinds in AUTO_KINDS that are not in NEVER_AUTOMATIC_KINDS, and of commands only the
+    ones that look things up. The projects folder covers documents and reads inside it while the working folder
+    is in it, and the same commands. Text from outside in the conversation makes every command ask. A saved rule
+    covers single folders and commands ("rules": the screen lists them under Always allowed); as Administrator
+    neither auto mode nor a rule is in force."""
     perms = security.permissions
     auto = perms.PERMISSION_MODE == "auto" and not perms.ELEVATED
-    def goes(kind) -> bool:
-        return kind is None or (bool(kind) and auto and kind in perms.AUTO_KINDS and kind not in perms.NEVER_AUTOMATIC_KINDS)
-    return [{"what": what, "asks": not goes(kind), "rules": bool(kind) and not goes(kind) and kind in perms.AUTO_KINDS and kind not in perms.NEVER_AUTOMATIC_KINDS}
-            for what, kind in ASKED_ABOUT]
+    try:
+        free_here = bool(perms._free_projects_folder())                      # working in a projects folder that qualifies, now
+        free = free_here or (not perms.projects_free_off() and any(not perms.projects_folder_refusal(f) for f in agent.projects.projects_folders()))
+        saved = [] if perms.ELEVATED else [r.split("(", 1)[0] for r in perms.get_allow_rules()]
+    except Exception:
+        free_here, free, saved = False, False, []
+    outside = bool(perms._UNTRUSTED["sources"])
+    commands, files, reads = "run_powershell" in saved, any(n not in ("run_powershell", perms.READ_RULE_NAME) for n in saved), perms.READ_RULE_NAME in saved
+    rows = []
+    for what, kind in ASKED_ABOUT:
+        goes, note, rules = kind is None, "", False
+        if kind == "read_outside":
+            goes, rules = auto, reads and not auto
+            note = "" if auto or not free else "Except in your projects folder, while you work there"
+        elif kind == "write":
+            goes, rules = auto, files and not auto
+            note = "Except files that hold Eustace\u2019s instructions" if auto else "Except documents in your projects folder, while you work there" if free else ""
+        elif kind == "shell":
+            goes, rules = (auto or free_here) and not outside, commands
+            note = ("Not now: this conversation holds text someone else wrote" if outside and (auto or free_here) else
+                    "Until an email, a web page or a file from another folder is read" if goes else
+                    "Except while you work in your projects folder" if free else "")
+        elif kind == "":
+            rules = commands
+        rows.append({"what": what, "asks": not goes, "note": note, "rules": rules})
+    return rows
 
 
 def settings_data() -> dict:
@@ -309,7 +342,9 @@ def settings_data() -> dict:
             "tips": tips, "folders": folders, "projects": projects,
             "credits": service.limits.credits_label() or "", "api": service.limits.api_label(),
             "auto": security.permissions.PERMISSION_MODE == "auto", "elevated": bool(security.permissions.ELEVATED),
-            "session": sorted(clean(str(t)) for t in getattr(security.paths.APPROVAL_HANDLER, "approved_tools", ())),
+            "no_auto": "" if not core.policy.POLICY["no_auto"] else clean(f"{core.policy.POLICY_SAYS} switched auto mode off."),
+            "session": sorted({clean(RULE_WORDS.get(str(t)) or SESSION_WORDS.get(str(t)) or str(t).replace("_", " ").capitalize())
+                               for t in getattr(security.paths.APPROVAL_HANDLER, "approved_tools", ())}),
             "rules": [rule_data(n, rule) for n, rule in enumerate(rules, start=1)],
             "asks": asks_data(),
             "config": core.env.CONFIG_PATH, "view": ui.view._view_asked() or "window",
@@ -393,7 +428,7 @@ def help_data() -> dict:
     problems = [{"name": clean(str(name)), "why": clean(str(p.get("why", ""))), "fix": clean(str(p.get("fix", "")))} for name, p in list(agent.skills.SKILL_PROBLEMS.items())]
     keys = [["Enter", "Send"], ["Esc", "Stop Eustace, or back out of a question"]] + [list(row) for row in _WindowView.help_keys]
     return {"groups": [{"job": job, "items": items} for job, items in groups.items()], "own": own, "keys": keys,
-            "commands": [[name, entry[0]] for name, entry in ui.tips.COMMANDS.items()], "problems": problems, "fix": FIX_HELP,
+            "commands": [[name, entry[0].replace(" (also Shift+Tab)", "")] for name, entry in ui.tips.COMMANDS.items()], "problems": problems, "fix": FIX_HELP,
             "version": core.base.VERSION}
 
 
@@ -1219,7 +1254,7 @@ class _WindowView(ui.view.View):
             text = ""   # a list made for the conversation (the inbox, the drafts): the screen the button is on draws it itself
         elif len(text) > DID_CHARS:   # a note, not the whole of it: up to the end of a sentence where one ends in time
             cut = text[:DID_CHARS]
-            end = max(cut.rfind(". "), cut.rfind(": "))
+            end = cut.rfind(". ")   # never at a colon: what follows one is the part that says what to do
             text = cut[:end + 1] if end > DID_CHARS // 3 else cut.rstrip() + "..."
         self.hub.tell({"t": "did", "said": text})
 
@@ -1968,6 +2003,7 @@ font-size:13px;color:var(--text);white-space:normal;box-shadow:0 6px 24px rgba(0
 .setrow{display:flex;gap:12px;align-items:center;justify-content:space-between}
 .setrow>div{min-width:0;overflow-wrap:anywhere}
 .setrow button{flex:0 0 auto}
+.setrow .more{white-space:normal}
 .skillrow{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr);gap:12px;align-items:center;cursor:text}
 .skillrow input{font:inherit;color:var(--strong);background:var(--ground);border:1px solid var(--line);border-radius:8px;padding:5px 10px;width:100%}
 .skillrow .more{white-space:normal}
@@ -2971,41 +3007,49 @@ function switchOf(on, command, label) {   // a switch runs the setting's own com
   return b;
 }
 function stayButton(label, command) { const b = el("button", "", label); b.dataset.command = command; b.dataset.stay = "1"; return b; }
+let settingsDrawn = 0;
+function controlKey(e) { return !e || !$("homein").contains(e) ? "" : e.id || e.dataset.mode || e.getAttribute("aria-label") || e.title || e.textContent; }
 function drawSettings(d) {
-  const root = $("homein"); root.textContent = "";
+  const root = $("homein"), had = controlKey(document.activeElement); root.textContent = "";
+  settingsDrawn = performance.now();
+  if (had) setTimeout(() => { const again = [...root.querySelectorAll("button, select")].find(e => !e.disabled && controlKey(e) === had); if (again && screen === "set") again.focus({preventScroll: true}); }, 0);
   if (!d || d.error) { root.appendChild(el("div", "empty", "Settings could not be read" + (d ? ": " + d.error : "."))); return; }
   root.appendChild(el("h1", "", "Settings"));
   const col = el("div", "pane"); col.style.maxWidth = "720px"; col.style.marginTop = "14px";
   const model = el("select"); model.id = "setmodel"; model.setAttribute("aria-label", "Model");
   for (const [id, label] of d.models) model.appendChild(new Option(label, id, false, id === d.model));
   col.appendChild(group("AI service", null, [
-    setRow("Model", d.service, model),
+    setRow("Model", d.service === "the AI service" ? "" : d.service, model),
     setRow("Credits", d.credits || "The service has not said yet"),
-    setRow("API key", d.api, stayButton("Check now", "/key"))]));
+    setRow("API key", d.api.replace(/^API key /, "").replace(/^./, c => c.toUpperCase()), stayButton("Check now", "/key"))]));
   // Permissions: how Eustace asks (one of two ways), what that means for each thing it does, and what was allowed for good
   const mode = el("div", "mode"); mode.setAttribute("role", "radiogroup"); mode.setAttribute("aria-label", "When Eustace asks");
+  const blocked = d.elevated ? "Auto mode is not available while Eustace runs as Administrator." : d.no_auto;   // why Auto mode cannot be chosen, or ""
   for (const [on, title, text] of [[false, "Ask first", "Eustace shows each change and each command, and waits for your yes."],
-                                   [true, "Auto mode", "Eustace reads and saves files, and runs commands that only look things up, without asking."]]) {
-    const b = el("button"); b.setAttribute("role", "radio"); b.setAttribute("aria-checked", String(d.auto === on));
+                                   [true, "Auto mode", "Until Eustace closes, it reads and saves files, and runs commands that only look things up, without asking."]]) {
+    const b = el("button"); b.setAttribute("role", "radio"); b.setAttribute("aria-checked", String(d.auto === on)); b.dataset.mode = on ? "auto" : "ask";
+    b.tabIndex = d.auto === on ? 0 : -1;   // one stop for the pair; the arrow keys move between the two
     b.appendChild(el("b", "", title)); b.appendChild(el("span", "", text));
-    if (d.elevated) b.disabled = true; else if (d.auto !== on) { b.dataset.command = "/auto " + (on ? "on" : "off"); b.dataset.stay = "1"; }
+    if (on && blocked) b.disabled = true; else if (d.auto !== on) { b.dataset.command = "/auto " + (on ? "on" : "off"); b.dataset.stay = "1"; }
     mode.appendChild(b);
   }
   const asks = el("div", "asks");
   for (const a of d.asks) {
-    const what = el("div", "", a.what); if (a.rules && d.rules.length) what.appendChild(el("small", "", "Except what is under Always allowed"));
+    const what = el("div", "", a.what), notes = [a.note, a.rules && a.asks ? "Except what is under Always allowed" : ""].filter(Boolean);
+    if (notes.length) what.appendChild(el("small", "", notes.join(". ")));
     const say = el("div", "say"); say.appendChild(tag(a.asks ? "" : "next", a.asks ? "Asks first" : "Goes ahead"));
     asks.appendChild(what); asks.appendChild(say);
   }
   const perms = group("Permissions", null, [mode]);
-  if (d.elevated) perms.appendChild(el("div", "empty", "Auto mode is not available while Eustace runs as Administrator."));
+  if (blocked) perms.appendChild(el("div", "empty", blocked));
   if (d.folders.length) {
-    perms.appendChild(d.projects.off ? setRow("In your projects folder", "Eustace asks before each change, because " + d.projects.off)
+    perms.appendChild(d.projects.off ? setRow("In your projects folder", "Eustace asks before each change, because " + d.projects.off.replace(/^This PC/, "this PC"))
+      : d.projects.asks.length === d.folders.length ? setRow("In your projects folder", "Eustace asks before each change, as anywhere else")
       : setRow("In your projects folder", "Eustace saves documents, reads files and runs commands that only look things up, without asking first", switchOf(d.projects.on, "/permissions projects", "Work in your projects folder without asking")));
     for (const [folder, why] of d.projects.asks) perms.appendChild(setRow("Still asks in", folder + ", because the folder " + why));
   }
   const now = el("h3", "", "What Eustace asks about now"); now.style.borderTop = "1px solid var(--line)"; perms.appendChild(now); perms.appendChild(asks);
-  if (d.session.length) perms.appendChild(setRow("Allowed until Eustace closes", d.session.join(", ")));
+  if (d.session.length) perms.appendChild(setRow("Not asked again in this conversation", d.session.join(", ")));
   col.appendChild(perms);
   // a saved rule is one thing Eustace may do in one folder, or one command: the folders first, each with all it may do there
   const places = new Map(), commands = [], other = [], bad = [];
@@ -3013,7 +3057,7 @@ function drawSettings(d) {
     if (!rule.valid) bad.push(rule); else if (rule.kind === "command") commands.push(rule); else if (rule.kind === "other") other.push(rule);
     else { const key = rule.kind + "\n" + rule.target; if (!places.has(key)) places.set(key, []); places.get(key).push(rule); }
   }
-  const remove = (rule, label) => { const b = el("button", "", label); b.dataset.command = "/permissions remove " + rule.n; b.dataset.stay = "1"; b.title = rule.rule; return b; };
+  const remove = (rule, label) => { const b = el("button", "", label); b.dataset.command = "/permissions remove " + rule.n + " " + rule.rule; b.dataset.stay = "1"; b.dataset.remove = "1"; b.title = rule.rule; return b; };
   const allowed = [];
   for (const rules of places.values()) {
     const place = el("div", "place"), where = el("div", "where", rules[0].target);
@@ -3024,20 +3068,23 @@ function drawSettings(d) {
   }
   const cut = commands.length > 4 && !openGroups.has("commands");
   for (const rule of cut ? commands.slice(0, 4) : commands) {
-    const r = el("div", "row cmdrow"), text = el("div"); text.appendChild(el("div", "more", "Runs without asking: " + rule.what.toLowerCase())); text.appendChild(el("code", "", rule.target + (rule.under ? " \u2026" : "")));
+    const r = el("div", "row cmdrow"), text = el("div"); text.appendChild(el("div", "more", rule.under && !rule.target ? "Runs without asking: almost every command" : "Runs without asking: " + rule.what.toLowerCase())); if (rule.target) text.appendChild(el("code", "", rule.target + (rule.under ? " \u2026" : "")));
     r.appendChild(text); r.appendChild(remove(rule, "Remove")); allowed.push(r);
   }
   if (cut) { const all = el("button", "showall", "Show all " + commands.length + " commands"); all.dataset.all = "commands"; allowed.push(all); }
   for (const rule of other) allowed.push(setRow("Goes ahead without asking", rule.rule, remove(rule, "Remove")));
   for (const rule of bad) allowed.push(setRow("Not a valid rule, ignored", rule.rule, remove(rule, "Remove")));
-  col.appendChild(group("Always allowed", d.rules.length || null, allowed,
-    "Nothing yet. When Eustace asks, choosing \u201cDon\u2019t ask again\u201d adds the folder or the command here."));
+  const kept = group(d.elevated ? "Always allowed (not while Eustace runs as Administrator)" : "Always allowed", d.rules.length - bad.length || null, allowed,
+    "Nothing yet. When Eustace asks, choosing \u201cDon\u2019t ask again\u201d adds the folder or the command here.");
+  col.appendChild(kept);
   col.appendChild(group("App", null, [
-    setRow("Projects folder", d.folders.length ? d.folders.join(", ") : "Not chosen yet", stayButton(d.folders.length ? "Add a folder" : "Choose folder", "/project folder choose")),
+    ...(d.folders.length ? d.folders.map((folder, n) => { const b = stayButton("Remove", "/project folder remove " + (n + 1)); b.dataset.remove = "1"; b.title = "Eustace stops looking for projects here. Nothing in the folder changes."; b.setAttribute("aria-label", "Remove projects folder " + folder); return setRow(n ? "" : "Projects folder", folder, b); })
+      : [setRow("Projects folder", "Not chosen yet", stayButton("Choose folder", "/project folder choose"))]),
+    ...(d.folders.length ? [setRow("Projects in another folder too?", "", stayButton("Add a folder", "/project folder choose"))] : []),
     setRow("Tips", "One line under a reply when a feature fits what you asked", switchOf(d.tips, "/tips", "Tips")),
     setRow("Update notice", "Says when a new release is available", switchOf(d.update_check, "/update", "Update notice")),
     setRow("Startup animation", "The cat, at the first start of each day", switchOf(d.animation, "/animation", "Startup animation")),
-    d.update ? setRow("Eustace " + d.update + " is available", "Updating closes Eustace and installs it", stayButton("Update", "/update")) : setRow("Updates", "", stayButton("Check for updates", "/update"))]));
+    d.update ? setRow("Eustace " + d.update + " is available", "Updating closes Eustace and installs it", stayButton("Update", "/update")) : setRow("Updates", "", stayButton("Check for updates", "/update check"))]));
   root.appendChild(col);
   root.appendChild(el("div", "sub", "Eustace " + d.version));
 }
@@ -3183,6 +3230,12 @@ $("homein").addEventListener("input", e => {
   if (e.target.closest(".pform")) e.target.setCustomValidity("");
 });
 $("homein").addEventListener("keydown", e => {
+  const radio = e.target.closest && e.target.closest(".mode [role=radio]");
+  if (radio && ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key)) {
+    const other = [...radio.parentNode.querySelectorAll("[role=radio]")].find(b => b !== radio && !b.disabled);
+    if (other) { e.preventDefault(); other.focus(); other.click(); }
+    return;
+  }
   const edit = e.target.closest(".pform input");
   if (edit && e.key === "Enter") { e.preventDefault(); return savePerson(); }
   if (edit && e.key === "Escape") { e.preventDefault(); PP.edit = false; return drawPeople(PP.data); }
@@ -3227,6 +3280,7 @@ $("homein").addEventListener("click", e => {
   const command = e.target.closest("[data-command]");
   if (command) {
     if (S.mode !== "input") return toast("Eustace is working. Try again when it is done.");
+    if (command.dataset.remove && performance.now() - settingsDrawn < 700) return;   // the list just moved up under the pointer: not a second Remove
     if (command.matches(".switch")) command.setAttribute("aria-checked", String(command.getAttribute("aria-checked") !== "true"));   // at once; the screen is drawn again from the setting itself when the command is done
     return run(command.dataset.command, command.dataset.stay === "1", command.dataset.then);
   }
