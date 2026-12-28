@@ -449,6 +449,8 @@ class HomeTests(WindowCase):
             self.assertEqual((status, project["name"], project["folder"], project["set_up"]), (200, rows[0]["name"], folder, True))
             self.assertEqual(len(project["digest"]["actions"]), rows[0]["open"])
             self.assertEqual(project["chats"], [])
+            self.assertEqual(len(home["folders"]), 1)                    # where projects are kept: "none found there" names it
+            self.assertEqual((project["flag"], project["why"], project["here"]), (rows[0]["flag"], rows[0]["why"], False))
             self.assertEqual(self.get(view, "project/99"), (200, None))
             for what in ("project/", "project/x", "project/2/..", "project/-1", "project/" + "1" * 30, "project/%D9%A2", "home/x"):
                 self.assertEqual(self.get(view, what)[0], 404, what)

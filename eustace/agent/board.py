@@ -3,6 +3,7 @@
 from datetime import date, datetime, timedelta
 import json
 import os
+import re
 import threading
 
 import eustace.agent.projects  # noqa: F401  (the module before this one: see eustace/__init__.py)
@@ -71,18 +72,39 @@ def _make_digest(project: dict, day: date) -> dict:
     except Exception as e:      # a record anyone can edit: whatever is wrong with it is one project's line, not a crash
         facts = f"Error: the record cannot be read: {e}"
     if isinstance(facts, str):
-        return {"error": agent.projects._cell(facts.removeprefix("Error: ").replace(project["record"] + " ", "The record "))}
+        said = facts.removeprefix("Error: ")
+        for path in {project["record"], os.path.realpath(project["record"])}:      # the message names the file: on a screen it is "the record"
+            for named in (f"'{path}'", path):
+                said = said.replace(named, "the record")
+        said = said.replace("File not found: the record", "the record is not there")
+        return {"error": agent.projects._cell(said[:1].upper() + said[1:])}
     clean = agent.projects._cell
     actions = [{"id": clean(a["id"]), "task": clean(a["task"]), "mine": a["mine"], "who": clean(a["who"] or a["holder"]),
                 "due": _iso(toolset.project._pf_day(a["due"])), "waiting": a["waiting"], "overdue": a["overdue"]} for a in facts["actions"]]
+    me = _my_names(facts["actions"])
     steps = [{"n": clean(s["n"]), "name": clean(s["name"]), "owner": clean(s["owner"]), "start": _iso(s["start"]), "end": _iso(s["end"]),
-              "done": s["done"], "late": s["late"], "state": s["state"]} for s in facts["steps"]]
+              "done": s["done"], "late": s["late"], "state": s["state"], "mine": _is_me(s["owner"], me)} for s in facts["steps"]]
     loose = toolset.project._pf_loose(project["folder"], facts["tracker"])
     return {"flag": facts["flag"], "why": clean(facts["why"]), "idle": facts["idle"],
             "last": [_iso(facts["last"][0]), clean(facts["last"][1])] if facts["last"] else [],
             "actions": actions, "steps": steps, "overview": [[clean(f), clean(v)] for f, v in facts["overview"][:12]],
             "stale": bool(facts["stale"]), "tracker": facts["tracker"], "notes": [[clean(n), clean(a)] for n, a in agent.memory.notes_in(facts["tables"])],
             "unfiled": [security.paths._visible_controls(n) for n in toolset.project._pf_unlogged(facts["tables"], loose)]}
+
+
+def _my_names(actions: list[dict]) -> set[str]:
+    """What the user is called in a project's record, lower case: the name a tracker puts beside "my action", as in
+    "MY ACTION (Jordan Avery)". A schedule names its steps' owners, and this is how one of them is known to be the user."""
+    names = set()
+    for a in actions:
+        if a["mine"]:
+            names.update(" ".join(n.split()).lower() for n in re.findall(r"\(([^()]{2,60})\)", a["holder"]))
+    return names
+
+
+def _is_me(owner: str, me: set[str]) -> bool:
+    who = " ".join(str(owner).split()).lower()
+    return bool(who) and (who in me or bool(toolset.project._PF_MINE_RE.fullmatch(who)) or bool(re.fullmatch(r"my action\b.*", who)))
 
 
 def digests(day: date | None = None) -> tuple[list[dict], list[str]]:
@@ -168,7 +190,7 @@ def board(day: date | None = None, here: str = "") -> dict:
     belong to none, "unread": the folders of projects that could not be looked in}. A row has the project's
     number, name and folder; "set_up" (it has a record); "error" (why the record could not be read); "as_of"
     (the day the row is from, for a project whose drive is not connected now; its counts are that day's); its
-    flag and why; its open and overdue actions; "next" (the action to look
+    flag and why; its open and overdue actions; "late" (overdue actions and schedule steps past their end, the step of an overdue action counted once); "next" (the action to look
     at, see _next_action); "date" (the next due day and what is due); days since anything was logged;
     how many loose files are unfiled; how many conversations it has; and "here" for the one `here` is in."""
     day = day or toolset.project._pf_today()
@@ -182,7 +204,13 @@ def board(day: date | None = None, here: str = "") -> dict:
                "chats": chats.get(os.path.normcase(os.path.abspath(p["folder"])), 0)}
         if p["digest"] and not row["error"]:
             acts = d["actions"]
-            row.update(flag=d["flag"], why=d["why"], open=len(acts), overdue=sum(bool(a["overdue"]) for a in acts), next=_next_action(d),
+            late = [a["task"].strip().lower() for a in acts if a["overdue"]]
+            steps = [s for s in d["steps"] if s["late"] and s["name"].strip().lower() not in late]      # the step an overdue action is for counts once
+            flag, why = d["flag"], d["why"]
+            if steps and flag == "GREEN":      # the record's flag looks at actions and the log; a schedule step past its end is late too
+                worst = max(steps, key=lambda s: s["late"])
+                flag, why = "AMBER", f"Step {worst['n']} is {toolset.project._pf_days(worst['late'])} late"
+            row.update(flag=flag, why=why, open=len(acts), overdue=len(late), late=len(late) + len(steps), next=_next_action(d),
                        date=_next_date(d, day), idle=d["idle"], unfiled=len(d["unfiled"]), stale=d["stale"])
         rows.append(row)
     return {"day": day, "rows": rows, "no_project": chats.get("", 0), "unread": unread}
@@ -246,16 +274,17 @@ def today(day: date | None = None, meetings: bool = True) -> dict:
             if s["done"] or not end:
                 continue
             if s["late"]:
-                out["overdue"].append(item(what, s["owner"], False, end, s["late"], "step", f"Step {s['n']}", s["name"]))
+                out["overdue"].append(item(what, s["owner"], s.get("mine", False), end, s["late"], "step", f"Step {s['n']}", s["name"]))
             elif end == day:
-                out["due_today"].append(item(what, s["owner"], False, end, 0, "step", f"Step {s['n']}", s["name"]))
+                out["due_today"].append(item(what, s["owner"], s.get("mine", False), end, 0, "step", f"Step {s['n']}", s["name"]))
             elif day < end <= day + timedelta(days=WEEK_DAYS):
-                out["week"].append(item(what, s["owner"], False, end, (end - day).days, "step", f"Step {s['n']}", s["name"]))
+                out["week"].append(item(what, s["owner"], s.get("mine", False), end, (end - day).days, "step", f"Step {s['n']}", s["name"]))
         if d["unfiled"]:
             out["unfiled"].append((p["name"], len(d["unfiled"])))
-    out["overdue"].sort(key=lambda i: -i["days"])
+    out["overdue"].sort(key=lambda i: (-i["days"], not i["mine"]))      # of two things as late as each other, the user's own is first
+    out["due_today"].sort(key=lambda i: not i["mine"])
     out["waiting"].sort(key=lambda i: -i["days"])
-    out["week"].sort(key=lambda i: i["days"])
+    out["week"].sort(key=lambda i: (i["days"], not i["mine"]))
     return out
 
 
@@ -264,7 +293,7 @@ def ahead(day: date | None = None, days: int = AHEAD_DAYS) -> dict:
     first, with how many things are due that day that are the user's ("mine") and someone else's ("others"),
     "plans": one entry per project that has a schedule, with its board number, name and steps (number, name,
     owner, first and last day, whether it is done, how many days late, state)}. An action and the schedule step
-    for the same work count once, as on Today's lists. Projects that cannot be read now are left out."""
+    for the same work on the same day count once, as on Today's lists. Projects that cannot be read now are left out."""
     day = day or toolset.project._pf_today()
     counts = {day + timedelta(days=n): {"mine": 0, "others": 0} for n in range(days)}
     plans = []
@@ -273,9 +302,9 @@ def ahead(day: date | None = None, days: int = AHEAD_DAYS) -> dict:
         if p["as_of"] or d is None or d.get("error"):
             continue
         seen = set()
-        due = [(a["task"], _day(a["due"]), a["mine"]) for a in d["actions"]] + [(s["name"], _day(s["end"]), False) for s in d["steps"] if not s["done"]]
+        due = [(a["task"], _day(a["due"]), a["mine"]) for a in d["actions"]] + [(s["name"], _day(s["end"]), s.get("mine", False)) for s in d["steps"] if not s["done"]]
         for task, when, mine in due:
-            key = task.strip().lower()
+            key = (task.strip().lower(), when)      # a task that comes round again ("Send the weekly report") is due each time
             if when in counts and key not in seen:
                 seen.add(key)
                 counts[when]["mine" if mine else "others"] += 1

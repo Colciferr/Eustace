@@ -285,6 +285,69 @@ class AheadTests(BoardCase):
         self.assertEqual(([(d["mine"], d["others"]) for d in found["days"]], found["plans"]), ([(0, 0)] * 3, []))
 
 
+OURS = """---
+project: {name}
+---
+
+## Action Tracker
+| Action ID | Action Owner | Task | Assigned To | Due | Status | Opened |
+| --- | --- | --- | --- | --- | --- | --- |
+| A-01 | WAITING ON INTERNAL | Run the circuit | Tomas Greer | 2026-11-30 | Open | 2026-11-05 |
+| A-02 | MY ACTION (Jordan Avery) | Order the switch | Wes Holt | 2026-12-09 | Open | 2026-12-01 |
+| A-03 | MY ACTION (Jordan Avery) | Send the weekly report | | 2026-12-08 | Open | 2026-12-01 |
+| A-04 | MY ACTION (Jordan Avery) | Send the weekly report | | 2026-12-15 | Open | 2026-12-01 |
+
+## Schedule
+| Step | Name | Owner | Start | End | Done |
+| --- | --- | --- | --- | --- | --- |
+| 1 | Order the switch | Jordan Avery | 2026-12-01 | 2026-12-09 | No |
+| 2 | Write the handover | jordan  avery | 2026-12-08 | 2026-12-10 | No |
+| 3 | Pull cable | Avery Jordan | 2026-12-08 | 2026-12-11 | No |
+"""
+
+
+class WhoseTests(BoardCase):
+    """Whose move a thing is, and who to chase: what Home's lists and chart are sorted and colored by."""
+
+    def test_the_person_to_chase_is_named_not_the_status(self):
+        make_project(self.kept, "Alpha", text=OURS)
+        late = agent.board.today(DAY, meetings=False)["overdue"]
+        self.assertEqual([(i["code"], i["who"], i["mine"]) for i in late], [("A-01", "Tomas Greer", False)])      # not "WAITING ON INTERNAL"
+
+    def test_a_step_the_user_owns_is_the_users(self):
+        make_project(self.kept, "Alpha", text=OURS)
+        week = agent.board.today(DAY, meetings=False)["week"]
+        self.assertEqual([(i["code"], i["mine"]) for i in week if i["kind"] == "step"], [("Step 1", True), ("Step 2", True), ("Step 3", False)])
+        days = {d["date"].day: (d["mine"], d["others"]) for d in agent.board.ahead(DAY)["days"] if d["mine"] or d["others"]}
+        self.assertEqual(days, {8: (1, 0), 9: (1, 0), 10: (1, 0), 11: (0, 1), 15: (1, 0)})      # step 1 and A-02 are one thing; step 2 is the user's
+
+    def test_a_task_that_comes_round_again_is_due_each_time(self):
+        make_project(self.kept, "Alpha", text=OURS)
+        days = {d["date"].day: d["mine"] for d in agent.board.ahead(DAY)["days"]}
+        self.assertEqual((days[8], days[15]), (1, 1))
+
+    def test_of_two_things_on_one_day_the_users_own_is_first(self):
+        make_project(self.kept, "Alpha", text=OURS.replace("| 3 | Pull cable | Avery Jordan | 2026-12-08 | 2026-12-11 | No |",
+                                                           "| 3 | Pull cable | Vendor | 2026-12-01 | 2026-12-07 | No |\n| 4 | Sign off | Me | 2026-12-01 | 2026-12-07 | No |"))
+        found = agent.board.today(DAY, meetings=False)
+        self.assertEqual([(i["task"], i["mine"]) for i in found["due_today"]], [("Sign off", True), ("Pull cable", False)])
+
+    def test_a_late_step_makes_its_project_late(self):
+        make_project(self.kept, "Alpha", text="---\nproject: {name}\n---\n\n## Schedule\n| Step | Name | Owner | Start | End | Done |\n| --- | --- | --- | --- | --- | --- |\n"
+                     "| 1 | Survey | Vendor | 2026-11-01 | 2026-12-02 | No |\n\n## Timeline & History\n| Date | Milestone |\n| --- | --- |\n| 2026-12-05 | Started |\n")
+        self.busy("Bravo")
+        alpha, bravo = agent.board.board(DAY)["rows"]
+        self.assertEqual((alpha["flag"], alpha["why"], alpha["overdue"], alpha["late"]), ("AMBER", "Step 1 is 5 days late", 0, 1))
+        self.assertEqual((bravo["flag"], bravo["overdue"], bravo["late"]), ("RED", 1, 2))       # A-01, and step 2, which no overdue action is for
+
+    def test_a_record_that_cannot_be_read_is_not_named_by_its_path(self):
+        folder = make_project(self.kept, "Alpha")
+        with open(agent.projects.record_of(folder), "wb") as f:
+            f.write(bytes(range(256)) * 4)
+        said = agent.board.digests(DAY)[0][0]["digest"]["error"]
+        self.assertEqual(said, "The record is not a text file.")
+
+
 class BoardTests(BoardCase):
     def test_a_row_per_project_in_the_order_project_numbers_them(self):
         alpha = self.busy()
