@@ -153,6 +153,11 @@ class SidePanelTests(BesideCase):
             self.assertIn("function drawChart(", wv.PAGE)
             self.leave(page)
 
+    def test_the_page_draws_every_kind_of_chart_there_is(self):
+        drawing = wv.PAGE[wv.PAGE.index("function drawChart("):wv.PAGE.index("function chartWidth(")]
+        for kind in toolset.charts.CHART_TYPES:   # a kind the tool takes and the page does not know would be an empty picture
+            self.assertIn(f'd.type === "{kind}"', drawing, kind)
+
     def test_a_chart_too_large_for_the_panel_is_a_drawn_item_in_the_conversation(self):
         with sandbox(client=ScriptedClient(), approval=RecordingApproval()):
             said = []

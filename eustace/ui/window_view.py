@@ -1781,6 +1781,10 @@ button.entry:hover{background:var(--raised)}
 .viz .hit:hover{fill:color-mix(in srgb,var(--text) 7%,transparent)}
 .viz .in{fill:#fff;font-size:12px;font-weight:600}
 .viz .in.dark{fill:#0b0b0b}
+.viz .in.tiny{font-size:11px}
+.viz .val.big{font-size:16px;font-weight:600}
+.viz .area{stroke:none}
+.viz .link{stroke:var(--dim);stroke-width:1;stroke-dasharray:2 2}
 .viz .legend{display:flex;flex-wrap:wrap;gap:4px 16px;margin-top:8px;font-size:12.5px;color:var(--text)}
 .viz .legend i,.viz .parts i{display:inline-block;width:10px;height:10px;border-radius:2px;background:var(--c);margin-right:6px}
 .viz .legend i.line{height:3px;width:14px;border-radius:2px;vertical-align:middle}
@@ -2414,9 +2418,9 @@ function columnPath(x, w, y0, y1) {   // a column standing on y0 with its cap at
   const r = Math.min(3, w / 2, Math.abs(y0 - y1));
   return "M" + x + " " + y0 + "V" + (y1 + r) + "Q" + x + " " + y1 + " " + (x + r) + " " + y1 + "H" + (x + w - r) + "Q" + (x + w) + " " + y1 + " " + (x + w) + " " + (y1 + r) + "V" + y0 + "Z";
 }
-function chartLegend(names, shape) {
+function chartLegend(names, shape, colors) {   // shape and colors: one for every name, or one each
   const box = el("div", "legend");
-  names.forEach((name, n) => { const one = el("span"), key = el("i", shape || ""); key.style.setProperty("--c", seriesColor(n)); one.appendChild(key); one.appendChild(document.createTextNode(name)); box.appendChild(one); });
+  names.forEach((name, n) => { const one = el("span"), key = el("i", (Array.isArray(shape) ? shape[n] : shape) || ""); key.style.setProperty("--c", seriesColor(colors ? colors[n] : n)); one.appendChild(key); one.appendChild(document.createTextNode(name)); box.appendChild(one); });
   return box;
 }
 function chartTable(head, rows, most) {   // the numbers themselves, for reading exactly and for a screen reader
@@ -2450,14 +2454,14 @@ function yGutter(ticks, unit) { const compact = Math.max(...ticks.map(Math.abs))
 function drawChart(d, W, small) {
   const box = el("div", "viz" + (small ? " small" : "")), unit = d.unit || "", series = d.series || [], labels = d.labels || [];
   const names = series.map(s => s.name), many = series.length > 1, value = v => chartVal(v, unit, false);
-  const svg = sv("svg", {role: "img", "aria-label": d.title + ": " + (d.type === "share" ? "parts of a whole" : d.type + " chart") + ". The numbers are in the table under it."});
+  const svg = sv("svg", {role: "img", "aria-label": d.title + ": " + (d.type === "share" ? "parts of a whole" : d.type === "stacked100" ? "100% stacked bar chart" : d.type.replace("_", " ") + " chart") + ". The numbers are in the table under it."});
   let H = 0, legend = null, table = null;
   const tip = (node, text) => { node.setAttribute("data-tip", text); return node; };
-  if (d.type === "bar" || d.type === "stacked") {
-    const stacked = d.type === "stacked", thick = stacked ? 16 : many ? 11 : 16, group = stacked ? thick : series.length * thick + (series.length - 1) * 2, pitch = group + (many && !stacked ? 12 : 10);
+  if (d.type === "bar" || d.type === "stacked" || d.type === "stacked100") {
+    const pct = d.type === "stacked100", stacked = pct || d.type === "stacked", thick = stacked ? 16 : many ? 11 : 16, group = stacked ? thick : series.length * thick + (series.length - 1) * 2, pitch = group + (many && !stacked ? 12 : 10);
     const totals = labels.map((_, i) => series.reduce((sum, s) => sum + Math.max(s.values[i] || 0, 0), 0));
     const all = stacked ? totals : series.flatMap(s => s.values.filter(v => v != null));
-    const low = Math.min(0, ...all), high = Math.max(0, ...all), span = (high - low) || 1;
+    const low = Math.min(0, ...all), high = Math.max(0, ...all), span = (high - low) || 1;   // 100% stacked: every row is as long as the longest, and its parts are shares of it
     const shown = stacked ? totals.map(value) : series.flatMap(s => s.values.map(value)), valueW = Math.max(...shown.map(t => textWide(t, 12))) + 8;
     const labelW = Math.min(Math.max(...labels.map(l => textWide(l, 12.5))), W * (small ? 0.36 : 0.32)), x0 = labelW + 10 + (low < 0 ? valueW : 0), x1 = W - valueW, xOf = v => x0 + (v - low) / span * (x1 - x0);
     H = labels.length * pitch + 2;
@@ -2469,14 +2473,15 @@ function drawChart(d, W, small) {
       if (stacked) {
         let at = xOf(0);
         series.forEach((s, n) => {
-          const v = Math.max(s.values[i] || 0, 0), wide = v / span * (x1 - x0);
+          const v = Math.max(s.values[i] || 0, 0), wide = v / (pct ? totals[i] || 1 : span) * (x1 - x0), share = totals[i] ? Math.round(v / totals[i] * 100) : 0;
           if (wide <= 0) return;
           const lastOne = !series.slice(n + 1).some(later => (later.values[i] || 0) > 0), w = Math.max(wide - (lastOne ? 0 : 2), 1);
           const mark = lastOne ? sv("path", {d: barPath(at, at + w, top, thick), fill: seriesColor(n)}) : sv("rect", {x: at, y: top, width: w, height: thick, fill: seriesColor(n)});
           svg.appendChild(tip(mark, label + "\n" + s.name + ": " + value(s.values[i]) + (totals[i] ? " (" + Math.round(v / totals[i] * 100) + "% of " + value(totals[i]) + ")" : "")));
+          if (pct && textWide(share + "%", 11) + 8 <= w) svg.appendChild(sv("text", {x: at + 5, y: top + thick / 2 + 4, class: "in tiny" + (n % 8 === 3 ? " dark" : "")}, share + "%"));
           at += wide;
         });
-        svg.appendChild(sv("text", {x: at + 6, y: top + thick / 2 + 4, class: "val"}, value(totals[i])));
+        svg.appendChild(sv("text", {x: (pct ? x1 : at) + 6, y: top + thick / 2 + 4, class: "val"}, value(totals[i])));
         return;
       }
       series.forEach((s, n) => {
@@ -2489,15 +2494,31 @@ function drawChart(d, W, small) {
     });
     svg.insertBefore(sv("line", {x1: xOf(0), x2: xOf(0), y1: 2, y2: H, class: "base"}), svg.firstChild);
     if (many) legend = chartLegend(names);
-    table = chartTable(["", ...(many ? names : [d.title])].concat(stacked ? ["Total"] : []), labels.map((l, i) => [l, ...series.map(s => value(s.values[i]))].concat(stacked ? [value(totals[i])] : [])));
-  } else if (d.type === "share") {
+    const cell = (s, i) => value(s.values[i]) + (pct && totals[i] && s.values[i] != null ? " (" + Math.round(Math.max(s.values[i], 0) / totals[i] * 100) + "%)" : "");
+    table = chartTable(["", ...(many || stacked ? names : [d.title])].concat(stacked ? ["Total"] : []), labels.map((l, i) => [l, ...series.map(s => cell(s, i))].concat(stacked ? [value(totals[i])] : [])));
+  } else if (d.type === "share" || d.type === "donut") {
     const parts = series[0].values.map(v => Math.max(v || 0, 0)), total = parts.reduce((a, b) => a + b, 0) || 1, tall = small ? 22 : 28;
     const exact = parts.map(v => v / total * 100), percent = exact.map(Math.floor), order = exact.map((e, i) => i).sort((a, b) => (exact[b] - percent[b]) - (exact[a] - percent[a]));
     for (let i = 0, left = 100 - percent.reduce((a, b) => a + b, 0); i < left; i++) percent[order[i % order.length]]++;   // whole percents that add up to 100
     const said = parts.map((v, i) => v > 0 && percent[i] === 0 ? "<1%" : percent[i] + "%");
     H = tall + 4;
     let at = 0;
-    parts.forEach((v, n) => {
+    if (d.type === "donut") {   // a ring: each part an arc from twelve o'clock on, the whole written in the middle
+      const R = small ? 62 : 84, r = R * 0.6, cx = R + 2, cy = R + 2, point = (turn, far) => (cx + far * Math.sin(turn * 2 * Math.PI)).toFixed(2) + " " + (cy - far * Math.cos(turn * 2 * Math.PI)).toFixed(2);
+      H = 2 * R + 4;
+      const live = parts.filter(v => v > 0).length;
+      parts.forEach((v, n) => {
+        if (v <= 0) return;
+        const gap = live > 1 ? 0.004 : 0, a = at / total + gap / 2, b = (at + v) / total - gap / 2, big = b - a > 0.5 ? 1 : 0;
+        const ring = live === 1 ? "M" + point(0, R) + "A" + R + " " + R + " 0 1 1 " + point(0.5, R) + "A" + R + " " + R + " 0 1 1 " + point(0, R) + "ZM" + point(0, r) + "A" + r + " " + r + " 0 1 0 " + point(0.5, r) + "A" + r + " " + r + " 0 1 0 " + point(0, r) + "Z"
+          : "M" + point(a, R) + "A" + R + " " + R + " 0 " + big + " 1 " + point(b, R) + "L" + point(b, r) + "A" + r + " " + r + " 0 " + big + " 0 " + point(a, r) + "Z";
+        svg.appendChild(tip(sv("path", {d: ring, fill: seriesColor(n), "fill-rule": "evenodd"}), labels[n] + "\n" + value(series[0].values[n]) + ", " + said[n]));
+        at += v;
+      });
+      svg.appendChild(sv("text", {x: cx, y: cy + 1, "text-anchor": "middle", class: "val big"}, chartVal(parts.reduce((a, b) => a + b, 0), unit, true)));
+      svg.appendChild(sv("text", {x: cx, y: cy + 17, "text-anchor": "middle", class: "ax"}, "Total"));
+    }
+    else parts.forEach((v, n) => {
       const wide = v / total * W; if (wide <= 0) return;
       const w = Math.max(wide - 2, 1);
       svg.appendChild(tip(sv("rect", {x: at, y: 2, width: w, height: tall, rx: 4, fill: seriesColor(n)}), labels[n] + "\n" + value(series[0].values[n]) + ", " + said[n]));
@@ -2511,45 +2532,111 @@ function drawChart(d, W, small) {
     });
     const sum = el("tr", "sum"); sum.appendChild(el("td", "", "Total")); sum.appendChild(el("td", "n", "100%")); if (!same) sum.appendChild(el("td", "n", value(parts.reduce((a, b) => a + b, 0)))); list.appendChild(sum);
     legend = list;
-  } else if (d.type === "column") {
-    const values = series[0].values, n = values.length, shownLabels = labels.length === n ? labels : values.map((_, i) => String(i + 1));
-    const ticks = niceTicks(0, Math.max(0, ...values.filter(v => v != null)), small ? 3 : 4), top = ticks[ticks.length - 1], x0 = yGutter(ticks, unit), x1 = W - 4, plot = small ? 110 : 190;
-    const yOf = v => 10 + (1 - v / top) * plot, band = (x1 - x0) / n, wide = Math.max(Math.min(24, band - (band > 6 ? 2 : 0)), 1), caps = n <= 14 && values.every(v => v == null || textWide(value(v), 11) <= band - 2);
+  } else if (d.type === "column" || d.type === "stacked_column" || d.type === "combo" || d.type === "waterfall") {
+    // Columns of every kind stand on one scale. column: a series beside the next. stacked_column: a series on the
+    // one before. combo: the first series as columns, the others as lines over them, on the same scale. waterfall:
+    // each column starts where the one before it ended, and the last is what they add up to.
+    const fall = d.type === "waterfall", piled = d.type === "stacked_column", combo = d.type === "combo", bars = combo ? series.slice(0, 1) : series, lines = combo ? series.slice(1) : [];
+    const steps = fall ? series[0].values.map(v => v || 0) : [], sum = steps.reduce((a, b) => a + b, 0), run = [];
+    steps.reduce((at, v, i) => { run.push(i ? [at, at + v] : [0, v]); return at + v; }, 0);
+    if (fall) run.push([0, sum]);
+    const n = fall ? run.length : series[0].values.length, shownLabels = fall ? labels.concat(["Total"]) : labels.length === n ? labels : series[0].values.map((_, i) => String(i + 1));
+    const totals = piled ? shownLabels.map((_, i) => series.reduce((a, s) => a + Math.max(s.values[i] || 0, 0), 0)) : [];
+    const all = fall ? run.flat() : piled ? totals : series.flatMap(s => s.values.filter(v => v != null));
+    const ticks = niceTicks(Math.min(0, ...all), Math.max(0, ...all), small ? 3 : 4), low = ticks[0], top = ticks[ticks.length - 1], x0 = yGutter(ticks, unit), x1 = W - 4, plot = small ? 110 : 190;
+    const yOf = v => 10 + (1 - (v - low) / (top - low)) * plot, band = (x1 - x0) / n, side = piled || fall ? 1 : bars.length;
+    const group = Math.max(Math.min(side > 1 ? 18 * side + 2 * (side - 1) : 24, band - (band > 6 ? Math.min(band * 0.2, 8) : 0)), 1), wide = Math.max((group - 2 * (side - 1)) / side, 1);
+    const signed = v => (v > 0 ? "+" : "") + value(v), capOf = i => fall ? (i === 0 || i === n - 1 ? value(run[i][1]) : signed(steps[i])) : piled ? value(totals[i]) : value(series[0].values[i]);
+    const caps = n <= 14 && (side === 1) && !combo && shownLabels.every((_, i) => textWide(capOf(i), 11) <= band - 2);
+    const column = (x, w, from, to, color, flat) => {   // from the value `from` to the value `to`; rounded at `to` unless another part stands on it
+      const a = yOf(from), b = to >= from ? Math.min(yOf(to), a - 2) : Math.max(yOf(to), a + 2);
+      return to >= from && !flat ? sv("path", {d: columnPath(x, w, a, b), fill: color}) : sv("rect", {x, y: Math.min(a, b), width: w, height: Math.abs(a - b), fill: color, rx: flat ? 0 : 2});
+    };
     H = plot + 30;
     yAxis(svg, ticks, unit, x0, x1, yOf);
-    values.forEach((v, i) => {
-      const x = x0 + i * band + (band - wide) / 2;
-      if (v) svg.appendChild(sv("path", {d: columnPath(x, wide, yOf(0), Math.min(yOf(v), yOf(0) - 2)), fill: seriesColor(0)}));
-      if (caps && v != null) svg.appendChild(sv("text", {x: x + wide / 2, y: yOf(v || 0) - 5, "text-anchor": "middle", class: "val small"}, value(v)));
-      svg.appendChild(tip(sv("rect", {x: x0 + i * band, y: 10, width: band, height: plot, class: "hit"}), shownLabels[i] + "\n" + value(v)));
+    const hits = [];   // what the pointer finds goes over every mark, so it is added last
+    shownLabels.forEach((label, i) => {
+      const left = x0 + i * band + (band - group) / 2;
+      let said = "";
+      if (fall) {
+        const [from, to] = run[i], whole = i === 0 || i === n - 1;
+        if (to !== from) svg.appendChild(column(left, group, from, to, seriesColor(whole ? 0 : to > from ? 2 : 1), false));
+        else svg.appendChild(sv("line", {x1: left, x2: left + group, y1: yOf(to), y2: yOf(to), stroke: seriesColor(0), "stroke-width": 2}));
+        if (i < n - 2) svg.appendChild(sv("line", {x1: left + group, x2: left + band, y1: yOf(to), y2: yOf(to), class: "link"}));   // to the next column's start
+        if (caps) svg.appendChild(sv("text", {x: left + group / 2, y: Math.min(yOf(from), yOf(to)) - 5, "text-anchor": "middle", class: "val small"}, capOf(i)));
+        said = whole ? value(to) : signed(steps[i]) + "\nRunning total: " + value(to);
+      } else if (piled) {
+        let at = 0;
+        series.forEach((s, k) => {
+          const v = Math.max(s.values[i] || 0, 0); if (v <= 0) return;
+          const lastOne = !series.slice(k + 1).some(later => (later.values[i] || 0) > 0), part = column(left, group, at, at + v, seriesColor(k), !lastOne);
+          if (!lastOne && part.getAttribute("height") > 3) part.setAttribute("height", part.getAttribute("height") - 2), part.setAttribute("y", Number(part.getAttribute("y")) + 2);   // a gap of the ground between parts
+          svg.appendChild(part); at += v;
+        });
+        if (caps) svg.appendChild(sv("text", {x: left + group / 2, y: yOf(totals[i]) - 5, "text-anchor": "middle", class: "val small"}, capOf(i)));
+        said = series.map(s => s.name + ": " + value(s.values[i])).join("\n") + "\nTotal: " + value(totals[i]);
+      } else {
+        bars.forEach((s, k) => {
+          const v = s.values[i], x = left + k * (wide + 2);
+          if (v) svg.appendChild(column(x, wide, 0, v, seriesColor(k), false));
+          if (caps && v != null) svg.appendChild(sv("text", {x: x + wide / 2, y: (v < 0 ? yOf(0) : yOf(v)) - 5, "text-anchor": "middle", class: "val small"}, value(v)));
+        });
+        said = series.map(s => (s.name ? s.name + ": " : "") + value(s.values[i])).join("\n");
+      }
+      hits.push(tip(sv("rect", {x: x0 + i * band, y: 10, width: band, height: plot, class: "hit"}), label + "\n" + said));
     });
+    lines.forEach((s, k) => {   // a combo's lines, through the middle of each label's place
+      let pts = [];
+      const marks = [];
+      const flush = () => { if (pts.length > 1) svg.appendChild(sv("polyline", {points: pts.join(" "), stroke: seriesColor(k + 1), class: "line"})); pts = []; };
+      s.values.forEach((v, i) => {
+        if (v == null) { flush(); return; }
+        const x = x0 + i * band + band / 2; pts.push(x.toFixed(1) + "," + yOf(v).toFixed(1));
+        if (n <= 31) marks.push(sv("circle", {cx: x, cy: yOf(v), r: 3.5, fill: seriesColor(k + 1), class: "dot"}));
+      });
+      flush(); marks.forEach(m => svg.appendChild(m));
+    });
+    hits.forEach(h => svg.appendChild(h));
     xLabels(svg, shownLabels, i => x0 + i * band + band / 2, plot + 26, x0, x1);
-    table = chartTable(["", d.title], shownLabels.map((l, i) => [l, value(values[i])]));
-  } else if (d.type === "line") {
-    const n = Math.max(...series.map(s => s.values.length)), real = series.flatMap(s => s.values.filter(v => v != null));
+    if (fall) { legend = chartLegend(["Increase", "Decrease", "Total"], "", [2, 1, 0]); table = chartTable(["", "Change", "Running total"], shownLabels.map((l, i) => [l, i === 0 || i === n - 1 ? "" : signed(steps[i]), value(run[i][1])])); }
+    else {
+      if (many) legend = chartLegend(names, combo ? names.map((_, k) => k ? "line" : "") : "");
+      table = chartTable(["", ...(many ? names : [d.title])].concat(piled ? ["Total"] : []), shownLabels.map((l, i) => [l, ...series.map(s => value(s.values[i]))].concat(piled ? [value(totals[i])] : [])));
+    }
+  } else if (d.type === "line" || d.type === "area") {
+    // An area is a line with the ground under it filled, so it starts at zero; several areas stand one on the other,
+    // and the top edge is their total.
+    const area = d.type === "area", heap = area && many, n = Math.max(...series.map(s => s.values.length));
+    const drawn = series.map((s, k) => heap ? s.values.map((_, i) => series.slice(0, k + 1).reduce((a, t) => a + (t.values[i] || 0), 0)) : s.values);
+    const real = drawn.flatMap(vs => vs.filter(v => v != null)).concat(area ? [0] : []);
     const ticks = niceTicks(Math.min(...real), Math.max(...real), small ? 3 : 4), low = ticks[0], top = ticks[ticks.length - 1], plot = small ? 120 : 200;
     const ends = many ? 0 : textWide(value(series[0].values.filter(v => v != null).slice(-1)[0]), 12) + 12, x0 = yGutter(ticks, unit), x1 = W - Math.max(ends, 8);
-    const xOf = i => n > 1 ? x0 + 4 + i / (n - 1) * (x1 - x0 - 8) : (x0 + x1) / 2, yOf = v => 10 + (1 - (v - low) / (top - low)) * plot, dots = n <= 31;
+    const xOf = i => n > 1 ? x0 + 4 + i / (n - 1) * (x1 - x0 - 8) : (x0 + x1) / 2, yOf = v => 10 + (1 - (v - low) / (top - low)) * plot, dots = n <= 31 && !heap;
     H = plot + 30;
     yAxis(svg, ticks, unit, x0, x1, yOf);
     series.forEach((s, k) => {
       let run = [];
-      const flush = () => { if (run.length > 1) svg.appendChild(sv("polyline", {points: run.map(([x, y]) => x.toFixed(1) + "," + y.toFixed(1)).join(" "), stroke: seriesColor(k), class: "line"})); run = []; };
-      s.values.forEach((v, i) => {
+      const vs = drawn[k], under = i => heap && k ? yOf(drawn[k - 1][i]) : yOf(0), text = pts => pts.map(([x, y]) => x.toFixed(1) + "," + y.toFixed(1)).join(" ");
+      const flush = () => {
+        if (area && run.length > 1) svg.appendChild(sv("polygon", {points: text(run.map(([x, y]) => [x, y])) + " " + text(run.slice().reverse().map(([x, , i]) => [x, under(i)])), fill: seriesColor(k), "fill-opacity": heap ? 0.72 : 0.22, class: "area"}));
+        if (run.length > 1) svg.appendChild(sv("polyline", {points: text(run), stroke: heap ? "var(--ground)" : seriesColor(k), class: "line"}));
+        run = [];
+      };
+      vs.forEach((v, i) => {
         if (v == null) { flush(); return; }
-        run.push([xOf(i), yOf(v)]);
-        const alone = (i === 0 || s.values[i - 1] == null) && (i === s.values.length - 1 || s.values[i + 1] == null), lastOne = !s.values.slice(i + 1).some(later => later != null);
-        if (dots || alone || lastOne) svg.appendChild(sv("circle", {cx: xOf(i), cy: yOf(v), r: lastOne || alone ? 4 : 3, fill: seriesColor(k), class: "dot"}));
+        run.push([xOf(i), yOf(v), i]);
+        const alone = (i === 0 || vs[i - 1] == null) && (i === vs.length - 1 || vs[i + 1] == null), lastOne = !vs.slice(i + 1).some(later => later != null);
+        if (!heap && (dots || alone || lastOne)) svg.appendChild(sv("circle", {cx: xOf(i), cy: yOf(v), r: lastOne || alone ? 4 : 3, fill: seriesColor(k), class: "dot"}));
         if (lastOne && !many) svg.appendChild(sv("text", {x: xOf(i) + 8, y: yOf(v) + 4, class: "val"}, value(v)));
       });
       flush();
     });
     const named = i => labels.length === n ? labels[i] : labels.length === 2 && n > 2 ? (i === 0 ? labels[0] : i === n - 1 ? labels[1] : "Point " + (i + 1) + " of " + n) : "Point " + (i + 1);
     const band = n > 1 ? (x1 - x0 - 8) / (n - 1) : x1 - x0;
-    for (let i = 0; i < n; i++) svg.appendChild(tip(sv("rect", {x: xOf(i) - band / 2, y: 10, width: band, height: plot, class: "hit"}), named(i) + "\n" + series.map(s => (s.name ? s.name + ": " : "") + value(s.values[i])).join("\n")));
+    for (let i = 0; i < n; i++) svg.appendChild(tip(sv("rect", {x: xOf(i) - band / 2, y: 10, width: band, height: plot, class: "hit"}), named(i) + "\n" + series.map(s => (s.name ? s.name + ": " : "") + value(s.values[i])).join("\n") + (heap ? "\nTotal: " + value(drawn[drawn.length - 1][i]) : "")));
     if (labels.length === n) xLabels(svg, labels, xOf, plot + 26, x0, W);
     else if (labels.length === 2) { svg.appendChild(sv("text", {x: x0, y: plot + 26, class: "ax"}, labels[0])); svg.appendChild(sv("text", {x: x1, y: plot + 26, "text-anchor": "end", class: "ax"}, labels[1])); }
-    if (many) legend = chartLegend(names, "line");
+    if (many) legend = chartLegend(names, heap ? "" : "line");
     table = chartTable(["", ...(many ? names : [d.title])], Array.from({length: n}, (_, i) => [named(i), ...series.map(s => value(s.values[i]))]));
   } else if (d.type === "spark") {
     const nameW = Math.min(Math.max(0, ...names.map(t => textWide(t, 12.5))), W * 0.4), ends = series.map(s => { const real = s.values.filter(v => v != null); return real.length ? chartVal(real[0], unit, true) + " \u2192 " + chartVal(real[real.length - 1], unit, true) : "n/a"; });
@@ -2622,7 +2709,7 @@ function drawChart(d, W, small) {
   if (table) box.appendChild(table);
   return box;
 }
-function chartWidth(type, room) { return Math.max(260, Math.min(room, type === "spark" ? 460 : type === "share" ? 560 : 640)); }
+function chartWidth(type, room) { return Math.max(260, Math.min(room, type === "spark" ? 460 : type === "share" || type === "donut" ? 560 : 640)); }
 
 const shownFolds = new Set();   // the closing lines whose steps are open
 function fileButton(label, command, title) { const b = el("button", "", label); b.dataset.run = command; if (title) b.title = title; return b; }
