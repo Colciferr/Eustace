@@ -1025,6 +1025,7 @@ def _cmd_drafts(state: dict, arg: str) -> None:
 CONNECTIONS_USAGE = (
     "/connections           what the facts in your projects' documents add up to: clashes, tight dates, a tracker left behind\n"
     "/connections read      have this project's new documents read for their facts (one request each; the count is shown first)\n"
+    "/connections read all  the same for every project\n"
     "/connections 3         connection 3 in full\n"
     "/connections 3 task    have Eustace add its proposed task to the tracker"
 )
@@ -1038,27 +1039,43 @@ def _cmd_connections(state: dict, arg: str) -> str | None:
     hands its proposed task to the model."""
     words = arg.lower().split()
     folder = _here_project()
-    if words == ["read"]:
-        if not folder:
-            core.term.console.print("  [dim yellow]This folder is in no project. /project and a number works in one; /connections read then reads its documents.[/dim yellow]")
+    if words in (["read"], ["read", "all"]):
+        if words == ["read"] and not folder:
+            core.term.console.print("  [dim yellow]This folder is in no project. /connections read all reads the new documents of every project; /project and a number works in one.[/dim yellow]")
             return None
-        tracker = agent.projects._facts(folder)
-        count = len(agent.connections.unread(folder, tracker["tracker"])) if isinstance(tracker, dict) else 0
+        if words == ["read"]:
+            tracker = agent.projects._facts(folder)
+            if not isinstance(tracker, dict):
+                core.term.console.print(f"  [yellow]{_shown(tracker.removeprefix('Error: '))}[/yellow]")
+                return None
+            todo = [(folder, len(agent.connections.unread(folder, tracker["tracker"])))]
+        else:
+            todo = [(project["folder"], count) for project, count in agent.connections.waiting()]
+        todo = [(where, count) for where, count in todo if count]
+        count = sum(n for _, n in todo)
         if not count:
-            core.term.console.print("  [dim]Nothing new to read here: every document's facts are on record.[/dim]" if isinstance(tracker, dict)
-                                    else f"  [yellow]{_shown(tracker.removeprefix('Error: '))}[/yellow]")
+            core.term.console.print("  [dim]Nothing new to read" + (" here" if words == ["read"] else "") + ": every document's facts are on record.[/dim]")
             return None
         some = min(count, agent.connections.MAX_READ)
-        core.term.console.print(f"  [dim]Reading {_plural(some, 'document')} of {_shown(agent.projects.project_name(folder))}, one request each"
+        of = _shown(agent.projects.project_name(todo[0][0])) if len(todo) == 1 else _plural(len(todo), "project")
+        core.term.console.print(f"  [dim]Reading {_plural(some, 'document')} of {of}, one request each"
                                 + (f" ({count - some} more are left for the next time)" if count > some else "") + ". ESC stops; what is read stays read.[/dim]")
-        step = lambda n, total, doc: ui.status._show_status_line(f"Reading {n} of {total}: {os.path.basename(doc)}... (press ESC or Ctrl+C to stop)")
+        done, failed, left = 0, [], some
         try:
-            done, failed, _ = agent.connections.read_new(folder, step)
+            for nth, (where, _) in enumerate(todo):
+                if left <= 0:
+                    break
+                step = lambda n, total, doc, before=done: ui.status._show_status_line(f"Reading {before + n} of {some}: {os.path.basename(doc)}... (press ESC or Ctrl+C to stop)")
+                got, bad, _ = agent.connections.read_new(where, step, most=left, fresh=nth == 0)
+                done, failed, left = done + got, failed + bad, left - got - sum(bool(doc) for doc, _ in bad)
+                if agent.connections.STOPPED[0]:
+                    break
         except Exception as e:
-            done, failed = 0, [("", service.client._format_api_error(e))]
+            failed.append(("", service.client._format_api_error(e)))
+            agent.connections.FAILED.append(failed[-1])
         finally:
             ui.status._clear_status_line()
-        core.term.console.print(f"  [green]✓[/green] {_plural(done, 'document')} read. [dim]Their facts are kept in {toolset.project.PF_FACTS}, beside the record.[/dim]")
+        core.term.console.print(f"  [green]✓[/green] {_plural(done, 'document')} read. [dim]Their facts are kept in {toolset.project.PF_FACTS}, beside each record.[/dim]")
         for doc, why in failed[:6]:
             core.term.console.print(f"  [yellow]Not read{': ' + _shown(doc) if doc else ''}[/yellow] [dim]({_shown(why)})[/dim]")
         words = []
@@ -1076,7 +1093,7 @@ def _cmd_connections(state: dict, arg: str) -> str | None:
         for project, count in agent.connections.waiting():
             if not folder or agent.projects._same(project["folder"], folder):
                 core.term.console.print(f"  [dim]{_plural(count, 'document')} of {_shown(project['name'])} not read yet"
-                                        + (": /connections read reads them, one request each.[/dim]" if folder else f": /project {project['number']}, then /connections read.[/dim]"))
+                                        + (": /connections read reads them, one request each.[/dim]" if folder else ": /connections read all reads them, one request each.[/dim]"))
         return None
     by_key = len(words) == 2 and words[0] == "task" and re.fullmatch(r"[0-9a-f]{8}", words[1])
     if by_key or (words[0].isdigit() and words[1:] in ([], ["task"])):
