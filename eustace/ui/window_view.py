@@ -3334,6 +3334,11 @@ function drawSettings(d) {
   if (d.elevated) perms.appendChild(el("div", "empty", "Auto mode is not available while Eustace runs as Administrator."));
   const now = el("h3", "", "What Eustace asks about now"); now.style.borderTop = "1px solid var(--line)"; perms.appendChild(now); perms.appendChild(asks);
   if (d.session.length) perms.appendChild(setRow("Allowed until Eustace closes", d.session.join(", ")));
+  if (d.folders.length) {   // unasked work in the projects folder: its own switch, and the folders that do not qualify
+    perms.appendChild(d.projects.off ? setRow("In your projects folder", "Eustace asks before each change, because " + d.projects.off)
+      : setRow("In your projects folder", "Eustace saves documents, reads files and runs commands that only look things up, without asking first", switchOf(d.projects.on, "/permissions projects", "Work in your projects folder without asking")));
+    for (const [folder, why] of d.projects.asks) perms.appendChild(setRow("Still asks in", folder + ", because the folder " + why));
+  }
   col.appendChild(perms);
   // a saved rule is one thing Eustace may do in one folder, or one command: the folders first, each with all it may do there
   const places = new Map(), commands = [], other = [], bad = [];
