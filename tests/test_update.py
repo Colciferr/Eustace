@@ -193,20 +193,28 @@ class SelfUpdateTests(unittest.TestCase):
 class HelperTests(unittest.TestCase):
     """Runs the installer window's own script with pip replaced by a recorder."""
 
-    def _run(self, results):
+    def _run(self, results, spec="git+https://example/x.git@" + MAIN, answers=None):
+        """answers: what the install says when asked its version after a failure (None: it does not answer)."""
         calls, results = [], list(results)
 
         def fake_call(argv):
             calls.append(argv)
             return results.pop(0) if results else 0
 
-        argv = ["-c", "0", "git+https://example/x.git@" + MAIN, "1.6.0", "oldhash"]
+        def fake_version(argv, **kwargs):
+            self.assertEqual(argv, [sys.executable, "-P", "-m", "cli", "--version"])
+            if answers is None:
+                raise subprocess.CalledProcessError(1, argv)
+            return (answers + "\n").encode()
+
+        argv = ["-c", "0", spec, "1.6.0", "oldhash"]
         cwd = os.getcwd()
         with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
             os.chdir(tmp)
             try:
                 stack.enter_context(mock.patch.object(sys, "argv", argv))
                 stack.enter_context(mock.patch.object(subprocess, "call", fake_call))
+                stack.enter_context(mock.patch.object(subprocess, "check_output", fake_version))
                 stack.enter_context(mock.patch("time.sleep", lambda s: None))
                 stack.enter_context(mock.patch("builtins.input", lambda *a: ""))
                 stack.enter_context(mock.patch.dict(os.environ))
@@ -223,17 +231,52 @@ class HelperTests(unittest.TestCase):
         calls, code, out, log = self._run([0, 0, 0])
         self.assertEqual(code, 0)
         spec = "git+https://example/x.git@" + MAIN
-        self.assertEqual([c[:4] for c in calls[:2]], [[sys.executable, "-m", "pip", "install"]] * 2)
+        self.assertEqual([c[:5] for c in calls[:2]], [[sys.executable, "-P", "-m", "pip", "install"]] * 2)
         self.assertNotIn("--force-reinstall", calls[0])
         self.assertEqual(calls[0][-1], spec)
         # pip leaves an unchanged version number alone, so without the force a new commit would not install
         for flag in ("--upgrade", "--force-reinstall", "--no-deps", spec):
             self.assertIn(flag, calls[1])
-        self.assertEqual(calls[2], [sys.executable, "-m", "cli", "--post-update", "1.6.0", "oldhash"])
+        self.assertEqual(calls[2], [sys.executable, "-P", "-m", "cli", "--post-update", "1.6.0", "oldhash"])
         self.assertIn("exit=0", log)
 
+    def test_a_release_with_another_number_is_one_step_and_one_download(self):
+        calls, code, out, log = self._run([0, 0], spec="eustace==1.7.0")
+        self.assertEqual(code, 0)
+        self.assertEqual(len(calls), 2)   # the install, then the new version's report
+        self.assertEqual(calls[0][-1], "eustace==1.7.0")
+        self.assertNotIn("--force-reinstall", calls[0])
+        self.assertEqual(calls[1][4], "--post-update")
+
+    def test_the_same_release_number_is_still_forced(self):
+        # a commit install at 1.6.0 moving to the release 1.6.0: pip would leave it alone
+        calls, code, _, _ = self._run([0, 0, 0], spec="eustace==1.6.0")
+        self.assertEqual(code, 0)
+        self.assertIn("--force-reinstall", calls[1])
+
+    def test_a_failure_says_what_is_installed_now_and_not_what_was(self):
+        # the second step failed after the first had already changed the install
+        calls, code, out, log = self._run([0, 1, 1, 1], answers="Eustace v1.7.0")
+        self.assertEqual(code, 1)
+        self.assertNotIn("is still in place", out)
+        self.assertIn("What is installed now: Eustace v1.7.0", out)
+        self.assertIn("exit=1", log)
+        _, _, out, _ = self._run([1, 1, 1], answers=None)   # nothing answers: say so, and where the check is
+        self.assertIn("does not answer now", out)
+        self.assertIn("Fix Eustace", out)
+
+    def test_kept_downloads_are_only_promised_when_pip_keeps_them(self):
+        _, _, out, _ = self._run([1, 1, 1], spec="eustace==1.7.0", answers="Eustace v1.6.0")   # --no-cache-dir
+        self.assertNotIn("finished downloads are kept", out)
+        _, _, out, _ = self._run([1, 1, 1], spec="git+https://example/x.git@" + MAIN, answers="Eustace v1.6.0")
+        self.assertIn("finished downloads are kept", out)
+
+    def test_the_window_says_what_it_is_before_it_waits(self):
+        _, _, out, _ = self._run([0, 0, 0])
+        self.assertTrue(out.startswith("== Eustace update ==\nThis window installs the update."))
+
     def test_a_failed_dependency_step_leaves_the_install_alone(self):
-        calls, code, out, log = self._run([1, 1, 1])
+        calls, code, out, log = self._run([1, 1, 1], answers="Eustace v1.6.0")
         self.assertEqual(code, 1)
         self.assertEqual(len(calls), 3)  # three tries of step 1, nothing else
         self.assertTrue(all("--force-reinstall" not in c for c in calls))
@@ -244,7 +287,7 @@ class HelperTests(unittest.TestCase):
         calls, code, _, _ = self._run([1, 0, 0, 0])
         self.assertEqual(code, 0)
         self.assertEqual(len(calls), 4)
-        self.assertEqual(calls[-1][3], "--post-update")
+        self.assertEqual(calls[-1][4], "--post-update")
 
 
 class PostUpdateTests(unittest.TestCase):
@@ -273,6 +316,7 @@ class PostUpdateTests(unittest.TestCase):
     def test_reports_the_version_change(self):
         r = self._run(self.NEW, self.NEW, "-")
         self.assertIn(f"Eustace updated: v1.6.0 -> v{core.base.VERSION}", r.out)
+        self.assertIn("Start Eustace again from its icon on your Desktop or in the Start menu", r.out)
         self.assertEqual(r.asked, [])
 
     def test_an_unedited_copy_of_the_previous_persona_is_brought_up_to_date_without_asking(self):
@@ -409,6 +453,17 @@ class IndexUpdateTests(unittest.TestCase):
             self.assertEqual(install.update._self_update([]), 0)
             p.popen.assert_not_called()
             self.assertIn("eustace --update 2.10.0", p.out.getvalue())
+
+    def test_a_branch_or_folder_install_ahead_of_every_release_is_not_taken_back_to_an_older_one(self):
+        # someone given a fix with "eustace --update main" who later types "eustace --update" keeps the fix
+        for source in (("git", "a" * 40), ("folder", "")):
+            with self.subTest(source=source[0]), _index(source=source, version="3.0.0") as p:
+                self.assertEqual(install.update._self_update([]), 0)
+                p.popen.assert_not_called()
+                self.assertIn("newer than the newest release", p.out.getvalue())
+            with _index(source=source, version="3.0.0") as p:   # named, the older release is what was asked for
+                install.update._self_update(["2.10.0"])
+                p.popen.assert_called_once()
 
     def test_release_shaped_names_never_reach_git_and_other_names_do(self):
         with _index() as p:

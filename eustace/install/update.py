@@ -67,8 +67,12 @@ _UPDATE_REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,99}")
 _UPDATE_HELPER = r"""
 import ctypes, datetime, os, subprocess, sys, time
 pid, spec, old_version, old_hash = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+print("== Eustace update ==")
+print("This window installs the update. It can take a few minutes. Leave it open; it says when it is done.")
+sys.stdout.flush()
 try:
     k32 = ctypes.windll.kernel32
+    k32.SetConsoleTitleW("Eustace update")
     handle = k32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
     if handle:
         k32.WaitForSingleObject(handle, 60000)
@@ -78,20 +82,24 @@ except Exception:
 time.sleep(1)
 os.environ.setdefault("PIP_DEFAULT_TIMEOUT", "180")  # the same patience the install block gives slow, scanned networks
 os.environ.setdefault("PIP_RETRIES", "10")
-print("== Eustace update ==")
 print("Installing", spec)
-pip = [sys.executable, "-m", "pip", "install", "--disable-pip-version-check"]
+pip = [sys.executable, "-P", "-m", "pip", "install", "--disable-pip-version-check"]
 if sys.argv[5:6] == ["user"]:
     pip.append("--user")  # without it pip would put a second copy in Python's own folder, behind the old one
 if "==" in spec or " @ " in spec:
     # a release from the index: pip's remembered list of releases may be older than the one being asked for.
     # A download of a branch: the copy pip remembers may be the branch as it was
     pip.append("--no-cache-dir")
-# 1. anything this version newly depends on, while the working install is still in place
-# 2. Eustace itself. pip leaves a package alone when its version number is unchanged, even for a newer commit,
-#    so the reinstall is forced (and limited to Eustace by --no-deps).
+# 1. The requirement as it is. For a release with another version number that is the whole update. For a commit
+#    or a download it brings anything this version newly depends on, while the working install is still in place.
+# 2. Eustace itself, forced (and limited to Eustace by --no-deps): pip leaves a package alone when its version
+#    number is unchanged, even for a newer commit. Not for a release with another number: step 1 has installed
+#    it, and a second download that fails would report an update that worked as one that did not.
+steps = [pip + [spec]]
+if "==" not in spec or spec.endswith("==" + old_version):
+    steps.append(pip + ["--upgrade", "--force-reinstall", "--no-deps", spec])
 code = 1
-for step in (pip + [spec], pip + ["--upgrade", "--force-reinstall", "--no-deps", spec]):
+for step in steps:
     for attempt in range(3):
         code = subprocess.call(step)
         if code == 0:
@@ -105,12 +113,25 @@ try:
 except OSError:
     pass
 if code == 0:
-    subprocess.call([sys.executable, "-m", "cli", "--post-update", old_version, old_hash])
+    subprocess.call([sys.executable, "-P", "-m", "cli", "--post-update", old_version, old_hash])
 else:
+    try:   # what is installed now, asked of it: a step can fail after an earlier one has changed the install
+        now = subprocess.check_output([sys.executable, "-P", "-m", "cli", "--version"], stderr=subprocess.DEVNULL,
+                                      stdin=subprocess.DEVNULL, timeout=120).decode("utf-8", "replace").strip().splitlines()[-1:]
+    except Exception:
+        now = None
     print()
-    print("[!!] The update did not install. Eustace v%s is still in place." % old_version)
-    print("     Close every other Eustace window and run  eustace --update  again.")
-    print("     If the error above is a timeout, run it again: finished downloads are cached.")
+    if now is None:
+        print("[!!] The update stopped partway, and Eustace does not answer now.")
+        print('     Close every other Eustace window, then open "Fix Eustace" in the Start menu (or run  eustace --fix ).')
+    elif now == ["Eustace v" + old_version]:
+        print("[!!] The update did not install. Eustace v%s is still in place." % old_version)
+    else:
+        print("[!!] The update stopped before it had finished. What is installed now: %s" % " ".join(now))
+    print("     To try again: close every other Eustace window, start Eustace and choose Update again")
+    print("     (or run  eustace --update ).")
+    if "--no-cache-dir" not in pip:
+        print("     If the error above is a timeout, try again: finished downloads are kept.")
     print("     For a check of this PC and a report to send to whoever helps you:  eustace --fix")
 if not os.environ.get("EUSTACE_UPDATE_NO_PAUSE"):
     try:
@@ -490,7 +511,8 @@ def _update_from_index(release: str) -> int:
     if released and target == core.base.VERSION:
         print("Already up to date.")
         return 0
-    if released and not release and _release_key(target) < _release_key(core.base.VERSION):
+    if not release and _release_key(target) < _release_key(core.base.VERSION):
+        # also for an install of a branch or commit: someone given a fix that way keeps it until a release has it
         print(f"This install is newer than the newest release. To go back to v{target}:  eustace --update {target}")
         return 0
     # a commit or folder install at the same version number is still replaced: the release is what was asked for
@@ -681,6 +703,7 @@ def _post_update(args: list[str]) -> int:
         print(f"\n[ok] Eustace v{core.base.VERSION} is now at commit {commit[:7]}")
     else:
         print(f"\n[ok] Eustace v{core.base.VERSION} is installed.")
+    print("     Start Eustace again from its icon on your Desktop or in the Start menu, or by typing  eustace .")
     try:
         install.font._install_star_font(brief=True)  # the font travels with every version; an update keeps it current
     except Exception as e:
