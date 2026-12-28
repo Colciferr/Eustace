@@ -5,6 +5,7 @@ to the server as the page's script does."""
 import html
 import http.client
 import importlib
+import inspect
 import json
 import os
 import re
@@ -268,7 +269,8 @@ class ConversationTests(WindowCase):
         # the window, and the key's state and the credits were cut off
         top = wv.PAGE.split('<div id="top">')[1].split('<div id="strip">')[0]
         self.assertEqual(re.findall(r'<button id="tab-(\w+)"', top), ["home", "talk", "mail", "map", "people", "log", "set", "help"])
-        self.assertEqual(re.findall(r'role="menuitem">(\w+)<', top), ["History", "Settings", "Help"])     # these three are under More
+        self.assertEqual(re.findall(r'role="menuitem">(\w+)<', top), ["History", "Settings"])     # these two are under More
+        self.assertIn('<button id="tab-help">Help</button>', top)         # Help is a tab of its own: nobody looks for it under More
         self.assertNotIn("Skills", top)
         fit = wv.PAGE.split("function fitBar()")[1].split("\n}\n")[0]
         self.assertLess(fit.index('$("stateproject").classList.add("off")'), fit.index('$("word").classList.add("off")'))
@@ -524,8 +526,11 @@ class HomeTests(WindowCase):
             self.ended()
             self.assertIn([core.models.MODEL, got["models"][[m[0] for m in got["models"]].index(core.models.MODEL)][1]], got["models"])
         script = wv.PAGE.split("function drawSettings")[1].split("// ---- help:")[0]
-        for command in ('"/auto " + (on ? "on" : "off")', '"/permissions remove " + rule.n', '"/key"', '"/update"', '"/update check"', '"/animation"', '"/tips"', '"/project folder choose"'):
+        for command in ('"/auto " + (on ? "on" : "off")', '"/permissions remove " + rule.n', '"/key"', '"/update"', '"/update check"', '"/animation"', '"/project folder choose"'):
             self.assertIn(command, script)
+        for gone in ('"/tips"', "Update notice", "d.tips", "d.update_check"):
+            self.assertNotIn(gone, script)                               # two rows nobody needed, cut 2026-12-28 (the typed commands stay)
+        self.assertIn('"You have Eustace " + d.version', script)         # the Updates row says which release this is
         self.assertNotIn("innerHTML", script)
         for gone in ("/cost", "What this session used", "Where Eustace opens", "d.config", "themeSwitch", "Commands and keys"):
             self.assertNotIn(gone, script)                               # Cole's cuts, 2026-12-27
@@ -535,6 +540,74 @@ class HomeTests(WindowCase):
         self.assertIn('b.dataset.command = command + (on ? " off" : " on"); b.dataset.stay = "1";', wv.PAGE)
         self.assertIn('run("/model " + e.target.value, true)', wv.PAGE)
         self.assertNotIn("show(", script)
+
+    def test_the_model_box_holds_what_the_service_lists_and_always_the_model_in_use(self):
+        known = [m for m, _ in core.backend.AVAILABLE_MODELS]
+        with sandbox(client=ScriptedClient(), approval=RecordingApproval()), mock.patch.dict(service.keystatus.LISTED, {"models": []}):
+            ids = lambda: [m[0] for m in wv.settings_data()["models"]]
+            self.assertEqual(ids(), known + ([core.models.MODEL] if core.models.MODEL not in known else []))   # nothing listed yet
+            service.keystatus.LISTED["models"] = sorted(["zeta-large", known[1], "atlas-small"])
+            with mock.patch.object(core.models, "MODEL", "atlas-small"):
+                self.assertEqual(ids(), [known[1], "atlas-small", "zeta-large"])     # the names Eustace knows first, then the rest
+            with mock.patch.object(core.models, "MODEL", "gone-model"):
+                self.assertEqual(ids()[-1], "gone-model")                             # in use and no longer listed: still in the box
+        self.assertIn('LISTED["models"] = sorted(set(found))', inspect.getsource(service.keystatus._live_models))
+
+    def test_a_new_key_goes_in_a_message_of_its_own_and_is_tried_before_it_is_kept(self):
+        with sandbox(client=ScriptedClient(), approval=RecordingApproval()):
+            tried = []
+            def replace(key):
+                tried.append(key)
+                return True, "The new key works and is saved."
+            with mock.patch.object(core.key, "replace_api_key", replace):
+                view, page = self.start(lambda view: view.read_input())
+                page.until(lambda s: s["mode"] == "input")
+                for bad in ({}, {"key": 5}, {"key": "  "}, {"key": "k" * (wv.KEY_LIMIT + 1)}):
+                    self.assertEqual(page.post("key", bad), 400)
+                self.assertEqual(page.post("key", {"key": "sk-new"}), 200)
+                deadline = time.time() + 5
+                while not tried and time.time() < deadline:
+                    time.sleep(0.02)
+                self.assertEqual(tried, ["sk-new"])
+                self.assertNotIn("sk-new", json.dumps(page.state))               # never part of what the page is sent back
+                self.assertNotIn("sk-new", view.plain_text())
+                page.post("send", {"text": "/exit"})
+                self.ended()
+        box = wv.PAGE.split('<dialog id="keybox"')[1].split("</dialog>")[0]
+        self.assertIn('type="password"', box)
+        self.assertIn('autocomplete="off"', box)
+        self.assertIn('post("key", {key})', wv.PAGE)
+        self.assertNotIn('run("/key ', wv.PAGE)                                   # a command is remembered as sent: a key is not one
+
+    def test_a_key_replaces_the_one_in_use_only_when_the_service_accepts_it(self):
+        with sandbox(client=ScriptedClient(), approval=RecordingApproval()) as (ws, home):
+            before = core.key.client
+            fresh = object()
+            saved = []
+            with mock.patch.object(service.client, "with_key", lambda client, key: fresh), \
+                 mock.patch.object(core.key, "_merge_env_line", lambda path, name, value: saved.append((name, value))), \
+                 mock.patch.object(core.key, "_wrap_key", lambda key: "wrapped:" + key):
+                for bad in ("", "two words", "tab\there", "k" * 513):
+                    self.assertFalse(core.key.replace_api_key(bad)[0], bad)
+                for state in ("locked", "unreachable", "unknown"):
+                    with mock.patch.object(service.keystatus, "check_api_key", lambda client=None, state=state: (state, "")):
+                        done, said = core.key.replace_api_key("sk-new")
+                    self.assertFalse(done)
+                    self.assertIn("The key you had is still in use", said)
+                    self.assertIs(core.key.client, before)
+                self.assertEqual(saved, [])
+                seen = []
+                with mock.patch.object(service.keystatus, "check_api_key", lambda client=None: seen.append(client) or ("ok", "")):
+                    done, said = core.key.replace_api_key("  sk-new\n")
+                try:
+                    self.assertEqual((done, said), (True, "The new key works and is saved."))
+                    self.assertIs(seen[0], fresh)                                  # the new key was the one tried
+                    self.assertIs(core.key.client, fresh)
+                    self.assertEqual(saved, [(core.backend.API_KEY_ENV, "wrapped:sk-new")])
+                    self.assertEqual(service.keystatus.API_STATUS["state"], "ok")
+                    self.assertNotIn("sk-new", said)
+                finally:
+                    core.key.client = before
 
     def test_eustace_opens_on_home_when_there_are_projects(self):
         from test_projects import keep_in, make_project

@@ -286,7 +286,6 @@ class WindowBarTests(WindowCase):
             view, page = self.start(work)
             state = page.until(lambda s: s["bar"].get("update") == "3.12.0")
             self.assertEqual(wv.settings_data()["update"], "3.12.0")
-            self.assertIs(wv.settings_data()["update_check"], True)
             self.assertEqual(page.post("later", {"version": "3.11.9"}), 200)   # a click on a bar that has moved on
             self.assertEqual(up.NOTICE["version"], "3.12.0")
             self.assertEqual(page.post("later", {"version": "3.12.0"}), 200)

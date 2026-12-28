@@ -69,6 +69,7 @@ TODO_ROWS_KEPT = 6               # rows the user's list always has under Eustace
 SIDE_FILES = 8                   # the newest files of the request the side panel names, of those read and of those changed
 DONE_MARK = "✓"                  # a line that starts with this, under an action, is that action's result
 SUMMARY_MARK = "▸"               # the line that closes a request (eustace/agent/loop.py, _turn_summary)
+KEY_LIMIT = 4096                 # characters of a new API key from the box in Settings (core.key keeps the real limit)
 THEN_MOST = 8                    # commands one button may ask for after its first (a form's fields, saved one by one)
 DID_CHARS = 260                  # of what a button's command said, for the note on its screen
 CARD_DETAIL_CHARS = 60_000       # of an approval card's details
@@ -324,9 +325,12 @@ def settings_data() -> dict:
     command the page sends (/model, /auto, /permissions remove N), so it runs by that command's own rules."""
     clean = security.paths._visible_controls
     rules = security.permissions._config_list("allow")
-    models = [m_id for m_id, _ in core.backend.AVAILABLE_MODELS]
+    # the box holds what the service itself last listed, the names Eustace knows first; before it has listed
+    # anything (or where it has no list), the names Eustace knows. The model in use is always in it.
+    models, listed = [m_id for m_id, _ in core.backend.AVAILABLE_MODELS], list(service.keystatus.LISTED["models"])
+    if listed:
+        models = [m for m in models if m in listed] + [m for m in listed if m not in models]
     try:
-        tips = ui.tips.tips_enabled()
         kept = agent.projects.projects_folders()
         folders = [clean(security.checkpoints._friendly_folder(folder)) for folder in kept]
         # "off": why the switch is not offered at all; "asks": the folders that do not qualify, each with its reason
@@ -335,11 +339,11 @@ def settings_data() -> dict:
                     "asks": [[shown, clean(why)] for shown, why in ((shown, security.permissions.projects_folder_refusal(folder))
                                                                     for shown, folder in zip(folders, kept)) if why]}
     except Exception:
-        tips, folders, projects = True, [], {"on": True, "off": "", "asks": []}
+        folders, projects = [], {"on": True, "off": "", "asks": []}
     return {"version": core.base.VERSION, "model": core.models.MODEL, "service": core.backend.BACKEND_NAME,
             "models": [[m_id, clean(core.models.short_model_label(m_id)) + (" (chat only)" if core.models.is_chat_only(m_id) else "")]
                        for m_id in models + ([core.models.MODEL] if core.models.MODEL not in models else [])],
-            "tips": tips, "folders": folders, "projects": projects,
+            "folders": folders, "projects": projects,
             "credits": service.limits.credits_label() or "", "api": service.limits.api_label(),
             "auto": security.permissions.PERMISSION_MODE == "auto", "elevated": bool(security.permissions.ELEVATED),
             "no_auto": "" if not core.policy.POLICY["no_auto"] else clean(f"{core.policy.POLICY_SAYS} switched auto mode off."),
@@ -348,7 +352,7 @@ def settings_data() -> dict:
             "rules": [rule_data(n, rule) for n, rule in enumerate(rules, start=1)],
             "asks": asks_data(),
             "config": core.env.CONFIG_PATH, "view": ui.view._view_asked() or "window",
-            "update": install.update.NOTICE["version"], "update_check": install.update._update_check_wanted(),
+            "update": install.update.NOTICE["version"],
             "animation": _animation_wanted()}
 
 
@@ -1010,6 +1014,7 @@ class _WindowView(ui.view.View):
         self._card: dict | None = None        # what the next question with buttons is about (show_card)
         self._then: collections.deque = collections.deque()   # the commands the same button asked for after its first, each run when the one before is done
         self._lists = False
+        self._key_busy = False                # a new key from Settings is being tried on the service
         self._turn_from = 0                   # the newest item before the request under way: its steps fold under its closing line
 
     # ---- sizes, the side panel and the preview pane ---------------------------------------------------
@@ -1479,6 +1484,29 @@ class _WindowView(ui.view.View):
                     pass
                 elif self._mode in ("menu", "line"):
                     self._finish(None if self._mode == "menu" else "")
+        elif what == "key":
+            # a new API key from the box in Settings. Not a typed command: a command is kept in the list of what was
+            # sent and can be written down, and a key must be in neither. Tried on the service on a thread of its
+            # own (it can take ten seconds); what came of it goes back as a note.
+            key = data.get("key")
+            if not isinstance(key, str) or not key.strip() or len(key) > KEY_LIMIT:
+                return False
+            with self._lock:
+                if self._mode != "input" or self._key_busy:
+                    self.hub.tell({"t": "did", "said": "Eustace is working. Try again when it is done."})
+                    return True
+                self._key_busy = True
+
+            def work():
+                try:
+                    _, said = core.key.replace_api_key(key)
+                except Exception as e:
+                    said = f"The key could not be replaced ({type(e).__name__}). The key you had is still in use."
+                finally:
+                    self._key_busy = False
+                self.invalidate()
+                self.hub.tell({"t": "did", "said": said})
+            threading.Thread(target=work, name="eustace-new-key", daemon=True).start()
         elif what == "unqueue":
             with self._lock:
                 self.queued.clear()
@@ -2005,6 +2033,13 @@ font-size:13px;color:var(--text);white-space:normal;box-shadow:0 6px 24px rgba(0
 .setrow>div{min-width:0;overflow-wrap:anywhere}
 .setrow button{flex:0 0 auto}
 .setrow .more{white-space:normal}
+.setrow .pair{display:flex;gap:8px;flex:0 0 auto}
+#keybox{background:var(--raised);color:var(--text);border:1px solid var(--line);border-radius:12px;padding:18px 20px;width:min(440px,calc(100vw - 40px));box-shadow:0 12px 40px rgba(0,0,0,.35)}
+#keybox::backdrop{background:rgba(0,0,0,.4)}
+#keybox h2{margin:0 0 6px;font-size:16px;color:var(--strong)}
+#keybox p{margin:0 0 12px;color:var(--dim);font-size:13px}
+#keybox input{width:100%;font:inherit;color:inherit;background:var(--ground);border:1px solid var(--line);border-radius:8px;padding:6px 10px}
+#keybox .keyrow{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}
 .skillrow{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr);gap:12px;align-items:center;cursor:text}
 .skillrow input{font:inherit;color:var(--strong);background:var(--ground);border:1px solid var(--line);border-radius:8px;padding:5px 10px;width:100%}
 .skillrow .more{white-space:normal}
@@ -2221,8 +2256,9 @@ max-height:260px;overflow-y:auto;box-shadow:0 6px 24px rgba(0,0,0,.35);z-index:5
 <div id="top">
   <span class="name" role="img" aria-label="Eustace"><canvas id="mark"></canvas><canvas id="word"></canvas></span>
   <span id="tabs"><button id="tab-home">Home</button><button id="tab-talk" class="on">Conversation</button><button id="tab-mail">Inbox</button><button id="tab-map">Connections</button><button id="tab-people">People</button></span>
-  <span id="morewrap"><button id="more" aria-haspopup="menu" aria-controls="moremenu" aria-expanded="false" title="History, Settings, and Help">More &#9662;</button>
-    <div id="moremenu" role="menu" hidden><button id="tab-log" role="menuitem">History</button><button id="tab-set" role="menuitem">Settings</button><button id="tab-help" role="menuitem">Help</button></div></span>
+  <span id="morewrap"><button id="more" aria-haspopup="menu" aria-controls="moremenu" aria-expanded="false" title="History and Settings">More &#9662;</button>
+    <div id="moremenu" role="menu" hidden><button id="tab-log" role="menuitem">History</button><button id="tab-set" role="menuitem">Settings</button></div></span>
+  <button id="tab-help">Help</button>
   <span id="gap"></span>
   <span id="badges"></span>
   <button id="state" aria-haspopup="true" aria-expanded="false" title="The model, the credits, the API key, and the folder"><i></i><b id="stateproject"></b><span id="stateword">Ready</span></button>
@@ -2277,6 +2313,12 @@ max-height:260px;overflow-y:auto;box-shadow:0 6px 24px rgba(0,0,0,.35);z-index:5
   <div id="panel"></div>
 </div></div>
 <div id="toast" role="status" aria-live="polite"></div>
+<dialog id="keybox" aria-labelledby="keyhead"><form method="dialog">
+  <h2 id="keyhead">Replace API key</h2>
+  <p>Paste the new key. Eustace tries it on the AI service first and keeps the key you have if it does not work.</p>
+  <input id="keyin" type="password" autocomplete="off" spellcheck="false" required aria-label="New API key">
+  <div class="keyrow"><button type="button" id="keycancel">Cancel</button><button id="keysave" value="save" class="main">Replace key</button></div>
+</form></dialog>
 <div id="tip" role="tooltip"></div>
 <div id="over"><div><h2>Eustace has closed</h2><p>Your conversation is saved. You can close this window.</p></div></div>
 <div id="hello" aria-hidden="true"><canvas></canvas></div>
@@ -3031,7 +3073,8 @@ function drawSettings(d) {
   col.appendChild(group("AI service", null, [
     setRow("Model", d.service === "the AI service" ? "" : d.service, model),
     setRow("Credits", d.credits || "The service has not said yet"),
-    setRow("API key", d.api.replace(/^API key /, "").replace(/^./, c => c.toUpperCase()), stayButton("Check now", "/key"))]));
+    (() => { const r = setRow("API key", d.api.replace(/^API key /, "").replace(/^./, c => c.toUpperCase()), stayButton("Check now", "/key"));
+             const b = el("button", "", "Replace key"), two = el("span", "pair"); b.id = "newkey"; two.appendChild(b); two.appendChild(r.lastChild); r.appendChild(two); return r; })()]));
   // Permissions: how Eustace asks (one of two ways), what that means for each thing it does, and what was allowed for good
   const mode = el("div", "mode"); mode.setAttribute("role", "radiogroup"); mode.setAttribute("aria-label", "When Eustace asks");
   const blocked = d.elevated ? "Auto mode is not available while Eustace runs as Administrator." : d.no_auto;   // why Auto mode cannot be chosen, or ""
@@ -3091,10 +3134,8 @@ function drawSettings(d) {
     ...(d.folders.length ? d.folders.map((folder, n) => { const b = stayButton("Remove", "/project folder remove " + (n + 1)); b.dataset.remove = "1"; b.title = "Eustace stops looking for projects here. Nothing in the folder changes."; b.setAttribute("aria-label", "Remove projects folder " + folder); return setRow(n ? "" : "Projects folder", folder, b); })
       : [setRow("Projects folder", "Not chosen yet", stayButton("Choose folder", "/project folder choose"))]),
     ...(d.folders.length ? [setRow("Projects in another folder too?", "", stayButton("Add a folder", "/project folder choose"))] : []),
-    setRow("Tips", "One line under a reply when a feature fits what you asked", switchOf(d.tips, "/tips", "Tips")),
-    setRow("Update notice", "Says when a new release is available", switchOf(d.update_check, "/update", "Update notice")),
     setRow("Startup animation", "The cat, at the first start of each day", switchOf(d.animation, "/animation", "Startup animation")),
-    d.update ? setRow("Eustace " + d.update + " is available", "Updating closes Eustace and installs it", stayButton("Update", "/update")) : setRow("Updates", "", stayButton("Check for updates", "/update check"))]));
+    d.update ? setRow("Eustace " + d.update + " is available", "Updating closes Eustace and installs it", stayButton("Update", "/update")) : setRow("Updates", "You have Eustace " + d.version, stayButton("Check for updates", "/update check"))]));
   root.appendChild(col);
   root.appendChild(el("div", "sub", "Eustace " + d.version));
 }
@@ -3229,9 +3270,9 @@ function show(tab) {
   document.body.classList.toggle("home", side); document.body.classList.toggle("map", tab === "map");
   document.body.classList.toggle("people", tab === "people");
   for (const name of ["home", "talk", "mail", "map", "people", "log", "set", "help"]) $("tab-" + name).classList.toggle("on", tab === name);
-  for (const name of ["log", "set", "help"]) { if (tab === name) $("tab-" + name).setAttribute("aria-current", "page"); else $("tab-" + name).removeAttribute("aria-current"); }
+  for (const name of ["log", "set"]) { if (tab === name) $("tab-" + name).setAttribute("aria-current", "page"); else $("tab-" + name).removeAttribute("aria-current"); }
   $("tab-talk").classList.toggle("on", tab === "talk" || tab === "earlier");
-  $("more").classList.toggle("on", ["log", "set", "help"].includes(tab));
+  $("more").classList.toggle("on", ["log", "set"].includes(tab));
   if (side) loadHome(); else { measure(); toEnd(); $("box").focus(); }
   fitBar();
 }
@@ -3260,7 +3301,16 @@ $("homein").addEventListener("change", e => {
   const row = e.target.closest(".mailrow"); if (!row) return;   // a project chosen for an email: its buttons work once there is one
   for (const b of row.querySelectorAll("button")) b.disabled = !e.target.value || b.dataset.needs === "id";
 });
+// a new API key: typed into a box of its own and sent as its own message, never as a command and never shown
+$("keycancel").addEventListener("click", () => $("keybox").close(""));   // not a submit button: Enter in the box must mean Replace
+$("keybox").addEventListener("close", () => {
+  const key = $("keyin").value.trim(), save = $("keybox").returnValue === "save"; $("keyin").value = ""; $("keybox").returnValue = "";
+  const back = $("newkey"); if (back) back.focus();
+  if (!save || !key) return;
+  post("key", {key}); toast("Trying the new key…");
+});
 $("homein").addEventListener("click", e => {
+  if (e.target.id === "newkey") { if (S.mode !== "input") return toast("Eustace is working. Try again when it is done."); $("keyin").value = ""; $("keybox").showModal(); $("keyin").focus(); return; }
   const hint = e.target.closest(".hint > button"); if (hint) { e.stopPropagation(); hint.parentNode.classList.toggle("on"); return; }
   const all = e.target.closest("[data-all]"); if (all) { openGroups.add(all.dataset.all); return loadHome(); }
   const due = e.target.closest("[data-due]");
