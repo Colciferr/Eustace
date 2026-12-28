@@ -204,7 +204,7 @@
     "type": "function",
     "function": {
       "name": "write_docx",
-      "description": "Create or overwrite a Microsoft Word (.docx) document from Markdown-formatted text. Supports # to ###### headings, bullet and numbered lists (nested by indenting two spaces; each numbered list starts at 1), **bold**, *italic*, `code`, ~~struck~~, [links](https://...), > quotes, ``` code blocks, --- rules and Markdown tables (| col | col |). Overwriting replaces the whole document: nothing of the old one is kept.",
+      "description": "Create a Microsoft Word (.docx) document from Markdown-formatted text (to change part of an existing document, use edit_docx). Supports # to ###### headings, bullet and numbered lists (nested by indenting two spaces; each numbered list starts at 1), **bold**, *italic*, `code`, ~~struck~~, [links](https://...), > quotes, ``` code blocks, --- rules and Markdown tables (| col | col |). Overwriting replaces the whole document: nothing of the old one is kept.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -253,6 +253,51 @@
           "template_path",
           "output_path",
           "replacements"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "edit_docx",
+      "description": "Change an existing Word (.docx) document where it stands, keeping everything else as it is: replace words, rewrite, add or delete paragraphs, and change table cells and rows. New text takes the look of the text beside it. Read the file first with read_file. Use this instead of write_docx whenever the document already exists and only part of it changes; write_docx replaces the whole document and loses its formatting.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Path to the existing .docx file to change."
+          },
+          "operations": {
+            "type": "array",
+            "description": "Edits applied in order. Each is an object with 'op' and its fields. A paragraph is named by 'find': some of its text as read_file shows it, enough to single it out. replace_text {find, replace, all?} replaces words inside the text, keeping formatting, in the body, tables, headers and footers; it must stand in one place unless all is true; set_paragraph {find, text} rewrites one paragraph, keeping its style; insert_after / insert_before {find, text, style?} adds paragraphs, one per line of text, that look like the paragraph found (a new bullet beside a bullet), or take a paragraph style of this document by name ('Heading 2'); delete_paragraph {find}; set_cell {table, row, col, text}; add_row {table, values, after?} adds a row formatted like the last row or the row given; delete_row {table, row}. Tables, rows and cells count from 1 as read_file shows them. Text takes **bold**, *italic* and [links](https://...).",
+            "items": {
+              "type": "object",
+              "properties": {
+                "op": {
+                  "type": "string",
+                  "enum": [
+                    "replace_text",
+                    "set_paragraph",
+                    "insert_after",
+                    "insert_before",
+                    "delete_paragraph",
+                    "set_cell",
+                    "add_row",
+                    "delete_row"
+                  ]
+                }
+              },
+              "required": [
+                "op"
+              ]
+            }
+          }
+        },
+        "required": [
+          "path",
+          "operations"
         ]
       }
     }
@@ -1273,7 +1318,7 @@
     "type": "function",
     "function": {
       "name": "load_tools",
-      "description": "Load a group of tools that is not in your tool list yet. You can call them from your next reply on. Groups: documents (create or change Word, Excel and PowerPoint files: write_docx, fill_docx_template, update_excel, write_pptx, edit_pptx); outlook (the inbox, the calendar, draft emails, emails to PDF: list_inbox, open_email, create_draft_email, emails_to_pdf, print_email_to_pdf, list_calendars, get_calendar); outlook_rules (Outlook mail rules and color categories: manage_outlook_rules, manage_outlook_categories); projects (a project's record and tracker spreadsheets: project_status, update_project, insert_tracker_row, update_tracker_row); scratchpad (notes the user reads beside the conversation during long work); charts (draw a bar, share, line or scatter chart for the user when numbers read better as a picture: chart). Load only what the request needs.",
+      "description": "Load a group of tools that is not in your tool list yet. You can call them from your next reply on. Groups: documents (create or change Word, Excel and PowerPoint files: write_docx, edit_docx, fill_docx_template, update_excel, write_pptx, edit_pptx); outlook (the inbox, the calendar, draft emails, emails to PDF: list_inbox, open_email, create_draft_email, emails_to_pdf, print_email_to_pdf, list_calendars, get_calendar); outlook_rules (Outlook mail rules and color categories: manage_outlook_rules, manage_outlook_categories); projects (a project's record and tracker spreadsheets: project_status, update_project, insert_tracker_row, update_tracker_row); scratchpad (notes the user reads beside the conversation during long work); charts (draw a bar, share, line or scatter chart for the user when numbers read better as a picture: chart). Load only what the request needs.",
       "parameters": {
         "type": "object",
         "properties": {

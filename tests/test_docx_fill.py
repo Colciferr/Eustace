@@ -506,6 +506,98 @@ class WriteDocxTests(unittest.TestCase):
             self.assertIn("Replaces the whole document that is there now (2 paragraphs, 1 table; it begins: First). Its text and formatting are not kept.",
                           approval.calls[1][1])
 
+REPORT = ("# Status report\n\nThe project is **on track** for FY26 delivery.\n\n## Risks\n\n- Permit delay\n- Vendor capacity\n\n1. First step\n2. Second step\n\n"
+          "| Item | Owner | Due |\n|---|---|---|\n| Survey | Lee | 5 Jan |\n| Permit | Ortiz | 9 Jan |\n\nClosing line for FY26.")
+
+
+class EditDocxTests(unittest.TestCase):
+    """An existing document is changed where it stands: what is not named stays as it was, and new text takes the
+    look of the text beside it."""
+
+    def setUp(self):
+        self.approval = RecordingApproval(default=True)
+        ctx = sandbox(approval=self.approval)
+        ctx.__enter__()
+        self.addCleanup(ctx.__exit__, None, None, None)
+        self.assertIn("Success", toolset.office.write_docx("r.docx", REPORT))
+        doc = docx.Document("r.docx")
+        doc.paragraphs[1].runs[0].font.name = "Georgia"
+        doc.sections[0].header.paragraphs[0].text = "FY26 plan"
+        doc.save("r.docx")
+
+    def edit(self, *operations):
+        return toolset.office.edit_docx("r.docx", list(operations))
+
+    def test_words_paragraphs_and_table_rows_change_and_the_rest_keeps_its_look(self):
+        said = self.edit({"op": "replace_text", "find": "FY26", "replace": "FY27", "all": True},
+                         {"op": "replace_text", "find": "on track", "replace": "two weeks late"},
+                         {"op": "set_paragraph", "find": "Closing line", "text": "Next review: *12 Jan*.\nSee [the plan](https://example.com/plan)."},
+                         {"op": "insert_after", "find": "Vendor capacity", "text": "Weather window\nFunding gap"},
+                         {"op": "insert_before", "find": "Risks", "text": "Schedule", "style": "heading 2"},
+                         {"op": "insert_after", "find": "Second step", "text": "Third step"},
+                         {"op": "delete_paragraph", "find": "Permit delay"},
+                         {"op": "set_cell", "table": 1, "row": 2, "col": 3, "text": "12 Jan"},
+                         {"op": "add_row", "table": 1, "values": ["Trench", "Lee"]},
+                         {"op": "delete_row", "table": 1, "row": 3})
+        self.assertIn("Success: Applied 10 operation(s)", said)
+        self.assertIn("replaced 'FY26' in 3 places", said)
+        self.assertEqual(toolset.files.read_file("r.docx").split("\n"), [
+            "[Header] FY27 plan", "# Status report", "The project is two weeks late for FY27 delivery.", "## Schedule", "## Risks", "- Vendor capacity",
+            "- Weather window", "- Funding gap", "1. First step", "2. Second step", "3. Third step", "", "[Table 1]", "Item | Owner | Due",
+            "Survey | Lee | 12 Jan", "Trench | Lee | ", "", "Next review: 12 Jan. See the plan (https://example.com/plan)."])
+        doc = docx.Document("r.docx")
+        self.assertEqual([(r.text, bool(r.bold), r.font.name) for r in doc.paragraphs[1].runs],
+                         [("The project is ", False, "Georgia"), ("two weeks late", True, None), (" for FY27 delivery.", False, None)])
+        self.assertEqual([p.style.name for p in doc.paragraphs[2:10]], ["Heading 2", "Heading 2", "List Bullet", "List Bullet", "List Bullet",
+                                                                        "List Number", "List Number", "List Number"])
+        self.assertTrue(doc.paragraphs[-1].runs[1].italic)
+        title, detail, diff = self.approval.calls[-1]
+        self.assertIn("  7. deleted the paragraph 'Permit delay'", detail)
+        self.assertIn("-- Permit delay", diff)
+        self.assertIn("+3. Third step", diff)
+
+    def test_what_cannot_be_done_changes_nothing_and_says_what_to_give(self):
+        with open("r.docx", "rb") as f:
+            before = f.read()
+        calls = len(self.approval.calls)
+        for operation, problem in (
+                ({"op": "replace_text", "find": "Jan", "replace": "Feb"}, "'Jan' stands in 2 places. Give more of the text around the one you mean, or pass all: true"),
+                ({"op": "replace_text", "find": "lee", "replace": "Kim"}, "'lee' is not in the document"),
+                ({"op": "set_paragraph", "find": "step", "text": "x"}, "2 paragraphs contain 'step' ('First step'; 'Second step'). Give more of the one you mean"),
+                ({"op": "delete_paragraph", "find": "nowhere"}, "no paragraph contains 'nowhere'"),
+                ({"op": "insert_after", "find": "Risks", "text": "x", "style": "Fancy"}, "this document has no paragraph style named 'Fancy'. It has: "),
+                ({"op": "set_cell", "table": 2, "row": 1, "col": 1, "text": "x"}, "table 2 does not exist: the document has 1 table"),
+                ({"op": "set_cell", "table": 1, "row": 9, "col": 1, "text": "x"}, "row 9 does not exist: there are 3"),
+                ({"op": "add_row", "table": 1, "values": ["a", "b", "c", "d"]}, "'values' has 4 texts and the row it is modeled on has 3 cells"),
+                ({"op": "delete_row", "table": 1}, "operation 1 (delete_row) needs row"),
+                ({"op": "shred"}, "unknown op 'shred'")):
+            with self.subTest(operation=operation):
+                said = self.edit(operation)
+                self.assertIn(problem, said)
+                self.assertIn("Nothing was changed.", said)
+        self.assertIn("operation 2 (set_paragraph)", self.edit({"op": "replace_text", "find": "on track", "replace": "late"}, {"op": "set_paragraph", "find": "zzz", "text": "x"}))
+        self.assertIn("does not exist. To create a document, use write_docx", toolset.office.edit_docx("none.docx", [{"op": "delete_row", "table": 1, "row": 1}]))
+        self.assertEqual(len(self.approval.calls), calls)
+        with open("r.docx", "rb") as f:
+            self.assertEqual(f.read(), before)
+
+    def test_a_refusal_on_the_card_saves_nothing_and_track_changes_is_said(self):
+        doc = docx.Document("r.docx")
+        doc.settings.element.append(parse_xml(f"<w:trackRevisions {NS}/>"))
+        doc.save("r.docx")
+        with open("r.docx", "rb") as f:
+            before = f.read()
+        self.approval.default = False
+        self.assertIn("did NOT approve", self.edit({"op": "delete_paragraph", "find": "Closing line"}))
+        self.assertIn("Track Changes is on in this document. These edits are made directly", self.approval.calls[-1][1])
+        with open("r.docx", "rb") as f:
+            self.assertEqual(f.read(), before)
+
+    def test_the_only_paragraph_of_a_table_cell_is_emptied_not_removed(self):
+        said = self.edit({"op": "delete_paragraph", "find": "Ortiz"})
+        self.assertIn("emptied the paragraph 'Ortiz'", said)
+        self.assertEqual([c.text for c in docx.Document("r.docx").tables[0].rows[2].cells], ["Permit", "", "9 Jan"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -45,14 +45,17 @@ def _docx_link(paragraph, text: str, url: str, look: dict) -> None:
     paragraph._p.append(link)
 
 
-def _add_formatted_runs(paragraph, text: str, look: dict | None = None):
+def _add_formatted_runs(paragraph, text: str, look: dict | None = None, base=None):
     """Writes a line of Markdown into a Word paragraph: **bold**, *italic*, ***both***, `code`, ~~struck~~ and
-    [links](https://...). A mark that is never closed, or stands alone, stays as typed."""
+    [links](https://...). A mark that is never closed, or stands alone, stays as typed. base is the run formatting
+    (a w:rPr) every new run starts from: the look of the text it replaces or stands beside."""
     look = look or {}
 
     def plain(piece: str, **more) -> None:
         if piece:
             run = paragraph.add_run(piece)
+            if base is not None:
+                run._r.insert(0, copy.deepcopy(base))
             for name, on in {**look, **more}.items():
                 setattr(run.font, name, on)
 
@@ -68,13 +71,13 @@ def _add_formatted_runs(paragraph, text: str, look: dict | None = None):
         elif kind == "label":
             _docx_link(paragraph, m.group("label"), m.group("url"), look)
         elif kind == "both":
-            _add_formatted_runs(paragraph, m.group("both"), {**look, "bold": True, "italic": True})
+            _add_formatted_runs(paragraph, m.group("both"), {**look, "bold": True, "italic": True}, base)
         elif kind in ("bold", "bold2"):
-            _add_formatted_runs(paragraph, m.group(kind), {**look, "bold": True})
+            _add_formatted_runs(paragraph, m.group(kind), {**look, "bold": True}, base)
         elif kind == "strike":
-            _add_formatted_runs(paragraph, m.group("strike"), {**look, "strike": True})
+            _add_formatted_runs(paragraph, m.group("strike"), {**look, "strike": True}, base)
         else:
-            _add_formatted_runs(paragraph, m.group(kind), {**look, "italic": True})
+            _add_formatted_runs(paragraph, m.group(kind), {**look, "italic": True}, base)
     plain(text[at:])
 
 
@@ -207,7 +210,8 @@ def _docx_from_markdown(doc, content: str) -> None:
     content="Markdown-formatted body content to render into the Word document.",
 )
 def write_docx(path: str, content: str, title: str = "") -> str:
-    """Create or overwrite a Microsoft Word (.docx) document from Markdown-formatted text. Supports # to ######
+    """Create a Microsoft Word (.docx) document from Markdown-formatted text (to change part of an existing
+    document, use edit_docx). Supports # to ######
     headings, bullet and numbered lists (nested by indenting two spaces; each numbered list starts at 1),
     **bold**, *italic*, `code`, ~~struck~~, [links](https://...), > quotes, ``` code blocks, --- rules and Markdown
     tables (| col | col |). Overwriting replaces the whole document: nothing of the old one is kept."""
@@ -694,6 +698,299 @@ def fill_docx_template(template_path: str, output_path: str, replacements: dict)
         return said
     except Exception as e:
         return f"Error filling Word template: {e}"
+
+# ---- edit_docx: an existing document is changed where it stands, in its own look ----
+
+_DOCX_OPS = {
+    "replace_text": ({"find", "replace"}, {"all"}),
+    "set_paragraph": ({"find", "text"}, set()),
+    "insert_after": ({"find", "text"}, {"style"}),
+    "insert_before": ({"find", "text"}, {"style"}),
+    "delete_paragraph": ({"find"}, set()),
+    "set_cell": ({"table", "row", "col", "text"}, set()),
+    "add_row": ({"table", "values"}, {"after"}),
+    "delete_row": ({"table", "row"}, set()),
+}
+
+
+def _docx_squeeze(text) -> str:
+    return " ".join(str(text).split())
+
+
+def _docx_paragraph_text(paragraph) -> str:
+    """A paragraph's text as read_file shows it, for finding it: spacing does not count."""
+    return _docx_squeeze("".join("".join(_docx_atom_text(a) for a in atoms) for atoms in _docx_segments(paragraph)))
+
+
+def _docx_paragraphs(doc) -> list:
+    """Every paragraph of the document a reader sees, in order: (the paragraph, the part it is in, where that is)."""
+    found = []
+    for name, part, root in _docx_stories(doc):
+        if not hasattr(part, "element"):
+            continue                    # footnotes and endnotes are kept as bytes: replace_text reaches them, the rest does not
+        found += [(p, part, name) for p in root.iter(_W + "p") if next(p.iterancestors(_MC_FALLBACK), None) is None]
+    return found
+
+
+def _docx_find_paragraph(doc, find) -> tuple:
+    """The one paragraph that contains `find`. ValueError says what to change when there is none or more than one."""
+    wanted = _docx_squeeze(find)
+    if not wanted:
+        raise ValueError("'find' is empty: give some of the paragraph's text, as read_file shows it")
+    every = [(p, part, name, _docx_paragraph_text(p)) for p, part, name in _docx_paragraphs(doc)]
+    hits = [h for h in every if wanted in h[3]] or [h for h in every if wanted.casefold() in h[3].casefold()]
+    exact = [h for h in hits if h[3] == wanted]
+    if len(exact) == 1:
+        hits = exact                    # the whole of one paragraph, though longer ones contain it too
+    if not hits:
+        raise ValueError(f"no paragraph contains {wanted[:80]!r}. Give text exactly as read_file shows it, without the '# ', '- ' or '1. ' in front")
+    if len(hits) > 1:
+        shown = "; ".join(repr(h[3][:60]) for h in hits[:4])
+        raise ValueError(f"{len(hits)} paragraphs contain {wanted[:80]!r} ({shown}). Give more of the one you mean")
+    return hits[0][:3]
+
+
+def _docx_run_look(paragraph):
+    """The run formatting of a paragraph's first text, which new text in it takes; None when it has none."""
+    for run in paragraph.iter(_W + "r"):
+        if run.find(_W + "t") is not None:
+            look = run.find(_W + "rPr")
+            if look is None:
+                return None
+            look = copy.deepcopy(look)
+            for mark in look.findall(_W + "rStyle"):
+                if mark.get(_W + "val") in ("Hyperlink", "PlaceholderText", "FootnoteReference", "CommentReference"):
+                    look.remove(mark)
+            return look
+    return None
+
+
+def _docx_write_paragraph(p, part, text: str, look) -> None:
+    """Gives a paragraph new text: its style, spacing and numbering stay, the text is written in `look`, and Markdown
+    marks in it (**bold**, *italic*, a link) are applied on top. A line break in the text is one in the paragraph."""
+    from docx.text.paragraph import Paragraph
+    for child in list(p):
+        if child.tag != _W + "pPr":
+            p.remove(child)
+    paragraph = Paragraph(p, part)
+    for n, line in enumerate(_XML_FORBIDDEN.sub("", str(text)).replace("\r\n", "\n").replace("\r", "\n").split("\n")):
+        if n:
+            paragraph.add_run().add_break()
+        _add_formatted_runs(paragraph, line, None, look)
+
+
+def _docx_tables(doc) -> list:
+    """The document's tables as read_file numbers them: in the order they stand, a table inside a cell not counted."""
+    return [t for t in doc.element.body.iter(_W + "tbl") if next(t.iterancestors(_W + "tbl"), None) is None]
+
+
+def _docx_table_rows(doc, number) -> list:
+    tables = _docx_tables(doc)
+    if not isinstance(number, int) or isinstance(number, bool) or not 1 <= number <= len(tables):
+        raise ValueError(f"table {number!r} does not exist: the document has {len(tables)} table{'' if len(tables) == 1 else 's'}, "
+                         "numbered as read_file shows them ([Table 1], [Table 2])")
+    return [row for row in tables[number - 1].iter(_W + "tr") if next(row.iterancestors(_W + "tbl")) is tables[number - 1]]
+
+
+def _docx_row_cells(row) -> list:
+    return [c for c in row.iter(_W + "tc") if next(c.iterancestors(_W + "tr")) is row]
+
+
+def _docx_pick(items: list, number, what: str):
+    if not isinstance(number, int) or isinstance(number, bool) or not 1 <= number <= len(items):
+        raise ValueError(f"{what} {number!r} does not exist: there {'is' if len(items) == 1 else 'are'} {len(items)}, counted from 1")
+    return items[number - 1]
+
+
+def _docx_write_cell(cell, part, text: str) -> None:
+    """Gives a table cell new text in the look of what it held: its first paragraph is kept and rewritten."""
+    paragraphs = [p for p in cell.iterchildren(_W + "p")]
+    if not paragraphs:
+        raise ValueError("this cell holds a table or a form field and no plain text; it cannot be set")
+    for extra in paragraphs[1:]:
+        cell.remove(extra)
+    _docx_write_paragraph(paragraphs[0], part, text, _docx_run_look(paragraphs[0]))
+
+
+def _docx_apply(doc, operation: dict, n: int) -> str:
+    """Applies one edit_docx operation to the open document and returns a line saying what it did. ValueError when
+    it cannot be done; the document in memory may then be half changed and must be thrown away."""
+    op = operation.get("op")
+    if op not in _DOCX_OPS:
+        raise ValueError(f"operation {n}: unknown op {op!r}; use one of {', '.join(_DOCX_OPS)}")
+    needed, optional = _DOCX_OPS[op]
+    missing = sorted(k for k in needed if operation.get(k) is None)
+    if missing:
+        raise ValueError(f"operation {n} ({op}) needs {', '.join(missing)}")
+    extra = sorted(set(operation) - needed - optional - {"op"})
+    if extra:
+        raise ValueError(f"operation {n} ({op}) does not take {', '.join(extra)}; it takes {', '.join(sorted(needed | optional))}")
+    try:
+        if op == "replace_text":
+            from lxml import etree
+            find, new = str(operation["find"]), _XML_FORBIDDEN.sub("", str(operation["replace"]).replace("\r\n", "\n").replace("\r", "\n"))
+            if not find.strip():
+                raise ValueError("'find' is empty")
+            counts: dict = {}
+            pattern = re.compile(f"(?P<k0>{re.escape(find)})")
+            stories = list(_docx_stories(doc))
+            total = sum(len(pattern.findall("".join(_docx_atom_text(a) for a in atoms))) for _, _, root in stories
+                        for p in root.iter(_W + "p") if next(p.iterancestors(_MC_FALLBACK), None) is None for atoms in _docx_segments(p))
+            if not total:
+                raise ValueError(f"{find[:80]!r} is not in the document. Capital letters and spacing count; text split by a picture or a field is not found")
+            if total > 1 and operation.get("all") is not True:
+                raise ValueError(f"{find[:80]!r} stands in {total} places. Give more of the text around the one you mean, or pass all: true to replace every one")
+            for _, part, root in stories:
+                if _docx_fill_tree(root, pattern, [("find", new)], counts) and not hasattr(part, "element"):
+                    part._blob = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+            return f"replaced {find[:60]!r} in {total} place{'' if total == 1 else 's'}"
+        if op in ("set_paragraph", "delete_paragraph", "insert_after", "insert_before"):
+            p, part, where = _docx_find_paragraph(doc, operation["find"])
+            was = _docx_paragraph_text(p)[:60]
+            if op == "set_paragraph":
+                _docx_write_paragraph(p, part, operation["text"], _docx_run_look(p))
+                return f"rewrote the paragraph {was!r}"
+            if op == "delete_paragraph":
+                holder = p.getparent()
+                alone = holder.tag == _W + "tc" and len(holder.findall(_W + "p")) == 1
+                if alone or p.find(f"{_W}pPr/{_W}sectPr") is not None:      # a cell needs a paragraph; a section break lives in one
+                    _docx_write_paragraph(p, part, "", None)
+                    return f"emptied the paragraph {was!r} (it has to stay: it is the only one in its table cell, or it carries a section break)"
+                holder.remove(p)
+                return f"deleted the paragraph {was!r}"
+            lines = [line for line in str(operation["text"]).replace("\r\n", "\n").replace("\r", "\n").split("\n") if line.strip()]
+            if not lines:
+                raise ValueError("'text' is empty")
+            style = None
+            if operation.get("style"):
+                wanted = _docx_squeeze(operation["style"]).casefold()
+                style = next((s for s in doc.styles if s.type == 1 and (s.name or "").casefold() == wanted), None)
+                if style is None:
+                    used = sorted({s.name for s in doc.styles if s.type == 1 and s.name and not s.hidden})
+                    raise ValueError(f"this document has no paragraph style named {operation['style']!r}. It has: {', '.join(used[:40])}")
+            look, made = _docx_run_look(p), []
+            for line in lines:
+                new = p.makeelement(_W + "p")
+                props = p.find(_W + "pPr")
+                if props is not None:
+                    props = copy.deepcopy(props)
+                    for gone in props.findall(_W + "sectPr") + props.findall(_W + "rPr"):
+                        props.remove(gone)              # the section break stays with the paragraph that had it
+                    new.append(props)
+                made.append(new)
+            anchor = p
+            for new in (made if op == "insert_after" else reversed(made)):
+                anchor.addnext(new) if op == "insert_after" else p.addprevious(new)
+                anchor = new if op == "insert_after" else anchor
+            from docx.text.paragraph import Paragraph
+            for new, line in zip(made, lines):
+                if style is not None:
+                    Paragraph(new, part).style = style
+                    numbered = new.find(f"{_W}pPr/{_W}numPr")
+                    if numbered is not None:
+                        numbered.getparent().remove(numbered)      # the style's own numbering, not the neighbor's
+                _docx_write_paragraph(new, part, line, None if style is not None else look)
+            return (f"added {len(made)} paragraph{'' if len(made) == 1 else 's'} {'after' if op == 'insert_after' else 'before'} {was!r}"
+                    + (f" in the style '{style.name}'" if style is not None else ", in that paragraph's look"))
+        rows = _docx_table_rows(doc, operation["table"])
+        if op == "set_cell":
+            row = _docx_pick(rows, operation["row"], f"row")
+            cell = _docx_pick(_docx_row_cells(row), operation["col"], f"cell in row {operation['row']} number")
+            _docx_write_cell(cell, doc.part, operation["text"])
+            return f"set table {operation['table']} row {operation['row']} cell {operation['col']}"
+        if op == "delete_row":
+            row = _docx_pick(rows, operation["row"], "row")
+            if len(rows) == 1:
+                raise ValueError("it is the table's only row")
+            row.getparent().remove(row)
+            return f"deleted row {operation['row']} of table {operation['table']}"
+        values = operation["values"]
+        if not isinstance(values, list) or not values:
+            raise ValueError("'values' must be the list of the new row's cell texts, left to right")
+        like = _docx_pick(rows, operation.get("after") or len(rows), "row")
+        new = copy.deepcopy(like)
+        cells = _docx_row_cells(new)
+        if len(values) > len(cells):
+            raise ValueError(f"'values' has {len(values)} texts and the row it is modeled on has {len(cells)} cells")
+        for mark in new.findall(f"{_W}trPr/{_W}tblHeader"):
+            mark.getparent().remove(mark)               # a copy of the header row is a data row
+        like.addnext(new)
+        for at, cell in enumerate(cells):
+            merged = cell.find(f"{_W}tcPr/{_W}vMerge")
+            if merged is not None:
+                merged.getparent().remove(merged)       # the new row's cell is its own, not part of a cell merged downwards
+            _docx_write_cell(cell, doc.part, "" if at >= len(values) or values[at] is None else str(values[at]))
+        return f"added a row to table {operation['table']} after row {rows.index(like) + 1}"
+    except ValueError as e:
+        raise ValueError(str(e) if str(e).startswith("operation ") else f"operation {n} ({op}): {e}") from None
+
+
+@toolset.registry.tool(
+    "Editing Word document",
+    path="Path to the existing .docx file to change.",
+    operations={
+        "type": "array",
+        "description": (
+            "Edits applied in order. Each is an object with 'op' and its fields. A paragraph is named by 'find': some of its "
+            "text as read_file shows it, enough to single it out. "
+            "replace_text {find, replace, all?} replaces words inside the text, keeping formatting, in the body, tables, headers "
+            "and footers; it must stand in one place unless all is true; "
+            "set_paragraph {find, text} rewrites one paragraph, keeping its style; "
+            "insert_after / insert_before {find, text, style?} adds paragraphs, one per line of text, that look like the "
+            "paragraph found (a new bullet beside a bullet), or take a paragraph style of this document by name ('Heading 2'); "
+            "delete_paragraph {find}; "
+            "set_cell {table, row, col, text}; add_row {table, values, after?} adds a row formatted like the last row or "
+            "the row given; delete_row {table, row}. Tables, rows and cells count from 1 as read_file shows them. "
+            "Text takes **bold**, *italic* and [links](https://...)."
+        ),
+        "items": {"type": "object", "properties": {"op": {"type": "string", "enum": list(_DOCX_OPS)}}, "required": ["op"]},
+    },
+)
+def edit_docx(path: str, operations: list[dict]) -> str:
+    """Change an existing Word (.docx) document where it stands, keeping everything else as it is: replace words,
+    rewrite, add or delete paragraphs, and change table cells and rows. New text takes the look of the text beside
+    it. Read the file first with read_file. Use this instead of write_docx whenever the document already exists
+    and only part of it changes; write_docx replaces the whole document and loses its formatting."""
+    try:
+        toolset.files._need("docx", "Word support")
+        target, err = security.paths._guard_write(path, ext=(".docx",))
+        if err:
+            return err
+        if not os.path.isfile(target):
+            return f"Error: '{path}' does not exist. To create a document, use write_docx."
+        if not isinstance(operations, list) or not operations or not all(isinstance(o, dict) for o in operations):
+            return "Error: 'operations' must be a non-empty list of objects, each with an 'op'."
+        before = toolset.textio._read_bytes_or_none(target)
+        try:
+            doc = toolset.files._open_docx(before)
+            old_text = toolset.files._DocxReader(toolset.files._open_docx(before)).read()
+            notes = [_docx_apply(doc, operation, n) for n, operation in enumerate(operations, start=1)]
+        except ValueError as e:
+            return f"Error: {e}. Nothing was changed."
+        data = io.BytesIO()
+        doc.save(data)
+        new_text = toolset.files._DocxReader(toolset.files._open_docx(data.getvalue())).read()
+        tracked = doc.settings.element.find(_W + "trackRevisions") is not None
+        detail = [f"Document: {target}", f"Changes ({len(notes)}):", *(f"  {n}. {note}" for n, note in enumerate(notes, start=1))]
+        if tracked:
+            detail.append("Track Changes is on in this document. These edits are made directly and are not recorded as tracked changes.")
+        err = security.paths._approve_and_recheck(target, f"Edit Word document: {target}",
+                                                  "[cyan]" + escape(security.paths._visible_controls("\n".join(detail))) + "[/cyan]",
+                                                  security.paths.build_unified_diff(old_text, new_text, target))
+        if err:
+            return err
+        if toolset.textio._read_bytes_or_none(target) != before:
+            return "Security Error: file changed between preview and write; nothing was saved. Re-run to see the new diff."
+        try:
+            toolset.textio._swap_in(data.getvalue(), target)
+        except PermissionError:
+            return _DOCX_LOCKED.format(path=target)
+        core.term.console.print(f"[bold green]✓ Word document changed: {escape(target)}[/bold green]\n")
+        return (f"Success: Applied {len(notes)} operation(s) to {target}: " + "; ".join(notes) + "."
+                + (" Track Changes is on in this document; these edits were not recorded as tracked changes." if tracked else ""))
+    except Exception as e:
+        return f"Error editing Word document '{path}': {e}"
+
 
 _XL_CELL_REF_RE = re.compile(r"\$?([A-Z]{1,3})\$?([1-9]\d{0,6})")
 _XL_SHEET_NAME_BAD = re.compile(r"[\[\]:*?/\\]")
