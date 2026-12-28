@@ -22,35 +22,41 @@ from eustace import core, toolset, ui
 # conversation. Eustace decides that from the drawn size, so the model does not have to know the window.
 # =====================================================================
 
-CHART_TYPES = ("bar", "stacked", "share", "column", "line", "spark", "scatter", "gantt")
+CHART_TYPES = ("bar", "stacked", "stacked100", "share", "donut", "column", "stacked_column", "waterfall", "line", "area", "combo", "spark", "scatter", "gantt")
 _CHART_ALIASES = {
     "bars": "bar", "hbar": "bar", "horizontal_bar": "bar", "barh": "bar", "grouped": "bar", "grouped_bar": "bar",
-    "clustered_bar": "bar", "clustered_column": "bar", "grouped_column": "bar",   # what the spreadsheet programs call side by side
-    "stacked_bar": "stacked", "stack": "stacked", "stacked_column": "stacked", "column_stacked": "stacked",
-    "pie": "share", "donut": "share", "doughnut": "share", "proportion": "share", "percent": "share", "shares": "share",
+    "clustered_bar": "bar",
+    "stacked_bar": "stacked", "stack": "stacked",
+    "100_stacked": "stacked100", "100%_stacked": "stacked100", "stacked_100": "stacked100", "stacked_100%": "stacked100",
+    "percent_stacked": "stacked100", "stacked_percent": "stacked100", "100%_stacked_bar": "stacked100", "100_stacked_bar": "stacked100",
+    "pie": "share", "proportion": "share", "percent": "share", "shares": "share",
+    "doughnut": "donut", "ring": "donut",
     "columns": "column", "vbar": "column", "vertical_bar": "column", "histogram": "column",
-    "lines": "line", "trend": "line", "area": "line", "time_series": "line", "timeseries": "line",
+    "clustered_column": "column", "grouped_column": "column",
+    "column_stacked": "stacked_column", "stacked_columns": "stacked_column",
+    "bridge": "waterfall", "walk": "waterfall",
+    "lines": "line", "trend": "line", "time_series": "line", "timeseries": "line",
+    "stacked_area": "area", "areas": "area",
+    "bar_line": "combo", "column_line": "combo", "line_column": "combo", "combination": "combo", "pareto": "combo",
     "burndown": "line", "burn_down": "line", "burnup": "line", "burn_up": "line",
     "sparkline": "spark", "sparklines": "spark", "sparks": "spark",
     "scatterplot": "scatter", "scatter_plot": "scatter", "points": "scatter", "xy": "scatter",
     "timeline": "gantt", "schedule": "gantt", "roadmap": "gantt",
 }
-# A name above that loses something on the way is said in the answer, so the model does not describe a filled
-# area the user is not looking at. (A histogram of bare values is counted into ranges: see _chart_histogram.)
-_CHART_DRAWN_AS = {"area": "a line chart: the area under the line is not filled"}
+# A name above that loses something on the way is said in the answer. (A histogram of bare values is counted into
+# ranges: see _chart_histogram.)
+_CHART_DRAWN_AS: dict[str, str] = {}
 # Types there are none of yet, and what gives the same answer today. Said with the list of types, so the model's
 # second call is the right one.
 _CHART_INSTEAD = {
-    "waterfall": "For a walk from one total to another use bar, the rows in order: the starting total, each change (below zero for a cut), the final total.",
-    "combo": "For two measures use line with two series when they share a unit, else one chart for each.",
+    "dual_axis": "Two scales on one chart mislead. Use combo when the measures share a unit, else one chart for each.",
     "bullet": "For actual against target use bar with two series, Actual and Target.",
     "heatmap": "A grid of numbers reads best as a table in your reply; for the make-up of each row's total use stacked.",
     "bubble": "Use scatter for the two measures and say the third in your reply.",
     "funnel": "Use bar with the stages in order.",
     "milestones": "Use gantt: a step with a start and no end is a one-day milestone.",
 }
-_CHART_INSTEAD.update({"bridge": _CHART_INSTEAD["waterfall"], "bar_line": _CHART_INSTEAD["combo"], "dual_axis": _CHART_INSTEAD["combo"],
-                       "milestone": _CHART_INSTEAD["milestones"]})
+_CHART_INSTEAD.update({"dual": _CHART_INSTEAD["dual_axis"], "secondary_axis": _CHART_INSTEAD["dual_axis"], "milestone": _CHART_INSTEAD["milestones"]})
 # Eight hues in a fixed order, picked for a dark window and checked for people who do not see every color
 # (neighbors stay apart). A ninth part is never a new color: the smallest parts are added up as "Other".
 CHART_COLORS = ("#338ced", "#e76624", "#00a888", "#d28e05", "#e24d8b", "#0aac23", "#9887ef", "#eb6263")
@@ -58,6 +64,7 @@ _CHART_FILLS = "█▓▒░"                # a series' fill; with the color, n
 _CHART_MARKS = "•■▲○"                # a series' marker in a scatter chart, and the third and fourth line
 _CHART_LINES = ("─│╭╮╰╯", "═║╔╗╚╝")  # level, upright, and the four corners: first and second line
 _LEVELS = " ▁▂▃▄▅▆▇█"
+_CHART_STACKS = ("stacked", "stacked100", "stacked_column")   # parts piled into each label's total
 MAX_CHART_SERIES = 4                 # series told apart by pattern: bar groups, lines, scatter
 MAX_CHART_PARTS = 8                  # parts of a whole, and the layers of a stacked bar
 MAX_CHART_ROWS = 30                  # labels drawn as rows; the rest are counted
@@ -532,11 +539,37 @@ _CHART_DRAW = {"gantt": _chart_gantt, "bar": _chart_bars, "stacked": _chart_bars
                "spark": _chart_spark, "line": _chart_lines, "scatter": _chart_scatter}
 
 
+def _chart_text_form(spec: dict) -> dict:
+    """The chart as the text drawing has it. A view that draws shapes draws every kind as itself (chart_data); in
+    text cells the newer kinds are drawn as the nearest of the eight the cells can show, with the same numbers."""
+    kind, series, labels = spec["type"], spec["series"], spec["labels"]
+    if kind == "column" and len(series) > 1:
+        return {**spec, "type": "bar", "labels": labels or [str(n) for n in range(1, len(series[0]["values"]) + 1)]}
+    if kind == "stacked_column":
+        return {**spec, "type": "stacked"}
+    if kind == "stacked100":
+        totals = [sum(s["values"][i] or 0 for s in series) for i in range(len(labels))]
+        return {**spec, "type": "stacked", "unit": "%",
+                "series": [{"name": s["name"], "values": [None if v is None or not t else round(100 * v / t, 1) for v, t in zip(s["values"], totals)]} for s in series]}
+    if kind in ("area", "combo"):
+        return {**spec, "type": "line"}
+    if kind == "donut":
+        return {**spec, "type": "share"}
+    if kind == "waterfall":
+        steps = [v or 0 for v in series[0]["values"]]
+        return {**spec, "type": "bar", "labels": labels + [WATERFALL_TOTAL], "series": [{"name": "", "values": steps + [_chart_drawable(sum(steps))]}]}
+    return spec
+
+
+WATERFALL_TOTAL = "Total"            # the last bar of a waterfall, which the chart adds: the first value and every change, added up
+
+
 def chart_rows(spec: dict, width: int, fine: bool = True, tall: bool = True) -> tuple[list[Row], bool, list[str]]:
     """The chart drawn in rows no wider than width cells. Also: whether anything had to be shortened or thinned
     to make it fit (which keeps it out of the side panel), and what of the data is not shown at all (which the
     model is told). tall: the roomier plot of the conversation, not the side panel's."""
     width = max(width, CHART_MIN_WIDTH)
+    spec = _chart_text_form(spec)
     rows, tight, notes = _CHART_DRAW[spec["type"]](spec, width, fine, tall)
     if spec["note"]:
         rows += [[("dim", row)] for row in toolset.notes._pad_rows(spec["note"], width)[:3]]
@@ -709,10 +742,14 @@ def chart_spec(type, title="", labels=None, values=None, series=None, unit="", n
             out = [{"name": "", "values": _chart_series(values, scatter, "values", xs)}]
     except ValueError as e:
         return None, f"Error: {e}"
-    most = MAX_CHART_PARTS if kind == "stacked" else 1 if kind in ("share", "column") else MAX_CHART_SERIES if kind != "spark" else toolset.notes.MAX_PAD_LINES
+    most = (MAX_CHART_PARTS if kind in _CHART_STACKS else 1 if kind in ("share", "donut", "waterfall") else MAX_CHART_SERIES if kind != "spark"
+            else toolset.notes.MAX_PAD_LINES)
     if len(out) > most:
-        hint = {"share": " Use stacked to compare the make-up of several wholes.", "column": " Use bar or line for several series."}.get(kind, "")
+        hint = {"share": " Use stacked to compare the make-up of several wholes.", "donut": " Use stacked to compare the make-up of several wholes.",
+                "waterfall": " A waterfall walks one total: use column for several series."}.get(kind, "")
         return None, f"Error: a {kind} chart takes {most} series at most, and this has {len(out)}.{hint}"
+    if kind == "combo" and len(out) < 2:
+        return None, "Error: a combo chart takes two series or more: the first is drawn as columns, the others as lines. For one series use column or line."
     if len({s["name"].lower() for s in out}) < len(out):
         return None, "Error: two series have the same name."
     if asked == "histogram" and not labels and any(v is not None for v in out[0]["values"]):
@@ -728,20 +765,27 @@ def chart_spec(type, title="", labels=None, values=None, series=None, unit="", n
         longest = max(len(s["values"]) for s in out)
         if not any(v is not None for s in out for v in s["values"]):
             return None, "Error: there are no numbers to draw."
-        by_label = kind in ("bar", "stacked", "share")
+        by_label = kind in ("bar", "stacked", "share", "donut", "stacked100", "stacked_column", "waterfall", "combo")
         if by_label and not labels:
             return None, f"Error: a {kind} chart needs labels, one for each value."
         if labels and len(labels) != longest and (by_label or kind == "column"):
             return None, f"Error: there are {len(labels)} labels and {longest} values. They must match one to one."
-        if labels and kind == "line" and len(labels) not in (2, longest):
+        if labels and kind in ("line", "area") and len(labels) not in (2, longest):
             return None, (f"Error: there are {len(labels)} labels and {longest} values. Give one label for each value, "
                           "or two: the first and the last.")
         if any(len(s["values"]) != longest for s in out) and kind != "spark":
             return None, "Error: every series needs the same number of values. Use null for a gap."
-        if kind in ("stacked", "share", "column") and any(v is not None and v < 0 for s in out for v in s["values"]):
-            return None, f"Error: a {kind} chart cannot show values below zero. Use bar" + (" or line." if kind == "column" else ".")
-        if kind == "share" and sum(v or 0 for v in out[0]["values"]) <= 0:
+        piled = kind in _CHART_STACKS or kind in ("share", "donut", "column") or (kind == "area" and len(out) > 1)
+        if piled and any(v is not None and v < 0 for s in out for v in s["values"]):
+            return None, f"Error: a {kind} chart cannot show values below zero. Use bar" + (" or line." if kind in ("column", "area", "stacked_column") else ".")
+        if kind in ("share", "donut") and sum(v or 0 for v in out[0]["values"]) <= 0:
             return None, "Error: the parts add up to nothing, so there is no whole to split."
+        if kind == "waterfall":
+            total = 0.0
+            for v in out[0]["values"]:
+                total += v or 0
+                if abs(total) > 1e15:
+                    return None, "Error: the numbers add up to more than a chart can scale."
         if kind == "spark" and labels:
             labels = []
     unit = toolset.plan._clean_line(unit if isinstance(unit, str) else "", 8)
@@ -777,6 +821,12 @@ _CHART_PRINTS = {
     "spark": ("each row's first and last number", False),
     "scatter": ("the ends of its two scales, not each point's numbers", True),
     "gantt": ("each step's dates", False),
+    "stacked100": ("each part's percent of its row", False),
+    "donut": ("every part's percent and number", False),
+    "stacked_column": ("each column's total, not its parts", True),
+    "waterfall": ("the starting amount, every change and the total it adds up to", False),
+    "area": ("its scale, not each point's number", True),
+    "combo": ("its scale, not each point's number", True),
 }
 
 
@@ -865,11 +915,11 @@ def chart_data(spec: dict) -> dict:
                 "today": datetime.date.today().isoformat()}
     if kind == "scatter":
         return {**out, "series": [{"name": s["name"], "values": [[x, y] for x, y in s["values"]]} for s in series]}
-    if kind == "share":
+    if kind in ("share", "donut"):
         parts, _ = _chart_fold_parts([(label, v or 0) for label, v in zip(labels, series[0]["values"])])
         return {**out, "labels": [label for label, _ in parts], "series": [{"name": "", "values": [v for _, v in parts]}]}
-    if kind in ("bar", "stacked"):
-        shown = min(len(labels), MAX_CHART_ROWS if kind == "stacked" else max(MAX_CHART_ROWS // len(series), 1))
+    if kind in ("bar", "stacked", "stacked100"):
+        shown = min(len(labels), MAX_CHART_ROWS if kind != "bar" else max(MAX_CHART_ROWS // len(series), 1))
         return {**out, "labels": labels[:shown], "series": [{"name": s["name"], "values": s["values"][:shown]} for s in series], "more": len(labels) - shown}
     return {**out, "labels": labels, "series": [{"name": s["name"], "values": list(s["values"])} for s in series]}
 
@@ -895,9 +945,11 @@ toolset.registry.OWN_SHAPES.update({"chart.labels", "chart.values", "chart.serie
 @toolset.registry.tool(
     "Drawing chart",
     type="By the question. Which is larger, or plan against actual: bar (largest first; up to 4 series). What each "
-         "total is made of: stacked. Parts of one whole, 6 at most: share (a pie). Over time: line (several series, many "
-         "points, a burn-down) or column (one series, few periods). A trend per row: spark. Do two measures move "
-         "together: scatter. When each step happens: gantt.",
+         "total is made of: stacked, stacked100 (as percents), stacked_column (over time). Parts of one whole, 6 at "
+         "most: share or donut. Over time: line (many points, a burn-down), area (a running total; several series "
+         "pile up), column (few periods; up to 4 series), combo (first series columns, the rest lines, one unit). What "
+         "moved a total: waterfall (first value the starting amount, then each change; the total is added). A trend per "
+         "row: spark. Do two measures move together: scatter. When each step happens: gantt.",
     title="The measure and its scope, 24 characters at most: 'Spend vs plan, 2027'. The finding goes in your reply.",
     labels="One label per value: the categories, or the dates along a line. For scatter, the x values.",
     values="The numbers, for one series.",

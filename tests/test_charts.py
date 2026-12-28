@@ -74,31 +74,32 @@ class Base(unittest.TestCase):
 
 class SpecTests(unittest.TestCase):
     def test_the_names_people_use_for_a_chart_all_work(self):
-        for said, kind in (("pie", "share"), ("Pie chart", "share"), ("donut", "share"), ("horizontal-bar", "bar"), ("BAR", "bar"),
+        for said, kind in (("pie", "share"), ("Pie chart", "share"), ("donut", "donut"), ("doughnut", "donut"), ("horizontal-bar", "bar"), ("BAR", "bar"),
                            ("stacked bar", "stacked"), ("histogram", "column"), ("trend", "line"), ("sparkline", "spark"),
                            ("scatter plot", "scatter"), ("line_chart", "line")):
             fields = dict(type=said, title="t", labels=["1", "2"], values=[1, 2])
             self.assertEqual(spec(**fields)["type"], kind, said)
         made, problem = toolset.charts.chart_spec("radar", "t", ["a"], [1])
         self.assertIsNone(made)
-        self.assertIn("bar, stacked, share, column, line, spark, scatter", problem)
+        self.assertIn("bar, stacked, stacked100, share, donut, column", problem)
 
     def test_the_names_the_spreadsheet_programs_use_work_too(self):
-        for said, kind in (("burndown", "line"), ("Burn-down chart", "line"), ("burn_down", "line"), ("burnup", "line"), ("stacked column", "stacked"),
-                           ("column_stacked", "stacked"), ("clustered column", "bar"), ("grouped_column", "bar"), ("Clustered Bar", "bar")):
+        for said, kind in (("burndown", "line"), ("Burn-down chart", "line"), ("burn_down", "line"), ("burnup", "line"), ("stacked column", "stacked_column"),
+                           ("column_stacked", "stacked_column"), ("clustered column", "column"), ("grouped_column", "column"), ("Clustered Bar", "bar"),
+                           ("100% stacked", "stacked100"), ("percent stacked", "stacked100"), ("bridge", "waterfall"), ("Waterfall chart", "waterfall"),
+                           ("stacked area", "area"), ("Area chart", "area")):
             fields = dict(type=said, title="t", labels=["1", "2"], values=[1, 2])
             self.assertEqual(spec(**fields)["type"], kind, said)
 
     def test_a_type_there_is_none_of_is_answered_with_what_to_use_today(self):
-        for said, instead in (("waterfall", "use bar, the rows in order"), ("bridge", "use bar, the rows in order"), ("combo", "line with two series"),
-                              ("bullet", "bar with two series"), ("heatmap", "table"), ("bubble", "Use scatter"), ("funnel", "Use bar"),
+        for said, instead in (("dual axis", "Two scales on one chart mislead"), ("bullet", "bar with two series"), ("heatmap", "table"), ("bubble", "Use scatter"), ("funnel", "Use bar"),
                               ("Milestones chart", "Use gantt")):
             made, problem = toolset.charts.chart_spec(said, "t", ["a", "b"], [1, 2])
             self.assertIsNone(made, said)
             self.assertTrue(problem.startswith(f"Error: no chart type {said!r}. "), problem)
             self.assertIn(instead, problem)
-            self.assertTrue(problem.endswith("The types are: bar, stacked, share, column, line, spark, scatter, gantt."), problem)
-        self.assertEqual(toolset.charts.chart_spec("radar", "t", ["a"], [1])[1], "Error: no chart type 'radar'. The types are: bar, stacked, share, column, line, spark, scatter, gantt.")
+            self.assertTrue(problem.endswith("The types are: bar, stacked, stacked100, share, donut, column, stacked_column, waterfall, line, area, combo, spark, scatter, gantt."), problem)
+        self.assertEqual(toolset.charts.chart_spec("radar", "t", ["a"], [1])[1], "Error: no chart type 'radar'. The types are: bar, stacked, stacked100, share, donut, column, stacked_column, waterfall, line, area, combo, spark, scatter, gantt.")
         for said in toolset.charts._CHART_INSTEAD:   # a hint is only for a name that draws nothing
             self.assertNotIn(said, toolset.charts._CHART_ALIASES)
             self.assertNotIn(said, toolset.charts.CHART_TYPES)
@@ -193,13 +194,14 @@ class SpecTests(unittest.TestCase):
         sizes = [0, 0.0001, 0.5, 1, 3, 12, 99.5, 100, 1234.5, 48750, 1e6, 2.5e9, 9e14]
         def number(kind):
             v = rng.choice(sizes) * rng.choice([1, 1, 1, rng.random()])
-            if kind in ("bar", "line", "spark", "scatter") and rng.random() < 0.25:
+            if kind in ("bar", "line", "spark", "scatter", "waterfall", "combo") and rng.random() < 0.25:
                 v = -v
             return None if rng.random() < 0.08 else v
         for n in range(1500 * int(os.environ.get("EUSTACE_FUZZ", "1"))):
             kind = rng.choice(toolset.charts.CHART_TYPES)
             count = rng.choice([1, 1, 2, 3, 5, 8, 13, 31, 60, 400])
-            many = 1 if kind in ("share", "column") else rng.randint(1, toolset.charts.MAX_CHART_PARTS if kind == "stacked" else toolset.charts.MAX_CHART_SERIES)
+            many = (1 if kind in ("share", "donut", "waterfall") else rng.randint(2 if kind == "combo" else 1, toolset.charts.MAX_CHART_PARTS
+                    if kind in toolset.charts._CHART_STACKS else toolset.charts.MAX_CHART_SERIES))
             fields = dict(type=kind, title=rng.choice(words) or "t", unit=rng.choice(["", "", "$", "%", "hours", "GB"]), note=rng.choice(["", "Source: the quote"]),
                           series=[{"name": f"{s} {rng.choice(words)}", "values": [number(kind) for _ in range(count)]} for s in range(many)])
             if kind == "gantt":
@@ -209,11 +211,11 @@ class SpecTests(unittest.TestCase):
                               start=[at(a) for a, _ in days], end=[None if rng.random() < 0.1 else at(a + b) for a, b in days])
             elif kind == "scatter":
                 fields["labels"] = [rng.choice(sizes) * rng.choice([1, -1]) for _ in range(count)]
-            elif kind != "spark" and not (kind in ("line", "column") and rng.random() < 0.3):
+            elif kind != "spark" and not (kind in ("line", "column", "area") and rng.random() < 0.3):
                 fields["labels"] = [f"{rng.choice(words)} {i}" for i in range(count)]
             made, problem = toolset.charts.chart_spec(**fields)
             if made is None:
-                self.assertRegex(problem, r"no (numbers|points) to draw|add up to nothing|takes 200 steps at most", fields)
+                self.assertRegex(problem, r"no (numbers|points) to draw|add up to nothing|takes 200 steps at most|more than a chart can scale", fields)
                 continue
             self.assertEqual(toolset.charts.chart_spec(**json.loads(json.dumps(toolset.charts._chart_call(made))))[0], made)
             for width in (toolset.charts.CHART_MIN_WIDTH, toolset.charts.CHART_PANEL_WIDTH, rng.randint(toolset.charts.CHART_MIN_WIDTH, 90), toolset.charts.MAX_CHART_WIDTH):
@@ -568,6 +570,48 @@ class Narrow:
     rows, columns = 44, 90
 
 
+class NewerKindTests(Base):
+    """The kinds a view that draws shapes draws as themselves; in text cells each is the nearest older kind with the
+    same numbers."""
+    PLAN = [{"name": "Plan", "values": [10, 20, 30]}, {"name": "Actual", "values": [12, 18, 0]}]
+
+    def test_columns_take_several_series_and_stack(self):
+        made = spec(type="column", title="t", labels=["Jan", "Feb", "Mar"], series=self.PLAN)
+        self.assertEqual((made["type"], len(made["series"])), ("column", 2))
+        self.assertEqual(spec(type="stacked column", title="t", labels=["Jan", "Feb", "Mar"], series=self.PLAN)["type"], "stacked_column")
+        self.assertIn("cannot show values below zero", toolset.charts.chart_spec("stacked_column", "t", ["a", "b"], series=[{"name": "A", "values": [1, -2]}])[1])
+        text = toolset.charts.chart_text(toolset.charts.chart_rows(made, 60)[0])
+        for said in ("Jan", "Plan", "Actual", "12"):
+            self.assertIn(said, text)
+
+    def test_a_waterfall_adds_its_total(self):
+        made = spec(type="waterfall", title="Budget", labels=["Approved", "Change order", "Credit"], values=[100, 25, -15], unit="$")
+        self.assertEqual(made["series"][0]["values"], [100, 25, -15])
+        text = toolset.charts.chart_text(toolset.charts.chart_rows(made, 60)[0])
+        self.assertIn("Total", text)
+        self.assertIn("$110", text)
+        self.assertIn("takes 1 series at most", toolset.charts.chart_spec("waterfall", "t", ["a", "b"], series=self.PLAN[:1] + [{"name": "B", "values": [1, 2, 3]}])[1])
+        self.assertEqual(toolset.charts.chart_data(made)["type"], "waterfall")
+
+    def test_percent_stacks_show_each_rows_make_up(self):
+        made = spec(type="100% stacked", title="t", labels=["A", "B"], series=[{"name": "Done", "values": [1, 0]}, {"name": "Open", "values": [3, 0]}])
+        self.assertEqual(made["type"], "stacked100")
+        form = toolset.charts._chart_text_form(made)
+        self.assertEqual((form["type"], form["unit"], [s["values"] for s in form["series"]]), ("stacked", "%", [[25.0, None], [75.0, None]]))
+        toolset.charts.chart_rows(made, 60)   # a row that adds up to nothing draws
+
+    def test_an_area_is_itself_and_piles_only_what_is_not_below_zero(self):
+        self.assertEqual(spec(type="area", title="t", labels=["a", "b", "c"], values=[1, -2, 3])["type"], "area")
+        self.assertIn("cannot show values below zero", toolset.charts.chart_spec("area", "t", ["a", "b", "c"], series=[{"name": "A", "values": [1, -2, 3]}, {"name": "B", "values": [1, 2, 3]}])[1])
+
+    def test_a_combo_takes_two_series_or_more_and_a_donut_folds_as_a_pie_does(self):
+        self.assertIn("two series or more", toolset.charts.chart_spec("combo", "t", ["a", "b"], [1, 2])[1])
+        self.assertEqual(spec(type="combo", title="t", labels=["Jan", "Feb", "Mar"], series=self.PLAN)["type"], "combo")
+        ring = toolset.charts.chart_data(spec(type="donut", title="t", labels=[f"P{n}" for n in range(12)], values=[30, 22, 14, 9, 7, 5, 4, 3, 2, 2, 1, 1]))
+        self.assertEqual(ring["type"], "donut")
+        self.assertTrue(ring["labels"][-1].startswith("Other"))
+
+
 class PageDataTests(Base):
     """What a view that draws shapes is sent: the checked numbers, cut the way the text drawing cuts them."""
     def data(self, **given):
@@ -653,10 +697,9 @@ class ToolTests(Base):
                 self.assertIn(f"The chart prints {printed}", said)
                 self.assertEqual("give the one or two figures that matter in your reply" in said, more, fields["type"])
                 self.assertEqual("without listing them again" in said, not more, fields["type"])
-                self.assertEqual(more, fields["type"] in ("stacked", "column", "line", "scatter"))
+                self.assertEqual(more, fields["type"] in ("stacked", "column", "line", "scatter", "stacked_column", "area", "combo"))
                 self.assertNotIn("Drawn as", said)
-            area = toolset.charts.chart(**dict(ORDERS, type="Area chart"))
-            self.assertTrue(area.startswith(toolset.charts.CHART_SHOWN) and area.endswith(" Drawn as a line chart: the area under the line is not filled."), area)
+            self.assertNotIn("Drawn as", toolset.charts.chart(**dict(ORDERS, type="Area chart")))   # an area is drawn as an area
             counted = toolset.charts.chart("histogram", "Response days", values=[3, 5, 5, 6, 7, 7, 7, 8, 9, 12, 15])
             self.assertTrue(counted.endswith(" Drawn as a column chart of how many of the values fall in each of 4 ranges (a range holds its lower end)."), counted)
             self.assertNotIn("Drawn as", toolset.charts.chart("histogram", "t", ["0-5", "5-10"], [4, 9]))
@@ -749,14 +792,14 @@ class ToolTests(Base):
         for unsaid in ("and a larger one", "No other types", "sees the chart with its numbers", "hover"):   # one place or the other, and more types to come
             self.assertNotIn(unsaid, json.dumps(described))
         kinds, title = (described["parameters"]["properties"][key]["description"] for key in ("type", "title"))
-        for said in ("By the question", "plan against actual: bar (largest first; up to 4 series)", "burn-down", "share (a pie)", "few periods"):
+        for said in ("By the question", "plan against actual: bar (largest first; up to 4 series)", "burn-down", "share or donut", "few periods", "the total is added", "one unit"):
             self.assertIn(said, kinds)
         for said in ("The measure and its scope", f"{toolset.notes.MAX_PAD_NAME} characters at most", "The finding goes in your reply"):
             self.assertIn(said, title)
         for kind in toolset.charts.CHART_TYPES:
             self.assertIn(kind, described["parameters"]["properties"]["type"]["description"])
         self.assertEqual(described["parameters"]["required"], ["type", "title"])
-        self.assertLess(agent.cost._tools_tokens([t for t in toolset.registry.TOOLS if t["function"]["name"] == "chart"]), 575)   # 480 before the schedule's start and end joined it
+        self.assertLess(agent.cost._tools_tokens([t for t in toolset.registry.TOOLS if t["function"]["name"] == "chart"]), 660)   # 480 before the schedule's start and end joined it, 575 before the six newer kinds
         self.assertEqual(toolset.charts.CHART_PANEL_WIDTH, tv.SIDE_PANEL_WIDTH - 2)
         self.assertLessEqual(toolset.charts.MAX_CHART_SERIES, len(toolset.charts._CHART_FILLS))
 
