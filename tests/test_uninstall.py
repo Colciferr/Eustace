@@ -139,8 +139,13 @@ class UninstallTests(unittest.TestCase):
 class HelperWindowTests(unittest.TestCase):
     """The script that runs in the new window, run for real with a stand-in for the uninstall command."""
 
-    def run_helper(self, exit_code):
+    def run_helper(self, exit_code, venv=None, python=""):
         with tempfile.TemporaryDirectory() as tmp:
+            if venv is not None:   # a stand-in for the pipx environment: a folder, with or without pipx's own file
+                self.venv = os.path.join(tmp, "venvs", "eustace")
+                os.makedirs(os.path.join(self.venv, "Lib"))
+                for name in venv:
+                    open(os.path.join(self.venv, name), "w").close()
             fonts = [os.path.join(tmp, name) for name in ("font-0a1b2c3d.ttf", "font.ttf")]   # two builds of the font
             for font in fonts:
                 open(font, "wb").close()
@@ -149,10 +154,13 @@ class HelperWindowTests(unittest.TestCase):
             command = [sys.executable, "-c", f"import sys; print('removing'); sys.exit({exit_code})"]
             done = subprocess.run(
                 [sys.executable, "-c", install.uninstall._UNINSTALL_HELPER, str(finished.pid), json.dumps(command), "|".join(fonts + [os.path.join(tmp, "gone.ttf")]), "RUN THIS"],
-                cwd=tmp, capture_output=True, text=True, timeout=120, env={**os.environ, "EUSTACE_UPDATE_NO_PAUSE": "1"})
+                cwd=tmp, capture_output=True, text=True, timeout=120,
+                env={**os.environ, "EUSTACE_UPDATE_NO_PAUSE": "1", "EUSTACE_UNINSTALL_PYTHON": python,
+                     "EUSTACE_UNINSTALL_VENV": self.venv if venv is not None else ""})
             with open(os.path.join(tmp, "uninstall.log"), encoding="utf-8") as f:
                 log = f.read()
-            return NS(code=done.returncode, out=done.stdout, log=log, font_left=any(map(os.path.exists, fonts)), tmp=tmp)
+            return NS(code=done.returncode, out=done.stdout, log=log, font_left=any(map(os.path.exists, fonts)), tmp=tmp,
+                      venv_left=venv is not None and os.path.exists(self.venv))
 
     def test_success_runs_the_command_deletes_the_font_file_and_logs(self):
         r = self.run_helper(0)
@@ -169,6 +177,205 @@ class HelperWindowTests(unittest.TestCase):
         self.assertIn("RUN THIS", r.out)
         self.assertNotIn("Eustace is uninstalled", r.out)
         self.assertIn("exit=3", r.log)
+
+    def test_when_pipx_fails_the_environment_is_deleted_directly(self):
+        # by now the shortcut and the typed command are gone: a pipx that fails must not leave a program nobody can start
+        r = self.run_helper(3, venv=["pipx_metadata.json", "pyvenv.cfg"])
+        self.assertEqual(r.code, 0)
+        self.assertFalse(r.venv_left)
+        self.assertIn("pipx could not remove Eustace", r.out)
+        self.assertIn("Eustace is uninstalled", r.out)
+        self.assertIn("exit=0", r.log)
+
+    def test_only_a_folder_pipx_made_is_deleted_that_way_and_only_after_a_failure(self):
+        r = self.run_helper(3, venv=["pyvenv.cfg"])   # no pipx_metadata.json: not known to be Eustace's alone
+        self.assertEqual((r.code, r.venv_left), (3, True))
+        self.assertIn("RUN THIS", r.out)
+        r = self.run_helper(0, venv=["pipx_metadata.json"])   # the command worked: what it left is its business
+        self.assertEqual((r.code, r.venv_left), (0, True))
+        self.assertNotIn("pipx could not", r.out)
+
+    def test_a_python_is_only_removed_when_it_is_the_one_this_window_runs_under(self):
+        # the tests' own Python is named nowhere in what the helper is given, so nothing may be said or started
+        r = self.run_helper(0, python=os.path.join(tempfile.gettempdir(), "Python314-eustace"))
+        self.assertEqual(r.code, 0)
+        self.assertNotIn("fetched for Eustace", r.out)
+        helper = install.uninstall._UNINSTALL_HELPER
+        self.assertIn("os.path.normcase(os.path.dirname(sys.executable)) == os.path.normcase(fetched)", helper)
+        # and never after a failed uninstall; cmd.exe and ping.exe by their full paths, after the window's last wait
+        self.assertIn("if not (code == 0 and fetched and", helper)
+        self.assertLess(helper.index("Press Enter to close this window"), helper.index("subprocess.Popen(clean"))
+        self.assertIn('os.path.join(system, "cmd.exe"), os.path.join(system, "ping.exe")', helper)
+
+
+class FetchedPythonTests(unittest.TestCase):
+    """The Python install-block.ps1 unpacks is offered for removal; no other Python ever is."""
+
+    def fetched(self, tmp, python_folder="Python314-eustace", under=("Programs", "Python"), pipx=True, others=()):
+        local = os.path.join(tmp, "Local")
+        base = os.path.join(local, *under, python_folder, "python.exe")
+        venv = os.path.join(tmp, "pipx", "venvs", "eustace")
+        os.makedirs(venv, exist_ok=True)
+        if pipx:
+            open(os.path.join(venv, "pipx_metadata.json"), "w").close()
+        for other in others:
+            os.makedirs(os.path.join(tmp, "pipx", "venvs", other), exist_ok=True)
+        with mock.patch.object(sys, "prefix", venv), mock.patch.object(sys, "_base_executable", base, create=True), \
+                mock.patch.dict(os.environ, {"LOCALAPPDATA": local}):
+            return install.uninstall._fetched_python(), os.path.dirname(base)
+
+    def test_the_unpacked_python_under_a_pipx_install_with_no_other_environment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            found, folder = self.fetched(tmp)
+            self.assertEqual(found, folder)
+            self.assertEqual(self.fetched(tmp, python_folder="python313-EUSTACE")[0][-17:], "python313-EUSTACE")
+
+    def test_nothing_else_is_offered(self):
+        for change in ({"python_folder": "Python314"}, {"python_folder": "Python314-eustace-old"}, {"under": ("Programs",)},
+                       {"under": ("Other", "Python")}, {"pipx": False}, {"others": ("black",)}):
+            with tempfile.TemporaryDirectory() as tmp:
+                self.assertEqual(self.fetched(tmp, **change)[0], "", change)
+
+    def test_the_question_is_asked_after_the_first_and_only_yes_removes_it(self):
+        for answers, yes_flag, want in ((["y", "y"], False, "FOLDER"), (["y", "n"], False, ""), (["y", ""], False, ""),
+                                        (["y", EOFError()], False, ""), ([], True, "")):
+            with _patched() as p, mock.patch.object(install.uninstall, "_fetched_python", lambda: "FOLDER"), \
+                    mock.patch.object(install.uninstall, "_pipx_environment", lambda: "VENV"):
+                left = list(answers)
+
+                def fake_input(prompt="", left=left, asked=p.asked):
+                    asked.append(prompt)
+                    answer = left.pop(0)
+                    if isinstance(answer, Exception):
+                        raise answer
+                    return answer
+
+                with mock.patch("builtins.input", fake_input):
+                    self.assertEqual(install.uninstall._uninstall(["--uninstall"] + (["--yes"] if yes_flag else [])), 0)
+                self.assertEqual(len(p.asked), len(answers))
+                if answers:
+                    self.assertIn("FOLDER", p.asked[1])
+                    self.assertIn("Say no if you use that Python for anything else", p.asked[1])
+                env = p.popen.call_args.kwargs["env"]
+                self.assertEqual((env["EUSTACE_UNINSTALL_PYTHON"], env["EUSTACE_UNINSTALL_VENV"]), (want, "VENV"), answers)
+
+    def test_no_to_the_first_question_asks_no_second(self):
+        with _patched("n") as p, mock.patch.object(install.uninstall, "_fetched_python", lambda: "FOLDER"):
+            install.uninstall._uninstall(["--uninstall"])
+            self.assertEqual((len(p.asked), p.popen.call_count), (1, 0))
+
+
+class _Registry:
+    """A stand-in for winreg that holds one account's keys in a dict."""
+    HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, REG_DWORD = "HKCU", 1, 2, "sz", "dword"
+
+    def __init__(self):
+        self.keys, self.writes = {}, 0
+
+    @contextlib.contextmanager
+    def OpenKey(self, root, sub, reserved=0, access=0):
+        if sub not in self.keys:
+            raise FileNotFoundError(sub)
+        yield sub
+
+    @contextlib.contextmanager
+    def CreateKeyEx(self, root, sub, reserved=0, access=0):
+        self.keys.setdefault(sub, {})
+        yield sub
+
+    def QueryValueEx(self, key, name):
+        if name not in self.keys[key]:
+            raise FileNotFoundError(name)
+        return self.keys[key][name]
+
+    def SetValueEx(self, key, name, reserved, kind, value):
+        self.writes += 1
+        self.keys[key][name] = (value, kind)
+
+    def DeleteValue(self, key, name):
+        if name not in self.keys[key]:
+            raise FileNotFoundError(name)
+        del self.keys[key][name]
+
+    def DeleteKey(self, root, sub):
+        if sub not in self.keys:
+            raise FileNotFoundError(sub)
+        del self.keys[sub]
+
+
+class InstalledAppsTests(unittest.TestCase):
+    """Settings, Apps, Installed apps: the way to uninstall that needs no typing, for an install no installer made."""
+
+    @contextlib.contextmanager
+    def machine(self, installed=True, by_installer=False, icon=r"C:\share\eustace.ico"):
+        registry = _Registry()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(install.uninstall, "winreg", registry))
+            stack.enter_context(mock.patch.object(install.startcmd, "_on_windows", lambda: True))
+            stack.enter_context(mock.patch.object(install.startcmd, "_is_installed", lambda: installed))
+            stack.enter_context(mock.patch.object(install.update, "_installer_record", lambda: {"product": "{X}"} if by_installer else {}))
+            stack.enter_context(mock.patch.object(install.shortcut, "_icon_path", lambda: icon))
+            yield registry
+
+    def test_the_first_start_lists_eustace_with_an_uninstall_that_goes_through_python(self):
+        with self.machine() as registry:
+            install.uninstall._ensure_listed()
+            (sub, values), = registry.keys.items()
+            self.assertEqual(sub, r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Eustace")
+            self.assertEqual(values["UninstallString"], (f'"{sys.executable}" -P -m eustace --uninstall', "sz"))
+            self.assertNotRegex(values["UninstallString"][0], r"(?i)eustace\.exe|pipx|pip\b|msiexec")
+            self.assertEqual(values["DisplayName"], ("Eustace", "sz"))
+            from eustace import core
+            self.assertEqual(values["DisplayVersion"], (core.base.VERSION, "sz"))
+            self.assertEqual((values["NoModify"], values["NoRepair"]), ((1, "dword"), (1, "dword")))
+            self.assertEqual(values["DisplayIcon"], (r"C:\share\eustace.ico", "sz"))
+            self.assertEqual(values["InstallLocation"], (sys.prefix, "sz"))
+
+    def test_a_later_start_writes_nothing_until_something_changed(self):
+        with self.machine() as registry:
+            install.uninstall._ensure_listed()
+            first = registry.writes
+            install.uninstall._ensure_listed()
+            self.assertEqual(registry.writes, first)
+            from eustace import core
+            with mock.patch.object(core.base, "VERSION", "99.0.0"):   # after an update
+                install.uninstall._ensure_listed()
+            self.assertGreater(registry.writes, first)
+            self.assertEqual(registry.keys[install.uninstall._APPS_KEY]["DisplayVersion"][0], "99.0.0")
+
+    def test_a_source_folder_and_an_installer_install_are_not_listed(self):
+        for kwargs in ({"installed": False}, {"by_installer": True}):   # the installer's own entry is the one for it
+            with self.machine(**kwargs) as registry:
+                install.uninstall._ensure_listed()
+                self.assertEqual(registry.keys, {}, kwargs)
+
+    def test_a_registry_that_refuses_never_stops_the_start(self):
+        with self.machine() as registry, mock.patch.object(registry, "CreateKeyEx", side_effect=PermissionError("policy")):
+            with self.assertLogs(install.font._LOG, "WARNING") as logged:
+                install.uninstall._ensure_listed()   # no exception
+            self.assertIn("could not list Eustace among the installed apps", logged.output[0])
+            self.assertEqual(registry.keys, {})
+
+    def test_the_uninstall_takes_its_own_entry_away_and_leaves_another_installs(self):
+        with self.machine() as registry:
+            self.assertFalse(install.uninstall._unlist())   # not listed: nothing to do, no error
+            install.uninstall._ensure_listed()
+            self.assertTrue(install.uninstall._unlist())
+            self.assertEqual(registry.keys, {})
+            install.uninstall._ensure_listed()
+            registry.keys[install.uninstall._APPS_KEY]["UninstallString"] = (r'"C:\Other\python.exe" -P -m eustace --uninstall', "sz")
+            self.assertFalse(install.uninstall._unlist())
+            self.assertEqual(len(registry.keys), 1)
+
+    def test_every_start_checks_the_entry_and_the_uninstall_removes_it(self):
+        source = program_source()
+        self.assertIn("install.uninstall._ensure_listed()", source)
+        with self.machine() as registry, _patched() as p, mock.patch.object(install.shortcut, "_remove_shortcuts", lambda: []), \
+                mock.patch.object(install.doctor, "_remove_rescue", lambda: False):
+            install.uninstall._ensure_listed()
+            self.assertEqual(install.uninstall._uninstall(["--uninstall"]), 0)
+            self.assertEqual(registry.keys, {})
+            self.assertIn("Removed Eustace from Windows' list of installed apps", p.out.getvalue())
 
 
 if __name__ == "__main__":

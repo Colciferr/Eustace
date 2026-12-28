@@ -128,6 +128,15 @@ def _known_folder(csidl: int) -> str:
     return ""
 
 
+def _tell_windows() -> None:
+    """Has the desktop and the Start menu drawn again after a shortcut was written or removed. Without it a new
+    icon can show the picture Windows remembers for an older one, and a removed one can stay until a refresh."""
+    try:
+        ctypes.windll.shell32.SHChangeNotify(0x08000000, 0, None, None)   # SHCNE_ASSOCCHANGED: icons are read again
+    except Exception:
+        pass
+
+
 def _shortcut_paths() -> list[tuple[str, str]]:
     """(where in words, the shortcut's file) for each place a shortcut goes."""
     places = (("your desktop", _known_folder(_CSIDL_DESKTOP)), ("the Start menu", _known_folder(_CSIDL_PROGRAMS)))
@@ -190,6 +199,8 @@ def _make_shortcuts(only_existing: bool = False) -> tuple[list[str], list[str]]:
         except Exception as e:
             problems.append(f"Could not write {path} ({type(e).__name__}: {e}).")
     problems.extend(_make_fix_shortcut())
+    if made:
+        _tell_windows()
     return made, problems
 
 
@@ -251,6 +262,8 @@ def _remove_shortcuts() -> list[str]:
             os.remove(fix)
         except OSError as e:
             removed.append(f"[!!] Could not remove {fix} ({e}); delete it yourself.")
+    if removed:
+        _tell_windows()
     return removed
 
 

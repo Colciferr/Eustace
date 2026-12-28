@@ -562,13 +562,24 @@ jobs:
           "n" | eustace --uninstall
           & $python -P -c $importable
           if ($LASTEXITCODE -ne 0 -or -not (Test-Path $font)) { Write-Host "Answering no still uninstalled."; exit 1 }
-          eustace --uninstall --yes
-          if ($LASTEXITCODE -ne 0) { exit 1 }
+          # A start lists Eustace in Windows' installed apps (nobody answers its first question, so it ends there).
+          # Uninstall is then run the way Windows runs it from that list: the listed command, through cmd.exe.
+          $apps = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Eustace"
+          $null = '' | & $python -P -m eustace 2>&1
+          $entry = Get-ItemProperty $apps -ErrorAction SilentlyContinue
+          "Listed: $($entry.DisplayName) $($entry.DisplayVersion): $($entry.UninstallString)"
+          if ($entry.DisplayName -ne "Eustace" -or "Eustace v$($entry.DisplayVersion)" -ne $env:EUSTACE_WANT) { Write-Host "Eustace is not listed among the installed apps."; exit 1 }
+          if ($entry.UninstallString -ine "`"$python`" -P -m eustace --uninstall") { Write-Host "Its Uninstall does not go through this Python."; exit 1 }
+          if (-not (Test-Path "$([Environment]::GetFolderPath('Desktop'))\Eustace.lnk")) { Write-Host "The start made no shortcut; its removal would not be tested."; exit 1 }
+          $run = Start-Process "$env:SystemRoot\System32\cmd.exe" -ArgumentList "/d /s /c `"$($entry.UninstallString) --yes`"" -NoNewWindow -Wait -PassThru
+          if ($run.ExitCode -ne 0) { exit 1 }
           $log = "$env:USERPROFILE\.eustace\uninstall.log"
           for ($i = 0; $i -lt 60 -and -not (Test-Path $log); $i++) { Start-Sleep -Seconds 5 }
           if (-not (Test-Path $log)) { Write-Host "The uninstall window never finished."; exit 1 }
           Get-Content $log
           if (-not (Select-String -Path $log -Pattern "exit=0" -Quiet)) { exit 1 }
+          if (Test-Path $apps) { Write-Host "Eustace is still listed among the installed apps."; exit 1 }
+          if (Test-Path "$([Environment]::GetFolderPath('Desktop'))\Eustace.lnk") { Write-Host "The shortcut is still on the desktop."; exit 1 }
           & $python -P -c "import importlib.util, sys; sys.exit(importlib.util.find_spec('cli') is not None or importlib.util.find_spec('eustace') is not None)"
           if ($LASTEXITCODE -ne 0) { Write-Host "Eustace is still importable."; exit 1 }
           if (Test-Path $font) { Write-Host "The font file is still there."; exit 1 }
@@ -833,6 +844,45 @@ jobs:
           $out
           if ($out -match "No Python 3\.11 or newer|\[!!\]") { Write-Host "The unpacked Python was not found again."; exit 1 }
           if ($out -notmatch "is here\. Looking for a newer one") { exit 1 }
+      - name: Uninstall from Windows' list of installed apps asks about the Python that was fetched, and removes it on a yes
+        # The last start above listed this install. Its Uninstall is run as Windows runs it, the two questions
+        # answered yes. Afterwards the program, the fetched Python, the shortcut and the list entry are gone,
+        # and the settings folder is as it was.
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        env:
+          EUSTACE_UPDATE_NO_PAUSE: "1"
+        run: |
+          $ErrorActionPreference = "Continue"
+          $env:LOCALAPPDATA = "$env:RUNNER_TEMP\local"
+          $fetched = "$env:RUNNER_TEMP\local\Programs\Python\Python314-eustace"
+          $venv = "$env:USERPROFILE\pipx\venvs\eustace"
+          $apps = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Eustace"
+          $entry = Get-ItemProperty $apps -ErrorAction SilentlyContinue
+          "Listed: $($entry.DisplayName) $($entry.DisplayVersion): $($entry.UninstallString)"
+          if ("Eustace v$($entry.DisplayVersion)" -ne $env:EUSTACE_WANT) { Write-Host "Eustace is not listed among the installed apps."; exit 1 }
+          if ($entry.UninstallString -ine "`"$venv\Scripts\python.exe`" -P -m eustace --uninstall") { Write-Host "Its Uninstall does not go through the install's own Python."; exit 1 }
+          if (-not (Test-Path "$fetched\python.exe") -or -not (Test-Path $venv)) { Write-Host "Nothing to uninstall; the step would prove nothing."; exit 1 }
+          $log = "$env:USERPROFILE\.eustace\uninstall.log"
+          Remove-Item $log -ErrorAction SilentlyContinue
+          Set-Content "$env:RUNNER_TEMP\two-yes.txt" "y`r`ny" -Encoding ASCII
+          $run = Start-Process "$env:SystemRoot\System32\cmd.exe" -ArgumentList "/d /s /c `"$($entry.UninstallString)`"" -NoNewWindow -Wait -PassThru `
+            -RedirectStandardInput "$env:RUNNER_TEMP\two-yes.txt" -RedirectStandardOutput "$env:RUNNER_TEMP\asked.txt" -RedirectStandardError "$env:RUNNER_TEMP\asked-err.txt"
+          $out = (Get-Content "$env:RUNNER_TEMP\asked.txt", "$env:RUNNER_TEMP\asked-err.txt") -join "`n"
+          $out
+          if ($run.ExitCode -ne 0) { Write-Host "The uninstall ended with $($run.ExitCode)."; exit 1 }
+          if ($out -notmatch "A Python was fetched for Eustace" -or $out -notmatch [regex]::Escape($fetched)) { Write-Host "The fetched Python was not asked about."; exit 1 }
+          for ($i = 0; $i -lt 60 -and -not (Test-Path $log); $i++) { Start-Sleep -Seconds 5 }
+          if (-not (Test-Path $log)) { Write-Host "The uninstall window never finished."; exit 1 }
+          Get-Content $log
+          if (-not (Select-String -Path $log -Pattern "exit=0" -Quiet)) { exit 1 }
+          for ($i = 0; $i -lt 30 -and (Test-Path $fetched); $i++) { Start-Sleep -Seconds 2 }
+          if (Test-Path $fetched) { Write-Host "The fetched Python is still there:"; Get-ChildItem $fetched | Select-Object -First 10; exit 1 }
+          if (Test-Path $venv) { Write-Host "Eustace's program folder is still there."; exit 1 }
+          if (Test-Path $apps) { Write-Host "Eustace is still listed among the installed apps."; exit 1 }
+          if (Test-Path "$([Environment]::GetFolderPath('Desktop'))\Eustace.lnk") { Write-Host "The shortcut is still on the desktop."; exit 1 }
+          if (Test-Path "$env:USERPROFILE\.eustace\bin\eustace.cmd") { Write-Host "The typed command is still there."; exit 1 }
+          if (-not (Test-Path "$env:USERPROFILE\.eustace\mine.txt")) { Write-Host "The settings folder was touched."; exit 1 }
 
   signed-code-only:
     # A PC whose application control loads only signed compiled files (2.13.0). Python's own are signed by the

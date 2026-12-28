@@ -119,7 +119,7 @@ if "--help" in _ARGS or "-h" in _ARGS:
         "  --support       Write one file to send to whoever supports Eustace: version, settings and the ends of\n"
         "              the logs, with the API key, your name and what you typed left out. Nothing is sent.\n"
         "  --uninstall     Remove Eustace, its font and its shortcut, in a new window, after asking (--yes skips\n"
-        "              the question).\n"
+        "              the question). Uninstall in Windows' list of installed apps does the same.\n"
         "              Your .eustace folder (API key, config, saved sessions, audit log) is kept.\n"
     )
     raise SystemExit(0)

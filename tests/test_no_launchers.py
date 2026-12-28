@@ -34,6 +34,8 @@ STARTED = {
     ("eustace/install/startcmd.py", "base"),                  # the Python pipx runs under
     ("eustace/install/uninstall.py", "command"),              # in the uninstall window: python -m pipx, or python -m pip
     ("eustace/install/uninstall.py", "command[0]"),           # the uninstall window itself: that same Python
+    ("eustace/install/uninstall.py", "clean"),                # after that window: System32 cmd.exe and ping.exe, by full path,
+                                                              # to delete the Python the install block fetched
     ("eustace/install/uninstall.py", "msiexec"),              # Windows Installer, by full path, for an install it made
     ("eustace/install/update.py", "cmd"),                     # the update window of such an install: cmd.exe, by full path
     ("eustace/install/update.py", "step"),                    # in the update window: python -m pip
