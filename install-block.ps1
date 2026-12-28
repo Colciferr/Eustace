@@ -1,6 +1,10 @@
 & {
   # Installs Eustace for your account and starts it. No admin rights needed. Safe to paste again.
   $ErrorActionPreference = "Continue"
+  # Install-Eustace.cmd (installer/install_file.py) carries these same lines for a double click and names itself
+  # here, so that "again" is said the way this run was started. The name is not passed on to what is started.
+  $again = "Paste the lines again"
+  if ($env:EUSTACE_INSTALL_FILE) { $again = "Double-click the install file again"; Remove-Item Env:EUSTACE_INSTALL_FILE }
   $dir = Join-Path $HOME ".eustace"
   $log = Join-Path $dir "install.log"
   New-Item -ItemType Directory -Force $dir | Out-Null
@@ -125,11 +129,11 @@
     switch (Cause) {
       "certificate" { "This network checks secure connections with its own certificate, and Python here does not trust it." }
       "stopped" { "It had not finished in the time allowed and was stopped. The network here may be holding downloads back. " +
-        "Paste the lines again: finished downloads are kept, so each try gets further." }
+        "${again}: finished downloads are kept, so each try gets further." }
       "network" { "The download from the Python package index (pypi.org) did not get through in three tries. " +
-        "Paste the lines again in a few minutes: finished downloads are kept, so each try gets further." }
+        "$again in a few minutes: finished downloads are kept, so each try gets further." }
       "nothing" { "The Python package index was reached but offered nothing that fits. The network here may be filtering it." }
-      "locked" { "Windows would not let a file be replaced. Close every Eustace window and paste the lines again." }
+      "locked" { "Windows would not let a file be replaced. Close every Eustace window. $again." }
       default { "The step failed for a reason this check does not know." }
     }
   }
@@ -195,7 +199,7 @@
     $why = "Eustace needs Python 3.11 or newer, and this PC has none."
     if ($stuck) { $why = "Installing Python stopped after 10 minutes, most likely waiting for an administrator prompt that never appeared." }
     if ($state.blocked) { $why = "This PC's security rules do not let a Python run from your own folders." }
-    Give-Up "$why Open the Software Center (Start menu), install Python 3.11 or newer from it, then paste these lines again."
+    Give-Up "$why Open the Software Center (Start menu), install Python 3.11 or newer from it. $again."
     return
   }
   $py = $python.P

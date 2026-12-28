@@ -651,6 +651,38 @@ jobs:
           if ($out -match "Installing Eustace") { Write-Host "A working install was replaced instead of updated."; exit 1 }
           if ($out -match "\[!!\]") { exit 1 }
           if (-not (Test-Path "$env:USERPROFILE\.eustace\mine.txt")) { Write-Host "A file in the settings folder is gone."; exit 1 }
+      - name: Make Install-Eustace.cmd, the same block as one file to double-click
+        shell: powershell
+        run: |
+          python installer\install_file.py "$env:RUNNER_TEMP\install-file\Install-Eustace.cmd"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02   # v4
+        with:
+          name: install-file
+          path: ${{ runner.temp }}\install-file\Install-Eustace.cmd
+          if-no-files-found: error
+      - name: Double-clicked from a folder with a space and a quote mark in its name, it does what the pasted block does
+        # cmd.exe is given the file's path in quotes, as a double click gives it. Nobody is there to press a key,
+        # so the window's last wait reads an empty file and ends.
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          $ErrorActionPreference = "Continue"
+          $folder = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\O'Brien files (new)"
+          $file = "$folder\Install-Eustace.cmd"
+          Copy-Item "$env:RUNNER_TEMP\install-file\Install-Eustace.cmd" $file
+          Set-Content "$env:RUNNER_TEMP\no-keys.txt" "" -Encoding ASCII
+          $run = Start-Process "$env:SystemRoot\System32\cmd.exe" -ArgumentList "/d /s /c `"`"$file`"`"" -NoNewWindow -Wait -PassThru `
+            -RedirectStandardInput "$env:RUNNER_TEMP\no-keys.txt" -RedirectStandardOutput "$env:RUNNER_TEMP\clicked.txt" -RedirectStandardError "$env:RUNNER_TEMP\clicked-err.txt"
+          $out = (Get-Content "$env:RUNNER_TEMP\clicked.txt", "$env:RUNNER_TEMP\clicked-err.txt") -join "`n"
+          $out
+          if ($run.ExitCode -ne 0) { Write-Host "The file ended with $($run.ExitCode)."; exit 1 }
+          if ($out -notmatch "is here\. Looking for a newer one") { Write-Host "The working install was not updated in place."; exit 1 }
+          if ($out -notmatch [regex]::Escape("[ok] $env:EUSTACE_WANT is installed. Starting it...")) { Write-Host "The file did not report the install."; exit 1 }
+          if ($out -notmatch "needs the address of your AI service") { Write-Host "Eustace itself did not start."; exit 1 }
+          if ($out -notmatch "You can close this window\.") { Write-Host "The window did not wait at the end."; exit 1 }
+          if ($out -match "\[!!\]|is not recognized|cannot find|language mode") { exit 1 }
+          if (-not (Test-Path "$env:USERPROFILE\.eustace\mine.txt")) { Write-Host "A file in the settings folder is gone."; exit 1 }
       - name: A package index that offers nothing is named and logged, and the window stays open
         shell: powershell
         working-directory: ${{ runner.temp }}
@@ -951,6 +983,34 @@ jobs:
           # with no second download of pip for a filtered network to refuse
           $log = Get-Content "$env:USERPROFILE\.eustace\install.log" -Raw
           if ($log -notmatch "creating shared libraries" -or $log -match "upgrading shared libraries" -or $out -match "Trying again") { Write-Host "pipx downloaded pip again."; exit 1 }
+      - name: Install-Eustace.cmd, double-clicked there, runs the same block in the same mode
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          $ErrorActionPreference = "Continue"
+          python "$env:GITHUB_WORKSPACE\installer\install_file.py" "$env:RUNNER_TEMP\clicked\Install-Eustace.cmd"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          # the PC of the step above: the Python it unpacked, the Eustace it installed
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
+          $env:LOCALAPPDATA = "$env:RUNNER_TEMP\local-block"
+          $env:ProgramFiles = "$env:RUNNER_TEMP\nothing"
+          $env:PIPX_HOME = "$env:RUNNER_TEMP\pipx-block"
+          $env:PIPX_BIN_DIR = "$env:RUNNER_TEMP\pipx-block-bin"
+          Set-Content "$env:RUNNER_TEMP\no-keys.txt" "" -Encoding ASCII
+          [Environment]::SetEnvironmentVariable("__PSLockdownPolicy", "4", "Machine")   # for the PowerShell the file starts; this one keeps full language
+          $run = Start-Process "$env:SystemRoot\System32\cmd.exe" -ArgumentList "/d /s /c `"`"$env:RUNNER_TEMP\clicked\Install-Eustace.cmd`"`"" -NoNewWindow -Wait -PassThru `
+            -RedirectStandardInput "$env:RUNNER_TEMP\no-keys.txt" -RedirectStandardOutput "$env:RUNNER_TEMP\clicked.txt" -RedirectStandardError "$env:RUNNER_TEMP\clicked-err.txt"
+          [Environment]::SetEnvironmentVariable("__PSLockdownPolicy", $null, "Machine")
+          $out = (Get-Content "$env:RUNNER_TEMP\clicked.txt", "$env:RUNNER_TEMP\clicked-err.txt") -join "`n"
+          $out
+          "---- install.log"; Get-Content "$env:USERPROFILE\.eustace\install.log"
+          if ($run.ExitCode -ne 0) { Write-Host "The file ended with $($run.ExitCode)."; exit 1 }
+          if (-not (Select-String -Path "$env:USERPROFILE\.eustace\install.log" -Pattern "ConstrainedLanguage" -Quiet)) { Write-Host "The block ran in full language."; exit 1 }
+          if ($out -match "language mode|core types|is not recognized|\[!!\]") { Write-Host "Something was refused."; exit 1 }
+          if ($out -match "Getting Python for your account") { Write-Host "The unpacked Python was not found again."; exit 1 }
+          if ($out -notmatch "is here\. Looking for a newer one") { Write-Host "The working install was not updated in place."; exit 1 }
+          if ($out -notmatch [regex]::Escape("[ok] $env:EUSTACE_WANT is installed. Starting it...")) { Write-Host "The file did not report the install."; exit 1 }
+          if ($out -notmatch "You can close this window\.") { Write-Host "The window did not wait at the end."; exit 1 }
 
   old-bundled-pip:
     # A Python whose own pip is older than pipx accepts, and a pipx home that does not exist yet. The first try,
