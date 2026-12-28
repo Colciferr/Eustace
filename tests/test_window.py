@@ -732,12 +732,12 @@ class MailScreenTests(WholeSittingTests):
             page.until(lambda s: s["mode"] == "input")      # the first prompt checked the mail by itself, on the session's thread
             self.assertEqual(["_worker" in a.name for a in asked if isinstance(a, threading.Thread)], [True])
             status, got = self.get(view, "home")
-            self.assertEqual(got["mail"], [{"n": 1, "received": "2026-12-07 09:14", "subject": "Greer and the <b>alpha</b> fit-out\\x1b[2J", "projects": [{"number": 1, "name": "Alpha Office Fit-Out"}]}])
+            self.assertEqual(got["mail"], [{"n": 1, "id": "00" + "AB" * 20, "received": "2026-12-07 09:14", "subject": "Greer and the <b>alpha</b> fit-out\\x1b[2J", "why": "'alpha', Greer", "projects": [{"number": 1, "name": "Alpha Office Fit-Out"}]}])
             self.assertEqual(saved, [])                                                         # asked about, not filed
             self.assertEqual(len([a for a in asked if isinstance(a, threading.Thread)]), 1)      # Home itself asks Outlook nothing
             self.assertEqual([a for a in asked if isinstance(a, str)], [])                      # neither sender nor body was touched
             page.post("do", {"text": "/mail auto", "stay": True})                               # the page's clock: not due again so soon
-            page.post("do", {"text": "/mail yes 1 1", "stay": True})                            # what the row's button types
+            page.post("do", {"text": "/mail yes " + "00" + "AB" * 20 + " 1", "stay": True})                            # what the row's button types
             page.until(lambda s: s["mode"] == "input" and saved)
             self.assertEqual(saved, [("00" + "AB" * 20, "Alpha Office Fit-Out", False, True)])
             self.assertEqual(len([a for a in asked if isinstance(a, threading.Thread)]), 1)
@@ -748,11 +748,13 @@ class MailScreenTests(WholeSittingTests):
             page.post("send", {"text": "/exit"})
             self.ended()
 
-    def test_the_page_types_commands_made_of_numbers_only(self):
+    def test_the_page_types_commands_made_of_numbers_and_the_emails_own_id_only(self):
         script = wv.PAGE.split("function askRow")[1].split("function cells")[0]
         self.assertNotIn("innerHTML", script)
-        self.assertIn('b.dataset.command = "/mail yes " + m.n + " " + p.number', script)
-        self.assertIn('no.dataset.command = "/mail no " + m.n', script)
+        self.assertIn('b.dataset.command = "/mail yes " + m.id + " " + p.number', script)      # the id: a number is a place in a list, and places move
+        self.assertIn('no.dataset.command = "/mail no " + m.id', script)
+        with mock.patch.object(wv.agent.filing, "asks", return_value=[{"entry_id": "1 2; /exit", "received": "", "subject": "", "why": "", "projects": []}]):
+            self.assertEqual(wv.home_data()["mail"][0]["id"], "1")                             # an id that is not one is never typed
         self.assertIn('post("do", {text: "/mail auto", stay: true})', script)
         self.assertIn('S.mode !== "input" || $("box").value', script)                          # never while Eustace works or something is typed
         self.assertNotIn("Inbox", wv.PAGE.split("<body")[1].split("<script")[0])

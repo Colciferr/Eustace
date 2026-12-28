@@ -250,20 +250,86 @@ class MailRoomTests(MailCase):
         more = self.mail(("", ""), ("", ""), ("", ""), ("2026-12-19 14:00:00", "RE: Second floor closed for cleaning"))[3:]
         self.assertEqual((self.check(more)["asks"], len(self.saved)), (0, 1))
 
-    def test_an_email_that_cannot_be_saved_is_tried_again_and_then_passed_over(self):
-        mail = self.mail(("2026-12-19 09:00:00", "WO 88123 done"), ("2026-12-19 10:00:00", "Second floor wireless survey"))
-        self.refuse = "Outlook is busy"
-        for _ in range(agent.filing.SAVE_TRIES - 1):
-            self.assertEqual(self.check(mail), {"filed": [], "asks": 0, "failed": "Outlook is busy"})
-            self.assertEqual(agent.filing.room()["read_to"], "")
-        self.check(mail)      # the last try of the first email: it is passed over, and the second gets its first
-        self.assertEqual(agent.filing.room()["read_to"], "2026-12-19 09:00:00")
-        self.refuse = ""
-        self.assertEqual([p["name"] for _, p in self.check(mail)["filed"]], ["Second Floor Wireless"])
+    def test_an_email_that_cannot_be_saved_is_tried_again_holds_nothing_up_and_is_then_asked_about(self):
+        mail = self.mail(("2026-12-19 09:00:00", "WO 88123 done"), ("2026-12-19 10:00:00", "Second floor wireless survey"), ("2026-12-19 11:00:00", "Bldg 1220 outage Saturday"))
+        stuck = mail[0]["entry_id"]
 
-    def test_an_email_for_two_projects_goes_to_both(self):
+        def save(m, folder):
+            if m["entry_id"] == stuck:
+                return "Outlook is busy"
+            self.saved.append((m["subject"], os.path.basename(folder)))
+            return ""
+        check = lambda: agent.filing.check_mail(mail, save, self.NOW)
+        first = check()
+        self.assertEqual(([p["name"] for _, p in first["filed"]], first["asks"], first["failed"]), (["Second Floor Wireless"], 1, "Outlook is busy"))      # the mail behind it is dealt with
+        self.assertEqual(agent.filing.room()["read_to"], "2026-12-19 09:00:00")
+        for _ in range(agent.filing.SAVE_TRIES - 2):
+            self.assertEqual(check(), {"filed": [], "asks": 1, "failed": "Outlook is busy"})
+        self.assertEqual(check(), {"filed": [], "asks": 2, "failed": ""})      # the last try: it becomes a question
+        self.assertEqual(len(self.saved), 1)
+        self.assertEqual(check(), {"filed": [], "asks": 2, "failed": ""})
+
+    def test_an_email_for_two_projects_goes_to_both_and_so_do_its_replies(self):
         self.check(self.mail(("2026-12-19 09:00:00", "PRC-2026-0417 and Q 5521 compared")))
         self.assertEqual([name for _, name in self.saved], ["Cabling Upgrade", "Second Floor Wireless"])
+        self.check(self.mail(("", ""), ("2026-12-19 10:00:00", "RE: PRC-2026-0417 and Q 5521 compared"))[1:])
+        self.assertEqual([name for _, name in self.saved[2:]], ["Cabling Upgrade", "Second Floor Wireless"])
+
+    def test_a_copy_already_made_is_not_made_again_when_the_other_could_not_be(self):
+        mail = self.mail(("2026-12-19 09:00:00", "PRC-2026-0417 and Q 5521 compared"))
+
+        def save(m, folder):
+            if folder == self.wireless and self.refuse:
+                return self.refuse
+            self.saved.append(os.path.basename(folder))
+            return ""
+        self.refuse = "the folder is locked"
+        for _ in range(2):
+            self.assertEqual(agent.filing.check_mail(mail, save, self.NOW)["failed"], "the folder is locked")
+        self.refuse = ""
+        agent.filing.check_mail(mail, save, self.NOW)
+        self.assertEqual(self.saved, ["Cabling Upgrade", "Second Floor Wireless"])
+
+    def test_what_is_not_an_email_somebody_wrote_is_left_alone(self):
+        mail = self.mail(("2026-12-19 09:00:00", "Automatic reply: Quote PRC-2026-0417"), ("2026-12-19 09:01:00", "Undeliverable: WO 88123 done"), ("2026-12-19 09:02:00", "Read: WO 88123 done"),
+                         ("2026-12-19 09:03:00", "Accepted: Bldg 1220 Cabling Upgrade sync"), ("2026-12-19 09:04:00", "WO 88123 signed"), ("2026-12-19 09:05:00", "WO 88123 done"))
+        for m, kind in zip(mail, ("IPM.Note.Rules.OofTemplate.Microsoft", "REPORT.IPM.Note.NDR", "REPORT.IPM.Note.IPNRN", "IPM.Schedule.Meeting.Resp.Pos", "IPM.Note.SMIME.MultipartSigned", "IPM.Note")):
+            m["class"] = kind
+        self.check(mail)
+        self.assertEqual([subject for subject, _ in self.saved], ["WO 88123 signed", "WO 88123 done"])
+
+    def test_a_project_that_cannot_be_read_or_found_for_one_check_loses_nothing(self):
+        self.check(self.mail(("2026-12-19 10:00:00", "Bldg 1220 outage Saturday")))
+        record = os.path.join(self.cabling, "PROJECT.md")
+        whole = read(record).decode()
+        put(record, "---\nproject: x\n")                                                                # half-written, as a sync leaves it for a moment
+        agent.board._SEEN.update(loaded=False, entries={})
+        quote = self.mail(("", ""), ("2026-12-19 11:00:00", "Quote PRC-2026-0417 extended"))[1:]
+        done = self.check(quote)
+        self.assertEqual((done["filed"], done["asks"]), ([], 1))
+        self.assertIn("could not be read", done["failed"])
+        put(record, whole)
+        agent.board._SEEN.update(loaded=False, entries={})
+        with mock.patch.object(agent.projects, "find_projects", return_value=([], [])):       # the drive they are on is away
+            self.assertEqual(self.check(quote)["asks"], 1)
+        self.assertEqual((self.check(quote)["asks"], [name for _, name in self.saved]), (1, ["Cabling Upgrade"]))
+
+    def test_a_conversation_whose_project_moved_is_matched_afresh(self):
+        self.check(self.mail(("2026-12-19 09:00:00", "Quote PRC-2026-0417 expires soon")))
+        os.rename(self.cabling, self.cabling + " 2027")
+        agent.board._SEEN.update(loaded=False, entries={})
+        self.check(self.mail(("", ""), ("2026-12-19 10:00:00", "RE: Quote PRC-2026-0417 expires soon"))[1:])
+        self.assertEqual([name for _, name in self.saved], ["Cabling Upgrade", "Cabling Upgrade 2027"])
+
+    def test_two_windows_do_not_check_at_once(self):
+        mail = self.mail(("2026-12-19 09:00:00", "WO 88123 done"))
+        mark = agent.filing._room_path() + ".checking"
+        put(mark, "")
+        self.assertEqual((self.check(mail)["filed"], self.saved), ([], []))
+        old = os.path.getmtime(mark) - agent.filing.CHECK_LASTS - 1
+        os.utime(mark, (old, old))                                                             # left by a run that ended badly
+        self.assertEqual(len(self.check(mail)["filed"]), 1)
+        self.assertFalse(os.path.exists(mark))
 
     def test_with_no_project_nothing_is_read_or_kept(self):
         for folder in (self.cabling, self.wireless):
@@ -273,7 +339,7 @@ class MailRoomTests(MailCase):
 
     def test_a_file_that_is_not_the_mail_rooms_is_read_as_empty(self):
         put(agent.filing._room_path(), '{"read_to": 5, "asks": {"a": 1}, "seen": ["x"]}')
-        self.assertEqual(agent.filing.room(), {"read_to": "", "seen": ["x"], "settled": {}, "asks": [], "stuck": {}})
+        self.assertEqual(agent.filing.room(), {"read_to": "", "seen": ["x"], "settled": {}, "saved": [], "asks": [], "stuck": {}})
 
 
 class MailCommandTests(MailCase):
@@ -309,31 +375,53 @@ class MailCommandTests(MailCase):
         _, lines = self.said("/mail")
         self.assertEqual(lines[0], "✓ Filed in Cabling Upgrade: WO 88123 [bold]done[/bold]")
         self.assertIn("2 emails might belong to a project:", lines[1])
-        self.assertIn("1 Bldg 1220 outage Saturday (1. Cabling Upgrade, 2. Second Floor Wireless; /mail yes 1 or /mail no 1)", lines[2])
-        self.assertIn("2 Okafor and the cabling (1. Cabling Upgrade; /mail yes 2 or /mail no 2)", lines[3])
+        self.assertIn("1 Bldg 1220 outage Saturday (1. Cabling Upgrade, 2. Second Floor Wireless; /mail yes 1 1 or /mail yes 1 2 or /mail no 1)", " ".join(lines[2:]))      # the numbers that work, not an example
+        self.assertIn("2 Okafor and the cabling (1. Cabling Upgrade; /mail yes 2 or /mail no 2)", " ".join(lines[2:]))
         self.assertEqual((self.saved, self.how, self.reads), ([("01", "Cabling Upgrade")], [False], [ui.commands.MAIL_FIRST_READ]))
         self.assertEqual(self.said("/mail")[1], lines[1:])                                     # nothing new: what still waits is listed again
         self.assertEqual(self.reads[-1], ui.commands.MAIL_READ)
         # answers: which project when it could be two, yes, no
-        self.assertIn("It could be more than one project. Add the project's number: /mail yes 1 2", self.said("/mail yes 1")[1][0])
+        self.assertIn("It could be more than one project. Add the project's number: /mail yes 1 1 or /mail yes 1 2", self.said("/mail yes 1")[1][0])
         self.assertIn("no such number", self.said("/mail yes 1 9")[1][0])
-        self.assertIn("✓ Filed in Second Floor Wireless: x.msg", self.said("/mail yes 1 2")[1][0])
+        _, lines = self.said("/mail yes 1 2")
+        self.assertIn("✓ Filed in Second Floor Wireless: x.msg", lines[0])
+        self.assertIn("1 Okafor and the cabling (1. Cabling Upgrade; /mail yes 1 or /mail no 1)", " ".join(lines))      # what still waits is listed again, under its new number
         self.assertEqual((self.saved[-1], self.how[-1]), (("02", "Second Floor Wireless"), False))
-        self.assertIn("will not ask about that conversation again", self.said("/mail no 1")[1][0])      # what was 2 is 1 now
+        self.assertIn("Left alone: Okafor and the cabling. Eustace will not ask about that conversation again", self.said("/mail no 1")[1][0])
         self.assertEqual(agent.filing.room()["asks"], [])
         self.assertIn("not asking about an email 1", self.said("/mail yes 1")[1][0])
         self.assertIn("No new email belongs to a project.", self.said("/mail")[1][0])
         for line in ("/mail help", "/mail yes", "/mail no 1 2", "/mail yes x", "/mail delete 1"):
             self.assertIn("/mail yes 1 2", " ".join(self.said(line)[1]), line)
 
-    def test_a_yes_that_cannot_be_saved_keeps_the_question(self):
+    def test_a_yes_that_cannot_be_saved_settles_the_conversation_and_leaves_the_one_email_to_drag(self):
         self.inbox = self.mail(("2026-12-19 11:00:00", "Okafor and the cabling"))
         self.said("/mail")
         self.refuse = "Outlook has no window open."
         _, lines = self.said("/mail yes 1")
-        self.assertIn("could not save that email: Outlook has no window open.", lines[0])
-        self.assertIn("Drag it from Outlook into", lines[1])
-        self.assertEqual(len(agent.filing.room()["asks"]), 1)
+        self.assertIn("could not save that email. Drag it from Outlook into", lines[0])
+        self.assertIn("Later emails of this conversation go to Cabling Upgrade. What went wrong: Outlook has no window open.", lines[1])
+        self.assertEqual(agent.filing.room()["asks"], [])
+        self.refuse = ""
+        self.inbox += self.mail(("", ""), ("2026-12-19 12:00:00", "RE: Okafor and the cabling"))[1:]
+        self.assertIn("✓ Filed in Cabling Upgrade: RE: Okafor and the cabling", self.said("/mail")[1][0])
+
+    def test_an_email_is_answered_by_its_own_id_which_no_new_question_moves(self):
+        self.inbox = self.mail(("2026-12-19 10:00:00", "Okafor and the cabling"), ("2026-12-19 11:00:00", "Second floor closed for cleaning"))
+        self.said("/mail")
+        first, second = (a["entry_id"] for a in agent.filing.asks())
+        self.assertIn("Left alone: Second floor closed for cleaning.", self.said(f"/mail no {second}")[1][0])
+        self.assertIn("no longer asking about that email", self.said(f"/mail no {second}")[1][0])      # a second click on a row not yet redrawn
+        self.assertIn("✓ Filed in Cabling Upgrade", self.said(f"/mail yes {first.lower()} 1")[1][0])
+        self.assertEqual(agent.filing.room()["asks"], [])
+
+    def test_after_more_mail_than_one_check_reads_it_reads_further_back(self):
+        self.inbox = self.mail(("2026-12-19 08:00:00", "Lunch?"))
+        self.said("/mail")
+        self.inbox = self.mail(("", ""), ("2026-12-20 08:00:00", "WO 88123 done"))[1:] + self.mail(*[("", "")] * 2, *[("2026-12-21 09:00:00", "Lunch?")] * ui.commands.MAIL_READ)[2:]
+        toolset.outlook._recent_mail = lambda folder, limit, *a, **k: (self.reads.append(limit) or sorted(self.inbox, key=lambda m: m["received"], reverse=True)[:limit], 0)
+        self.assertIn("✓ Filed in Cabling Upgrade: WO 88123 done", self.said("/mail")[1][0])
+        self.assertEqual(self.reads[-2:], [ui.commands.MAIL_READ, ui.commands.MAIL_FIRST_READ])
 
     def test_outlook_that_cannot_be_reached_says_so_when_asked_and_nothing_when_not(self):
         def gone():

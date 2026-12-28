@@ -178,11 +178,12 @@ def triage(subject: str, projects: list[dict], filed: dict | None = None) -> tup
     (to more than one when it names more than one: each then gets it); (ASK, [the projects it could be], why)
     when it says something of a project and not enough to file unasked (two of its words, or only what projects
     share, such as a building); (IGNORE, [], "") for everything else, which is most mail. `filed` gives, for the
-    conversations already settled, the project each went to (or -1 for one the user said belongs to none): an
-    email of such a conversation goes the same way."""
+    conversations already settled, the project each went to (or the projects, when it went to more than one;
+    -1 for one the user said belongs to none): an email of such a conversation goes the same way."""
     was = (filed or {}).get(topic(subject)) if topic(subject) else None
     if was is not None:
-        return (FILE, [was], "the same conversation") if 0 <= was < len(projects) else (IGNORE, [], "")
+        which = [n for n in ([was] if isinstance(was, int) else was) if 0 <= n < len(projects)]
+        return (FILE, which, "the same conversation") if which else (IGNORE, [], "")
     own = [s for s in _scores(subject, projects) if s[0] >= MATCH_AT]
     if own and own[0][0] >= FILE_AT:
         return FILE, [n for _, n, _ in own[:AMONG]], own[0][2]
@@ -204,13 +205,22 @@ def _shared(projects: list[dict], kind: str) -> set:
 # A check takes the mail that came in since the last one (the first looks FIRST_DAYS back), and does with each
 # what triage says: files it, by the `save` it is given, in the project's folder; keeps it to ask the user
 # about; or leaves it be. What it knows from one check to the next is in <home>/mail.json: how far it has
-# read, which conversations are settled (and where each went, or that the user said no), and what it has yet
-# to ask. Nothing in Outlook is changed by any of it.
+# read, which conversations are settled (and where each went, or that the user said no), which copies it has
+# saved, and what it has yet to ask. Nothing in Outlook is changed by any of it.
 
 SUBJECT_SHOWN = 160          # an email's subject line where the user decides by it: all of it, within reason
 FIRST_DAYS = 14              # how far back the first check reads
-SEEN_KEPT, SETTLED_KEPT, ASKS_KEPT = 300, 600, 20
+SEEN_KEPT, SETTLED_KEPT, ASKS_KEPT, SAVED_KEPT = 1000, 600, 20, 1000
 SAVE_TRIES = 3               # an email that cannot be saved this many checks running is asked about instead
+CHECK_LASTS = 10 * 60        # seconds after which another check's mark is taken to be left over from a run that ended badly
+
+
+def is_mail(m: dict) -> bool:
+    """Whether an item of the Inbox is an email somebody wrote: not an automatic reply, a read or delivery
+    receipt, a recall, or a meeting request and its answers, which carry a project email's subject line and
+    say nothing of the project."""
+    kind = str(m.get("class") or "IPM.Note").lower()
+    return kind == "ipm.note" or kind.startswith("ipm.note.smime")
 
 
 def _room_path() -> str:
@@ -218,10 +228,11 @@ def _room_path() -> str:
 
 
 def room() -> dict:
-    """What the mail room knows: {"read_to": the time of the newest email a check has dealt with, "seen": the
-    last ones' ids, "settled": {a conversation: its project's folder, or "" for none}, "asks": the emails to
-    ask about, "stuck": {an email's id: the checks it could not be saved in}}."""
-    kept = {"read_to": "", "seen": [], "settled": {}, "asks": [], "stuck": {}}
+    """What the mail room knows: {"read_to": the time every email up to which a check has dealt with, "seen":
+    the last ones' ids, "settled": {a conversation: its project's folder (a list of them when it went to more
+    than one), or "" for none}, "saved": the copies made, each [an email's id, the folder], "asks": the emails
+    to ask about, "stuck": {an email's id: the checks it could not be saved in}}."""
+    kept = {"read_to": "", "seen": [], "settled": {}, "saved": [], "asks": [], "stuck": {}}
     try:
         with open(_room_path(), encoding="utf-8") as f:
             read = json.load(f)
@@ -234,48 +245,116 @@ def room() -> dict:
 def _keep_room(kept: dict) -> None:
     kept["seen"] = kept["seen"][-SEEN_KEPT:]
     kept["settled"] = dict(list(kept["settled"].items())[-SETTLED_KEPT:])
+    kept["saved"] = kept["saved"][-SAVED_KEPT:]
     kept["asks"] = kept["asks"][-ASKS_KEPT:]
     try:
         core.config._write_json_atomic(_room_path(), kept)
     except OSError:
-        pass      # the next check reads the same mail again; the settled conversations it has on file stop a second copy
+        pass      # the next check reads the same mail again
 
 
-def _recorded() -> tuple[list[dict], list[dict]]:
-    """(the projects that have a record, what each gives to match by)."""
-    read = [(p, facts) for p in agent.projects.find_projects()[0] if p["record"] and isinstance(facts := agent.projects._facts(p["folder"]), dict)]
-    return [p for p, _ in read], [keys_of(p["name"], facts["tables"]) for p, facts in read]
+def _recorded() -> tuple[list[dict], list[dict], list[str]]:
+    """(the projects that have a record, what each gives to match by, the names of the projects whose record
+    could not be read just now)."""
+    found = [p for p in agent.projects.find_projects()[0] if p["record"]]
+    read = [(p, facts) for p in found if isinstance(facts := agent.projects._facts(p["folder"]), dict)]
+    return [p for p, _ in read], [keys_of(p["name"], facts["tables"]) for p, facts in read], [p["name"] for p in found if all(p is not q for q, _ in read)]
 
 
 def _ask(m: dict, folders: list[str], why: str) -> dict:
     return {"entry_id": m["entry_id"], "received": str(m["received"]), "subject": m["subject"], "folders": folders, "why": why}
 
 
+def _one_check_at_a_time():
+    """The mark that a check is running, for the windows of Eustace that are open at once: the path to take
+    away when done, or "" when another window's check is at it."""
+    mark = _room_path() + ".checking"
+    for _ in range(2):
+        try:
+            os.close(os.open(mark, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            return mark
+        except FileExistsError:
+            try:
+                if datetime.now().timestamp() - os.path.getmtime(mark) < CHECK_LASTS:
+                    return ""
+                os.remove(mark)
+            except OSError:
+                return ""
+        except OSError:
+            return mark      # the mark cannot be made here: the check runs unmarked
+    return ""
+
+
 def check_mail(mail: list[dict], save, now: datetime | None = None) -> dict:
     """One check of the mail room over `mail` (as toolset.outlook._recent_mail gives it). `save(email, folder)`
     puts the email in a project's folder and returns "" or why it could not. Returns {"filed": [(the email,
-    the project)], "asks": how many emails now wait to be asked about, "failed": why the check stopped short}."""
-    kept, (projects, keys) = room(), _recorded()
+    the project)], "asks": how many emails now wait to be asked about, "failed": why the check stopped short
+    or what it could not save}."""
+    out = {"filed": [], "asks": len(room()["asks"]), "failed": ""}
+    mark = _one_check_at_a_time()
+    if not mark:
+        return out
+    try:
+        return _check(mail, save, now, out)
+    finally:
+        try:
+            os.remove(mark)
+        except OSError:
+            pass
+
+
+def _check(mail: list[dict], save, now: datetime | None, out: dict) -> dict:
+    kept, (projects, keys, unread) = room(), _recorded()
+    if unread:      # read nothing past a project that cannot say what its email looks like: its email would be passed over for good
+        out["failed"] = f"the record of {unread[0]} could not be read"
+        return out
     since = kept["read_to"] or f"{(now or datetime.now()) - timedelta(days=FIRST_DAYS):%Y-%m-%d %H:%M:%S}"
-    fresh = sorted((m for m in mail if str(m["received"]) >= since and m["entry_id"] not in kept["seen"]), key=lambda m: str(m["received"]))
+    fresh = sorted((m for m in mail if is_mail(m) and str(m["received"]) >= since and m["entry_id"] not in kept["seen"]), key=lambda m: str(m["received"]))
     folders = [p["folder"] for p in projects]
-    settled = {t: (folders.index(f) if f in folders else -1) for t, f in kept["settled"].items()}
-    out = {"filed": [], "asks": 0, "failed": ""}
+    settled = {}
+    for t, went in kept["settled"].items():      # a conversation whose project is no longer found is matched afresh
+        there = [folders.index(f) for f in ([went] if isinstance(went, str) else went) if f in folders]
+        if went == "" or there:
+            settled[t] = there or -1
+    waits = []      # when the emails that are to be tried again came in
+    began = {a["entry_id"] for a in kept["asks"]}
+
+    def keep():
+        """Writes what is known, with what another window settled since this check began: an answer given there
+        is not undone here."""
+        now = room()
+        gone = began - {a["entry_id"] for a in now["asks"]}
+        kept["asks"] = [a for a in kept["asks"] if a["entry_id"] not in gone]
+        kept["settled"].update({t: went for t, went in now["settled"].items() if t not in kept["settled"]})
+        _keep_room(kept)
     for m in fresh if projects else ():
         verdict, which, why = triage(m["subject"], keys, settled)
+        if topic(m["subject"]) in kept["settled"]:
+            kept["settled"][topic(m["subject"])] = kept["settled"].pop(topic(m["subject"]))      # put last: the conversations longest unused are the ones let go
         if verdict == FILE:
-            said = next(filter(None, (save(m, folders[n]) for n in which)), "")
+            said = ""
+            for n in which:
+                if [m["entry_id"], folders[n]] in kept["saved"]:
+                    continue      # this copy was made in a check that could not finish the email
+                said = save(m, folders[n])
+                if said:
+                    break
+                kept["saved"].append([m["entry_id"], folders[n]])
+                keep()      # on file at once: whatever happens next, this copy is not made twice
+                out["filed"].append((m, projects[n]))
             if said:
                 tries = kept["stuck"][m["entry_id"]] = kept["stuck"].get(m["entry_id"], 0) + 1
                 if tries < SAVE_TRIES:
-                    out["failed"] = said
-                    break      # read no further: the next check starts again at this one
+                    out["failed"] = out["failed"] or said
+                    waits.append(str(m["received"]))
+                    continue      # the next check tries this one again; the mail behind it is not held up
                 security.paths.log_event("email_not_filed", folder=folders[which[0]], tries=tries)
                 kept["asks"].append(_ask(m, [folders[n] for n in which], why))      # the user's yes saves it the attended way
             else:
-                out["filed"] += [(m, projects[n]) for n in which]
-                settled[topic(m["subject"])] = which[0]
-                kept["settled"][topic(m["subject"])] = folders[which[0]]
+                t = topic(m["subject"])
+                settled[t] = which
+                kept["settled"].pop(t, None)
+                kept["settled"][t] = folders[which[0]] if len(which) == 1 else [folders[n] for n in which]
                 security.paths.log_event("email_filed", folder=folders[which[0]], copies=len(which))
             kept["stuck"].pop(m["entry_id"], None)
         elif verdict == ASK and not any(topic(a["subject"]) == topic(m["subject"]) for a in kept["asks"]):
@@ -284,9 +363,11 @@ def check_mail(mail: list[dict], save, now: datetime | None = None) -> dict:
         kept["seen"].append(m["entry_id"])
     if not projects and not kept["read_to"]:
         return out      # nothing is on file about mail until there is a project for it to go to
-    kept["asks"] = [a for a in kept["asks"] if any(f in folders for f in a["folders"])]
+    if waits:
+        kept["read_to"] = min(kept["read_to"] or waits[0], waits[0])
+    kept["asks"] = [a for a in kept["asks"] if any(f in folders or os.path.isdir(f) for f in a["folders"])]      # a project that is gone has no question; one that could not be read just now keeps its own
+    keep()
     out["asks"] = len(kept["asks"])
-    _keep_room(kept)
     return out
 
 

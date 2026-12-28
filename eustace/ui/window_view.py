@@ -214,7 +214,7 @@ def home_data() -> dict:
     room (eustace/agent/filing.py) asks about. Meetings are left out: Outlook is asked on the session's thread only."""
     here = os.getcwd()
     clean = security.paths._visible_controls
-    mail = [{"n": n, "received": str(a["received"])[:16], "subject": clean(agent.projects._cell(a["subject"], agent.filing.SUBJECT_SHOWN)), "projects": [{"number": p["number"], "name": clean(p["name"])} for p in a["projects"]]}
+    mail = [{"n": n, "id": a["entry_id"] if re.fullmatch(r"[0-9A-Fa-f]{16,}", str(a["entry_id"])) else str(n), "received": str(a["received"])[:16], "subject": clean(agent.projects._cell(a["subject"], agent.filing.SUBJECT_SHOWN)), "why": clean(agent.projects._cell(str(a.get("why", "")), 60)), "projects": [{"number": p["number"], "name": clean(p["name"])} for p in a["projects"]]}
             for n, a in enumerate(agent.filing.asks(), start=1)]
     return {"today": agent.board.today(meetings=False), "board": agent.board.board(here=here), "greeting": ui.startscreen._greeting(), "mail": mail}
 
@@ -1799,7 +1799,8 @@ font-size:13px;color:var(--text);white-space:normal;box-shadow:0 6px 24px rgba(0
 .skillrow .more{white-space:normal}
 .askrow{display:block}
 .askrow .acts{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-top:6px}
-.askrow .acts button{padding:2px 9px;font-size:.9em}
+.askrow .what{white-space:normal;overflow-wrap:anywhere}
+.askrow .acts button{padding:2px 9px;font-size:.9em;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .late{color:var(--red)}.soon{color:var(--yellow)}.fine{color:var(--green)}
 body.people #homein{width:min(1500px,calc(100% - 36px))}
 .pseg{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
@@ -2598,10 +2599,10 @@ function drawHome(data) {
 // An email Eustace did not file by itself because its subject line says too little: one click says where it goes.
 function askRow(m) {
   const r = el("div", "row setrow askrow"), text = el("div"), acts = el("div", "acts");
-  text.appendChild(el("div", "what", m.subject || "(no subject)")); text.appendChild(el("div", "more", when(m.received)));
-  for (const p of m.projects) { const b = el("button", "", p.name); b.dataset.command = "/mail yes " + m.n + " " + p.number; b.dataset.stay = "1"; b.title = "Saves the email in this project's folder"; acts.appendChild(b); }
-  const no = el("button", "", "Neither"); if (m.projects.length < 2) no.textContent = "Not this project";
-  no.dataset.command = "/mail no " + m.n; no.dataset.stay = "1"; no.title = "Leaves the email alone, and this conversation is not asked about again"; acts.appendChild(no);
+  text.appendChild(el("div", "what", m.subject || "(no subject)")); text.appendChild(el("div", "more", when(m.received) + (m.why ? "  \u00b7  Mentions " + m.why : "")));
+  for (const p of m.projects) { const b = el("button", "", p.name); b.dataset.command = "/mail yes " + m.id + " " + p.number; b.dataset.stay = "1"; b.title = "Saves the email in this project's folder"; acts.appendChild(b); }
+  const no = el("button", "", "None of these"); if (m.projects.length < 2) no.textContent = "Not this project";
+  no.dataset.command = "/mail no " + m.id; no.dataset.stay = "1"; no.title = "Leaves the email alone, and this conversation is not asked about again"; acts.appendChild(no);
   r.appendChild(text); r.appendChild(acts);
   return r;
 }
