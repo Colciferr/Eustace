@@ -996,7 +996,7 @@ class ScreenTests(PeopleCase):
         self.usual()
         d = self.data()
         names = [p["name"] for p in d["people"]]
-        self.assertEqual((len(names), d["me"], d["home"], d["mail"], d["more"]), (6, "Jordan Avery", "port.example", 3, 0))
+        self.assertEqual((len(names), d["me"], d["home"], d["mail"], d["more"], d["total"]), (6, "Jordan Avery", "port.example", 3, 0, 6))
         self.assertEqual(names[0], "Jordan Avery")
         self.assertIs(d["orgs"][0]["inside"], True)
         self.assertEqual(sorted(i for g in d["orgs"] for o in g["offices"] for i in o["people"]), list(range(6)))      # everyone is in the chart once
@@ -1013,6 +1013,31 @@ class ScreenTests(PeopleCase):
         self.assertNotIn(0, [i for role in project["roles"] for i in role["people"]])       # the user is not under their own project
         self.assertTrue(any(p["review"] for p in d["people"]))
         json.dumps(d)       # all of it goes to the page as JSON
+
+    def test_open_actions_are_sent_late_first_then_soonest_and_counted_by_project(self):
+        rows = "".join(f"| B-{n:02d} | Thing {n} | WAITING ON INTERNAL | Mr. Greer | 2027-{1 + n % 9:02d}-{10 + n} | Open |\n" for n in range(13))
+        self.project(text=RECORD.replace("| A-03 |", rows + "| A-03 |"))
+        self.project(name="Second", text=RECORD.replace("A-0", "S-0"))
+        folder = os.path.join(self.kept, "Closet Cabling")
+        self.save(folder, "a.msg", text=signed())
+        self.save(folder, "c.msg", sender=ME, to=(GREER,))
+        d = self.data()
+        greer = next(p for p in d["people"] if p["name"] == "Tomas Greer")
+        self.assertEqual((greer["waiting_count"], len(greer["waiting"]), greer["waiting_in"]), (15, 12, {"Closet Cabling": 14, "Second": 1}))
+        self.assertEqual([a["id"] for a in greer["waiting"][:3]], ["A-01", "S-01", "B-00"])        # the two that are late, then the next one due
+        dues = [a["due"] for a in greer["waiting"][2:]]
+        self.assertEqual(dues, sorted(dues))
+        self.assertEqual(d["total"], len(d["people"]))
+
+    def test_the_page_uses_the_headings_and_says_nothing_of_how_a_guess_was_made(self):
+        import eustace.ui.window_view as wv
+        page = wv.PAGE[wv.PAGE.index("// ---- people:"):wv.PAGE.index("// ---- connections:")]
+        for part in ("Their Open Actions", "Your Open Actions", "Availability", "Contact Details", "Recent Correspondence", "Needs Review", "(unconfirmed)", '" of " + d.total + " people"',
+                     'PP.view === "office" ? " pdeep"', "p.waiting_in[project]"):
+            self.assertIn(part, page)
+        for gone in ("a guess from titles", "Waiting on them", "Recent emails", "For you to settle", "how they sign"):
+            self.assertNotIn(gone, page)
+        self.assertIn("body.people .sub .hint>div{left:0;right:auto}", wv.PAGE)
 
     def test_nobody_found_is_an_empty_screen_and_no_error(self):
         d = self.data()

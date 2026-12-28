@@ -416,6 +416,7 @@ def people_data() -> dict:
         return {"id": text(a["id"]), "task": text(a["task"]), "project": text(a["project"]), "due": text(a["due"]),
                 "late": toolset.project._pf_days(a["overdue"]) if a["overdue"] else ""}
 
+    soonest = lambda a: (not a["overdue"], a["due"] or "9999")       # what is late first, then what is due next: the list is cut at 12
     people = []
     for p in shown:
         count = p["from"] + p["to"] + p["cc"]
@@ -427,7 +428,8 @@ def people_data() -> dict:
             "reports": text(p["reports_name"]), "reports_sure": bool(p["reports_sure"]), "emails": count, "mostly_cc": p["cc"] > p["from"] + p["to"],
             "last": text(p["last"]),
             "projects": [{"number": number, "name": text(name), "role": text(p["roles_in"].get(number, ""))} for number, name in sorted(p["projects"].items())],
-            "waiting": [action(a) for a in p["waiting"][:12]], "yours": [action(a) for a in p["yours"][:12]], "waiting_count": len(p["waiting"]), "yours_count": len(p["yours"]),
+            "waiting": [action(a) for a in sorted(p["waiting"], key=soonest)[:12]], "yours": [action(a) for a in sorted(p["yours"], key=soonest)[:12]],
+            "waiting_count": len(p["waiting"]), "yours_count": len(p["yours"]), "waiting_in": dict(collections.Counter(text(a["project"]) for a in p["waiting"])),
             "away": [{"from": text(a["from"]), "to": text(a["to"]), "why": text(a["why"]), "title": text(a["title"]), "project": text(a["project"])} for a in p["away"][:6]],
             "mail_list": [{"sent": text(e["sent"]), "how": e["how"] if e["how"] in ("from", "to", "cc") else "", "subject": text(e["subject"]), "project": text(e["project"])} for e in p["emails"][:5]]})
     orgs = [{"org": text(g["org"]), "inside": g["inside"],
@@ -435,7 +437,7 @@ def people_data() -> dict:
     projects = [{"number": proj["number"], "name": text(proj["name"]),
                  "roles": [{"role": label, "people": [at[id(q)] for q in who if id(q) in at]} for label, who in proj["roles"]]} for proj in agent.people.by_project(found)]
     return {"people": people, "orgs": orgs, "projects": projects, "me": text(found["me"]["name"]) if found["me"] else "", "home": text(found["home"]),
-            "mail": found["mail"], "unread": found["unread"], "left_out": [text(g["name"]) for g in found["gone"][:40]], "more": len(found["people"]) - len(shown),
+            "mail": found["mail"], "unread": found["unread"], "left_out": [text(g["name"]) for g in found["gone"][:40]], "more": len(found["people"]) - len(shown), "total": len(found["people"]),
             "file": text(security.checkpoints._friendly_folder(found["file"])), "problem": text(found["problem"]), "fields": list(agent.people.FIELDS)}
 
 
@@ -1816,7 +1818,7 @@ body.people #homein{width:min(1500px,calc(100% - 36px))}
 .pseg button.on{background:var(--raised);color:var(--strong);font-weight:600}
 #pfind{font:inherit;color:inherit;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:5px 10px;width:180px}
 .pcount{color:var(--dim);margin-left:auto}
-.ppl{display:grid;grid-template-columns:minmax(0,1fr) 360px;gap:18px;align-items:start}
+.ppl{display:grid;grid-template-columns:minmax(0,1fr) 372px;gap:18px;align-items:start}
 @media (max-width:900px){.ppl{grid-template-columns:minmax(0,1fr)}}
 .porg{border:1px solid var(--line);border-radius:12px;background:var(--panel);margin-bottom:14px;padding:10px 12px 12px}
 .porg h3{margin:0 0 8px;font-size:16px;color:var(--strong);display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
@@ -1833,6 +1835,7 @@ body.people #homein{width:min(1500px,calc(100% - 36px))}
 .pcard.me{border-color:var(--blue)}
 .pcard.on{outline:2px solid var(--blue);outline-offset:1px}
 .pcard.pdeep{width:calc(100% - 16px);margin-left:16px}
+body.people .sub .hint>div{left:0;right:auto}
 .ptop{display:flex;gap:6px;align-items:baseline;justify-content:space-between}
 .pname{color:var(--strong);font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 .pbadge{flex:0 0 auto;font-size:.78em;border-radius:999px;padding:0 7px;border:1px solid var(--line);color:var(--dim)}
@@ -1842,12 +1845,12 @@ body.people #homein{width:min(1500px,calc(100% - 36px))}
 .ptitle,.pmore{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pmore{color:var(--dim)}
 .pmore{font-size:.88em}
-.pside{position:sticky;top:0;max-height:calc(100vh - 230px);overflow-y:auto;border:1px solid var(--line);border-radius:12px;background:var(--panel);padding:14px;min-width:0;overflow-wrap:anywhere}
+.pside{position:sticky;top:0;max-height:calc(100vh - 230px);overflow-y:auto;scrollbar-gutter:stable;border:1px solid var(--line);border-radius:12px;background:var(--panel);padding:14px;min-width:0;overflow-wrap:anywhere}
 .pside h2{margin:0 0 2px;font-size:1.2em;color:var(--strong)}
 .pside h4{margin:14px 0 6px;font-size:.78em;letter-spacing:.07em;text-transform:uppercase;color:var(--dim)}
 .pnote{border:1px dashed var(--yellow);border-radius:10px;padding:8px 10px;margin-bottom:12px}
 .pdo{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
-.pfield{display:grid;grid-template-columns:104px minmax(0,1fr);gap:8px;align-items:baseline;padding:3px 0}
+.pfield{display:grid;grid-template-columns:78px minmax(0,1fr);gap:8px;align-items:baseline;padding:3px 0}
 .pform input{font:inherit;color:inherit;background:var(--ground);border:1px solid var(--line);border-radius:6px;padding:3px 8px;min-width:0;width:100%}
 .pitem .code{color:var(--dim);font-size:13px;margin-left:8px}
 .plabel{color:var(--dim)}
@@ -1857,7 +1860,11 @@ body.people #homein{width:min(1500px,calc(100% - 36px))}
 .pitem{border:1px solid var(--line);border-radius:8px;padding:6px 10px;margin-bottom:6px;background:var(--raised)}
 .pitem .what{color:var(--strong)}
 .pitem .more,.pside>.more{color:var(--dim);font-size:.9em}
-.pacts{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}
+.pacts{display:flex;gap:8px;flex-wrap:wrap;margin:14px -14px -14px;padding:10px 14px 14px;position:sticky;bottom:-14px;background:var(--panel);border-top:1px solid var(--line)}
+.pacts button{padding:4px 10px;font-size:.94em}
+.pproj{padding:2px 0;display:flex;gap:12px;justify-content:space-between;align-items:baseline}
+.pproj small{flex:0 0 auto;max-width:55%;text-align:right}
+.pproj small,.pside h4 small{color:var(--dim);letter-spacing:0;text-transform:none;font-weight:400}
 .pout{color:var(--dim);margin:4px 2px 14px;display:flex;gap:8px;flex-wrap:wrap;align-items:baseline}
 .empty{color:var(--dim);padding:10px 14px}
 .dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:8px;background:var(--dim);flex:0 0 auto}
@@ -2841,7 +2848,7 @@ $("homein").addEventListener("click", e => {
     const save = e.target.closest("[data-save]"), act = e.target.closest("[data-people]"), back = e.target.closest("[data-back]");
     if (view) { PP.view = view.dataset.view; return drawPeople(PP.data); }
     if (person) { const p = PP.data.people[Number(person.dataset.person)]; if (p) { PP.key = p.key === PP.key ? "" : p.key; PP.edit = false; drawPeople(PP.data); } return; }
-    if (edit) { PP.edit = edit.dataset.edit === "1"; return drawPeople(PP.data); }
+    if (edit) { PP.edit = edit.dataset.edit === "1"; PP.field = edit.dataset.field || ""; return drawPeople(PP.data); }
     if (save) return savePerson();
     if (act) { peopleCommand(act.dataset.people); return; }
     if (back) { if (S.mode === "input") run("/people " + back.dataset.back.replace(/\s+/g, " ").trim() + " bring back", true); return; }
@@ -2870,35 +2877,51 @@ $("homein").addEventListener("click", e => {
 });
 
 // ---- people: everyone the projects involve, by office and by project, and one person's card ----
-const PP = {data: null, view: "office", query: "", key: "", edit: false};
+const PP = {data: null, view: "office", query: "", key: "", edit: false, field: ""};
 const FIELD = {name: "Name", title: "Title", office: "Office", organization: "Organization", reports: "Reports to", email: "Email", phone: "Phone", notes: "Notes"};
 function plural(n, word) { return n + " " + word + (n === 1 ? "" : "s"); }
-function personSeen(p) {
-  const q = PP.query.trim().toLowerCase();
-  return !q || [called(p), p.title, p.office, p.org, p.mail].some(v => v.toLowerCase().includes(q));
+function personSeen(p) {   // every word typed is somewhere in what the card and the panel say of them, in any order
+  const words = PP.query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (!words.length) return true;
+  const all = [called(p), p.title, p.office, p.org, p.mail, ...p.projects.map(x => x.name)].join("\n").toLowerCase();
+  return words.every(w => all.includes(w));
+}
+function shortDay(text) {   // "Dec 14", with the year when it is not this one
+  const d = new Date(String(text).slice(0, 10) + "T12:00:00"); if (!text || isNaN(d)) return String(text || "");
+  const now = TODAY ? new Date(TODAY + "T12:00:00") : new Date(), opts = {month: "short", day: "numeric"}; if (d.getFullYear() !== now.getFullYear()) opts.year = "numeric";
+  return d.toLocaleDateString(undefined, opts);
+}
+function dayRange(from, to) {   // "Jan 11 to 15, 2027": the month and the year are said once where both days share them
+  const a = new Date(String(from).slice(0, 10) + "T12:00:00"), b = new Date(String(to).slice(0, 10) + "T12:00:00");
+  if (isNaN(a) || isNaN(b)) return [from, to].filter(Boolean).join(" to ");
+  if (from === to) return shortDay(from);
+  if (a.getFullYear() !== b.getFullYear()) return shortDay(from) + " to " + shortDay(to);
+  const month = d => d.toLocaleDateString(undefined, {month: "short"}), now = TODAY ? new Date(TODAY + "T12:00:00") : new Date();
+  return month(a) + " " + a.getDate() + " to " + (a.getMonth() === b.getMonth() ? "" : month(b) + " ") + b.getDate() + (b.getFullYear() !== now.getFullYear() ? ", " + b.getFullYear() : "");
 }
 function called(p) { return (p.style ? p.style + " " : "") + p.name; }   // with how they are addressed: "Dr. Ana Lee"
 function badge(cls, text) { return el("span", "pbadge " + cls, text); }
-function personCard(i) {
-  const p = PP.data.people[i], b = el("button", "pcard" + (p.review ? " rev" : "") + (p.me ? " me" : "") + (p.key === PP.key ? " on" : "") + (p.depth ? " pdeep" : ""));
+function personCard(i, project) {   // `project`: the project the card is shown under, in the view by project
+  const p = PP.data.people[i], b = el("button", "pcard" + (p.review ? " rev" : "") + (p.me ? " me" : "") + (p.key === PP.key ? " on" : "") + (p.depth && PP.view === "office" ? " pdeep" : ""));
+  const waiting = project ? p.waiting_in[project] || 0 : p.waiting_count;
   b.dataset.person = i;
   const top = el("div", "ptop"); top.appendChild(el("span", "pname", called(p)));
   if (p.me) top.appendChild(badge("you", "You"));
-  if (p.waiting_count) top.appendChild(badge("wait", p.waiting_count + " waiting"));
+  if (waiting) top.appendChild(badge("wait", waiting + " waiting"));
   if (p.review) { const g = badge("rev", "review"); g.title = p.review + ". Open to settle it."; top.appendChild(g); }
   b.appendChild(top);
   if (p.title || p.box) b.appendChild(el("div", "ptitle", p.title || "Shared mailbox"));
-  if (p.emails) b.appendChild(el("div", "pmore", plural(p.emails, "email") + (p.mostly_cc ? ", usually copied" : "") + (p.last ? "  \u00b7  last " + day(p.last).replace(/^Today$/, "today") : "")));
+  if (p.emails) b.appendChild(el("div", "pmore", plural(p.emails, "email") + (p.last ? "  \u00b7  " + shortDay(p.last) : "")));
   return b;
 }
-function personBox(title, small, list) {
+function personBox(title, small, list, project) {
   const shown = list.filter(i => personSeen(PP.data.people[i]));
   if (!shown.length) return null;
   const box = el("div", "pbox"), h = el("h4", "", title || "Office not known");
   box.style.setProperty("--n", Math.min(shown.length, 4));   // a box is as wide as the people in it need, so the boxes pack
   if (small) h.appendChild(el("small", "", small));
   box.appendChild(h);
-  const cards = el("div", "pcards"); for (const i of shown) cards.appendChild(personCard(i)); box.appendChild(cards);
+  const cards = el("div", "pcards"); for (const i of shown) cards.appendChild(personCard(i, project)); box.appendChild(cards);
   return box;
 }
 function fieldRow(p, field, value, note) {   // a detail nobody has on record is shown only where it can be typed in
@@ -2918,7 +2941,7 @@ function actionRows(title, list, count) {
   const out = [el("h4", "", title + "  \u00b7  " + count)];
   for (const a of list) {
     const r = el("div", "pitem"), what = el("div", "what", a.task); if (a.id) what.appendChild(el("span", "code", a.id)); r.appendChild(what);
-    const more = el("div", "more", a.project); more.appendChild(el("span", a.late ? "late" : "", a.late ? "  \u00b7  " + a.late + " late" : a.due ? "  \u00b7  due " + day(a.due) : "")); r.appendChild(more);
+    const more = el("div", "more", a.project); more.appendChild(el("span", a.late ? "late" : "", a.late ? "  \u00b7  " + a.late + " late" : a.due ? "  \u00b7  due " + shortDay(a.due) : "")); r.appendChild(more);
     out.push(r);
   }
   if (count > list.length) out.push(el("div", "more", "and " + (count - list.length) + " more"));
@@ -2929,7 +2952,7 @@ function personPanel() {
   if (!p) {
     const todo = d.people.filter(x => x.review);
     side.appendChild(el("div", "pnote", todo.length ? plural(todo.length, "person").replace("persons", "people") + " marked \u201creview\u201d. Open one to settle where they sit."
-      : "Choose a person to see what is waiting on them, when they are away, and how to reach them."));
+      : "Choose a person to see their open actions, availability, and contact details."));
     return side;
   }
   side.appendChild(el("h2", "", called(p)));
@@ -2939,39 +2962,44 @@ function personPanel() {
     if (p.other_office) {
       const keep = el("button", "", "Keep " + p.office); keep.dataset.people = "confirm"; does.appendChild(keep);
       const use = el("button", "", "Use " + p.other_office); use.dataset.people = "office " + p.other_office; does.appendChild(use);
-    } else { const set = el("button", "", p.placed ? "Add the office" : "Add the organization"); set.dataset.edit = "1"; does.appendChild(set); }
+    } else { const set = el("button", "", p.placed ? "Add the office" : "Add the organization"); set.dataset.edit = "1"; set.dataset.field = p.placed ? "office" : "organization"; does.appendChild(set); }
     n.appendChild(does); side.appendChild(n);
   }
   // what is waiting on them and when they are away come first: that is what the screen is opened for
   if (!PP.edit) {
-    if (p.waiting_count) for (const e of actionRows("Waiting on them", p.waiting, p.waiting_count)) side.appendChild(e);
-    if (p.yours_count) for (const e of actionRows("Yours", p.yours, p.yours_count)) side.appendChild(e);
+    if (p.waiting_count) for (const e of actionRows("Their Open Actions", p.waiting, p.waiting_count)) side.appendChild(e);
+    if (p.yours_count) for (const e of actionRows("Your Open Actions", p.yours, p.yours_count)) side.appendChild(e);
     if (p.away.length) {
-      side.appendChild(el("h4", "", "Away"));
-      for (const a of p.away) { const r = el("div", "pitem"); r.appendChild(el("div", "what", day(a.from) + " to " + day(a.to) + (a.why ? ": " + a.why : ""))); r.appendChild(el("div", "more", [a.title, a.project].filter(Boolean).join("  \u00b7  "))); side.appendChild(r); }
+      side.appendChild(el("h4", "", "Availability"));
+      for (const a of p.away) { const r = el("div", "pitem"); r.appendChild(el("div", "what", "Away " + dayRange(a.from, a.to))); r.appendChild(el("div", "more", [a.why, a.project].filter(Boolean).join("  \u00b7  "))); side.appendChild(r); }
     }
   }
   const form = el("div", PP.edit ? "pform" : "");
-  form.appendChild(el("h4", "", PP.edit ? "Edit " + p.name : "Contact"));
+  const rows = document.createDocumentFragment();
+  { const add = row => rows.appendChild(row);
   if (!p.box) {
-    if (PP.edit) for (const [field, value] of [["title", p.title], ["office", p.office], ["organization", p.org]]) form.appendChild(fieldRow(p, field, value));   // read, they are the line under the name
-    form.appendChild(fieldRow(p, "reports", p.reports, p.reports && !p.reports_sure ? "(a guess from titles)" : ""));
+    if (PP.edit) for (const [field, value] of [["title", p.title], ["office", p.office], ["organization", p.org]]) add(fieldRow(p, field, value));   // read, they are the line under the name
+    add(fieldRow(p, "reports", p.reports, p.reports && !p.reports_sure ? "(unconfirmed)" : ""));
   }
-  form.appendChild(fieldRow(p, "email", p.mail));
-  form.appendChild(fieldRow(p, "phone", p.phone));
-  form.appendChild(fieldRow(p, "notes", p.notes));
-  side.appendChild(form);
+  add(fieldRow(p, "email", p.mail));
+  add(fieldRow(p, "phone", p.phone));
+  add(fieldRow(p, "notes", p.notes)); }
+  if (rows.childNodes.length) { form.appendChild(el("h4", "", PP.edit ? "Edit " + p.name : "Contact Details")); form.appendChild(rows); side.appendChild(form); }   // no heading over nothing
   if (PP.edit) {
     const acts = el("div", "pacts"), save = el("button", "main", "Save"), cancel = el("button", "", "Cancel"); save.dataset.save = "1"; cancel.dataset.edit = "0";
     acts.appendChild(save); acts.appendChild(cancel); side.appendChild(acts);
     side.appendChild(el("div", "more", "Kept in " + d.file + ". A field left empty goes back to what Eustace finds."));
     return side;
   }
-  if (p.projects.length && !p.me) { const r = el("div", "pfield"); r.appendChild(el("span", "plabel", "Projects")); r.appendChild(el("span", "pvalue", p.projects.map(x => x.name + " (" + x.role + ")").join("; "))); side.appendChild(r); }
+  if (p.projects.length && !p.me) {
+    side.appendChild(el("h4", "", "Projects"));
+    for (const x of p.projects) { const r = el("div", "pproj", x.name); if (x.role) r.appendChild(el("small", "", x.role)); side.appendChild(r); }
+  }
   if (p.mail_list.length) {
-    side.appendChild(el("h4", "", "Recent emails  \u00b7  " + p.emails + " saved"));
-    const how = {from: "from them", to: "to them", cc: "copied to them"};
-    for (const m of p.mail_list) { const r = el("div", "pitem"); r.appendChild(el("div", "what", m.subject || "(no subject)")); r.appendChild(el("div", "more", [day(m.sent), how[m.how], m.project].filter(Boolean).join("  \u00b7  "))); side.appendChild(r); }
+    const h = el("h4", "", "Recent Correspondence"); if (p.mostly_cc && !p.me) h.appendChild(el("small", "", "  \u00b7  usually copied")); side.appendChild(h);
+    const how = p.me ? {from: "from you", to: "to you", cc: "copied to you"} : {from: "from them", to: "to them", cc: "copied to them"};
+    for (const m of p.mail_list) { const r = el("div", "pitem"); r.appendChild(el("div", "what", m.subject || "(no subject)")); r.appendChild(el("div", "more", [shortDay(m.sent), how[m.how], m.project].filter(Boolean).join("  \u00b7  "))); side.appendChild(r); }
+    if (p.emails > p.mail_list.length) side.appendChild(el("div", "more", "and " + (p.emails - p.mail_list.length) + " earlier"));
   }
   const acts = el("div", "pacts");
   if (p.mail && !p.me) { const b = el("button", "main", "Draft an email"); b.dataset.people = "draft"; b.title = "Starts in the conversation. Eustace never sends an email."; acts.appendChild(b); }
@@ -2985,6 +3013,9 @@ function personPanel() {
 function orgName(org) { return /^[^\s@]+\.[^\s@]+$/.test(org) ? org.toLowerCase() : org; }   // a web domain reads as one; a name from a signature stays as written
 function drawPeople(d) {
   const root = $("homein"), typing = document.activeElement && document.activeElement.id === "pfind", caret = typing ? document.activeElement.selectionStart : 0;
+  const was = root.querySelector(".pside"), kept = was && was.dataset.key === PP.key + "|" + PP.edit ? was.scrollTop : 0;   // the panel of the same person keeps its place
+  const held = document.activeElement && document.activeElement.closest && document.activeElement.closest(".pcard, .pseg button");
+  const holding = held ? (held.dataset.view ? "[data-view=\"" + held.dataset.view + "\"]" : "card") : "";
   root.textContent = "";
   if (!d || d.error) { root.appendChild(el("div", "empty", "The people could not be shown" + (d ? ": " + d.error : "."))); return; }
   PP.data = d;
@@ -2999,13 +3030,12 @@ function drawPeople(d) {
   for (const [view, label] of [["office", "By office"], ["project", "By project"], ["review", "Review" + (todo ? " " + todo : "")]]) { const b = el("button", PP.view === view ? "on" : "", label); b.dataset.view = view; seg.appendChild(b); }
   head.appendChild(seg);
   const find = el("input"); find.type = "search"; find.id = "pfind"; find.placeholder = "Find a person"; find.autocomplete = "off"; find.maxLength = 80; find.value = PP.query; find.setAttribute("aria-label", "Find a person"); head.appendChild(find);
-  head.appendChild(el("span", "pcount", plural(d.people.length, "person").replace("persons", "people") + (d.me ? "  \u00b7  you are " + d.me : "")));
+  head.appendChild(el("span", "pcount", (d.more > 0 ? d.people.length + " of " + d.total + " people" : plural(d.people.length, "person").replace("persons", "people")) + (d.me ? "  \u00b7  you are " + d.me : "")));
   root.appendChild(head);
   const sub = el("div", "sub", "From your saved emails and trackers. ");
   const how = el("span", "hint"), q = el("button", "", "?"); q.title = "How this works"; q.setAttribute("aria-label", "How this works"); how.appendChild(q);
-  how.appendChild(el("div", "", "Worked out on this PC from " + plural(d.mail, "saved email") + " and your trackers. Nothing is sent to the AI service for it. Each person is put together from what the address book calls them, "
-    + "how they sign, how other people\u2019s emails speak of them, and what your trackers say. A card marked \u201creview\u201d has a detail for you to settle. What you correct is kept in " + d.file + "."
-    + (d.unread ? " " + plural(d.unread, "saved email") + " could not be read." : "") + (d.more > 0 ? " " + d.more + " more people are not shown." : "")));
+  how.appendChild(el("div", "", "Read on this PC from " + plural(d.mail, "saved email") + " and your trackers. Nothing is sent to the AI service for it. What you correct is kept in " + d.file + "."
+    + (d.unread ? " " + plural(d.unread, "saved email") + " could not be read." : "")));
   sub.appendChild(how); root.appendChild(sub);
   if (d.problem) root.appendChild(el("div", "pnote", d.problem));
   if (!d.me && d.people.length) root.appendChild(el("div", "pnote", "Eustace cannot tell which of these people is you, so it cannot tell your organization from the others. Open your own entry and choose This is me."));
@@ -3025,7 +3055,7 @@ function drawPeople(d) {
   }
   if (PP.view === "project") {
     for (const proj of d.projects) {
-      const boxes = proj.roles.map(r => personBox(r.role, "", r.people)).filter(Boolean);
+      const boxes = proj.roles.map(r => personBox(r.role, "", r.people, proj.name)).filter(Boolean);
       if (!boxes.length) continue;
       const org = el("div", "porg"), h = el("h3", "", proj.name); org.appendChild(h);
       const grid = el("div", "poffices"); for (const b of boxes) grid.appendChild(b); org.appendChild(grid); main.appendChild(org);
@@ -3034,7 +3064,7 @@ function drawPeople(d) {
   }
   if (PP.view === "review") {
     const list = d.people.map((p, i) => i).filter(i => d.people[i].review);
-    const box = personBox("For you to settle", "", list);
+    const box = personBox("Needs Review", "", list);
     if (box) box.style.setProperty("--n", 4);
     if (box) { const org = el("div", "porg"); org.appendChild(box); main.appendChild(org); } else main.appendChild(el("div", "empty", list.length ? "None of them match." : "Nothing to review."));
   }
@@ -3044,9 +3074,13 @@ function drawPeople(d) {
     for (const name of d.left_out) { const b = el("button", "plink", name); b.dataset.back = name; b.title = "List " + name + " again"; out.appendChild(b); }
     main.appendChild(out);
   }
-  wrap.appendChild(main); wrap.appendChild(personPanel()); root.appendChild(wrap);
+  const side = personPanel(); side.dataset.key = PP.key + "|" + PP.edit;
+  wrap.appendChild(main); wrap.appendChild(side); root.appendChild(wrap);
+  side.scrollTop = kept;
   if (typing) { const f = $("pfind"); f.focus(); f.setSelectionRange(caret, caret); }
-  const editing = root.querySelector(".pform input"); if (editing && !typing && document.activeElement === document.body) editing.focus();
+  else if (holding) { const f = holding === "card" ? root.querySelector(".pcard.on") : root.querySelector(holding); if (f) f.focus({preventScroll: true}); }   // a card opened from the keyboard keeps the keyboard
+  const editing = root.querySelector(".pform input[data-field=\"" + (PP.field || "") + "\"]") || root.querySelector(".pform input"); PP.field = "";
+  if (editing && !typing && document.activeElement === document.body) editing.focus();
 }
 function peopleCommand(rest) {   // the command /people, with the person's address (or name) where a number would go; the screen is drawn again when it is done
   const p = PP.data && PP.data.people.find(x => x.key === PP.key);
