@@ -3086,7 +3086,7 @@ const KIND = {clash: ["Conflict", "var(--red)"], tight: ["No room", "var(--yello
 const HUES = ["var(--blue)", "var(--magenta)", "var(--green)", "var(--cyan)", "var(--yellow)"];
 const CW = 172, CH = 92, FAR = 0.5, NS = "http://www.w3.org/2000/svg";
 const M = {data: null, sig: "", Y: [], slot: [], cols: 0, rows: 0, k: 1, x: 0, y: 0, fit: 1, off: new Set(), query: "", linked: false, recent: false,
-           pick: null, item: null, cells: [], of: [], asked: 0, kind: "", chose: false};
+           pick: null, item: null, cells: [], of: [], asked: 0, kind: "", chose: false, lay: ""};
 const CROWDED = 60;   // with more facts than this a map of all of them is too small to read: it opens on the connected ones
 function seeded(a) { return () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
 // Places n points in the plane so that near ones in the given distances stay near (t-SNE, the exact small-n form).
@@ -3162,7 +3162,7 @@ function place() {   // each fact on the map gets a spot between 0 and 1 both wa
   const got = n ? assign(M.Y.map(([x, y]) => Array.from({length: cells}, (_, c) => { const dx = x * (M.cols - 1) - c % M.cols, dy = y * (M.rows - 1) - Math.floor(c / M.cols); return dx * dx + dy * dy; }))) : [];
   M.slot = all.map(() => -1); ids.forEach((i, at) => { M.slot[i] = got[at]; });      // -1: a fact that is not on the map as it is laid out now
 }
-function relay() { place(); build(); frame(null, false); paint(); }
+function relay() { place(); build(); frame(null, false); paint(); M.lay = JSON.stringify([M.linked, M.of.map(of => of.length > 0)]); }
 function build() {   // the cells, where place() put them
   const stage = $("stage"), d = M.data; stage.textContent = "";
   const svg = document.createElementNS(NS, "svg"); svg.id = "lines"; stage.appendChild(svg);
@@ -3335,10 +3335,14 @@ function drawMap(data) {
   const sig = JSON.stringify([data.items.map(it => [it.project, it.doc, it.text]), data.near]), fresh = sig !== M.sig;
   M.data = data;
   tie();
-  if (fresh) { M.sig = sig; M.pick = null; M.item = null; place(); }
-  else { if (!data.links.some(l => l.key === M.pick)) M.pick = null; if (M.item != null && M.item >= data.items.length) M.item = null; }
+  // the same facts can be joined differently (a day passes, a tracker row changes): the map is laid out again when what is on it changes
+  const lay = JSON.stringify([M.linked, M.of.map(of => of.length > 0)]), again = fresh || lay !== M.lay; M.lay = lay;
+  if (fresh) { M.sig = sig; M.pick = null; M.item = null; }
+  if (again) place();
+  if (!data.links.some(l => l.key === M.pick)) M.pick = null;
+  if (M.item != null && (M.item >= data.items.length || M.slot[M.item] < 0)) M.item = null;
   build();
-  if (fresh) frame(null, false); else move(false);
+  if (again) frame(null, false); else move(false);
   paint();
 }
 function loadMap() {
@@ -3374,7 +3378,7 @@ $("mappanel").addEventListener("click", e => {
   if (item) {
     M.item = Number(item.dataset.item); M.pick = null;
     if (M.slot[M.item] < 0) {   // a fact that is not on the map of connected facts: the map of all of them, at this one
-      M.linked = false; M.chose = true; $("maplinked").classList.remove("on"); $("maplinked").setAttribute("aria-pressed", "false"); place(); build(); move(false);
+      M.linked = false; M.chose = true; $("maplinked").classList.remove("on"); $("maplinked").setAttribute("aria-pressed", "false"); place(); build(); frame(null, false);
     }
     paint(); return frame([M.item], true);
   }

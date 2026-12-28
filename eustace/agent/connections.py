@@ -43,7 +43,8 @@ STALE_DAYS = 30              # something a document said was due longer ago than
 KINDS = {"amount": ("of", "v"), "away": ("who", "from", "to", "why"), "need": ("who", "from", "to", "why"), "deadline": ("of", "by", "why"),
          "earliest": ("of", "on", "why"), "due": ("of", "by"), "news": ("of", "on", "says"), "fact": ("about", "says")}
 _DATES = ("from", "to", "by", "on")
-_ID_RE = re.compile(r"\b[A-Za-z]{1,3}-\d{1,3}\b|\bstep \d{1,3}\b", re.I)      # an action's ID, or a schedule step by its number
+_ID_RE = re.compile(r"\b[A-Za-z]{1,3}-\d{1,3}\b")
+_STEP_RE = re.compile(r"\s*step\s+0*(\d{1,3})\s*(?:[,:(].*)?", re.I)      # a schedule step named by its number and nothing else: "step 6", "Step 6: Cutover"
 
 READ_REQUEST = """You pull facts out of one document from a project folder, for a program that compares them with facts from other documents. Answer with one JSON object and nothing else.
 
@@ -339,7 +340,7 @@ def _record_claims(facts: dict) -> list[dict]:
             continue
         if s["start"] and s["end"] and s["owner"].strip():
             claims.append({"k": "need", "who": _line(s["owner"]), "from": s["start"].date().isoformat(), "to": s["end"].date().isoformat(),
-                           "why": _line(f"step {s['n']}, {s['name']}")})
+                           "why": _line(f"step {s['n']}, {s['name']}" if _numbered(s) else s["name"])})
         elif s["name"].strip():
             start, end = (s[key].date().isoformat() if s[key] else "" for key in ("start", "end"))
             claims.append({"k": "fact", "about": _line(f"Step {s['n']}") if _numbered(s) else _line(s["name"]), "says": _line(s["name"]) if _numbered(s) else "",
@@ -383,7 +384,7 @@ def items() -> list[dict]:
             continue
         base = {"project": p["name"], "number": number, "folder": p["folder"]}
         loose = set(toolset.project._pf_unlogged(facts["tables"], toolset.project._pf_loose(p["folder"], facts["tracker"])))
-        ids = {a["id"].lower() for a in facts["actions"] if a["id"]} | {f"step {s['n']}" for s in facts["steps"] if _numbered(s)}
+        ids = {a["id"].lower() for a in facts["actions"] if a["id"]} | {f"step {int(s['n'])}" for s in facts["steps"] if _numbered(s)}
         out.append({**base, "doc": "", "title": "the tracker", "date": "", "loose": False, "claims": _record_claims(facts), "ids": ids})
         present = set(documents(p["folder"], facts["tracker"]))
         for doc, entry in sorted(_kept(p["folder"]).items()):
@@ -401,8 +402,11 @@ def _of_key(item: dict, of: str, own_words: bool = False) -> str:
     project), else a reference number in it, else its words run together. With own_words, words alone mean
     something within their own project only: every tracker has a "Quote amount" and a "Latest update"."""
     for found in _ID_RE.findall(of):
-        if " ".join(found.lower().split()) in item["ids"]:
-            return f"{item['number']}:{' '.join(found.lower().split())}"
+        if found.lower() in item["ids"]:
+            return f"{item['number']}:{found.lower()}"
+    step = _STEP_RE.fullmatch(of)
+    if step and f"step {int(step.group(1))}" in item["ids"]:
+        return f"{item['number']}:step {int(step.group(1))}"
     refs = agent.filing.keys_of("", [toolset.project._PfTable("", ["x"], [[of]])])["refs"]
     return next(iter(refs)) if refs else (f"{item['number']}:" if own_words else "") + agent.filing._flat(of)
 
@@ -410,6 +414,15 @@ def _of_key(item: dict, of: str, own_words: bool = False) -> str:
 def _who_key(who: str) -> str:
     """Who or where a claim is about, as compared: a person by surname, anything else by its words run together."""
     return agent.filing._surname(who) or agent.filing._flat(who)
+
+
+def _given(who: str) -> str:
+    """A person's given name as compared ("" when the name has none: "SSgt Holt", "Mr. Greer", a place)."""
+    if not agent.filing._surname(who):
+        return ""
+    words = re.sub(r"\(.*?\)|[,;/].*", " ", who).split()[:-1]
+    words = [w for w in words if w.lower().strip(".") not in agent.filing._TITLES and not w.endswith(".") and sum(ch.isupper() for ch in w) < 2 and w[:1].isupper()]
+    return words[0].lower() if words else ""
 
 
 def _day_text(iso: str) -> str:
@@ -422,7 +435,9 @@ def _span(first: str, last: str) -> str:
     a, b = date.fromisoformat(first), date.fromisoformat(last)
     if a == b:
         return _day_text(last)
-    return (str(a.day) if (a.year, a.month) == (b.year, b.month) else f"{a.day} {a:%b}" if a.year == b.year else _day_text(first)) + " to " + _day_text(last)
+    if a.year != b.year:      # "14 Dec to 8 Jan 2027" can only be one winter; "30 Jan to 2 Feb 2027" needs its first year said
+        return (f"{a.day} {a:%b}" if (a.month, a.day) > (b.month, b.day) and b.year == a.year + 1 else f"{a.day} {a:%b} {a.year}") + " to " + _day_text(last)
+    return (str(a.day) if a.month == b.month else f"{a.day} {a:%b}") + " to " + _day_text(last)
 
 
 def _days(n: int) -> str:
@@ -435,7 +450,10 @@ def _money(v: float) -> str:
 
 def _named(item: dict) -> str:
     """A source as a sentence names it: the tracker by its project, a document by its title and its project."""
-    return f"{item['title']}, {item['project']}" if item["doc"] else f"the {item['project']} tracker"
+    return f"{item['title']}\ue000, {item['project']}\ue001" if item["doc"] else f"the \ue000{item['project']} \ue001tracker"
+
+
+_PROJECT_RE = re.compile("\ue000.*?\ue001", re.S)      # the part of a name from _named that is its project
 
 
 def _listed(names: list[str]) -> str:
@@ -465,9 +483,8 @@ def links(found: list[dict] | None = None, today: date | None = None) -> list[di
             nth += 1
             key = hashlib.sha256(f"{name}\n{nth}".encode("utf-8", "replace")).hexdigest()[:8]
         projects = sorted({it["project"] for it in its})
-        if len(projects) == 1:       # all in one project, which the link is shown under: its sources go without the project's name
-            short = lambda text: text.replace(f"the {projects[0]} tracker", "the tracker").replace(f", {projects[0]})", ")").replace(f", {projects[0]}.", ".").replace(f", {projects[0]} and ", " and ").replace(f", {projects[0]}:", ":").replace(f", {projects[0]};", ";")
-            why, task = short(why), short(task)
+        # all in one project, which the link is shown under: its sources go without the project's name
+        why, task = (_PROJECT_RE.sub("", text) if len(projects) == 1 else text.replace("\ue000", "").replace("\ue001", "") for text in (why, task))
         out.append({"kind": kind, "key": key, "title": title, "why": why, "items": its, "claims": claims, "projects": projects, "task": task})
 
     # Two amounts for one thing
@@ -483,8 +500,8 @@ def links(found: list[dict] | None = None, today: date | None = None) -> list[di
         of = odd[0][0]["of"]
         named = lambda pairs: _listed(list(dict.fromkeys(_named(it) for _, it in pairs)))
         # a document that goes by the thing's own number (the quote itself) is the one to believe
-        flat = agent.filing._flat
-        own = [(c, it) for c, it in cs if it["doc"] and len(flat(c["of"])) >= 4 and flat(c["of"]) in flat(it["title"] + " " + os.path.basename(it["doc"]))]
+        refs = lambda text: set(agent.filing.keys_of("", [toolset.project._PfTable("", ["x"], [[text]])])["refs"])
+        own = [(c, it) for c, it in cs if it["doc"] and refs(c["of"]) and refs(c["of"]) <= refs(it["title"] + " | " + os.path.splitext(os.path.basename(it["doc"]))[0].replace("_", " "))]
         if len({c["v"] for c, _ in own}) == 1 and len(values) == 2:
             right, of = own[0][0]["v"], own[0][0]["of"]      # and it knows how its own number is written
             wrong = [pair for pair in cs if pair[0]["v"] != right]
@@ -501,6 +518,12 @@ def links(found: list[dict] | None = None, today: date | None = None) -> list[di
         hits = [(a, ait) for a, ait in aways if _who_key(a["who"]) == _who_key(need["who"]) and a["from"] <= need["to"] and need["from"] <= a["to"]]
         if hits:
             wanted.setdefault(_who_key(need["who"]), []).append((need, it, hits))
+    for key, group in list(wanted.items()):      # two people of one surname are not one person: "Ann Holt" and "Wes Holt" part, "SSgt Holt" goes with the only Holt
+        given = {_given(need["who"]) for need, _, _ in group} - {""}
+        if len(given) > 1:
+            del wanted[key]
+            for one in group:
+                wanted.setdefault(f"{key} {_given(one[0]['who'])}", []).append(one)
     for group in wanted.values():
         needs = [(need, it) for need, it, _ in group]
         hits = [pair for n, (_, _, found_) in enumerate(group) for pair in found_]

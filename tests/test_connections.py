@@ -426,6 +426,20 @@ class LinkTests(ConnectionsCase):
         same = [self.item(1, amount("PO 4471", 10), amount("PO 4471", 12)), self.item(1, amount("PO 4471", 10), amount("PO 4471", 12))]
         keys = [link["key"] for link in C.links(same + [self.item(1, amount("po 4471", 13))], TODAY)]
         self.assertEqual(len(keys), len(set(keys)))
+        # two people of one surname stay two; a name with no given name goes with the only one there is
+        holts = [self.item(1, need("Ann Holt", "2026-12-07", "2026-12-07"), need("Wesley Holt", "2026-12-08", "2026-12-08"), away("Mr. Holt", "2026-12-01", "2026-12-31"))]
+        self.assertEqual(sorted(self.titles(holts)), [("clash", "Ann Holt is not free when needed"), ("clash", "Wesley Holt is not free when needed")])
+        # a title that only mentions a longer number, or words alone, is not the thing's own document: the wording stays neutral
+        for title, of in (("PO 12345 addendum", "PO 1234"), ("Old quote amount estimate", "Quote amount")):
+            (link,) = C.links([self.item(1, amount(of, 500), doc=""), self.item(1, amount(of, 900), doc=title + ".txt")], TODAY)
+            self.assertEqual(link["task"], f"Check {of} itself, then correct the amount wherever it is wrong.", title)
+        # text that happens to hold the project's name stays whole when a link leaves the project out of its sources
+        loose = [{**self.item(1, need("x", "2026-12-07", "2026-12-07"), doc=name, loose=True), "project": "Pump Upgrade", "title": title}
+                 for name, title in (("a.txt", "Site report"), ("b.txt", "Pump Upgrade"))]
+        self.assertTrue(C.links(loose, TODAY)[0]["why"].startswith("Site report (1 Dec), Pump Upgrade (1 Dec). Nothing in the record of Pump Upgrade"))
+        self.assertFalse(any(mark in link[key] for link in C.links(twice + loose, TODAY) for key in ("why", "task", "title") for mark in "\ue000\ue001"))
+        self.assertEqual((C._span("2026-01-30", "2027-02-02"), C._span("2026-12-14", "2027-01-08"), C._span("2027-01-23", "2027-01-24")),
+                         ("30 Jan 2026 to 2 Feb 2027", "14 Dec to 8 Jan 2027", "23 to 24 Jan 2027"))
         early = lambda of, on: {"k": "earliest", "of": of, "on": on, "why": ""}
         dead = lambda of, by: {"k": "deadline", "of": of, "by": by, "why": ""}
         for on, want in (("2026-12-20", [("clash", "The award comes 2 days too late")]), ("2026-12-18", [("tight", "No spare days for the award")]),
@@ -440,7 +454,10 @@ class LinkTests(ConnectionsCase):
         # a step by its number is that project's step: two projects' "step 6" are not one event
         six = lambda number, *claims, doc="a.txt": self.item(number, *claims, ids=["step 6"], doc=doc)
         self.assertEqual(self.titles([six(1, early("step 6", "2026-12-20")), six(2, dead("Step 6", "2026-12-10"))]), [])
-        self.assertEqual(self.titles([six(1, early("step 6", "2026-12-20")), six(1, dead("Step 6", "2026-12-10"), doc="b.txt")]), [("clash", "Step 6 comes 10 days too late")])
+        self.assertEqual(self.titles([six(1, early("step 6", "2026-12-20")), six(1, dead("Step 06: Cutover", "2026-12-10"), doc="b.txt")]), [("clash", "Step 6 comes 10 days too late")])
+        # only a step named by its number and nothing else: words around it are those words
+        self.assertEqual(self.titles([six(1, amount("Invoice 1 of 3, step 6 payment", 500), amount("Step 6 retainage", 900))]), [])
+        self.assertEqual(self.titles([six(1, due("Submit step 6 safety paperwork", "2026-12-07"))]), [("due", "Submit step 6 safety paperwork is due in 3 days")])
         many = [early("the award", "2026-12-10"), early("the award", "2026-12-18"), dead("the award", "2026-12-18"), dead("the award", "2026-12-30")]
         self.assertEqual(self.titles([self.item(1, *many)]), [("tight", "No spare days for the award")])      # one link: the latest start against the first deadline
 
