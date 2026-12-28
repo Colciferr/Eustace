@@ -136,20 +136,23 @@ class SidePanelTests(BesideCase):
             page.until(lambda s: s["side"] and s["side"]["todos"], "the list after the first message")
             self.leave(page)
 
-    def test_a_chart_that_fits_goes_among_the_notes_and_is_sent_as_its_numbers_for_the_page_to_draw(self):
+    def test_a_small_chart_is_drawn_in_the_conversation_too_and_an_earlier_one_in_the_notes_is_still_drawn(self):
         with sandbox(client=ScriptedClient(), approval=RecordingApproval()):
             said = []
+            small = dict(type="bar", title="Spend by line", labels=["Cabling", "Circuit"], values=[48750, 3200], unit="$")
 
             def script(view):
-                said.append(toolset.charts.chart(type="bar", title="Spend by line", labels=["Cabling", "Circuit"], values=[48750, 3200], unit="$"))
+                spec = toolset.charts.chart_spec(type="line", title="From before", labels=["a", "b"], values=[1, 2])[0]
+                toolset.charts._chart_into_pad(toolset.notes._PAD, spec)        # as a conversation saved by an earlier version brings back
+                said.append(toolset.charts.chart(**small))
             view, page = self.sitting(script)
-            side = page.until(lambda s: s["side"] and s["side"]["notes"], "the chart among the notes")["side"]
-            self.assertIn("side panel", said[0])
-            note = side["notes"][0]
-            self.assertEqual(note["name"], "Spend by line")
-            drawn = note["chart"]
+            state = page.until(lambda s: any(i["kind"] == "chart" for i in s["items"]) and s["side"] and s["side"]["notes"], "the chart in the conversation")
+            self.assertTrue(said[0].startswith(toolset.charts.CHART_SHOWN), said[0])
+            drawn = [i for i in state["items"] if i["kind"] == "chart"][0]["data"]
             self.assertEqual((drawn["type"], drawn["unit"], drawn["labels"]), ("bar", "$", ["Cabling", "Circuit"]))
             self.assertEqual(drawn["series"], [{"name": "", "values": [48750, 3200]}])     # the numbers themselves: the page draws the shapes
+            note = state["side"]["notes"][0]
+            self.assertEqual((note["name"], note["chart"]["type"]), ("From before", "line"))
             self.assertIn("function drawChart(", wv.PAGE)
             self.leave(page)
 

@@ -904,10 +904,12 @@ class _WindowView(ui.view.View):
     """The view in an Edge window. The methods of View are called from the worker thread; _from_page runs on the
     server's threads; run() keeps the main thread until the session or the window ends."""
 
+
     mouse = False        # the console's mouse is not this view's to take
     preview = True
     update_bar = True    # a newer release is said in a bar with Update and Later, not in a printed line
     cards = True         # approvals, saved files and tips are drawn by the page, not printed (show_card)
+    charts = True        # a chart is drawn in shapes, in the conversation under the reply that explains it, never in the side panel
     help_keys = (("Shift+Enter", "Add a line"),
                  ("Ctrl+B", "Show or hide the side panel beside the conversation (the plan, Eustace's notes, the files, your list, the preview)"),
                  ("Ctrl+P", "Show or hide the preview of the file Eustace is working on"),

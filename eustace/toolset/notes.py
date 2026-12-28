@@ -186,7 +186,7 @@ def _pad_panel(pad: dict[str, str], title: str) -> Panel:
 _PAD_DRAWN = re.compile(r"[\u2500-\u259f\u25a0-\u25af]|#{3,}|={3,}|\*{3,}|[-_~]{4,}")   # lines, blocks and squares, and what stands in for them
 PAD_DRAWN = ("Error: nothing was written. Notes are short lines of words, and this one is drawn: a table, or bars made of "
              "characters. The panel is 30 characters wide, so columns come out crooked and names get cut to codes nobody can "
-             "read. For amounts, call chart with the numbers: Eustace draws it, in the side panel when it fits there. For "
+             "read. For amounts, call chart with the numbers: Eustace draws it. For "
              "anything else write one fact to a line, such as 'Quote: $48,750, expires 14 Dec'.")
 
 

@@ -876,10 +876,11 @@ def _chart_into_pad(pad: dict[str, str], spec: dict) -> str:
 
 
 def _chart_fits_panel(spec: dict, pad: dict[str, str]) -> bool:
-    """Whether the chart goes in the side panel: the window has room for the panel (a chart brings it up, as a
+    """Whether the chart goes in the side panel. Never where the view draws charts in shapes: there every chart is in
+    the conversation (Cole, 2026-12-28). Else: the window has room for the panel (a chart brings it up, as a
     note does) with the notes unfolded, the chart drawn at the panel's width loses nothing and is short, and the
     notes have a place and the rows for it."""
-    if ui.view.SCREEN is None or not ui.view.SCREEN.side_fits() or toolset.notes.pad_hidden():
+    if ui.view.SCREEN is None or getattr(ui.view.SCREEN, "charts", False) or not ui.view.SCREEN.side_fits() or toolset.notes.pad_hidden():
         return False
     rows, tight, left_out = chart_rows(spec, CHART_PANEL_WIDTH, _chart_fine(), False)
     name = _chart_pad_name(spec)
