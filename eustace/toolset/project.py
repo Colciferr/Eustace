@@ -934,9 +934,12 @@ def _pf_facts(meta: dict, tables: list[_PfTable], today) -> dict:
     t = _pf_role(tables, _PF_HOLDER) or _pf_role(tables, ("owner", "poc", "who", "assigned"), ("suspense", "due", "target"))
     if t:
         holder, who, task = t.find(*_PF_HOLDER), t.find("poc", "contact", "owner", "who", "assigned"), t.find("task", "action item", "what", "description")
-        if who == holder and holder is not None:      # "Action Owner" says whose move it is; the person is in another column ("Assigned To")
+        if who == holder and holder is not None:
+            # "Action Owner" says whose move it is; the person is in another column ("Assigned To"). A column that says when
+            # or by whom ("Date Assigned", "Assigned By") is not that column.
+            parts = lambda h: re.findall(r"[a-z0-9]+", toolset.tracker._xl_norm(h))
             who = next((i for w in ("poc", "contact", "owner", "who", "assigned") for i, h in enumerate(t.headers)
-                        if i != holder and any(part.startswith(w) for part in re.findall(r"[a-z0-9]+", toolset.tracker._xl_norm(h)))), None)
+                        if i != holder and any(part.startswith(w) for part in parts(h)) and not {"date", "by", "on", "when"} & set(parts(h))), None)
         opened, due, status = t.find(*_PF_OPENED), t.find("suspense", "due", "target"), t.find("status")
         for row in t.rows:
             if _PF_CLOSED_RE.search(cell(row, holder) + " " + cell(row, status)):

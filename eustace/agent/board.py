@@ -79,9 +79,12 @@ def _make_digest(project: dict, day: date) -> dict:
         said = said.replace("File not found: the record", "the record is not there")
         return {"error": agent.projects._cell(said[:1].upper() + said[1:])}
     clean = agent.projects._cell
-    actions = [{"id": clean(a["id"]), "task": clean(a["task"]), "mine": a["mine"], "who": clean(a["who"] or a["holder"]),
-                "due": _iso(toolset.project._pf_day(a["due"])), "waiting": a["waiting"], "overdue": a["overdue"]} for a in facts["actions"]]
     me = _my_names(facts["actions"])
+    # who an action waits on: the person the record names, or what its holder cell says. An action that is with someone
+    # else and names the user as its person waits on that someone, not on the user.
+    waits_on = lambda a: a["holder"] if not a["who"] or (not a["mine"] and _is_me(a["who"], me)) else a["who"]
+    actions = [{"id": clean(a["id"]), "task": clean(a["task"]), "mine": a["mine"], "who": clean(waits_on(a)),
+                "due": _iso(toolset.project._pf_day(a["due"])), "waiting": a["waiting"], "overdue": a["overdue"]} for a in facts["actions"]]
     steps = [{"n": clean(s["n"]), "name": clean(s["name"]), "owner": clean(s["owner"]), "start": _iso(s["start"]), "end": _iso(s["end"]),
               "done": s["done"], "late": s["late"], "state": s["state"], "mine": _is_me(s["owner"], me)} for s in facts["steps"]]
     loose = toolset.project._pf_loose(project["folder"], facts["tracker"])
@@ -92,13 +95,18 @@ def _make_digest(project: dict, day: date) -> dict:
             "unfiled": [security.paths._visible_controls(n) for n in toolset.project._pf_unlogged(facts["tables"], loose)]}
 
 
+_MY_NAME_RE = re.compile(r"\s*(?:my action|mine|me)\s*\(([^()]{3,60})\)\s*$", re.I)      # "MY ACTION (Jordan Avery)": nothing but that
+_PERSON_RE = re.compile(r"[A-Z][\w.'-]*(?: [A-Z][\w.'-]*){1,3}$")                         # two to four capitalized words: a name, not "Legal" or "see notes"
+
+
 def _my_names(actions: list[dict]) -> set[str]:
     """What the user is called in a project's record, lower case: the name a tracker puts beside "my action", as in
     "MY ACTION (Jordan Avery)". A schedule names its steps' owners, and this is how one of them is known to be the user."""
     names = set()
     for a in actions:
-        if a["mine"]:
-            names.update(" ".join(n.split()).lower() for n in re.findall(r"\(([^()]{2,60})\)", a["holder"]))
+        found = _MY_NAME_RE.match(a["holder"]) if a["mine"] else None
+        if found and _PERSON_RE.match(" ".join(found.group(1).split())):
+            names.add(" ".join(found.group(1).split()).lower())
     return names
 
 
@@ -204,8 +212,8 @@ def board(day: date | None = None, here: str = "") -> dict:
                "chats": chats.get(os.path.normcase(os.path.abspath(p["folder"])), 0)}
         if p["digest"] and not row["error"]:
             acts = d["actions"]
-            late = [a["task"].strip().lower() for a in acts if a["overdue"]]
-            steps = [s for s in d["steps"] if s["late"] and s["name"].strip().lower() not in late]      # the step an overdue action is for counts once
+            late = [(a["task"].strip().lower(), a["due"]) for a in acts if a["overdue"]]
+            steps = [s for s in d["steps"] if s["late"] and (s["name"].strip().lower(), s["end"]) not in late]      # the step an overdue action is for counts once, as in Today's lists
             flag, why = d["flag"], d["why"]
             if steps and flag == "GREEN":      # the record's flag looks at actions and the log; a schedule step past its end is late too
                 worst = max(steps, key=lambda s: s["late"])

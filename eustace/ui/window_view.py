@@ -2988,7 +2988,7 @@ function drawProject(p) {
   if (d.error) { root.appendChild(el("div", "empty late", d.error)); return; }
   const cols = el("div", "cols"), left = el("div", "pane"), right = el("div", "pane");
   const acts = el("table", "plain"); cells(acts.appendChild(el("tr")), [["Action"], ["Who"], ["Due"]]).querySelectorAll("td").forEach(td => { const th = el("th", "", td.textContent); td.replaceWith(th); });
-  for (const a of d.actions) cells(acts.appendChild(el("tr")), [[a.id + "  " + a.task], [a.mine ? "Yours" : a.who ? owner(a).replace(/^Waiting on /, "").replace(/^[a-z]/, c => c.toUpperCase()) : ""], [a.overdue ? days(a.overdue) + " late" : a.due ? day(a.due) : "No date", "n " + (a.overdue ? "late" : "")]]);
+  for (const a of d.actions) cells(acts.appendChild(el("tr")), [[a.id + "  " + a.task], [a.mine ? "Yours" : /^WAITING ON\s/.test(a.who) ? a.who.charAt(0) + a.who.slice(1).toLowerCase() : a.who], [a.overdue ? days(a.overdue) + " late" : a.due ? day(a.due) : "No date", "n " + (a.overdue ? "late" : "")]]);
   const ag = group("Open actions", d.actions.length, [], d.actions.length ? null : "No open actions."); if (d.actions.length) ag.appendChild(acts); left.appendChild(ag);
   const todo = d.steps.filter(s => !s.done);
   if (d.steps.length) {

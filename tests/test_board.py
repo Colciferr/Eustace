@@ -314,6 +314,26 @@ class WhoseTests(BoardCase):
         late = agent.board.today(DAY, meetings=False)["overdue"]
         self.assertEqual([(i["code"], i["who"], i["mine"]) for i in late], [("A-01", "Tomas Greer", False)])      # not "WAITING ON INTERNAL"
 
+    def test_the_person_is_not_taken_from_a_column_of_dates_or_of_who_asked(self):
+        rows = "| A-01 | WAITING ON Sam Lee | Run the circuit | {} | 2026-11-30 | Open | 2026-11-05 |\n"
+        for n, (header, cell, who) in enumerate((("Date Assigned", "2026-11-05", "WAITING ON Sam Lee"), ("Assigned By", "Mara Lindqvist", "WAITING ON Sam Lee"),
+                                                 ("Assigned To", "Sam Lee", "Sam Lee"), ("POC", "Sam Lee", "Sam Lee"))):
+            make_project(self.kept, f"P{n}", text="---\nproject: {name}\n---\n\n## Action Tracker\n| Action ID | Action Owner | Task | " + header
+                         + " | Due | Status | Opened |\n| --- | --- | --- | --- | --- | --- | --- |\n" + rows.format(cell))
+        self.assertEqual([i["who"] for i in agent.board.today(DAY, meetings=False)["overdue"]], ["WAITING ON Sam Lee", "WAITING ON Sam Lee", "Sam Lee", "Sam Lee"])
+
+    def test_an_action_with_someone_else_does_not_wait_on_the_user(self):
+        make_project(self.kept, "Alpha", text=OURS.replace("| Run the circuit | Tomas Greer |", "| Run the circuit | Jordan Avery |"))
+        late = agent.board.today(DAY, meetings=False)["overdue"]
+        self.assertEqual([(i["who"], i["mine"]) for i in late], [("WAITING ON INTERNAL", False)])
+
+    def test_only_a_name_beside_my_action_is_the_users_name(self):
+        text = OURS.replace("MY ACTION (Jordan Avery)", "MY ACTION (Legal)").replace("| Jordan Avery | 2026-12-01", "| Legal | 2026-12-01")
+        make_project(self.kept, "Alpha", text=text + "| 4 | Review | see notes | 2026-12-08 | 2026-12-10 | No |\n")
+        make_project(self.kept, "Bravo", text=OURS.replace("WAITING ON INTERNAL", "WAITING ON Sam Lee (My Boss)").replace("| Avery Jordan |", "| My Boss |").replace("MY ACTION (Jordan Avery)", "Me"))
+        week = agent.board.today(DAY, meetings=False)["week"]
+        self.assertEqual([i["code"] for i in week if i["kind"] == "step" and i["mine"]], [])
+
     def test_a_step_the_user_owns_is_the_users(self):
         make_project(self.kept, "Alpha", text=OURS)
         week = agent.board.today(DAY, meetings=False)["week"]
