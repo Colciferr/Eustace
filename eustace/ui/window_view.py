@@ -1216,6 +1216,8 @@ class _WindowView(ui.view.View):
         if mode != "input":
             self._then.clear()   # the command had a question to ask: the ones after it are left for the person to ask for again
         with self._lock:
+            if mode == "input" and self.queued:   # sent after read_input looked at the queue: with no one to take
+                return self._next_queued()        # it later, it would wait there while Eustace waits for a message
             self._answered.clear()
             self._result, self._abort = None, False
             self._asked += 1
@@ -1252,12 +1254,16 @@ class _WindowView(ui.view.View):
                 return text
             if self.queued and not self.closed:
                 self._end_hush(replay=False)
-                self._turn_from = self._count
-                text = self.queued.popleft()
-                self.started = self.started or not text.lstrip().startswith("/")
-                self.hub.set(queued=list(self.queued))
-                return text
+                return self._next_queued()
         return self._ask("input", prefill=prefill)
+
+    def _next_queued(self) -> str:
+        """The oldest message that waited its turn, as the next one read. Called with the view's lock held."""
+        self._turn_from = self._count
+        text = self.queued.popleft()
+        self.started = self.started or not text.lstrip().startswith("/")
+        self.hub.set(queued=list(self.queued))
+        return text
 
     def ask_menu(self, question: str, options: list[tuple[str, str]], allow_view: bool = False,
                  index: int | None = None, notes: dict[str, str] | None = None) -> str | None:
