@@ -80,6 +80,7 @@ class ConnectionsCase(Case):
         keep_in(self.kept)
         self.alpha = make_project(self.kept, "Alpha", text=RECORD)
         ui.commands._LINKS.clear()
+        C.FAILED.clear()
         self.model = FakeModel(dict(ANSWERS))
         owner("client").client = self.model
 
@@ -114,6 +115,20 @@ class CheckedAnswerTests(unittest.TestCase):
         self.assertEqual(set(found["claims"][2]), {"k", "of", "by"})
         self.assertLessEqual(len(found["claims"][2]["of"]), C.MAX_FIELD)
         self.assertNotIn("`", found["claims"][2]["of"])
+
+    def test_a_plain_fact_needs_what_it_is_about_and_what_it_says_and_may_have_a_day(self):
+        got = C.checked(json.dumps({"claims": [{"k": "fact", "about": "FM Board", "says": "Approved the full amount.", "on": "2026-12-09"},
+                                               {"k": "fact", "about": "Dig permit DP-1187", "says": "Takes 15 working days."},
+                                               {"k": "fact", "about": "Vendor", "says": "x", "on": "next week", "label": "Open action", "who": "me"},
+                                               {"k": "fact", "about": "", "says": "about nothing"}, {"k": "fact", "about": "says nothing"},
+                                               {"k": "fact", "about": "a\nb `c`", "says": "y" * 400}]}))["claims"]
+        self.assertEqual(got[:3], [{"k": "fact", "about": "FM Board", "says": "Approved the full amount.", "on": "2026-12-09"},
+                                   {"k": "fact", "about": "Dig permit DP-1187", "says": "Takes 15 working days.", "on": ""},
+                                   {"k": "fact", "about": "Vendor", "says": "x", "on": ""}])                # a day that is none is left out; nothing a record's own claim may carry gets in
+        self.assertEqual(len(got), 4)
+        self.assertEqual((got[3]["about"], len(got[3]["says"])), ("a b 'c'", C.MAX_FIELD))
+        self.assertEqual(C.claim_lines({"claims": got[:2]}), [("Fact", "FM Board: Approved the full amount. (9 Dec)"), ("Fact", "Dig permit DP-1187: Takes 15 working days.")])
+        self.assertIn('"k": "fact"', C.READ_REQUEST)
 
     def test_what_is_not_an_object_is_no_facts(self):
         for answer in ("", "I cannot help with that.", "[1, 2]", "{broken", '"text"', "{}{}"):
@@ -155,14 +170,34 @@ class ReadingTests(ConnectionsCase):
         self.assertLess(len(asked), C.MAX_TEXT + 200)
         self.assertEqual(self.kept_facts()["long.txt"]["facts"]["claims"], [])
 
+    def test_a_document_read_when_less_was_asked_keeps_its_facts_and_can_be_read_again(self):
+        self.documents()
+        C.read_new(self.alpha)
+        kept = self.kept_facts()
+        self.assertTrue(all(entry["read"] == C.READ_VERSION for entry in kept.values()))
+        del kept["phone note.txt"]["read"]                                                # as a version before this one wrote it
+        put(os.path.join(self.alpha, P.PF_FACTS), json.dumps({"version": 1, "items": kept}))
+        self.assertEqual(C.unread(self.alpha), ["phone note.txt"])
+        self.assertIn("Phone call with Mr. Greer", [it["title"] for it in C.items()])
+        self.assertEqual(C.read_new(self.alpha)[0], 1)
+        self.assertEqual(C.unread(self.alpha), [])
+
     def test_a_document_that_cannot_be_read_or_answered_is_said_and_tried_again_next_time(self):
         self.documents()
         self.model.answers["quote.txt"] = "Sorry, I can't."
         put(os.path.join(self.alpha, "empty.txt"), "  \n")
         done, failed, left = C.read_new(self.alpha)
-        self.assertEqual((done, failed, left), (4, [("01_Docs/quote.txt", "the answer could not be used")], 0))
+        self.assertEqual((done, failed, left), (4, [("01_Docs/quote.txt", "the answer was not the list of facts that was asked for")], 0))
         self.assertEqual(len(self.model.requests), 4)                       # the empty one cost nothing
         self.assertEqual(C.unread(self.alpha), ["01_Docs/quote.txt"])
+        self.assertEqual(C.FAILED, failed)                                  # kept for a screen to say
+        self.model.answers["quote.txt"] = ""
+        self.assertEqual(C.read_new(self.alpha)[1], [("01_Docs/quote.txt", "the service gave no answer")])
+        self.assertEqual(C.read_new(self.alpha, fresh=False)[1], C.FAILED[1:])
+        self.assertEqual(len(C.FAILED), 2)
+        self.model.answers["quote.txt"] = ANSWERS["quote.txt"]
+        C.read_new(self.alpha)
+        self.assertEqual(C.FAILED, [])                                      # a reading that takes everything in leaves nothing to say
 
     def test_a_stop_keeps_what_was_read(self):
         self.documents()
@@ -198,17 +233,35 @@ class TheRecordsOwnFactsTests(ConnectionsCase):
     def test_what_the_record_says_with_no_request(self):
         claims = C._record_claims(agent.projects._facts(self.alpha))
         self.assertEqual([c for c in claims if c["k"] == "state"],
-                         [{"k": "state", "of": "A-03", "as_of": "2026-11-05", "says": "CE to install dedicated circuit in closet 2B"},
-                          {"k": "state", "of": "A-05", "as_of": "2026-11-03", "says": "Contract award"},         # not its suspense, not the day the quote expires
-                          {"k": "state", "of": "A-07", "as_of": "2026-11-03", "says": "Deliver signed final SOW"}])
+                         [{"k": "state", "of": "A-03", "as_of": "2026-11-05", "says": "CE to install dedicated circuit in closet 2B", "who": "Mr. Greer", "by": "2026-11-13"},
+                          {"k": "state", "of": "A-05", "as_of": "2026-11-03", "says": "Contract award", "who": "Mr. Brandt", "by": "2026-12-18"},    # not its suspense, not the day the quote expires
+                          {"k": "state", "of": "A-07", "as_of": "2026-11-03", "says": "Deliver signed final SOW", "who": "Ms. Lindqvist", "by": "2026-11-20"}])
         self.assertEqual([c for c in claims if c["k"] == "amount"], [{"k": "amount", "of": "PRC-2026-0417", "v": 46750.0}])
         self.assertEqual(self.model.requests, [])
+
+    def test_every_line_of_the_record_is_a_fact_of_its_own(self):
+        plain = [c for c in C._record_claims(agent.projects._facts(self.alpha)) if c["k"] == "fact"]
+        self.assertEqual(plain, [{"k": "fact", "about": "Outage windows received", "says": "Best window 11-25 Jan 2027.", "on": "2026-11-24", "label": "Logged"},
+                                 {"k": "fact", "about": "Quote number", "says": "PRC-2026-0417", "on": "", "label": "Record"},      # the amount's row is an amount, not this
+                                 {"k": "fact", "about": "Site", "says": "Building 1220", "on": "", "label": "Record"}])
+        beta = make_project(self.kept, "Beta", text="---\nproject: {name}\n---\n\n## Action Tracker\n| Action ID | Action Owner | Task | Specific POC | Target/Suspense | Status |\n"
+                            "| --- | --- | --- | --- | --- | --- |\n| B-01 | WAITING ON EXTERNAL | Vendor to send the drawings | Ms. Vale | soon | Open |\n| B-02 | CLOSED | Old | | | Done |\n\n"
+                            "## Timeline & History\n| Date | Milestone / Event | Details |\n| --- | --- | --- |\n"
+                            + "".join(f"| 2026-11-{day:02d} | Event {day} | |\n" for day in range(1, 21))
+                            + "\n## Notes for Eustace\n| Note | Added |\n| --- | --- |\n| Use short sentences | 2026-12-01 |\n\n## Wide\n| A | B | C |\n| --- | --- | --- |\n| one | two | three |\n")
+        claims = C._record_claims(agent.projects._facts(beta))
+        self.assertEqual(claims[0], {"k": "fact", "about": "B-01", "says": "Vendor to send the drawings", "on": "", "who": "Ms. Vale", "by": "", "label": "Open action"})   # no day in its row: still a fact
+        logged = [c["about"] for c in claims if c.get("label") == "Logged"]
+        self.assertEqual(logged, [f"Event {day}" for day in range(20, 20 - C.MAX_LOGGED, -1)])           # the newest lines of the history
+        self.assertEqual(len(claims), 1 + C.MAX_LOGGED)                                                  # not the notes to Eustace, not a table of more than two columns
+        self.assertEqual(C.claim_lines({"claims": claims[:2]}), [("Open action", "B-01: Vendor to send the drawings: with Ms. Vale"), ("Logged", "Event 20 (20 Nov)")])
 
     def test_schedule_steps_say_who_is_needed_when(self):
         beta = make_project(self.kept, "Beta", text="---\nproject: {name}\n---\n\n## Schedule\n| Step | Name | Owner | Start | End | Done |\n| --- | --- | --- | --- | --- | --- |\n"
                             "| 1 | Survey | Tomas Greer | 2026-12-22 | 2026-12-23 | |\n| 2 | Done already | Tomas Greer | 2026-11-01 | 2026-11-02 | 2026-11-02 |\n| 3 | No owner | | 2026-12-22 | 2026-12-23 | |\n")
         self.assertEqual(C._record_claims(agent.projects._facts(beta)),
-                         [{"k": "need", "who": "Tomas Greer", "from": "2026-12-22", "to": "2026-12-23", "why": "step 1, Survey"}])
+                         [{"k": "need", "who": "Tomas Greer", "from": "2026-12-22", "to": "2026-12-23", "why": "step 1, Survey"},
+                          {"k": "fact", "about": "Step 3", "says": "No owner", "on": "2026-12-22", "by": "2026-12-23", "label": "Step"}])
 
 
 class LinkTests(ConnectionsCase):
@@ -310,7 +363,7 @@ class CommandTests(ConnectionsCase):
         result, lines = self.said("/connections read")
         self.assertIsNone(result)
         self.assertIn("Reading 4 documents of Alpha, one request each. ESC stops; what is read stays read.", lines)
-        self.assertIn("4 documents read. Their facts are kept in PROJECT.facts.json, beside the record.", " ".join(lines))
+        self.assertIn("4 documents read. Their facts are kept in PROJECT.facts.json, beside each record.", " ".join(lines))
         self.assertIn("1. Two different amounts for PRC-2026-0417", lines)
         self.assertIn("6. 2 items in the folder are not in the tracker", lines)
         _, lines = self.said("/connections 3")
@@ -329,13 +382,42 @@ class CommandTests(ConnectionsCase):
         result, lines = self.said("/connections")
         self.assertIn("Connections across your projects", lines[0])
         self.assertEqual(lines[1], "None found in the facts on record.")
-        self.assertIn("4 documents of Alpha not read yet: /project 1, then /connections read.", lines)
+        self.assertIn("4 documents of Alpha not read yet: /connections read all reads them, one request each.", lines)
         self.assertIn("This folder is in no project", self.said("/connections read")[1][0])
+        self.assertEqual(self.model.requests, [])
+
+    def test_read_all_reads_every_projects_new_documents_up_to_the_most(self):
+        beta = make_project(self.kept, "Beta", text=RECORD)
+        self.documents()
+        self.documents(beta)
+        result, lines = self.said("/connections read all")
+        self.assertIsNone(result)
+        self.assertIn("Reading 8 documents of 2 projects, one request each. ESC stops; what is read stays read.", lines)
+        self.assertIn("8 documents read.", " ".join(lines))
+        self.assertEqual((len(self.kept_facts()), len(self.kept_facts(beta)), len(self.model.requests)), (4, 4, 8))
+        self.assertIn("Nothing new to read: every document's facts are on record.", self.said("/connections read all")[1][0])
+        for name in ("quote.txt", "funding.txt"):
+            put(os.path.join(self.alpha, "01_Docs", name), "changed words")
+        put(os.path.join(beta, "phone note.txt"), "changed words")
+        C.MAX_READ, most = 2, C.MAX_READ
+        self.addCleanup(setattr, C, "MAX_READ", most)
+        _, lines = self.said("/connections read all")
+        self.assertIn("Reading 2 documents of 2 projects, one request each (1 more are left for the next time). ESC stops; what is read stays read.", " ".join(lines))
+        self.assertEqual(len(self.model.requests), 10)
+
+    def test_a_stop_while_reading_all_reads_no_further_project(self):
+        beta = make_project(self.kept, "Beta", text=RECORD)
+        self.documents()
+        self.documents(beta)
+        self.model.answers["funding.txt"] = KeyboardInterrupt()
+        _, lines = self.said("/connections read all")
+        self.assertIn("0 documents read.", " ".join(lines))
+        self.assertEqual(len(self.model.requests), 1)
 
     def test_slips_and_a_failing_service(self):
         os.chdir(self.alpha)
         self.assertIn("There is no connection 2", self.said("/connections 2")[1][0])
-        for line in ("/connections help", "/connections 1 2", "/connections task", "/connections read all"):
+        for line in ("/connections help", "/connections 1 2", "/connections task", "/connections read all now"):
             self.assertIn("/connections 3 task", " ".join(self.said(line)[1]), line)
         self.documents()
         self.model.create = lambda **kw: (_ for _ in ()).throw(RuntimeError("the service is down"))
@@ -355,6 +437,34 @@ class ForAScreenTests(CommandTests):
 
     test_the_list_says_what_waits_before_anything_is_spent = test_read_then_one_in_full_then_its_task = None
     test_outside_a_project_all_projects_and_where_to_read = test_slips_and_a_failing_service = None
+    test_read_all_reads_every_projects_new_documents_up_to_the_most = test_a_stop_while_reading_all_reads_no_further_project = None
+
+    def test_each_fact_is_an_item_of_its_own_and_a_link_names_the_facts_it_rests_on(self):
+        self.documents()
+        C.read_new(self.alpha)
+        found = C.items()
+        cards = C.facts(found)
+        self.assertEqual(len(cards), sum(len(it["claims"]) for it in found))
+        self.assertTrue(all(len(card["claims"]) == 1 and card["source"] in found and card["title"] == card["source"]["title"] for card in cards))
+        lines = [(card["title"], *C.claim_lines(card)[0]) for card in cards]
+        self.assertIn(("Phone call with Mr. Greer", "Not free", "Tomas Greer, 21 Dec to 1 Jan 2027: on leave"), lines)
+        self.assertIn(("the tracker", "Logged", "Outage windows received: Best window 11-25 Jan 2027. (24 Nov)"), lines)
+        self.assertIn(("the tracker", "Record", "Site: Building 1220"), lines)
+        at = {id(card["claims"][0]): C.claim_lines(card)[0][1] for card in cards}
+        rests = {link["title"]: sorted(at[id(c)] for c in link["claims"]) for link in C.links(found, TODAY)}
+        self.assertEqual(rests["Two different amounts for PRC-2026-0417"], ["$46,750.00 for PRC-2026-0417", "$48,750.00 for PRC-2026-0417", "$48,750.00 for Quote PRC-2026-0417"])
+        self.assertEqual(rests["Mr. Greer is not free when needed"], ["Mr. Greer, 14 Dec to 8 Jan 2027: the closet 2B circuit before the install", "Tomas Greer, 21 Dec to 1 Jan 2027: on leave"])
+        self.assertEqual(rests["No spare days for A-05"], ["A-05 by 18 Dec: the quote expires", "A-05 on 18 Dec: funds by 11 Dec, then 5 working days"])
+        self.assertEqual(len(rests["The tracker is behind on A-03"]), 2)
+        self.assertEqual(rests["2 items in the folder are not in the tracker"], ["A-03 on 3 Dec: needs a work request signed by the facility manager, then about 2 weeks", "Answer on closet 2B power status, 4 Dec"])
+        self.assertEqual(C.facts([self.item(1, "Read, and it claims nothing")]), [])
+        twice = {"k": "amount", "of": "Q-1", "v": 5.0}
+        self.assertEqual(len(C.facts([self.item(1, "Says it twice", twice, dict(twice), {"k": "amount", "of": "Q-1", "v": 6.0})])), 2)
+        self.assertTrue(all(C._NOTHING_RE.match(w) for w in ("None", "None open.", "N/A", "TBD", "none yet", " - ")))
+        self.assertFalse(any(C._NOTHING_RE.match(w) for w in ("None of the three quotes is valid", "Building 1220", "Unknown vendor from the first site walk")))
+        a, b = (self.item(1, "One email", {"k": "fact", "about": "Vendor", "says": "Prairie Ridge", "on": ""}), self.item(1, "One email", {"k": "fact", "about": "Permit", "says": "needs a locate", "on": ""}))
+        one = C.facts([{**a, "claims": a["claims"] + b["claims"]}])
+        self.assertEqual((C.nearness([a, b])[0][0], C.nearness(one)[0][0]), (20, 35))                    # one project; and one source on top
 
     def item(self, number, title, *claims, doc="a.txt"):
         return {"project": f"P{number}", "number": number, "folder": f"/p{number}", "doc": doc, "title": title, "date": "2026-12-01", "loose": False,
@@ -401,7 +511,7 @@ class ForAScreenTests(CommandTests):
         self.assertIn(("Due", "Answer on closet 2B power status, 4 Dec"), by_title["FW: Vendor Question"])
         tracker = by_title["the tracker"]
         self.assertIn(("Amount", "$46,750.00 for PRC-2026-0417"), tracker)
-        self.assertTrue(any(label == "Open action" and line.startswith("A-03 CE to install dedicated circuit in closet 2B (as of 5 Nov") for label, line in tracker), tracker)
+        self.assertTrue(any(label == "Open action" and line == "A-03 CE to install dedicated circuit in closet 2B: with Mr. Greer, due 13 Nov (last moved 5 Nov)" for label, line in tracker), tracker)
 
     def test_items_that_share_rare_words_are_near_and_one_project_a_little_nearer(self):
         fiber = self.item(1, "Fiber splice test results", {"k": "due", "of": "fiber splice report", "by": "2026-12-09"})
