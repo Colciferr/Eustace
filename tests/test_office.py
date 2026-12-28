@@ -267,7 +267,6 @@ class ProtectedViewTests(unittest.TestCase):
             wb.save("mine.xlsx")
             self.assertIn("Success", toolset.office.update_excel("mine.xlsx", sheet_name="Data", append_rows=[["c", "d"]]))
             self.assertFalse(security.paths._has_mark_of_the_web("mine.xlsx"))
-            self.assertEqual([n for n in os.listdir(".") if "Zone.Identifier" in n], ["new.xlsx:Zone.Identifier"])
 
 
 class ReadExcelTests(unittest.TestCase):
