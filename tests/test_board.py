@@ -253,6 +253,38 @@ class TodayTests(BoardCase):
         self.assertIsNone(agent.board.meetings_today())
 
 
+class AheadTests(BoardCase):
+    def test_the_coming_days_count_what_is_due_and_whose_it_is(self):
+        self.busy()
+        put(os.path.join(self.kept, "Charlie", "Charlie Tracker.xlsx"), "")     # not set up: nothing of it is counted
+        found = agent.board.ahead(DAY)
+        self.assertEqual((found["day"], len(found["days"]), found["days"][0]["date"], found["days"][-1]["date"]),
+                         (DAY, agent.board.AHEAD_DAYS, DAY, DAY + dt.timedelta(days=agent.board.AHEAD_DAYS - 1)))
+        due = {d["date"].day: (d["mine"], d["others"]) for d in found["days"] if d["mine"] or d["others"]}
+        self.assertEqual(due, {7: (1, 0), 10: (1, 0), 12: (0, 1)})    # A-02, A-03, step 3; the late ones and A-04 on the 30th are not in these days
+        self.assertEqual(len(found["plans"]), 1)
+        plan = found["plans"][0]
+        self.assertEqual((plan["number"], plan["name"]), (1, "Alpha"))
+        self.assertEqual([(s["n"], s["name"], s["start"], s["end"], s["done"], s["late"], s["state"]) for s in plan["steps"]],
+                         [("1", "Survey", "2026-11-01", "2026-11-10", True, 0, "done"), ("2", "Design", "2026-11-11", "2026-12-04", False, 3, "now"),
+                          ("3", "Install", "2026-12-05", "2026-12-12", False, 0, "now"), ("4", "Test", "2027-01-05", "2027-01-09", False, 0, "planned")])
+        json.dumps(found, default=str)
+
+    def test_an_action_and_the_step_for_the_same_work_count_once(self):
+        make_project(self.kept, "Alpha", text="---\nproject: {name}\n---\n\n## Action Tracker\n| ID | Task | Action Owner | POC | Suspense | Status | Opened |\n"
+                     "| --- | --- | --- | --- | --- | --- | --- |\n| A-01 | Install | Me | | 2026-12-12 | Open | 2026-12-01 |\n\n"
+                     "## Schedule\n| Step | Name | Owner | Start | End | Done |\n| --- | --- | --- | --- | --- | --- |\n| 1 | install | Vendor | 2026-12-05 | 2026-12-12 | No |\n"
+                     "| 2 | Hand over | Vendor | | 2026-12-12 | No |\n")
+        found = agent.board.ahead(DAY)
+        self.assertEqual([(d["mine"], d["others"]) for d in found["days"] if d["date"].day == 12], [(1, 1)])
+        self.assertEqual([(s["start"], s["end"]) for s in found["plans"][0]["steps"]], [("2026-12-05", "2026-12-12"), ("2026-12-12", "2026-12-12")])
+
+    def test_with_no_projects_the_days_are_there_and_empty(self):
+        keep_in()
+        found = agent.board.ahead(DAY, days=3)
+        self.assertEqual(([(d["mine"], d["others"]) for d in found["days"]], found["plans"]), ([(0, 0)] * 3, []))
+
+
 class BoardTests(BoardCase):
     def test_a_row_per_project_in_the_order_project_numbers_them(self):
         alpha = self.busy()
