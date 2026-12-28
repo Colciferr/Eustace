@@ -810,7 +810,8 @@ def projects_folder_refusal(folder: str) -> str:
 
 def projects_ask() -> bool:
     """Whether the user switched unasked work in the projects folder off (config.json "projects_ask")."""
-    return core.config._read_config().get(PROJECTS_ASK_KEY) is True
+    # anything but a plain false counts as on: "true" typed as text by hand must not switch the asking off
+    return core.config._read_config().get(PROJECTS_ASK_KEY, False) is not False
 
 
 def projects_free_off() -> str:
@@ -932,6 +933,8 @@ def _permission(kind: str, title: str, detail: str = "", diff: str = "", target:
     tool_name = getattr(handler, "current_tool", "") or ""
     if kind == "write" and target and _is_instruction_file(target):
         kind = "write_instructions"
+    if many and not careful:
+        careful = "it saves several files at once, into a folder"   # the folder's name is not a file's: Emails.pdf is no document
     verdict, reason = decide(kind, tool_name, target, command, bool(careful))
     if verdict == "allow":
         handler.last_decision = reason

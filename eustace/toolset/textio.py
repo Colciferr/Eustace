@@ -77,6 +77,18 @@ def _open_text_lenient(path: str):
     return open(path, "r", encoding=enc, errors="replace")
 
 
+_FORMULA_CELL = re.compile(r'(?:^|[,;\t])\s*"?\s*[=+@]', re.MULTILINE)
+
+
+def _formula_cells(target: str, text: str) -> str:
+    """Why a save of this table file is asked about in the projects folder too, or "": a cell of a .csv or .tsv
+    that starts with =, + or @ is a formula to Excel when the file is opened there, as one set through
+    update_excel is."""
+    if os.path.basename(target).rstrip(" .").lower().endswith((".csv", ".tsv")) and _FORMULA_CELL.search(text):
+        return "it has cells that start with =, + or @, which Excel reads as formulas when the file opens"
+    return ""
+
+
 @toolset.registry.tool(
     "Writing file",
     path="Relative or absolute path to the file to create/overwrite.",
@@ -106,7 +118,7 @@ def write_file(path: str, content: str) -> str:
             detail += "\n  [bold yellow]The existing file is not UTF-8 text; all of it will be replaced.[/bold yellow]"
         diff_str = security.paths.build_unified_diff(old_text.replace("\r\n", "\n"), body, target)
 
-        err = security.paths._approve_and_recheck(target, action, detail, diff_str)
+        err = security.paths._approve_and_recheck(target, action, detail, diff_str, careful=_formula_cells(target, body))
         if err:
             return err
         if (_read_bytes_or_none(target) if os.path.isfile(target) else None) != before:
@@ -215,7 +227,7 @@ def edit_file(path: str, old_text: str = "", new_text: str = "", edits: list[dic
         diff_str = security.paths.build_unified_diff(original_norm, updated.replace("\r\n", "\n"), target)
         title = f"Edit file: {target}" + (f" ({len(pairs)} edits)" if len(pairs) > 1 else "")
 
-        err = security.paths._approve_and_recheck(target, title, diff=diff_str)
+        err = security.paths._approve_and_recheck(target, title, diff=diff_str, careful=_formula_cells(target, updated))
         if err:
             return err
         # The approved diff must describe the bytes actually on disk; re-read and compare before writing.
