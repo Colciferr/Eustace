@@ -1,6 +1,7 @@
 """2.22.0: charts. One tool takes a chart's type, labels and numbers, and Eustace draws it: in the side panel when
 it fits there comfortably, else in the conversation. The same description put in an Excel or PowerPoint file
 becomes one of that program's own charts."""
+import datetime
 import json
 import os
 import random
@@ -156,13 +157,18 @@ class SpecTests(unittest.TestCase):
             many = 1 if kind in ("share", "column") else rng.randint(1, toolset.charts.MAX_CHART_PARTS if kind == "stacked" else toolset.charts.MAX_CHART_SERIES)
             fields = dict(type=kind, title=rng.choice(words) or "t", unit=rng.choice(["", "", "$", "%", "hours", "GB"]), note=rng.choice(["", "Source: the quote"]),
                           series=[{"name": f"{s} {rng.choice(words)}", "values": [number(kind) for _ in range(count)]} for s in range(many)])
-            if kind == "scatter":
+            if kind == "gantt":
+                days = [(rng.randint(0, rng.choice([3, 40, 400, 4000])), rng.choice([0, 0, 1, 9, 200])) for _ in range(count)]
+                at = lambda n: (datetime.date(2026, 1, 1) + datetime.timedelta(days=n)).isoformat()
+                fields = dict(type=kind, title=fields["title"], note=fields["note"], labels=[f"{rng.choice(words)} {i}" for i in range(count)],
+                              start=[at(a) for a, _ in days], end=[None if rng.random() < 0.1 else at(a + b) for a, b in days])
+            elif kind == "scatter":
                 fields["labels"] = [rng.choice(sizes) * rng.choice([1, -1]) for _ in range(count)]
             elif kind != "spark" and not (kind in ("line", "column") and rng.random() < 0.3):
                 fields["labels"] = [f"{rng.choice(words)} {i}" for i in range(count)]
             made, problem = toolset.charts.chart_spec(**fields)
             if made is None:
-                self.assertRegex(problem, r"no (numbers|points) to draw|add up to nothing", fields)
+                self.assertRegex(problem, r"no (numbers|points) to draw|add up to nothing|takes 200 steps at most", fields)
                 continue
             self.assertEqual(toolset.charts.chart_spec(**json.loads(json.dumps(toolset.charts._chart_call(made))))[0], made)
             for width in (toolset.charts.CHART_MIN_WIDTH, toolset.charts.CHART_PANEL_WIDTH, rng.randint(toolset.charts.CHART_MIN_WIDTH, 90), toolset.charts.MAX_CHART_WIDTH):
@@ -302,6 +308,133 @@ class DrawingTests(unittest.TestCase):
         self.assertIn("$1.2M", drawn(dict(type="bar", title="t", labels=["a", "b"], values=[1234567, 2345678], unit="$"), 28))
 
 
+SCHEDULE = dict(type="gantt", title="Bldg 1220 cabling schedule", labels=["Site survey", "Quote and funding", "Award", "Install closet 2B"],
+                start=["2026-09-14", "2026-10-19", "2026-12-09", "2027-01-25"], end=["2026-09-22", "2026-11-17", None, "2027-02-12"])
+
+
+class GanttTests(Base):
+    """A schedule is a chart like any other: one call with the steps and their dates, in the window or in a file."""
+
+    def test_the_steps_and_their_dates_are_all_it_takes(self):
+        made = spec(**SCHEDULE)
+        self.assertEqual((made["start"][2], made["end"][2]), ("2026-12-09", "2026-12-09"))   # no end: a milestone, one day
+        self.assertEqual(made["series"], [{"name": "Days", "values": [9.0, 30.0, 1.0, 19.0]}])   # both days counted
+        for said in ("Gantt", "gantt chart", "timeline", "schedule"):
+            self.assertEqual(spec(**dict(SCHEDULE, type=said))["type"], "gantt", said)
+        # dates as people write them, and all of them sent as one text
+        loose = spec(**dict(SCHEDULE, start="14 Sep 2026, 10/19/2026, 9 December 2026, 2027-01-25", end=["22 Sep 2026", "17-Nov-26", "", "20270212"]))
+        self.assertEqual((loose["start"], loose["end"]), (made["start"], made["end"]))
+        self.assertEqual(toolset.charts.chart_spec(**json.loads(json.dumps(toolset.charts._chart_call(made))))[0], made)
+
+    def test_what_is_wrong_with_a_schedule_is_said_so_the_model_can_correct_it(self):
+        for change, said in ((dict(start=SCHEDULE["start"][:3]), "start must be a list of 4 dates"),
+                             (dict(end=["2026-01-01"] * 4), "step 1 (Site survey) ends on 2026-01-01 before it starts on 2026-09-14"),
+                             (dict(values=[1, 2, 3, 4]), "takes dates, not numbers"),
+                             (dict(start=["soon"] + SCHEDULE["start"][1:]), "start: item 1 ('soon') is not a date"),
+                             (dict(start=[None] + SCHEDULE["start"][1:]), "start: item 1 (Site survey) has no date"),
+                             (dict(start=[20260914] + SCHEDULE["start"][1:]), "is not a date"),
+                             (dict(labels=[]), "needs labels (the steps)"),
+                             (dict(start=None), "start must be a list of 4 dates"),
+                             (dict(start=["1026-09-14"] + SCHEDULE["start"][1:]), "Check the years"),
+                             (dict(labels=["s"] * 201, start=["2026-01-01"] * 201, end=None), "200 steps at most")):
+            made, problem = toolset.charts.chart_spec(**dict(SCHEDULE, **change))
+            self.assertIsNone(made, change)
+            self.assertIn(said, problem)
+            self.assertTrue(problem.startswith("Error: "), problem)
+        made, problem = toolset.charts.chart_spec(**dict(QUOTE, start=["2026-01-01"] * 4))
+        self.assertIn("start and end are the dates of a gantt chart", problem)
+
+    def test_each_bar_starts_and_ends_where_its_step_does(self):
+        rows, tight, left_out = toolset.charts.chart_rows(spec(**SCHEDULE), 76)
+        self.assertFalse(tight or left_out)
+        drawn = toolset.charts.chart_text(rows).split("\n")
+        bars = [(line.index("█"), line.rindex("█")) for line in drawn[:4]]
+        self.assertEqual(bars[0][0], min(start for start, _ in bars))               # the first step starts the line
+        self.assertEqual(bars[3][1], max(end for _, end in bars))                   # the last one ends it
+        self.assertEqual(bars, sorted(bars))
+        self.assertGreater(bars[1][1] - bars[1][0], bars[0][1] - bars[0][0])        # thirty days are longer than nine
+        self.assertEqual(bars[2][0], bars[2][1])                                    # a milestone is one cell
+        self.assertIn("14 Sep to 22 Sep 2026", drawn[0])                            # each step's dates in words: nothing is read off the line
+        self.assertTrue(drawn[2].rstrip().endswith("9 Dec 2026"))
+        self.assertIn("25 Jan to 12 Feb 2027", drawn[3])
+        self.assertEqual(drawn[4].split()[:3] + drawn[4].split()[-3:], ["14", "Sep", "2026", "12", "Feb", "2027"])
+        self.assertLessEqual(set("".join(drawn)), CLASSIC)
+        same_year = toolset.charts.chart_text(toolset.charts.chart_rows(spec(**dict(SCHEDULE, labels=["a", "b"], start=["2027-01-04", "2027-01-11"], end=["2027-01-08", "2027-03-01"])), 76)[0])
+        self.assertIn("4 Jan to 8 Jan", same_year)
+        self.assertNotIn("8 Jan 2027", same_year)                                   # the year is said once, on the line under the bars
+
+    def test_a_narrow_one_keeps_its_bars_and_more_steps_than_fit_are_counted(self):
+        rows, tight, _ = toolset.charts.chart_rows(spec(**SCHEDULE), toolset.charts.CHART_PANEL_WIDTH)
+        self.assertTrue(tight)   # so it is drawn in the conversation, never squeezed into the side panel
+        self.assertEqual(sum("█" in "".join(text for _, text in row) for row in rows), 4)
+        many = spec(type="gantt", title="t", labels=[f"s{i}" for i in range(45)], start=["2026-01-01"] * 45, end=["2026-01-09"] * 45)
+        rows, _, left_out = toolset.charts.chart_rows(many, 76)
+        self.assertEqual(left_out, ["the first 30 of 45 steps are drawn"])
+        self.assertEqual(len(rows), 31)
+
+    def test_the_tool_draws_it_and_asks_nothing(self):
+        approval = RecordingApproval(default=False)
+        with sandbox(approval=approval):
+            self.assertTrue(toolset.charts.chart(**SCHEDULE).startswith(toolset.charts.CHART_SHOWN))
+            self.assertIn("Quote and funding", output())
+            self.assertEqual(approval.calls, [])
+        schema = next(t["function"] for t in toolset.registry.TOOLS if t["function"]["name"] == "chart")
+        self.assertIn("gantt", schema["parameters"]["properties"]["type"]["description"])
+        self.assertIn("never a script", schema["description"])
+        self.assertIsNone(agent.calls._parse_tool_args("chart", json.dumps(SCHEDULE))[1])   # a null end passes the argument check
+        self.assertIn("charts", agent.groups.groups_for_text("make me a gantt of the install") if hasattr(agent.groups, "groups_for_text") else ["charts"])
+
+    def test_in_a_workbook_it_is_excels_own_chart_over_real_dates(self):
+        import openpyxl
+        approval = RecordingApproval(default=True)
+        with sandbox(approval=approval):
+            said = toolset.office.update_excel("Alpha_Gantt.xlsx", chart=SCHEDULE)
+            self.assertIn("chart added: data in A1:D5, chart at F1", said)
+            self.assertIn("| Site survey | 2026-09-14 | 9.0 | 2026-09-22 |", approval.calls[0][1])   # what is approved is what is written
+            ws = openpyxl.load_workbook("Alpha_Gantt.xlsx").active
+            self.assertEqual([c.value for c in ws[1]], ["Step", "Start", "Days", "End"])
+            self.assertEqual([c.value for c in ws[4]], ["Award", datetime.datetime(2026, 12, 9), "=D4-B4+1", datetime.datetime(2026, 12, 9)])
+            self.assertGreaterEqual(ws.column_dimensions["B"].width, 13)   # a date in a narrow column shows as ###
+            drawing, = ws._charts
+            self.assertEqual((type(drawing).__name__, drawing.type, drawing.grouping, drawing.overlap), ("BarChart", "bar", "stacked", 100))
+            start, days = drawing.series
+            self.assertTrue(start.graphicalProperties.noFill)                                # the stretch before a step is not drawn
+            self.assertEqual(days.graphicalProperties.solidFill.srgbClr, "338CED")
+            first = (datetime.date(2026, 9, 14) - datetime.date(1899, 12, 30)).days
+            self.assertEqual((drawing.y_axis.scaling.min, drawing.y_axis.scaling.max), (first, first + 152))   # the line of days starts with the first step
+            self.assertEqual(drawing.y_axis.numFmt.formatCode, "d mmm")
+            self.assertEqual(drawing.x_axis.scaling.orientation, "maxMin")                   # the first step at the top
+            self.assertIn("chart: step 3", toolset.office.update_excel("bad.xlsx", chart=dict(SCHEDULE, end=["2026-09-22", "2026-11-17", "2026-12-01", None])))
+            self.assertFalse(os.path.exists("bad.xlsx"))
+
+    def test_on_a_slide_it_is_powerpoints_own_chart_and_reads_back_in_dates(self):
+        from pptx import Presentation
+        from pptx.enum.chart import XL_CHART_TYPE as XL
+        from pptx.enum.dml import MSO_FILL
+        with sandbox(approval=RecordingApproval(default=True)):
+            self.assertTrue(toolset.slides.write_pptx("deck.pptx", [{"title": "Schedule", "chart": SCHEDULE}]).startswith("Success"))
+            drawing = next(s.chart for s in Presentation("deck.pptx").slides[0].shapes if s.has_chart)
+            self.assertEqual(drawing.chart_type, XL.BAR_STACKED)
+            start, days = drawing.plots[0].series
+            self.assertEqual(start.format.fill.type, MSO_FILL.BACKGROUND)
+            self.assertEqual(str(days.format.fill.fore_color.rgb), "338CED")
+            self.assertEqual(list(days.values), [9, 30, 1, 19])
+            first = (datetime.date(2026, 9, 14) - datetime.date(1899, 12, 30)).days
+            self.assertEqual((drawing.value_axis.minimum_scale, drawing.value_axis.maximum_scale), (first, first + 152))
+            self.assertEqual(drawing.value_axis.tick_labels.number_format, "d mmm")
+            self.assertFalse(drawing.has_legend)
+            outline = toolset.files.read_file("deck.pptx")
+            self.assertIn("     | Start | End\n    Site survey | 2026-09-14 | 2026-09-22\n", outline)
+            self.assertIn("Award | 2026-12-09 | 2026-12-09", outline)
+            self.assertIn("slide 1 chart: step 1", toolset.slides.write_pptx("bad.pptx", [{"chart": dict(SCHEDULE, end=["2026-01-01"] * 4)}]))
+
+    def test_the_project_skill_sends_a_gantt_to_the_tools_not_to_a_script(self):
+        with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "skills", "project-management", "SKILL.md"), encoding="utf-8") as f:
+            said = f.read()
+        self.assertIn("`type` is `gantt`", said)
+        self.assertIn("Never write a script or run a command to draw one", said)
+
+
 class Wide:
     rows, columns = 44, 130
 
@@ -405,7 +538,7 @@ class ToolTests(Base):
         for kind in toolset.charts.CHART_TYPES:
             self.assertIn(kind, described["parameters"]["properties"]["type"]["description"])
         self.assertEqual(described["parameters"]["required"], ["type", "title"])
-        self.assertLess(agent.cost._tools_tokens([t for t in toolset.registry.TOOLS if t["function"]["name"] == "chart"]), 500)
+        self.assertLess(agent.cost._tools_tokens([t for t in toolset.registry.TOOLS if t["function"]["name"] == "chart"]), 575)   # 480 before the schedule's start and end joined it
         self.assertEqual(toolset.charts.CHART_PANEL_WIDTH, tv.SIDE_PANEL_WIDTH - 2)
         self.assertLessEqual(toolset.charts.MAX_CHART_SERIES, len(toolset.charts._CHART_FILLS))
 

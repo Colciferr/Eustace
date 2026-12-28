@@ -428,6 +428,20 @@ def _choose_folder(title: str) -> str | None:
         return None
 
 
+PROJECTS_FREE = "saves documents, reads files and runs commands that only look things up, without asking first"
+
+
+def _projects_free_line(folder: str) -> str:
+    """One sentence on whether work in this projects folder goes ahead without being asked about."""
+    why = security.permissions.projects_folder_refusal(folder)
+    if why:
+        return f"Eustace asks before each change there as anywhere else, because the folder {why}."
+    off = security.permissions.projects_free_off()
+    if off:
+        return f"Eustace asks before each change there as anywhere else, because {off}."
+    return f"While you work in it, Eustace {PROJECTS_FREE}. /permissions says more."
+
+
 def _project_folders(arg: str) -> None:
     """/project folder: lists, adds to or takes from the folders the user's projects are kept in. /project folder
     choose shows Windows' folder box to point at one (the window's "Choose your projects folder" button)."""
@@ -466,12 +480,15 @@ def _project_folders(arg: str) -> None:
         security.paths.log_event("projects_folder_added", folder=target)
         found = [p for p in agent.projects.find_projects()[0] if agent.projects._same(p["kept_in"], target)]
         core.term.console.print(f"  [dim cyan]✓ Projects are kept in {shown}.[/dim cyan] [dim]{len(found)} found there. /project lists them.[/dim]")
+        core.term.console.print(f"  [dim]{escape(_projects_free_line(target))}[/dim]")
         return
     if not kept:
         core.term.console.print("  [dim]No folder of projects is set yet. /project folder <folder> names the folder your project folders are in.[/dim]")
     for n, folder in enumerate(kept, start=1):
         core.term.console.print(f"  [bold]{n}.[/bold] {escape(security.paths._visible_controls(folder))}"
                                 + ("" if os.path.isdir(folder) else "  [yellow](not found on this PC right now)[/yellow]"))
+        if os.path.isdir(folder):
+            core.term.console.print(f"     [dim]{escape(_projects_free_line(folder))}[/dim]")
 
 
 def _old_records(here: str) -> list[str]:
@@ -2127,12 +2144,27 @@ def _cmd_permissions(state: dict, arg: str) -> None:
             core.term.console.print("  [dim]They begin with:[/dim] " + ", ".join(
                 f"{escape(security.paths._visible_controls(w[:30]))} ({n})" for w, n in first_words[:12]))
         return
+    if word.lower() == "projects" and rest.strip().lower() in ("", "on", "off"):
+        # "on" is the unasked work being on, which is the key being off
+        ask = {"on": False, "off": True}.get(rest.strip().lower(), not security.permissions.projects_ask())
+        core.config._update_config(**{security.permissions.PROJECTS_ASK_KEY: ask})
+        security.paths.log_event("projects_ask", ask=ask)
+        core.term.console.print("  [dim cyan]✓ Eustace asks before each change in your projects folder, as it does anywhere else.[/dim cyan]" if ask
+                                else f"  [dim cyan]✓ While you work in your projects folder, Eustace {PROJECTS_FREE}.[/dim cyan]")
+        return
     if word:
-        core.term.console.print("[dim yellow]Usage: /permissions, /permissions remove <number>, or /permissions replay[/dim yellow]")
+        core.term.console.print("[dim yellow]Usage: /permissions, /permissions remove <number>, /permissions projects [on|off], or /permissions replay[/dim yellow]")
         return
     switch = ("  [red](auto mode unavailable: running as Administrator)[/red]" if security.permissions.ELEVATED
               else "  [dim](Shift+Tab or /auto to switch)[/dim]")
     core.term.console.print(f"  [dim]Mode:[/dim] {'[bold yellow]auto[/bold yellow]' if security.permissions.PERMISSION_MODE == 'auto' else 'default'}{switch}")
+    for folder in agent.projects.projects_folders():
+        core.term.console.print(f"  [dim]Projects folder[/dim] {escape(security.paths._visible_controls(folder))}[dim]: {escape(_projects_free_line(folder))}[/dim]")
+    if agent.projects.projects_folders() and not security.permissions.projects_free_off():
+        core.term.console.print("  [dim]There it still asks before a command that changes anything, a file that runs, an instruction file, a formula in "
+                                "a workbook, a note it keeps for later conversations, Outlook, the clipboard and the web, and before any "
+                                "command once the conversation holds text from outside. "
+                                "/permissions projects off makes it ask about everything again.[/dim]")
     session = sorted(getattr(security.paths.APPROVAL_HANDLER, "approved_tools", ()))
     if session:
         core.term.console.print("  [dim]Allowed for this session (until Eustace closes, /new, or /resume):[/dim] "

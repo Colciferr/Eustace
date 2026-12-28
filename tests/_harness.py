@@ -156,7 +156,7 @@ def sandbox(client=None, approval=None):
              "_install_star_font", "_read_console_font", "_set_console_font", "BUILTIN_SKILLS_DIRS",
              "_ensure_star_font", "_console_lacks_star_font", "_check_start_command", "_read_console_title",
              "_set_console_title", "_event_log_wanted", "POLICY", "_on_network_drive", "BUSY_WAITS_SECONDS",
-             "DEV_BUSY_WAITS_SECONDS", "_index_releases")
+             "DEV_BUSY_WAITS_SECONDS", "_index_releases", "_settings_places")
     saved = {n: getattr(owner(n), n) for n in names}
     cwd = os.getcwd()
     core.term.console = core.term.Console(file=io.StringIO(), width=120)  # keep test logs readable; inspect via core.term.console.file
@@ -177,6 +177,7 @@ def sandbox(client=None, approval=None):
     security.paths._event_log_wanted = lambda: False  # the PC's own Application log is not the tests' to write to
     core.policy.POLICY = {"hosts": [], **{field: False for field in core.policy._POLICY_SWITCHES.values()}}  # no policy, whatever this PC has
     security.paths._on_network_drive = lambda path: False  # temp folders on a CI runner can sit on a mapped drive
+    security.permissions._settings_places = lambda: []  # the temp folder the tests work in is under AppData on Windows (test_projects_free has the real one)
     security.permissions._UNTRUSTED["sources"] = []
     security.paths._AUDIT_STATE.update(warned=False, event_log=None)
     security.permissions.ELEVATED = False  # CI runners are often elevated; tests opt in to the elevated behavior explicitly

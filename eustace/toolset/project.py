@@ -740,7 +740,10 @@ def update_project(path: str, changes: list[dict] | None = None, tracker: str = 
         if book:
             diffs += [security.paths.build_unified_diff(toolset.tracker._xl_sheet_text(old[title][0]), toolset.tracker._xl_sheet_text(book[1][title][0]), f"{name} [{title}]") for title in book_changes]
         action = f"{'Update' if before is not None else 'Create'} project record{' and tracker' if book else ''}: {target}"
-        err = security.paths._approve_and_recheck(target, action, "[cyan]" + escape(security.paths._visible_controls("\n".join(detail))) + "[/cyan]", "\n".join(d for d in diffs if d))
+        # a note is read into every later conversation held in the project: the user sees each one before it is kept
+        noting = any(toolset.tracker._xl_norm(line[2:].partition(": ")[0]) == toolset.tracker._xl_norm(PF_NOTES) for line in made)
+        err = security.paths._approve_and_recheck(target, action, "[cyan]" + escape(security.paths._visible_controls("\n".join(detail))) + "[/cyan]", "\n".join(d for d in diffs if d),
+                                                  careful="it adds or changes a note that Eustace reads in later conversations" if noting else "")
         if not err and book and elsewhere and not security.permissions._permission(
                 "write", f"Update tracker workbook: {book_target}",
                 "[cyan]" + escape(security.paths._visible_controls(f"The record is in {folder}; its tracker is in another folder.")) + "[/cyan]",

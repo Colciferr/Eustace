@@ -57,7 +57,7 @@ TOOL_GROUPS: dict[str, dict] = {
     # refuse bars drawn in characters and send the model here, so the tool has to be there to call.
     "charts": {
         "tools": ("chart",),
-        "words": (r"charts?|graphs?|plots?|pie|visuali[sz]\w+|trends?|break ?downs?|compar(e|es|ed|ing|isons?)|versus|vs|"
+        "words": (r"charts?|graphs?|plots?|pie|gantt|timelines?|visuali[sz]\w+|trends?|break ?downs?|compar(e|es|ed|ing|isons?)|versus|vs|"
                   r"costs?|spend(ing)?|totals?|percent(ages?)?|how (many|much)|stat(s|istics)|metrics|over time|"
                   r"per (day|week|month|quarter|year)",),
         "after": ("project_status", "scratchpad"),
@@ -93,7 +93,7 @@ def load_tools(group: str) -> str:
     outlook_rules (Outlook mail rules and color categories: manage_outlook_rules, manage_outlook_categories);
     projects (a project's record and tracker spreadsheets: project_status, update_project, insert_tracker_row,
     update_tracker_row); scratchpad (notes the user reads beside the conversation during long work); charts (draw
-    a bar, share, line or scatter chart for the user when numbers read better as a picture: chart). Load only
+    a bar, share, line, scatter or gantt chart for the user when numbers read better as a picture: chart). Load only
     what the request needs."""
     asked = _group_names(group)
     unknown = [g for g in asked if g not in TOOL_GROUPS]

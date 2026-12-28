@@ -296,7 +296,7 @@
           },
           "chart": {
             "type": "object",
-            "description": "Optional chart to add: its numbers are written under the sheet's rows and one of Excel's own charts is placed beside them. type (bar, stacked, pie, column, line or scatter), title, labels, and values for one series or series ([{name, values}]) for several.",
+            "description": "Optional chart to add: its numbers are written under the sheet's rows and one of Excel's own charts is placed beside them. type (bar, stacked, pie, column, line or scatter), title, labels, and values for one series or series ([{name, values}]) for several. For a Gantt chart: type gantt, labels (the steps), and start and end (a date like 2027-01-11 for each step).",
             "properties": {
               "type": {
                 "type": "string"
@@ -335,6 +335,18 @@
               },
               "unit": {
                 "type": "string"
+              },
+              "start": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "end": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
               }
             },
             "required": [
@@ -570,7 +582,7 @@
                 },
                 "chart": {
                   "type": "object",
-                  "description": "One of PowerPoint's own charts, in place of a table. type (bar, stacked, pie, column, line or scatter), title, labels, and values for one series or series ([{name, values}]) for several.",
+                  "description": "One of PowerPoint's own charts, in place of a table. type (bar, stacked, pie, column, line or scatter), title, labels, and values for one series or series ([{name, values}]) for several. For a Gantt chart: type gantt, labels (the steps), and start and end (a date like 2027-01-11 for each step).",
                   "properties": {
                     "type": {
                       "type": "string"
@@ -609,6 +621,18 @@
                     },
                     "unit": {
                       "type": "string"
+                    },
+                    "start": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "end": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
                     }
                   },
                   "required": [
@@ -1100,13 +1124,13 @@
     "type": "function",
     "function": {
       "name": "chart",
-      "description": "Draw a chart for the user from numbers you already have. Send the data only: Eustace lays it out and puts a small chart in the side panel and a larger one in the conversation. Use one when the shape of the numbers is the point: which amounts are larger, what a total is made of, how something moved over time, how two measures relate. One or two numbers read better in a sentence, and figures to look up one by one in a table. The user sees the chart with its numbers, so your reply says what it shows without listing them again. A chart with the title of one already in the side panel replaces it. For a chart inside an Excel or PowerPoint file, give the same fields to update_excel or write_pptx. Needs no approval.",
+      "description": "Draw a chart for the user from numbers you already have. Send the data only: Eustace lays it out and puts a small chart in the side panel and a larger one in the conversation. Use one when the shape of the numbers is the point: which amounts are larger, what a total is made of, how something moved over time, how two measures relate. One or two numbers read better in a sentence, and figures to look up one by one in a table. The user sees the chart with its numbers, so your reply says what it shows without listing them again. A chart with the title of one already in the side panel replaces it. For a chart inside an Excel or PowerPoint file, give the same fields to update_excel or write_pptx, never a script. Needs no approval.",
       "parameters": {
         "type": "object",
         "properties": {
           "type": {
             "type": "string",
-            "description": "bar (compare amounts), stacked (what several totals are made of), share (the parts of one whole, as a pie would show), column or line (change over time), spark (one-row trends), scatter (how two measures relate)."
+            "description": "bar (compare amounts), stacked (what several totals are made of), share (the parts of one whole, as a pie would show), column or line (change over time), spark (one-row trends), scatter (how two measures relate), gantt (a schedule: a bar per step, from start and end)."
           },
           "title": {
             "type": "string",
@@ -1155,6 +1179,20 @@
           "note": {
             "type": "string",
             "description": "A one-line caveat or source, shown under the chart."
+          },
+          "start": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "gantt only: each step's first day, like 2027-01-11."
+          },
+          "end": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "gantt only: each step's last day; null for a milestone."
           }
         },
         "required": [
@@ -1273,7 +1311,7 @@
     "type": "function",
     "function": {
       "name": "load_tools",
-      "description": "Load a group of tools that is not in your tool list yet. You can call them from your next reply on. Groups: documents (create or change Word, Excel and PowerPoint files: write_docx, fill_docx_template, update_excel, write_pptx, edit_pptx); outlook (the inbox, the calendar, draft emails, emails to PDF: list_inbox, open_email, create_draft_email, emails_to_pdf, print_email_to_pdf, list_calendars, get_calendar); outlook_rules (Outlook mail rules and color categories: manage_outlook_rules, manage_outlook_categories); projects (a project's record and tracker spreadsheets: project_status, update_project, insert_tracker_row, update_tracker_row); scratchpad (notes the user reads beside the conversation during long work); charts (draw a bar, share, line or scatter chart for the user when numbers read better as a picture: chart). Load only what the request needs.",
+      "description": "Load a group of tools that is not in your tool list yet. You can call them from your next reply on. Groups: documents (create or change Word, Excel and PowerPoint files: write_docx, fill_docx_template, update_excel, write_pptx, edit_pptx); outlook (the inbox, the calendar, draft emails, emails to PDF: list_inbox, open_email, create_draft_email, emails_to_pdf, print_email_to_pdf, list_calendars, get_calendar); outlook_rules (Outlook mail rules and color categories: manage_outlook_rules, manage_outlook_categories); projects (a project's record and tracker spreadsheets: project_status, update_project, insert_tracker_row, update_tracker_row); scratchpad (notes the user reads beside the conversation during long work); charts (draw a bar, share, line, scatter or gantt chart for the user when numbers read better as a picture: chart). Load only what the request needs.",
       "parameters": {
         "type": "object",
         "properties": {

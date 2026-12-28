@@ -320,10 +320,11 @@ def _guard_write(path: str, ext: tuple[str, ...] = ()) -> tuple[str | None, str 
     return target, None
 
 
-def _approve_and_recheck(target: str, title: str, detail: str = "", diff: str = "", writing: bool = True) -> str | None:
+def _approve_and_recheck(target: str, title: str, detail: str = "", diff: str = "", writing: bool = True, careful: str = "") -> str | None:
     """Asks for permission, then re-validates the target right before the caller acts on it. A write is
-    checkpointed for /undo once it is cleared. Returns None to go ahead or the message to hand back to the model."""
-    if not security.permissions._permission("write" if writing else "open_file", title, detail, diff, target=target):
+    checkpointed for /undo once it is cleared. Returns None to go ahead or the message to hand back to the model.
+    careful: why this save is asked about in the projects folder too (security.permissions._permission)."""
+    if not security.permissions._permission("write" if writing else "open_file", title, detail, diff, target=target, careful=careful):
         return "Operation aborted: User did NOT approve this action."
     err = _recheck_after_approval(target, writing)
     if err is None and writing:
