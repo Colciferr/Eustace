@@ -357,6 +357,82 @@ SCHEDULE = dict(type="gantt", title="Bldg 1220 cabling schedule", labels=["Site 
                 start=["2026-09-14", "2026-10-19", "2026-12-09", "2027-01-25"], end=["2026-09-22", "2026-11-17", None, "2027-02-12"])
 
 
+class HonestDrawingTests(unittest.TestCase):
+    """What a careful reader would be misled by: found by drawing thousands of charts and comparing each with its numbers."""
+
+    def bar_cells(self, text, label):
+        row = next(line for line in text.split("\n") if line.startswith(label))
+        return sum(row.count(ch) for ch in "▇▄█▓▒░")
+
+    def test_a_small_amount_beside_a_large_one_of_the_other_sign_still_has_a_bar(self):
+        for width in (30, 76):
+            text = drawn(dict(type="bar", title="t", labels=["Gate", "UPS", "AV", "None"], values=[150, -36750, 90, 0], unit="$"), width)
+            self.assertGreaterEqual(self.bar_cells(text, "Gate"), 1, text)
+            self.assertGreaterEqual(self.bar_cells(text, "AV"), 1, text)
+            self.assertEqual(self.bar_cells(text, "None"), 0, text)
+            text = drawn(dict(type="bar", title="t", labels=["Big", "Tiny"], values=[90000, -3]), width)
+            self.assertGreaterEqual(self.bar_cells(text, "Tiny"), 1, text)
+
+    def test_a_larger_part_is_never_drawn_shorter_than_a_smaller_one(self):
+        rng = random.Random(7)
+        self.assertEqual(toolset.charts._chart_split([50, 45, 1, 1, 1, 1, 1], 30)[:2], [13, 12])
+        for _ in range(3000 * int(os.environ.get("EUSTACE_FUZZ", "1"))):
+            sizes = [rng.choice([0, rng.random() * 100, rng.random()]) for _ in range(rng.randint(1, 8))]
+            cells = rng.randint(1, 60)
+            out = toolset.charts._chart_split(sizes, cells)
+            self.assertEqual(sum(out), cells if sum(sizes) > 0 else 0, (sizes, cells))
+            for i, a in enumerate(sizes):
+                for j, b in enumerate(sizes):
+                    self.assertFalse(a > b and out[i] < out[j], (sizes, cells, out))
+
+    def test_a_stacked_bar_that_adds_up_to_something_is_drawn(self):
+        text = drawn(dict(type="stacked", title="t", labels=["a", "b"], series=[{"name": "x", "values": [1, 500]}, {"name": "y", "values": [1, 499]}]))
+        self.assertGreaterEqual(self.bar_cells(text, "a"), 1, text)
+
+    def test_the_last_label_under_a_plot_is_never_the_one_left_out(self):
+        months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+        for kind in ("line", "column"):
+            for count in range(2, 13):
+                for width in (30, 50, 76):
+                    for tall in (True, False):
+                        rows = drawn(dict(type=kind, title="t", labels=months[:count], values=list(range(1, count + 1))), width, tall=tall).split("\n")
+                        under = next(row for row in rows if "Jan" in row)
+                        self.assertIn(months[count - 1], under, (kind, count, width, rows))
+
+    def test_a_point_with_a_gap_on_each_side_is_still_drawn(self):
+        plot = lambda values, **more: [row.split("┤")[-1].split("│")[-1] for row in drawn(dict(type="line", title="t", values=values, **more)).split("\n")[:9]]
+        self.assertTrue(any("─" in row for row in plot([None, 5, None])))
+        top = plot([4, None, 9, None, 2])[0]
+        self.assertIn("─", top)                                              # the 9 the scale's top names is on the plot
+        two = drawn(dict(type="line", title="t", labels=["a", "b", "c"], series=[{"name": "Plan", "values": [1, 2, 3]}, {"name": "Actual", "values": [None, 2.5, None]}]))
+        self.assertIn("═", two.split("Plan")[0])
+
+    def test_a_scale_whose_ends_would_read_the_same_is_written_out(self):
+        text = drawn(dict(type="line", title="t", values=[1250000, 1262000, 1290000], unit="$"))
+        self.assertIn("$1,290,000", text)
+        self.assertIn("$1,250,000", text)
+        text = drawn(dict(type="scatter", title="t", series=[{"name": "", "values": [[10012, 10012], [10047, 10047]]}]))
+        self.assertIn("10,012", text)
+        self.assertIn("10,047", text)
+        self.assertEqual(text.count("10,047"), 2)                            # up the side and along the bottom
+
+    def test_a_short_number_rolls_over_to_the_next_letter(self):
+        num = toolset.charts._chart_num
+        self.assertEqual([num(999999, True), num(999950000, True), num(950000, True), num(960000, True)], ["1M", "1B", "950K", "960K"])
+
+    def test_parts_given_in_percent_are_not_said_twice_and_the_total_keeps_its_word(self):
+        text = drawn(dict(type="share", title="t", labels=["a", "b", "c"], values=[30, 50, 20], unit="%"), 30, tall=False)
+        self.assertNotIn("30% 30%", text)
+        self.assertIn("a   30%", text)
+        made = toolset.charts.chart_rows(spec(type="share", title="t", labels=["a", "b", "c"], values=[30, 50, 20], unit="%"), 30, True, False)
+        self.assertFalse(made[1])                                            # nothing was left out for want of room: it may go in the side panel
+        text = drawn(dict(type="share", title="t", labels=["a", "b"], values=[60, 45], unit="$"))
+        self.assertIn("Total", text)
+        last = text.split("\n")[-1]
+        self.assertTrue(last.endswith("100% $105"), last)
+        self.assertEqual(len(last), len(text.split("\n")[1]))                # the total stands under the parts' numbers
+
+
 class GanttTests(Base):
     """A schedule is a chart like any other: one call with the steps and their dates, in the window or in a file."""
 
@@ -588,6 +664,26 @@ class ToolTests(Base):
             self.assertNotIsInstance(toolset.notes._PAD["quote by line item"], toolset.charts.ChartNote)
             toolset.charts.chart(**QUOTE)
             self.assertEqual(toolset.notes.scratchpad("Quote by line item"), "Scratchpad updated: Quote by line item removed.")
+
+    def test_a_newer_chart_too_large_for_the_panel_takes_the_earlier_one_of_its_title_out(self):
+        with sandbox(), bare_screen() as screen:
+            self.on_screen(screen)
+            toolset.notes.scratchpad("Findings", "3 of 9 read")
+            toolset.charts.chart(**QUOTE)
+            self.assertIn("Quote by line item", toolset.notes._PAD)
+            many = dict(QUOTE, labels=[f"Line item number {n}" for n in range(14)], values=list(range(14)))
+            said = toolset.charts.chart(**many)
+            self.assertTrue(said.startswith(toolset.charts.CHART_SHOWN), said)
+            self.assertIn(toolset.charts.CHART_TAKEN_OUT, said)
+            self.assertEqual(list(toolset.notes._PAD), ["Findings"])         # old numbers do not stay beside the new chart
+            self.assertNotIn("21,400", side_text(screen))
+            toolset.notes.scratchpad("Spend by office", "a note of the user's work")
+            said = toolset.charts.chart(**dict(many, title="Spend by office"))
+            self.assertNotIn(toolset.charts.CHART_TAKEN_OUT, said)           # a note is not a chart: it stays
+            self.assertIn("Spend by office", toolset.notes._PAD)
+            # a saved conversation comes back the same way
+            messages = [dict(SYSTEM)] + charted(QUOTE, "1") + charted(many, "2", said.replace("Spend by office", "x") + " " + toolset.charts.CHART_TAKEN_OUT)
+            self.assertEqual(list(toolset.notes.pad_from_messages(messages)), [])
 
     def test_the_classic_layout_prints_the_chart_with_its_title_and_no_markup(self):
         with sandbox():

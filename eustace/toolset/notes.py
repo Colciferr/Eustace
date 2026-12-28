@@ -90,6 +90,13 @@ def pad_from_messages(messages: list[dict]) -> dict[str, str]:
         for tc in (m.get("tool_calls") or []) if m.get("role") == "assistant" else []:
             fn = (tc.get("function") if isinstance(tc, dict) else None) or {}
             wrote = answered.get(tc.get("id", ""), "").startswith({"scratchpad": PAD_UPDATED, "chart": toolset.charts.CHART_IN_PANEL}.get(fn.get("name"), "\0"))
+            if fn.get("name") == "chart" and toolset.charts.CHART_TAKEN_OUT in answered.get(tc.get("id", ""), ""):
+                try:   # a newer chart of the title went to the conversation, and the one in the panel was taken out
+                    title = toolset.plan._clean_line(str(json.loads(fn.get("arguments") or "{}").get("title", "")), MAX_PAD_NAME)
+                    for held in [key for key in pad if key.lower() == title.lower() and isinstance(pad[key], toolset.charts.ChartNote)]:
+                        del pad[held]
+                except (TypeError, ValueError, AttributeError):
+                    pass
             if not wrote:
                 continue
             try:

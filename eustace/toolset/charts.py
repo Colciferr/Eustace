@@ -108,7 +108,7 @@ def _chart_num(v: float, short: bool = False) -> str:
     a = abs(v)
     if a >= 1e7 or (short and a >= 1e4):
         for size, letter in ((1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "K")):
-            if a >= size:
+            if a >= size or round(a * 1000 / size, 1) >= 1000:
                 return f"{v / size:.1f}".removesuffix(".0") + letter
     if a >= 1e15:
         return f"{v:.2g}"
@@ -146,10 +146,12 @@ def _chart_split(sizes: list[float], cells: int, least: bool = True) -> list[int
     out = [int(e) for e in exact]
     for i in sorted(range(len(sizes)), key=lambda i: (out[i] - exact[i], i))[:cells - sum(out)]:
         out[i] += 1
-    for i, s in enumerate(sizes if least else ()):
-        if s > 0 and out[i] == 0 and max(out) > 1:
-            out[out.index(max(out))] -= 1
-            out[i] = 1
+    for i in sorted((i for i, s in enumerate(sizes) if least and s > 0 and out[i] == 0), key=lambda i: -sizes[i]):
+        longest = max(range(len(sizes)), key=lambda j: (out[j], out[j] - exact[j]))   # of equals, the one rounded up the most
+        if out[longest] <= 1:
+            break
+        out[longest] -= 1
+        out[i] = 1
     return out
 
 
@@ -206,11 +208,13 @@ def _chart_bars(spec: dict, width: int, fine: bool, tall: bool) -> tuple[list[Ro
     room = min(max(width - label_w - value_w - 2, 3), MAX_CHART_BAR)
     tight = label_w < longest
     zero = round(-low / span * room)
+    if low < 0 < high:
+        zero = min(max(zero, 1), room - 1)
     rows: list[Row] = []
     for i, label in enumerate(labels):
         if stacked:
             sizes = [max(v or 0, 0) for v in values[i]]
-            cells = _chart_split(sizes, round(sum(sizes) / span * room))
+            cells = _chart_split(sizes, max(round(sum(sizes) / span * room), 1 if sum(sizes) > 0 else 0))
             bar = [(n, _CHART_FILLS[n % len(_CHART_FILLS)] * c) for n, c in enumerate(cells) if c]
             drawn = sum(cells)
             if i and tall and len(labels) <= MAX_CHART_ROWS // 2:   # layers fill their cells, so only an empty row parts two bars
@@ -248,14 +252,17 @@ def _chart_share(spec: dict, width: int, _fine: bool, tall: bool) -> tuple[list[
         shown = [_chart_value(v, unit, True) for _, v in parts]
     value_w = max(map(cell_len, shown))
     longest = max(cell_len(label) for label, _ in parts)
-    with_values = width - 3 - 5 - value_w - 1 >= min(longest, 10)
-    label_w = min(longest, width - 3 - 5 - (value_w + 1 if with_values else 0))
+    same = shown == percent   # parts given in percent that add up to 100: the number would say the percent twice
+    total_text = _chart_value(total, unit, shown != [_chart_value(v, unit) for _, v in parts])
+    value_w = max(value_w, cell_len(total_text))
+    with_values = not same and width - 3 - 5 - value_w - 1 >= min(longest, 10)
+    label_w = max(min(longest, width - 3 - 5 - (value_w + 1 if with_values else 0)), 2)   # "Total" stands in the label's column and two more cells
     for n, (label, _) in enumerate(parts):
         rows.append([(n, _CHART_FILLS[n % len(_CHART_FILLS)] * 2), (None, " " + _chart_fit(label, label_w) + percent[n].rjust(5)
                                                                    + (" " + shown[n].rjust(value_w) if with_values else ""))])
     if tall or with_values:
-        rows.append([("dim", _chart_fit("Total", label_w + 3) + "100%".rjust(5) + (" " + _chart_value(total, unit, shown != [_chart_value(v, unit) for _, v in parts]).rjust(value_w) if with_values else ""))])
-    return rows, label_w < longest or not with_values, notes
+        rows.append([("dim", _chart_fit("Total", label_w + 3) + "100%".rjust(5) + (" " + total_text.rjust(value_w) if with_values else ""))])
+    return rows, label_w < longest or not (with_values or same), notes
 
 
 def _chart_buckets(values: list, count: int) -> list:
@@ -282,19 +289,22 @@ def _chart_stretch(values: list, count: int) -> list:
         a, b = values[left], values[left + 1]
         share = at - left
         out.append(a if share < 1e-9 else b if share > 1 - 1e-9 else None if a is None or b is None else a + (b - a) * share)
+    for i, v in enumerate(values):   # a value with a gap beside it still has the column it stands over
+        if v is not None and count > 1:
+            out[round(i * (count - 1) / (n - 1))] = v
     return out
 
 
 def _chart_axis(texts: list[str], at: list[int], width: int) -> str:
     """One row of axis labels, each starting at (or pulled back to fit by) its column; one that would run into
     the label before it is left out."""
-    row, end = [" "] * width, -2
-    for text, x in sorted(zip(texts, at), key=lambda pair: pair[1]):
+    row, taken = [" "] * width, []
+    for text, x in zip(texts, at):
         text = text[:width]
         x = max(min(x, width - len(text)), 0)
-        if x > end + 1 and text:
+        if text and all(x > end + 1 or x + len(text) < start for start, end in taken):
             row[x:x + len(text)] = text
-            end = x + len(text) - 1
+            taken.append((x, x + len(text) - 1))
     return "".join(row).rstrip()
 
 
@@ -392,10 +402,12 @@ def _chart_lines(spec: dict, width: int, _fine: bool, tall: bool) -> tuple[list[
     if low == high:
         low, high = low - 1, high + 1
     top, bottom, middle = (_chart_value(v, unit, True) for v in (high, low, (high + low) / 2))
+    if len({top, bottom, middle}) < 3:   # three figures do not tell them apart: write them out
+        top, bottom, middle = (_chart_value(v, unit) for v in (high, low, (high + low) / 2))
     gutter_w = max(map(cell_len, (top, bottom, middle))) + 2
     points = max(len(s["values"]) for s in series)
     room, height = _chart_plot_size(width, gutter_w, tall)
-    plot = min(room, 60) if points > 1 else min(room, 3)
+    plot = min(room, 60) if points > 1 else min(room, max([3] + [len(label) for label in spec["labels"][:1]]))
     gutter = _chart_gutter(top, bottom, height, middle)
     grid: list[list[tuple]] = [[(None, " ")] * plot for _ in range(height)]
     for n, s in enumerate(series):
@@ -448,6 +460,8 @@ def _chart_scatter(spec: dict, width: int, _fine: bool, tall: bool) -> tuple[lis
     xs, ys = [p[0] for p in points], [p[1] for p in points]
     (x_low, x_high), (y_low, y_high) = ((lo - 1, hi + 1) if lo == hi else (lo, hi) for lo, hi in ((min(xs), max(xs)), (min(ys), max(ys))))
     top, bottom = _chart_value(y_high, unit, True), _chart_value(y_low, unit, True)
+    if top == bottom:   # three figures do not tell them apart: write them out
+        top, bottom = _chart_value(y_high, unit), _chart_value(y_low, unit)
     room, height = _chart_plot_size(width, max(cell_len(top), cell_len(bottom)) + 2, tall)
     height += 2 if tall else 1
     plot = min(room, 56)
@@ -461,6 +475,8 @@ def _chart_scatter(spec: dict, width: int, _fine: bool, tall: bool) -> tuple[lis
             grid[row][col] = (n, _CHART_MARKS[n % len(_CHART_MARKS)]) if held in (None, n) else ("dim", "*")
     rows = [[("dim", gutter[i])] + _chart_runs(grid[i]) for i in range(height)]
     low_text, high_text = _chart_num(x_low, True), _chart_num(x_high, True)
+    if low_text == high_text:
+        low_text, high_text = _chart_num(x_low), _chart_num(x_high)
     rows.append([("dim", " " * cell_len(gutter[0]) + _chart_axis([low_text, high_text], [0, plot - len(high_text)], plot))])
     if len(series) > 1:
         rows += _chart_legend([s["name"] for s in series], [_CHART_MARKS[n % len(_CHART_MARKS)] for n in range(len(series))], width)
@@ -762,6 +778,9 @@ def _chart_reads(spec: dict) -> str:
                                            ", so your reply gives the finding without listing them again.")
 
 
+CHART_TAKEN_OUT = "The earlier chart of this title was taken out of the side panel."
+
+
 class ChartNote(str):
     """A chart among Eustace's notes. It is the chart's text, so everything that reads a section reads this one
     too (a summary, /scratchpad); it also holds what the chart is of, so the panel can draw it in color and in
@@ -865,6 +884,10 @@ def chart(type: str, title: str, labels: list[str] | None = None, values: list[f
         name = _chart_into_pad(toolset.notes._PAD, spec)
         core.term.console.print(f"  [dim green]✓ Chart in the side panel: {escape(name)}[/dim green]")
         return f"{CHART_IN_PANEL}, under {name}. It stays there until a chart or note of that name replaces it. {said}"
+    held = next((key for key in toolset.notes._PAD if key.lower() == _chart_pad_name(spec).lower()), None)
+    if held is not None and isinstance(toolset.notes._PAD[held], ChartNote):   # the earlier chart of this title would show old numbers beside the new ones
+        del toolset.notes._PAD[held]
+        said += " " + CHART_TAKEN_OUT
     width = max(min(core.term.console.width - 6, MAX_CHART_WIDTH), CHART_PANEL_WIDTH)
     rows, _, left_out = chart_rows(spec, width, _chart_fine(), True)
     core.term.console.print()
