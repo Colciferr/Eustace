@@ -462,7 +462,7 @@ class HomeTests(WindowCase):
         self.assertEqual(said(f"read({home}/Reference/**)"), (True, "folder", "Read files", "Reference", True))
         self.assertEqual(said(f"update_tracker_row({home}/Work/Projects/**)"),
                          (True, "folder", "Update rows of trackers", "~" + os.sep + os.path.join("Work", "Projects"), True))
-        self.assertEqual(said("write_file(./notes.txt)"), (True, "file", "Save files", "./notes.txt", False))
+        self.assertEqual(said("write_file(./notes.txt)"), (True, "file", "Save files", os.path.join(".", "notes.txt"), False))   # shown the way this PC writes a path
         self.assertEqual(said("run_powershell(git status)"), (True, "command", "This command", "git status", False))
         self.assertEqual(said("run_powershell(python *)"), (True, "command", "Commands that start with", "python", True))
         self.assertEqual(said("some_new_tool(C:/x/**)"), (True, "other", "", "some_new_tool(C:/x/**)", False))   # no words for it: the rule itself
