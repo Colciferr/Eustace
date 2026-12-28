@@ -1092,10 +1092,12 @@ def _msg_by_copying(app, ns, item, path: str) -> None:
             toolset.desktop._set_clipboard_text(text or "")     # the email is not left where the next Ctrl+V would drop it
 
 
-def save_email_file(entry_id: str, folder: str) -> tuple[str, str]:
+def save_email_file(entry_id: str, folder: str, unattended: bool = False) -> tuple[str, str]:
     """Saves one Outlook email into a folder as the .msg file dragging it there would make, named by its subject.
     (the file's path, "") when that worked, else ("", why not). Nothing of the email is read by Eustace but its
-    subject, and nothing about it is changed: an existing file is never replaced."""
+    subject, and nothing about it is changed: an existing file is never replaced. `unattended` is for a save
+    nobody asked for just now (the mail room's): it goes by embed alone, since the copy route takes the clipboard
+    and the window's selection for a moment, and the person at the PC may be using either."""
     try:
         app, ns = toolset.outlook._get_outlook_ns()
         item = ns.GetItemFromID(entry_id.strip())
@@ -1116,7 +1118,7 @@ def save_email_file(entry_id: str, folder: str) -> tuple[str, str]:
     try:
         made, route, why = os.path.join(work, "email.msg"), "", []
         ways = [("copy", _msg_by_copying), ("embed", _msg_by_embedding)]
-        for name, way in ways if unread else ways[::-1]:
+        for name, way in ways[1:] if unattended else ways if unread else ways[::-1]:
             try:
                 way(app, ns, item, made)
                 with open(made, "rb") as f:

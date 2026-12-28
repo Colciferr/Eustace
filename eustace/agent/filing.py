@@ -207,9 +207,10 @@ def _shared(projects: list[dict], kind: str) -> set:
 # read, which conversations are settled (and where each went, or that the user said no), and what it has yet
 # to ask. Nothing in Outlook is changed by any of it.
 
+SUBJECT_SHOWN = 160          # an email's subject line where the user decides by it: all of it, within reason
 FIRST_DAYS = 14              # how far back the first check reads
 SEEN_KEPT, SETTLED_KEPT, ASKS_KEPT = 300, 600, 20
-SAVE_TRIES = 3               # an email that cannot be saved this many checks running is passed over
+SAVE_TRIES = 3               # an email that cannot be saved this many checks running is asked about instead
 
 
 def _room_path() -> str:
@@ -246,6 +247,10 @@ def _recorded() -> tuple[list[dict], list[dict]]:
     return [p for p, _ in read], [keys_of(p["name"], facts["tables"]) for p, facts in read]
 
 
+def _ask(m: dict, folders: list[str], why: str) -> dict:
+    return {"entry_id": m["entry_id"], "received": str(m["received"]), "subject": m["subject"], "folders": folders, "why": why}
+
+
 def check_mail(mail: list[dict], save, now: datetime | None = None) -> dict:
     """One check of the mail room over `mail` (as toolset.outlook._recent_mail gives it). `save(email, folder)`
     puts the email in a project's folder and returns "" or why it could not. Returns {"filed": [(the email,
@@ -266,6 +271,7 @@ def check_mail(mail: list[dict], save, now: datetime | None = None) -> dict:
                     out["failed"] = said
                     break      # read no further: the next check starts again at this one
                 security.paths.log_event("email_not_filed", folder=folders[which[0]], tries=tries)
+                kept["asks"].append(_ask(m, [folders[n] for n in which], why))      # the user's yes saves it the attended way
             else:
                 out["filed"] += [(m, projects[n]) for n in which]
                 settled[topic(m["subject"])] = which[0]
@@ -273,7 +279,7 @@ def check_mail(mail: list[dict], save, now: datetime | None = None) -> dict:
                 security.paths.log_event("email_filed", folder=folders[which[0]], copies=len(which))
             kept["stuck"].pop(m["entry_id"], None)
         elif verdict == ASK and not any(topic(a["subject"]) == topic(m["subject"]) for a in kept["asks"]):
-            kept["asks"].append({"entry_id": m["entry_id"], "received": str(m["received"]), "subject": m["subject"], "folders": [folders[n] for n in which], "why": why})
+            kept["asks"].append(_ask(m, [folders[n] for n in which], why))
         kept["read_to"] = max(kept["read_to"], str(m["received"]))
         kept["seen"].append(m["entry_id"])
     if not projects and not kept["read_to"]:
@@ -282,6 +288,13 @@ def check_mail(mail: list[dict], save, now: datetime | None = None) -> dict:
     out["asks"] = len(kept["asks"])
     _keep_room(kept)
     return out
+
+
+def asks() -> list[dict]:
+    """The emails that wait to be asked about, oldest first: each as kept, with "projects", the projects it could
+    belong to as agent.projects.find_projects gives them, each with its number there."""
+    numbered = {p["folder"]: {**p, "number": n} for n, p in enumerate(agent.projects.find_projects()[0], start=1) if p["record"]}
+    return [{**a, "projects": [numbered[f] for f in a["folders"] if f in numbered]} for a in room()["asks"]]
 
 
 def answer(entry_id: str, folder: str) -> dict | None:

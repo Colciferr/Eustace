@@ -1,5 +1,5 @@
 """Filing (agent.filing): a project's unfiled files, ignoring one, and which project an email belongs to;
-and the /file and /inbox commands."""
+and the /file, /mail and /inbox commands."""
 
 import os
 from unittest import mock
@@ -192,15 +192,21 @@ class WhichProjectTests(FilingCase):
         self.assertEqual([p["name"] for p in agent.projects.find_projects()[0]], ["Broken", "Cabling Upgrade", "Second Floor Wireless"])
 
 
-class MailRoomTests(FilingCase):
-    NOW = __import__("datetime").datetime(2026, 12, 20, 9, 0, 0)
-
+class MailCase(FilingCase):
     def setUp(self):
         super().setUp()
         self.saved, self.refuse = [], ""
 
     def mail(self, *rows):
         return [{"subject": subject, "received": received, "entry_id": f"{n:02d}" + "CD" * 10, "unread": True} for n, (received, subject) in enumerate(rows)]
+
+    def said(self, line):
+        result, lines = super().said(line)
+        return result, [row for row in lines if not (row.endswith("...") and row.startswith(("Checking Outlook", "Saving the email")))]      # the status line of a view-less run
+
+
+class MailRoomTests(MailCase):
+    NOW = __import__("datetime").datetime(2026, 12, 20, 9, 0, 0)
 
     def check(self, mail):
         def save(m, folder):
@@ -268,6 +274,112 @@ class MailRoomTests(FilingCase):
     def test_a_file_that_is_not_the_mail_rooms_is_read_as_empty(self):
         put(agent.filing._room_path(), '{"read_to": 5, "asks": {"a": 1}, "seen": ["x"]}')
         self.assertEqual(agent.filing.room(), {"read_to": "", "seen": ["x"], "settled": {}, "asks": [], "stuck": {}})
+
+
+class MailCommandTests(MailCase):
+    """/mail, and the check Eustace makes by itself before a prompt."""
+
+    def setUp(self):
+        super().setUp()
+        self.inbox, self.open, self.how = [], True, []
+        saved = (toolset.outlook._get_outlook_ns, toolset.mailsetup._mail_folder, toolset.outlook._recent_mail, toolset.outlook._outlook_is_open,
+                 toolset.emailpdf.save_email_file, ui.commands._MAIL["at"], agent.filing.FIRST_DAYS, ui.view.SCREEN)
+        self.addCleanup(lambda: (setattr(toolset.outlook, "_get_outlook_ns", saved[0]), setattr(toolset.mailsetup, "_mail_folder", saved[1]), setattr(toolset.outlook, "_recent_mail", saved[2]),
+                                 setattr(toolset.outlook, "_outlook_is_open", saved[3]), setattr(toolset.emailpdf, "save_email_file", saved[4]), ui.commands._MAIL.update(at=saved[5]),
+                                 setattr(agent.filing, "FIRST_DAYS", saved[6]), setattr(ui.view, "SCREEN", saved[7])))
+        case = self
+
+        def save(entry_id, folder, unattended=False):
+            case.how.append(unattended)
+            if case.refuse:
+                return "", case.refuse
+            case.saved.append((entry_id[:2], os.path.basename(folder)))
+            return os.path.join(folder, "x.msg"), ""
+        toolset.outlook._get_outlook_ns = lambda: (object(), object())
+        toolset.mailsetup._mail_folder = lambda ns, wanted: None
+        toolset.outlook._recent_mail = lambda folder, limit, *a, **k: (case.reads.append(limit) or list(case.inbox), 0)
+        toolset.outlook._outlook_is_open = lambda: case.open
+        toolset.emailpdf.save_email_file = save
+        agent.filing.FIRST_DAYS, ui.commands._MAIL["at"], self.reads = 100000, None, []
+
+    def test_mail_files_now_and_lists_what_it_asks_about(self):
+        self.inbox = self.mail(("2026-12-19 08:00:00", "Mail security: You have messages in quarantine"), ("2026-12-19 09:00:00", "WO 88123 [bold]done[/bold]"),
+                               ("2026-12-19 10:00:00", "Bldg 1220 outage Saturday"), ("2026-12-19 11:00:00", "Okafor and the cabling"))
+        self.inbox.append({"subject": "WO 88123 again", "received": "2026-12-19 12:00:00", "entry_id": "not an id", "unread": False})      # never handed on
+        _, lines = self.said("/mail")
+        self.assertEqual(lines[0], "✓ Filed in Cabling Upgrade: WO 88123 [bold]done[/bold]")
+        self.assertIn("2 emails might belong to a project:", lines[1])
+        self.assertIn("1 Bldg 1220 outage Saturday (1. Cabling Upgrade, 2. Second Floor Wireless; /mail yes 1 or /mail no 1)", lines[2])
+        self.assertIn("2 Okafor and the cabling (1. Cabling Upgrade; /mail yes 2 or /mail no 2)", lines[3])
+        self.assertEqual((self.saved, self.how, self.reads), ([("01", "Cabling Upgrade")], [False], [ui.commands.MAIL_FIRST_READ]))
+        self.assertEqual(self.said("/mail")[1], lines[1:])                                     # nothing new: what still waits is listed again
+        self.assertEqual(self.reads[-1], ui.commands.MAIL_READ)
+        # answers: which project when it could be two, yes, no
+        self.assertIn("It could be more than one project. Add the project's number: /mail yes 1 2", self.said("/mail yes 1")[1][0])
+        self.assertIn("no such number", self.said("/mail yes 1 9")[1][0])
+        self.assertIn("✓ Filed in Second Floor Wireless: x.msg", self.said("/mail yes 1 2")[1][0])
+        self.assertEqual((self.saved[-1], self.how[-1]), (("02", "Second Floor Wireless"), False))
+        self.assertIn("will not ask about that conversation again", self.said("/mail no 1")[1][0])      # what was 2 is 1 now
+        self.assertEqual(agent.filing.room()["asks"], [])
+        self.assertIn("not asking about an email 1", self.said("/mail yes 1")[1][0])
+        self.assertIn("No new email belongs to a project.", self.said("/mail")[1][0])
+        for line in ("/mail help", "/mail yes", "/mail no 1 2", "/mail yes x", "/mail delete 1"):
+            self.assertIn("/mail yes 1 2", " ".join(self.said(line)[1]), line)
+
+    def test_a_yes_that_cannot_be_saved_keeps_the_question(self):
+        self.inbox = self.mail(("2026-12-19 11:00:00", "Okafor and the cabling"))
+        self.said("/mail")
+        self.refuse = "Outlook has no window open."
+        _, lines = self.said("/mail yes 1")
+        self.assertIn("could not save that email: Outlook has no window open.", lines[0])
+        self.assertIn("Drag it from Outlook into", lines[1])
+        self.assertEqual(len(agent.filing.room()["asks"]), 1)
+
+    def test_outlook_that_cannot_be_reached_says_so_when_asked_and_nothing_when_not(self):
+        def gone():
+            raise RuntimeError("Classic Outlook COM is unavailable")
+        toolset.outlook._get_outlook_ns = gone
+        self.assertIn("Outlook could not be checked: Classic Outlook COM is unavailable", self.said("/mail")[1][0])
+        ui.commands._MAIL["at"] = None
+        self.assertEqual(self.prompted(), [])
+
+    def prompted(self):
+        """What Eustace says by itself as a prompt is about to be read, at a view."""
+        before = len(output())
+        ui.view.SCREEN = types.SimpleNamespace(read_input=lambda prefill: "/exit", take_unshown=lambda: True)
+        try:
+            ui.commands._read_user_input([])
+        finally:
+            ui.view.SCREEN = None
+        return [" ".join(row.split()) for row in output()[before:].splitlines() if row.strip()]
+
+    def test_before_a_prompt_it_checks_by_itself_quietly_and_not_again_for_a_while(self):
+        self.inbox = self.mail(("2026-12-19 08:00:00", "Lunch?"), ("2026-12-19 09:00:00", "WO 88123 done"), ("2026-12-19 10:00:00", "Bldg 1220 outage Saturday"))
+        self.assertEqual(self.prompted(), ["✓ Filed in Cabling Upgrade: WO 88123 done"])      # the one it asks about waits on Home, unsaid
+        self.assertEqual((self.how, len(agent.filing.room()["asks"])), ([True], 1))
+        self.inbox += self.mail(*[("", "")] * 3, ("2026-12-19 11:00:00", "RE: WO 88123 done"))[3:]
+        self.assertEqual((self.prompted(), len(self.reads)), ([], 1))                          # too soon
+        ui.commands._MAIL["at"] -= ui.commands.MAIL_EVERY
+        self.assertEqual(self.prompted(), ["✓ Filed in Cabling Upgrade: RE: WO 88123 done"])
+        self.assertEqual(self.said("/mail auto")[1], [])                                       # the window's clock asks the same question
+
+    def test_by_itself_it_starts_nothing_and_can_be_turned_off(self):
+        self.inbox = self.mail(("2026-12-19 09:00:00", "WO 88123 done"))
+        self.open = False                                                                      # Outlook is not open: it is not started
+        self.assertEqual((self.prompted(), self.reads), ([], []))
+        self.open, ui.commands._MAIL["at"] = True, None
+        self.assertIn("no longer files email by itself", self.said("/mail off")[1][0])
+        self.assertEqual((self.prompted(), self.reads), ([], []))
+        self.assertIn("✓ Filed in Cabling Upgrade", self.said("/mail")[1][0])                   # asked for, it still does
+        self.said("/mail on")
+        self.assertTrue(ui.commands._mail_wanted())
+        ui.commands._MAIL["at"] = None
+        saved, core_env = ui.commands.core.env.HEADLESS, ui.commands.core.env
+        core_env.HEADLESS = True
+        try:
+            self.assertFalse(ui.commands._mail_due())                                          # a run with -p has nobody to file for
+        finally:
+            core_env.HEADLESS = saved
 
 
 class FileCommandTests(FilingCase):

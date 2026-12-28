@@ -4,6 +4,7 @@ from datetime import datetime
 import json
 import os
 import re
+import time
 from rich.cells import cell_len, set_cell_size
 from rich.markup import escape
 from rich.padding import Padding
@@ -85,10 +86,120 @@ def _short_count(n: int) -> str:
     return f"{n / 1000:.1f}k" if n >= 1000 else str(n)
 
 
+MAIL_EVERY = 15 * 60         # seconds between the mail room's own checks
+MAIL_READ, MAIL_FIRST_READ = 100, 400      # the newest emails one check reads, and the first check, which looks further back
+MAIL_USAGE = (
+    "/mail             file the new email that belongs to a project into its folder, now\n"
+    "/mail yes 1       email 1 of the ones Eustace asks about does belong to the project named: save it there\n"
+    "/mail yes 1 2     the same, for project 2 of /projects\n"
+    "/mail no 1        it belongs to no project: its conversation is not asked about again\n"
+    "/mail off         stop filing email by itself (/mail on starts it again)"
+)
+_MAIL = {"at": None}         # when the mail room last checked in this run (time.monotonic), None before the first
+
+
+def _mail_wanted() -> bool:
+    return core.config._read_config().get("file_email", True) is not False
+
+
+def _check_mail(quiet: bool) -> None:
+    """One check of the mail room (agent.filing.check_mail). A quiet one is Eustace's own: it says something only
+    when it filed an email, starts nothing (Outlook must be open already), and saves the unattended way."""
+    _MAIL["at"] = time.monotonic()
+    if quiet and not toolset.outlook._outlook_is_open():
+        return
+    if not quiet:
+        ui.status._show_status_line("Checking Outlook for project email...")
+    try:
+        _, ns = toolset.outlook._get_outlook_ns()
+        mail, _ = toolset.outlook._recent_mail(toolset.mailsetup._mail_folder(ns, ""), MAIL_READ if agent.filing.room()["read_to"] else MAIL_FIRST_READ)
+        usable = lambda m: bool(re.fullmatch(r"[0-9A-Fa-f]{16,}", str(m["entry_id"])))
+        done = agent.filing.check_mail([m for m in mail if usable(m)], lambda m, folder: toolset.emailpdf.save_email_file(m["entry_id"], folder, unattended=quiet)[1])
+    except Exception as e:
+        if not quiet:
+            core.term.console.print(f"  [yellow]Outlook could not be checked: {_shown(e)}[/yellow]")
+        return
+    finally:
+        if not quiet:
+            ui.status._clear_status_line()
+    for m, project in done["filed"]:
+        core.term.console.print(f"  [green]✓[/green] Filed in {_shown(project['name'])}: {_shown(agent.projects._cell(m['subject'], agent.filing.SUBJECT_SHOWN))}")
+    if quiet:
+        return
+    if done["failed"]:
+        core.term.console.print(f"  [yellow]An email could not be saved: {_shown(done['failed'].rstrip('.'))}. Eustace tries again at the next check.[/yellow]")
+    if done["asks"]:
+        core.term.console.print(f"  [dim]{done['asks']} email{'s' if done['asks'] != 1 else ''} might belong to a project:[/dim]")
+        for n, a in enumerate(agent.filing.asks(), start=1):
+            names = ", ".join(f"{p['number']}. {_shown(p['name'])}" for p in a["projects"])
+            core.term.console.print(f"  [bold]{n}[/bold] {_shown(agent.projects._cell(a['subject'], agent.filing.SUBJECT_SHOWN))} [dim]({names}; /mail yes {n} or /mail no {n})[/dim]")
+    elif not done["filed"] and not done["failed"]:
+        core.term.console.print("  [dim]No new email belongs to a project.[/dim]")
+
+
+def _mail_due() -> bool:
+    """Whether the mail room checks by itself now: it is wanted, somebody is at a view (never a run with -p), a
+    project exists for email to go to, and the last check of this run is MAIL_EVERY old."""
+    if core.env.HEADLESS or ui.view.SCREEN is None or (_MAIL["at"] is not None and time.monotonic() - _MAIL["at"] < MAIL_EVERY):
+        return False
+    _MAIL["at"] = time.monotonic()      # asked once in MAIL_EVERY, whatever the answer
+    return _mail_wanted() and any(p["record"] for p in agent.projects.find_projects()[0])
+
+
+def _cmd_mail(state: dict, arg: str) -> None:
+    """/mail: the mail room. Email that points to a project is saved into that project's folder as a .msg, by
+    itself, when Eustace starts and every MAIL_EVERY after; /mail does it now. An email it is not sure of is
+    asked about (/mail yes N, /mail no N), and everything else is left alone. Nothing in Outlook is changed."""
+    words = arg.lower().split()
+    if words == ["auto"]:      # the window's own clock asks this way; it is quiet, and due or not is decided here
+        if _mail_due():
+            _check_mail(quiet=True)
+    elif not words:
+        _check_mail(quiet=False)
+    elif words in (["on"], ["off"]):
+        core.config._update_config(file_email=words == ["on"])
+        core.term.console.print("  [dim]Eustace files project email by itself again.[/dim]" if words == ["on"] else "  [dim]Eustace no longer files email by itself. /mail still does it when typed, and /mail on starts it again.[/dim]")
+    elif words[0] in ("yes", "no") and len(words) in ((2, 3) if words[0] == "yes" else (2,)) and all(w.isdigit() for w in words[1:]):
+        waiting = agent.filing.asks()
+        if not 1 <= int(words[1]) <= len(waiting):
+            core.term.console.print(f"  [dim yellow]Eustace is not asking about an email {words[1]}.[/dim yellow]")
+            return
+        ask = waiting[int(words[1]) - 1]
+        if words[0] == "no":
+            agent.filing.answer(ask["entry_id"], "")
+            core.term.console.print("  [dim]Left alone. Eustace will not ask about that conversation again.[/dim]")
+            return
+        projects = agent.projects.find_projects()[0]
+        project = (ask["projects"][0] if len(ask["projects"]) == 1 else None) if len(words) == 2 else \
+            (projects[int(words[2]) - 1] if 1 <= int(words[2]) <= len(projects) and projects[int(words[2]) - 1]["record"] else None)
+        if not project:
+            core.term.console.print("  [dim yellow]" + (f"It could be more than one project. Add the project's number: /mail yes {words[1]} 2" if len(words) == 2
+                                    else "That project has no record, or there is no such number. /projects lists them.") + "[/dim yellow]")
+            return
+        ui.status._show_status_line("Saving the email from Outlook...")
+        try:
+            saved, why = toolset.emailpdf.save_email_file(ask["entry_id"], project["folder"])
+        finally:
+            ui.status._clear_status_line()
+        if not saved:
+            core.term.console.print(f"  [yellow]Eustace could not save that email: {_shown(why.rstrip('.'))}.[/yellow]")
+            core.term.console.print(f"  [dim]Drag it from Outlook into[/dim] {_shown(project['folder'])} [dim](File Explorer), then /mail no {words[1]} stops the question.[/dim]")
+            return
+        agent.filing.answer(ask["entry_id"], project["folder"])
+        core.term.console.print(f"  [green]✓[/green] Filed in {_shown(project['name'])}: {_shown(os.path.basename(saved))}")
+    else:
+        core.term.console.print(escape(MAIL_USAGE))
+
+
 def _read_user_input(messages: list[dict], prefill: str = "") -> str:
     """One message from the user: the input box on a real console, a plain prompt otherwise. prefill is put in
     the box to change or send as it is (a request /undo took back); the plain prompt has no way to offer it."""
     ui.status._refresh_star()
+    try:
+        if _mail_due():
+            _check_mail(quiet=True)
+    except Exception:
+        pass      # the mail room is a courtesy: the prompt is never held up by it
     security.checkpoints._TURN["tokens"] = _estimate_tokens(messages)   # the top row's size; every change to the conversation ends here
     if ui.view.SCREEN is not None:
         text = ui.view.SCREEN.read_input(prefill)

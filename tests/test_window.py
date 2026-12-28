@@ -267,8 +267,8 @@ class ConversationTests(WindowCase):
         # five tabs, More, and one status word with its dot: at 1024 wide the row used to run 115 pixels past
         # the window, and the key's state and the credits were cut off
         top = wv.PAGE.split('<div id="top">')[1].split('<div id="strip">')[0]
-        self.assertEqual(re.findall(r'<button id="tab-(\w+)"', top), ["home", "talk", "mail", "map", "people", "log", "set", "help"])
-        self.assertEqual(re.findall(r'role="menuitem">(\w+)<', top), ["History", "Settings", "Help"])     # these three are under More
+        self.assertEqual(re.findall(r'<button id="tab-(\w+)"', top), ["home", "talk", "map", "people", "mail", "log", "set", "help"])
+        self.assertEqual(re.findall(r'role="menuitem">(\w+)<', top), ["Drafts", "History", "Settings", "Help"])     # these are under More
         self.assertNotIn("Skills", top)
         fit = wv.PAGE.split("function fitBar()")[1].split("\n}\n")[0]
         self.assertLess(fit.index('$("stateproject").classList.add("off")'), fit.index('$("word").classList.add("off")'))
@@ -615,8 +615,14 @@ class ConnectionsScreenTests(WholeSittingTests):
         self.assertNotIn("post(", script)
 
 
-class InboxScreenTests(WholeSittingTests):
-    """The Inbox screen: the emails the typed command /inbox listed, and what its buttons type."""
+def read_text(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+class MailScreenTests(WholeSittingTests):
+    """The Drafts screen, and the emails Home asks about: there is no inbox screen, since project email is filed
+    with nobody asked and the rest is not Eustace's to list."""
 
     test_start_screen_request_reply_and_exit = test_an_approval_is_a_card_and_its_answer_writes_the_file = None
     get = HomeTests.get
@@ -671,15 +677,15 @@ class InboxScreenTests(WholeSittingTests):
                 self.addCleanup(patch.stop)
             view, page = self.sitting()
             page.until(lambda s: s["mode"] == "input")
-            got = self.get(view, "inbox")[1]
+            got = self.get(view, "drafts")[1]
             self.assertEqual((got["drafts"], got["drafts_at"], asked), ([], "", []))
             page.post("send", {"text": "/drafts 1"})
             page.until(lambda s: s["mode"] == "input" and "There is no draft 1 in the list" in page.html())
             page.post("send", {"text": "/drafts"})
             page.until(lambda s: s["mode"] == "input" and "2 waiting in Outlook" in page.html())
-            got = self.get(view, "inbox")[1]
+            got = self.get(view, "drafts")[1]
             self.assertRegex(got["drafts_at"], r"^\d\d:\d\d$")
-            self.assertEqual(got["read_at"], "")                                               # the inbox itself was not read
+            self.assertEqual(sorted(got), ["drafts", "drafts_at"])
             self.assertEqual(got["drafts"][0], {"n": 1, "when": "2026-12-07 10:00", "subject": "RE: Outage window <script>x</script>"})
             self.assertEqual(got["drafts"][1]["when"], "")                                     # Outlook's date for "never": not shown
             self.assertNotIn("\x1b", got["drafts"][1]["subject"])
@@ -697,17 +703,23 @@ class InboxScreenTests(WholeSittingTests):
             self.assertEqual([a for a in asked if isinstance(a, str)], [])                      # neither sender nor body was touched
             page.post("send", {"text": "/exit"})
             self.ended()
-        self.assertIn('run("/inbox", true, "/drafts", true)', wv.PAGE)                               # one button reads the inbox and the drafts
+        self.assertIn('run("/drafts", true, null, true)', wv.PAGE)
         self.assertIn('run("/drafts " + Number(draft.dataset.draft), true)', wv.PAGE)
         with open(ui.commands.__file__, encoding="utf-8") as f:
             self.assertNotIn(".Send(", f.read())
 
-    def test_the_screen_shows_what_the_typed_command_listed_and_asks_outlook_nothing_itself(self):
+    def test_home_asks_about_an_email_it_was_not_sure_of_and_a_click_files_it(self):
         import test_connections as tc
         from test_projects import keep_in, make_project
-        asked, client = [], ScriptedClient([text("Proposed.")])
-        with sandbox(client=client, approval=RecordingApproval()) as (ws, _), mock.patch.object(wv.toolset.project, "_pf_today", lambda: tc.TODAY), \
-                mock.patch.dict(ui.commands._INBOX_READ, {"at": ""}), mock.patch.object(ui.commands, "_INBOX", []):
+        asked, saved = [], []
+        self.MAIL = [("2026-12-07 09:14:00", "Greer and the <b>alpha</b> fit-out\x1b[2J", True), ("2026-12-07 08:02:00", "Lunch?", False)]
+
+        def save(entry_id, folder, unattended=False):
+            saved.append((entry_id, os.path.basename(folder), unattended, "_worker" in threading.current_thread().name))
+            return os.path.join(folder, "email.msg"), ""
+        with sandbox(client=ScriptedClient(), approval=RecordingApproval()) as (ws, _), mock.patch.object(wv.toolset.project, "_pf_today", lambda: tc.TODAY), \
+                mock.patch.object(wv.toolset.outlook, "_outlook_is_open", lambda: True), mock.patch.object(wv.toolset.emailpdf, "save_email_file", save), \
+                mock.patch.dict(ui.commands._MAIL, {"at": None}), mock.patch.object(wv.agent.filing, "FIRST_DAYS", 100000):
             for patch in self.outlook(asked):
                 patch.start()
                 self.addCleanup(patch.stop)
@@ -715,47 +727,35 @@ class InboxScreenTests(WholeSittingTests):
             kept = os.path.join(ws, "Projects")
             os.makedirs(kept)
             keep_in(kept)
-            alpha = make_project(kept, "Alpha", text=tc.RECORD)
-            make_project(kept, "Beta")
-            os.makedirs(os.path.join(kept, "No record yet"))
+            make_project(kept, "Alpha Office Fit-Out", text=tc.RECORD)
             view, page = self.sitting()
-            page.until(lambda s: s["mode"] == "input")
-            status, got = self.get(view, "inbox")
-            self.assertEqual((status, got["read_at"], got["emails"], got["most"]), (200, "", [], 30))
-            self.assertEqual(got["projects"], [{"number": 1, "name": "Alpha"}, {"number": 2, "name": "Beta"}])     # only projects with a record
-            self.assertEqual(asked, [])                                                         # opening the screen asks Outlook nothing
-            page.post("send", {"text": "/inbox"})
-            page.until(lambda s: s["mode"] == "input" and "2 newest" in page.html())
-            self.assertEqual(["_worker" in a.name for a in asked if isinstance(a, threading.Thread)], [True])   # Outlook is asked on the session's thread, not by the server
-            status, got = self.get(view, "inbox")
-            self.assertRegex(got["read_at"], r"^\d\d:\d\d$")
-            first, second = got["emails"]
-            self.assertEqual((first["n"], first["received"], first["subject"], first["unread"], first["project"], first["usable"]),
-                             (1, "2026-12-07 09:14", "FW: Quote PRC-2026-0417 expires <b>soon</b>", True, 1, True))
-            self.assertEqual((second["n"], second["project"], second["unread"]), (2, 0, False))
-            self.assertNotIn("\x1b", second["subject"])
-            self.assertEqual(len([a for a in asked if isinstance(a, threading.Thread)]), 1)      # showing the list again asks nothing
+            page.until(lambda s: s["mode"] == "input")      # the first prompt checked the mail by itself, on the session's thread
+            self.assertEqual(["_worker" in a.name for a in asked if isinstance(a, threading.Thread)], [True])
+            status, got = self.get(view, "home")
+            self.assertEqual(got["mail"], [{"n": 1, "received": "2026-12-07 09:14", "subject": "Greer and the <b>alpha</b> fit-out\\x1b[2J", "projects": [{"number": 1, "name": "Alpha Office Fit-Out"}]}])
+            self.assertEqual(saved, [])                                                         # asked about, not filed
+            self.assertEqual(len([a for a in asked if isinstance(a, threading.Thread)]), 1)      # Home itself asks Outlook nothing
             self.assertEqual([a for a in asked if isinstance(a, str)], [])                      # neither sender nor body was touched
-            for what in ("inbox/1", "inbox/x"):
+            page.post("do", {"text": "/mail auto", "stay": True})                               # the page's clock: not due again so soon
+            page.post("do", {"text": "/mail yes 1 1", "stay": True})                            # what the row's button types
+            page.until(lambda s: s["mode"] == "input" and saved)
+            self.assertEqual(saved, [("00" + "AB" * 20, "Alpha Office Fit-Out", False, True)])
+            self.assertEqual(len([a for a in asked if isinstance(a, threading.Thread)]), 1)
+            page.until(lambda s: self.get(view, "home")[1]["mail"] == [])
+            self.assertNotIn("Lunch", read_text(wv.agent.filing._room_path()))
+            for what in ("inbox", "inbox/1"):
                 self.assertEqual(self.get(view, what)[0], 404, what)
-            self.assertEqual(page.post("inbox", {"read": True}), 400)
-            self.assertEqual(client.requests, [])
-            page.post("send", {"text": "/inbox 2 task 1"})                                      # what a button types: email, what to do, project
-            page.until(lambda s: s["mode"] == "input" and "Proposed." in page.html())
-            request = client.requests[-1]["messages"][-1]["content"]
-            self.assertIn(f"Propose a task for the project in `{alpha}`", request)
-            self.assertIn("EntryID 01" + "AB" * 20, request)
-            self.assertNotIn("Lunch", request)                                                  # the subject reaches the model only as tool output
             page.post("send", {"text": "/exit"})
             self.ended()
 
     def test_the_page_types_commands_made_of_numbers_only(self):
-        script = wv.PAGE.split("function mailRow")[1].split("let screen =")[0]
+        script = wv.PAGE.split("function askRow")[1].split("function cells")[0]
         self.assertNotIn("innerHTML", script)
-        self.assertIn('run("/inbox", true, "/drafts", true)', wv.PAGE)
-        self.assertIn('run("/inbox " + Number(mail.dataset.mail) + " " + mail.dataset.verb + " " + Number(to))', wv.PAGE)
-        self.assertIn('[["Propose a task", "task", true], ["Save as PDF", "pdf", true], ["Save to project folder", "save", false]]', script)
-        self.assertIn("b.disabled = !pick.value", script)
+        self.assertIn('b.dataset.command = "/mail yes " + m.n + " " + p.number', script)
+        self.assertIn('no.dataset.command = "/mail no " + m.n', script)
+        self.assertIn('post("do", {text: "/mail auto", stay: true})', script)
+        self.assertIn('S.mode !== "input" || $("box").value', script)                          # never while Eustace works or something is typed
+        self.assertNotIn("Inbox", wv.PAGE.split("<body")[1].split("<script")[0])
 
 
 class ActivityScreenTests(WholeSittingTests):

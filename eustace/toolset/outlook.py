@@ -48,6 +48,16 @@ def _get_outlook_ns():
         raise RuntimeError(f"Classic Outlook COM is unavailable ({e}). Ensure Classic Outlook is open.")
 
 
+def _outlook_is_open() -> bool:
+    """Whether Classic Outlook's main window is open, asked of Windows and not of Outlook: asking Outlook would
+    start it."""
+    try:
+        import ctypes
+        return bool(ctypes.WinDLL("user32").FindWindowW("rctrl_renwnd32", None))
+    except Exception:
+        return False
+
+
 def _safe_prop(item, prop: str, default=""):
     """Reads a COM property safely without crashing if Outlook STIG blocks it."""
     try:

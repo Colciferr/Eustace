@@ -210,10 +210,13 @@ def _plain(value):
 
 
 def home_data() -> dict:
-    """Today and the projects board (eustace/agent/board.py), read on this PC at no cost. Meetings are left
-    out: Outlook is asked on the session's thread only."""
+    """Today and the projects board (eustace/agent/board.py), read on this PC at no cost, and the emails the mail
+    room (eustace/agent/filing.py) asks about. Meetings are left out: Outlook is asked on the session's thread only."""
     here = os.getcwd()
-    return {"today": agent.board.today(meetings=False), "board": agent.board.board(here=here), "greeting": ui.startscreen._greeting()}
+    clean = security.paths._visible_controls
+    mail = [{"n": n, "received": str(a["received"])[:16], "subject": clean(agent.projects._cell(a["subject"], agent.filing.SUBJECT_SHOWN)), "projects": [{"number": p["number"], "name": clean(p["name"])} for p in a["projects"]]}
+            for n, a in enumerate(agent.filing.asks(), start=1)]
+    return {"today": agent.board.today(meetings=False), "board": agent.board.board(here=here), "greeting": ui.startscreen._greeting(), "mail": mail}
 
 
 def project_data(number: int) -> dict | None:
@@ -384,16 +387,12 @@ def activity_data() -> dict:
     return {"entries": entries, "days": security.checkpoints.CHECKPOINT_MAX_AGE_DAYS, "most": ACTIVITY_SHOWN}
 
 
-def inbox_data() -> dict:
-    """The emails /inbox last listed in this sitting, each beside its project. Outlook is asked on the session's
-    thread only, by the typed command /inbox; this reads what that left, and asks Outlook nothing."""
+def drafts_data() -> dict:
+    """The drafts /drafts last listed in this sitting. Outlook is asked on the session's thread only, by the typed
+    command /drafts; this reads what that left, and asks Outlook nothing."""
     clean = security.paths._visible_controls
-    projects = [{"number": n, "name": clean(p["name"])} for n, p in enumerate(agent.projects.find_projects()[0], start=1) if p["record"]]
-    drafts = [{"n": n, "when": ui.commands._draft_when(m), "subject": clean(agent.projects._cell(m["subject"]))} for n, m in enumerate(list(ui.commands._DRAFTS), start=1)]
-    return {"read_at": ui.commands._INBOX_READ["at"], "projects": projects, "most": ui.commands.INBOX_SHOWN, "drafts": drafts, "drafts_at": ui.commands._DRAFTS_READ["at"],
-            "emails": [{"n": n, "received": str(m["received"])[:16], "subject": clean(agent.projects._cell(m["subject"])), "unread": bool(m["unread"]),
-                        "project": m["project"]["number"] if m["project"] else 0, "why": clean(m["why"]),
-                        "usable": bool(re.fullmatch(r"[0-9A-Fa-f]{16,}", str(m["entry_id"])))} for n, m in enumerate(list(ui.commands._INBOX), start=1)]}
+    return {"drafts_at": ui.commands._DRAFTS_READ["at"],
+            "drafts": [{"n": n, "when": ui.commands._draft_when(m), "subject": clean(agent.projects._cell(m["subject"]))} for n, m in enumerate(list(ui.commands._DRAFTS), start=1)]}
 
 
 PEOPLE_SHOWN = 400              # people on the People screen: the chart's own order, so the user's organization comes first
@@ -766,8 +765,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 self.json(earlier_data)
             elif where == "activity":
                 self.json(activity_data)
-            elif where == "inbox":
-                self.json(inbox_data)
+            elif where == "drafts":
+                self.json(drafts_data)
             elif where == "connections":
                 self.json(connections_data)
             elif where == "people":
@@ -1144,7 +1143,7 @@ class _WindowView(ui.view.View):
                     pass
         text = " ".join(" ".join(said).split())
         if self._lists and len(text) > DID_CHARS:
-            text = ""   # a list made for the conversation (the inbox, the drafts): the screen the button is on draws it itself
+            text = ""   # a list made for the conversation (the drafts): the screen the button is on draws it itself
         elif len(text) > DID_CHARS:   # a note, not the whole of it: up to the end of a sentence where one ends in time
             cut = text[:DID_CHARS]
             end = max(cut.rfind(". "), cut.rfind(": "))
@@ -1798,15 +1797,9 @@ font-size:13px;color:var(--text);white-space:normal;box-shadow:0 6px 24px rgba(0
 .skillrow{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr);gap:12px;align-items:center;cursor:text}
 .skillrow input{font:inherit;color:var(--strong);background:var(--ground);border:1px solid var(--line);border-radius:8px;padding:5px 10px;width:100%}
 .skillrow .more{white-space:normal}
-.mailrow{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 12px;align-items:center}
-.mailrow .acts{display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end}
-.mailrow .acts button{padding:2px 9px;font-size:.9em}
-.mailrow select{font:inherit;font-size:.9em;color:inherit;background:var(--ground);border:1px solid var(--line);border-radius:8px;padding:3px 6px;max-width:210px}
-.mailrow .what.new{font-weight:700}
-.mailrow{cursor:pointer}
-.mailrow .acts{display:none}
-.mailrow:hover .acts,.mailrow.sel .acts,.mailrow:focus-within .acts{display:flex}
-.mailrow.sel{background:var(--raised)}
+.askrow{display:block}
+.askrow .acts{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-top:6px}
+.askrow .acts button{padding:2px 9px;font-size:.9em}
 .late{color:var(--red)}.soon{color:var(--yellow)}.fine{color:var(--green)}
 body.people #homein{width:min(1500px,calc(100% - 36px))}
 .pseg{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
@@ -2010,9 +2003,9 @@ max-height:260px;overflow-y:auto;box-shadow:0 6px 24px rgba(0,0,0,.35);z-index:5
 <div id="update"><span id="updatesays"></span><button id="updatenow" class="main" title="Closes Eustace and installs the new release in a window of its own">Update</button><button id="updatelater" title="Hides this until the next release">Later</button></div>
 <div id="top">
   <span class="name" role="img" aria-label="Eustace"><canvas id="mark"></canvas><canvas id="word"></canvas></span>
-  <span id="tabs"><button id="tab-home">Home</button><button id="tab-talk" class="on">Conversation</button><button id="tab-mail">Inbox</button><button id="tab-map">Connections</button><button id="tab-people">People</button></span>
-  <span id="morewrap"><button id="more" aria-haspopup="true" aria-expanded="false" title="History, Settings, and Help">More &#9662;</button>
-    <div id="moremenu" role="menu" hidden><button id="tab-log" role="menuitem">History</button><button id="tab-set" role="menuitem">Settings</button><button id="tab-help" role="menuitem">Help</button></div></span>
+  <span id="tabs"><button id="tab-home">Home</button><button id="tab-talk" class="on">Conversation</button><button id="tab-map">Connections</button><button id="tab-people">People</button></span>
+  <span id="morewrap"><button id="more" aria-haspopup="true" aria-expanded="false" title="Drafts, History, Settings, and Help">More &#9662;</button>
+    <div id="moremenu" role="menu" hidden><button id="tab-mail" role="menuitem">Drafts</button><button id="tab-log" role="menuitem">History</button><button id="tab-set" role="menuitem">Settings</button><button id="tab-help" role="menuitem">Help</button></div></span>
   <span id="gap"></span>
   <span id="badges"></span>
   <button id="state" aria-haspopup="true" aria-expanded="false" title="The model, the credits, the API key, and the folder"><i></i><b id="stateproject"></b><span id="stateword">Ready</span></button>
@@ -2508,7 +2501,6 @@ redraw();
 // ---- home: today, the projects, one project. Everything from a record is put in as text, never as HTML ----
 let homeAt = null;   // null: the lists; a number: that project's page
 const openGroups = new Set();   // the groups of Home shown whole ("Show all")
-let mailTab = "inbox", mailPick = 0;
 function day(text) { return when(text, false); }
 function days(n) { return n + (n === 1 ? " day" : " days"); }
 function group(title, count, rows, empty, most) {
@@ -2588,6 +2580,7 @@ function drawHome(data) {
   }
   const cols = el("div", "cols"), left = el("div", "pane"), right = el("div", "pane");
   left.appendChild(el("h2", "", "Today"));
+  if (data.mail && data.mail.length) left.appendChild(group("Emails that might belong to a project", data.mail.length, data.mail.map(askRow), null, 3));
   if (lists.overdue.length) left.appendChild(group("Overdue", lists.overdue.length, lists.overdue.map(i => itemRow(i, "overdue")), null, 3));
   if (lists.due_today.length) left.appendChild(group("Due today", lists.due_today.length, lists.due_today.map(i => itemRow(i, "due_today")), null, 3));
   if (lists.week.length) left.appendChild(group("This week", lists.week.length, lists.week.map(i => itemRow(i, "week")), null, 3));
@@ -2602,6 +2595,24 @@ function drawHome(data) {
   if (b.no_project) right.appendChild(el("div", "empty", b.no_project + (b.no_project === 1 ? " conversation is" : " conversations are") + " not in a project."));
   cols.appendChild(left); cols.appendChild(right); root.appendChild(cols);
 }
+// An email Eustace did not file by itself because its subject line says too little: one click says where it goes.
+function askRow(m) {
+  const r = el("div", "row setrow askrow"), text = el("div"), acts = el("div", "acts");
+  text.appendChild(el("div", "what", m.subject || "(no subject)")); text.appendChild(el("div", "more", when(m.received)));
+  for (const p of m.projects) { const b = el("button", "", p.name); b.dataset.command = "/mail yes " + m.n + " " + p.number; b.dataset.stay = "1"; b.title = "Saves the email in this project's folder"; acts.appendChild(b); }
+  const no = el("button", "", "Neither"); if (m.projects.length < 2) no.textContent = "Not this project";
+  no.dataset.command = "/mail no " + m.n; no.dataset.stay = "1"; no.title = "Leaves the email alone, and this conversation is not asked about again"; acts.appendChild(no);
+  r.appendChild(text); r.appendChild(acts);
+  return r;
+}
+// Project email is filed while the window is open and nothing is going on: the page only says when, Eustace decides
+// whether (/mail auto). Never while a request runs, a question is open, something is typed, or a screen is being edited.
+let mailAsked = Date.now();
+setInterval(() => {
+  const every = __MAIL_EVERY__ * 1000;
+  if (Date.now() - mailAsked < every || S.ended || S.mode !== "input" || $("box").value || !["home", "talk"].includes(screen)) return;
+  mailAsked = Date.now(); post("do", {text: "/mail auto", stay: true});
+}, 60000);
 function cells(row, values) { for (const v of values) { const td = el("td", v[1] || "", v[0]); row.appendChild(td); } return row; }
 function drawProject(p) {
   const root = $("homein"); root.textContent = "";
@@ -2718,53 +2729,22 @@ function drawEarlier(d) {
     return r;
   })));
 }
-// ---- inbox: what a row says is put in as text. A row's buttons show when the row is chosen. ----
-function mailRow(m, d) {
-  const r = el("div", "row mailrow" + (m.n === mailPick ? " sel" : "")), text = el("div"), acts = el("div", "acts"), pick = el("select");
-  r.dataset.row = m.n; r.tabIndex = 0;
-  text.style.minWidth = "0";
-  text.appendChild(el("div", "what" + (m.unread ? " new" : ""), m.subject || "(no subject)"));
-  const more = el("div", "more", when(m.received));
-  const project = d.projects.find(p => p.number === m.project);
-  if (project) { more.appendChild(document.createTextNode("  ")); const chip = el("span", "chip", project.name); if (m.why) chip.title = "Matched on " + m.why; more.appendChild(chip); }
-  if (m.why) more.appendChild(document.createTextNode("  Matched on " + m.why));
-  text.appendChild(more);
-  pick.title = "The project this email belongs to"; pick.appendChild(new Option("Choose a project", ""));
-  for (const p of d.projects) pick.appendChild(new Option(p.name, String(p.number), false, p.number === m.project));
-  acts.appendChild(pick);
-  for (const [label, verb, needsId] of [["Propose a task", "task", true], ["Save as PDF", "pdf", true], ["Save to project folder", "save", false]]) {
-    const b = el("button", "", label); b.dataset.mail = m.n; b.dataset.verb = verb; b.disabled = !pick.value || (needsId && !m.usable); b.dataset.needs = needsId && !m.usable ? "id" : ""; acts.appendChild(b);
-  }
-  r.appendChild(text); r.appendChild(acts);
-  return r;
-}
-function drawInbox(d) {
+// ---- drafts: what a row says is put in as text ----
+function drawDrafts(d) {
   const root = $("homein"); root.textContent = "";
-  if (!d || d.error) { root.appendChild(el("div", "empty", "The inbox could not be shown" + (d ? ": " + d.error : "."))); return; }
-  const head = el("div", "head"); head.appendChild(el("h1", "", "Inbox"));
-  const seg = el("span", "seg");
-  for (const [tab, label] of [["inbox", "Inbox"], ["drafts", "Drafts" + (d.drafts_at && d.drafts.length ? " " + d.drafts.length : "")]]) { const b = el("button", mailTab === tab ? "on" : "", label); b.dataset.mailtab = tab; seg.appendChild(b); }
-  head.appendChild(seg);
-  const read = d.read_at || d.drafts_at;
-  if (read) { const again = el("button", "", "Check Outlook"); again.id = "mailread"; again.title = "Reads the inbox and the drafts again"; head.appendChild(again); }
+  if (!d || d.error) { root.appendChild(el("div", "empty", "The drafts could not be shown" + (d ? ": " + d.error : "."))); return; }
+  const head = el("div", "head"); head.appendChild(el("h1", "", "Drafts"));
+  if (d.drafts_at) { const again = el("button", "", "Check Outlook"); again.id = "mailread"; again.title = "Reads the drafts again"; head.appendChild(again); }
   root.appendChild(head);
-  root.appendChild(el("div", "sub", mailTab === "inbox" ? "Subject lines only. Eustace never reads senders or message text." : "Eustace never sends. Open a draft to finish it in Outlook."));
-  if (!read) {
-    const none = blank("Outlook has not been checked yet", "Checking lists your " + d.most + " newest emails beside the project each subject line points to, and the drafts waiting to be sent.", "Check Outlook");
+  root.appendChild(el("div", "sub", "Eustace never sends. Open a draft to finish it in Outlook."));
+  if (!d.drafts_at) {
+    const none = blank("Outlook has not been checked yet", "Checking lists the drafts waiting to be sent.", "Check Outlook");
     none.querySelector("button").id = "mailread"; delete none.querySelector("button").dataset.command; root.appendChild(none); return;
   }
-  if (mailTab === "inbox") {
-    const yes = d.emails.filter(m => m.project), no = d.emails.filter(m => !m.project);
-    if (!d.emails.length) root.appendChild(el("div", "empty", d.read_at ? "The inbox is empty." : "The inbox has not been read yet."));
-    if (yes.length) root.appendChild(group("Matched to a project", yes.length, yes.map(m => mailRow(m, d))));
-    if (no.length) root.appendChild(group("Not matched", no.length, no.map(m => mailRow(m, d))));
-    if (d.emails.length && !d.projects.length) root.appendChild(el("div", "empty", "No project is set up yet, so there is nothing to match to."));
-  } else {
-    root.appendChild(group("Waiting in Outlook", d.drafts.length, d.drafts.map(m => {
-      const r = el("div", "row setrow"), text = el("div"); text.appendChild(el("div", "what", m.subject || "(no subject)")); if (m.when) text.appendChild(el("div", "more", when(m.when))); r.appendChild(text);
-      const b = el("button", "", "Open in Outlook"); b.dataset.draft = m.n; r.appendChild(b); return r;
-    }), d.drafts_at ? "No drafts are waiting." : "The drafts have not been read yet."));
-  }
+  root.appendChild(group("Waiting in Outlook", d.drafts.length, d.drafts.map(m => {
+    const r = el("div", "row setrow"), text = el("div"); text.appendChild(el("div", "what", m.subject || "(no subject)")); if (m.when) text.appendChild(el("div", "more", when(m.when))); r.appendChild(text);
+    const b = el("button", "", "Open in Outlook"); b.dataset.draft = m.n; r.appendChild(b); return r;
+  }), "No drafts are waiting."));
 }
 // ---- history: the requests that changed files ----
 function drawActivity(d) {
@@ -2789,7 +2769,7 @@ function drawActivity(d) {
   if (d.entries.length >= d.most) root.appendChild(el("div", "empty", "Only the newest " + d.most + " requests are shown."));
 }
 let screen = "talk";
-const SCREENS = {home: ["home", () => drawHome], set: ["settings", () => drawSettings], mail: ["inbox", () => drawInbox], log: ["activity", () => drawActivity],
+const SCREENS = {home: ["home", () => drawHome], set: ["settings", () => drawSettings], mail: ["drafts", () => drawDrafts], log: ["activity", () => drawActivity],
                  help: ["help", () => drawHelp], earlier: ["earlier", () => drawEarlier], people: ["people", () => drawPeople]};
 function loadHome() {
   const at = homeAt, on = screen;
@@ -2807,7 +2787,7 @@ function show(tab) {
   document.body.classList.toggle("people", tab === "people");
   for (const name of ["home", "talk", "mail", "map", "people", "log", "set", "help"]) $("tab-" + name).classList.toggle("on", tab === name);
   $("tab-talk").classList.toggle("on", tab === "talk" || tab === "earlier");
-  $("more").classList.toggle("on", ["log", "set", "help"].includes(tab));
+  $("more").classList.toggle("on", ["mail", "log", "set", "help"].includes(tab));
   if (side) loadHome(); else { measure(); toEnd(); $("box").focus(); }
   fitBar();
 }
@@ -2821,12 +2801,10 @@ $("homein").addEventListener("keydown", e => {
   const edit = e.target.closest(".pform input");
   if (edit && e.key === "Enter") { e.preventDefault(); return savePerson(); }
   if (edit && e.key === "Escape") { e.preventDefault(); PP.edit = false; return drawPeople(PP.data); }
-  if ((e.key === "Enter" || e.key === " ") && e.target.matches("[role=button], .mailrow")) { e.preventDefault(); e.target.click(); }
+  if ((e.key === "Enter" || e.key === " ") && e.target.matches("[role=button]")) { e.preventDefault(); e.target.click(); }
 });
 $("homein").addEventListener("change", e => {
   if (e.target.id === "setmodel") { if (S.mode === "input") run("/model " + e.target.value, true); else { toast("Eustace is working. Try again when it is done."); loadHome(); } return; }
-  const row = e.target.closest(".mailrow"); if (!row) return;   // a project chosen for an email: its buttons work once there is one
-  for (const b of row.querySelectorAll("button")) b.disabled = !e.target.value || b.dataset.needs === "id";
 });
 $("homein").addEventListener("click", e => {
   const hint = e.target.closest(".hint > button"); if (hint) { e.stopPropagation(); hint.parentNode.classList.toggle("on"); return; }
@@ -2845,23 +2823,14 @@ $("homein").addEventListener("click", e => {
     if (back) { if (S.mode === "input") run("/people " + back.dataset.back.replace(/\s+/g, " ").trim() + " bring back", true); return; }
   }
   if (e.target.closest("#back")) { homeAt = null; return loadHome(); }
-  const tab = e.target.closest("[data-mailtab]"); if (tab) { mailTab = tab.dataset.mailtab; return loadHome(); }
   const check = e.target.closest("#mailread");
   if (check) {   // the button says so itself until the screen is drawn again with what Outlook gave
-    if (S.mode === "input") { check.disabled = true; check.textContent = "Checking Outlook\u2026"; run("/inbox", true, "/drafts", true); }
+    if (S.mode === "input") { check.disabled = true; check.textContent = "Checking Outlook\u2026"; run("/drafts", true, null, true); }
     else toast("Eustace is working. Try again when it is done.");
     return;
   }
   const draft = e.target.closest("[data-draft]");
   if (draft) { if (S.mode === "input" && Number(draft.dataset.draft)) run("/drafts " + Number(draft.dataset.draft), true); return; }     // stays here: the list is drawn again when the command is done
-  const mail = e.target.closest("[data-mail]");
-  if (mail) {
-    const to = mail.closest(".mailrow").querySelector("select").value;
-    if (S.mode === "input" && !mail.disabled && Number(to)) run("/inbox " + Number(mail.dataset.mail) + " " + mail.dataset.verb + " " + Number(to));
-    return;
-  }
-  const row = e.target.closest(".mailrow");
-  if (row) { if (e.target.closest("select")) return; mailPick = Number(row.dataset.row); for (const r of document.querySelectorAll(".mailrow")) r.classList.toggle("sel", r === row); return; }
   const command = e.target.closest("[data-command]");
   if (command) {
     if (S.mode !== "input") return toast("Eustace is working. Try again when it is done.");
@@ -3626,4 +3595,4 @@ function listen() {
 drawAll(); measure(); listen(); $("box").focus();
 </script></body></html>
 """
-PAGE = PAGE.replace("__LOGO__", _page_logo()).replace("__ICON__", base64.b64encode(ui.logo.ico()).decode("ascii"))
+PAGE = PAGE.replace("__MAIL_EVERY__", str(ui.commands.MAIL_EVERY)).replace("__LOGO__", _page_logo()).replace("__ICON__", base64.b64encode(ui.logo.ico()).decode("ascii"))
