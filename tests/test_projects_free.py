@@ -290,7 +290,7 @@ class FolderTests(unittest.TestCase):
     def test_a_network_drive_a_link_and_a_folder_that_is_not_there_are_refused(self):
         with projects() as (kept, _):
             with mock.patch.object(security.paths, "_on_network_drive", lambda path: True):
-                self.assertEqual(P.projects_folder_refusal(kept), "is on a network drive, which other people work on too")
+                self.assertIn("is on a network drive, which other people work on too (/permissions projects network on", P.projects_folder_refusal(kept))
                 self.assertEqual(verdict("write", "notes.txt")[0], "ask")
             self.assertEqual(P.projects_folder_refusal(os.path.join(kept, "Gone")), "is not a folder on this PC right now")
             self.assertEqual(P.projects_folder_refusal("Projects"), "is not a folder on this PC right now")
@@ -311,6 +311,69 @@ class FolderTests(unittest.TestCase):
             write_config(home, projects_folders=[os.path.dirname(home), kept])
             self.assertEqual(verdict("write", "notes.txt")[0], "allow")
             self.assertEqual(verdict("write", os.path.join(home, "notes.txt"))[0], "ask")
+
+
+class NetworkDriveTests(unittest.TestCase):
+    """A projects folder on a network drive asks as before until the user says it is theirs to change."""
+
+    def test_the_user_can_say_a_network_projects_folder_is_theirs_and_take_it_back(self):
+        with projects() as (kept, home), mock.patch.object(security.paths, "_on_network_drive", lambda path: True):
+            self.assertEqual(verdict("write", "notes.txt")[0], "ask")
+            ui.commands._cmd_permissions({}, "projects network on")
+            self.assertIs(read_config(home)["projects_on_network"], True)
+            self.assertIn("as in one on this PC", output())
+            self.assertEqual(P.projects_folder_refusal(kept), "")
+            self.assertEqual(verdict("write", "notes.txt"), ("allow", "projects_folder"))
+            self.assertEqual(verdict("read_outside", os.path.join(kept, "Beta", "a.txt")), ("allow", "projects_folder"))
+            self.assertEqual(verdict("write", "go.bat")[0], "ask")             # what asks in a folder on this PC asks here
+            self.assertEqual(verdict("shell", command="Remove-Item notes.txt")[0], "ask")
+            ui.commands._cmd_permissions({}, "projects network")   # no word: the other way
+            self.assertIs(read_config(home)["projects_on_network"], False)
+            self.assertEqual(verdict("write", "notes.txt")[0], "ask")
+            ui.commands._cmd_permissions({}, "projects network off")
+            self.assertIs(read_config(home)["projects_on_network"], False)
+
+    def test_only_true_in_the_config_file_counts_and_the_main_switch_still_wins(self):
+        with projects() as (kept, home), mock.patch.object(security.paths, "_on_network_drive", lambda path: True):
+            for value in ("true", 1, "yes", [True], None):
+                write_config(home, projects_folders=[kept], projects_on_network=value)
+                self.assertEqual(verdict("write", "notes.txt")[0], "ask", value)
+            write_config(home, projects_folders=[kept], projects_on_network=True, projects_ask=True)
+            self.assertEqual(verdict("write", "notes.txt")[0], "ask")
+
+    def test_every_other_check_of_the_folder_still_applies_on_a_network_drive(self):
+        with projects() as (kept, home), mock.patch.object(security.paths, "_on_network_drive", lambda path: True):
+            write_config(home, projects_folders=[kept], projects_on_network=True)
+            self.assertEqual(P.projects_folder_refusal(home), "is inside Eustace's own folder")
+            self.assertEqual(P.projects_folder_refusal(os.path.join(kept, "Gone")), "is not a folder on this PC right now")
+            way = os.path.join(os.path.dirname(kept), "way-in")
+            try:
+                os.symlink(kept, way, target_is_directory=True)
+            except OSError:
+                self.skipTest("this account cannot make a link")
+            self.assertEqual(P.projects_folder_refusal(way), "is reached through a link to another folder")
+            with mock.patch.object(P, "ELEVATED", True):
+                self.assertEqual(verdict("write", "notes.txt")[0], "ask")
+
+    def test_a_drive_letter_mapped_to_a_share_is_not_taken_for_a_link(self):
+        # Z:\\Projects resolves to \\\\server\\share\\Projects: the drive's own real name, with nothing linked below it.
+        # Here the drive is the root, and "the share" a folder every real name starts with.
+        with projects() as (kept, home):
+            share, real = os.path.join(os.path.dirname(kept), "share"), os.path.realpath
+            drive, rest = os.path.splitdrive(kept)
+            on_share = lambda path: share + os.path.splitdrive(real(path))[1].rstrip(os.sep)
+            os.makedirs(on_share(kept))
+            way = os.path.join(os.path.dirname(kept), "way-in")
+            with mock.patch.object(os.path, "realpath", on_share):
+                self.assertEqual(os.path.realpath(drive + os.sep), share)
+                self.assertNotEqual(os.path.realpath(kept), kept)
+                self.assertEqual(P.projects_folder_refusal(kept), "")
+            try:
+                os.symlink(kept, way, target_is_directory=True)
+            except OSError:
+                return
+            with mock.patch.object(os.path, "realpath", on_share):
+                self.assertEqual(P.projects_folder_refusal(way), "is reached through a link to another folder")
 
 
 class ToolTests(unittest.TestCase):

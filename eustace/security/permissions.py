@@ -757,6 +757,11 @@ def rule_candidate(kind: str, tool_name: str, target: str | None = None, command
 # (/permissions projects) switches the whole thing off.
 IN_PROJECTS = "projects_folder"
 PROJECTS_ASK_KEY = "projects_ask"
+# A projects folder on a network drive is one other people may work in too, so it asks as before until the user
+# says it is theirs to change: "projects_on_network": true (/permissions projects network on). Every other check
+# of the folder still applies there.
+PROJECTS_NETWORK_KEY = "projects_on_network"
+PROJECTS_NETWORK_HOW = "/permissions projects network on lets Eustace work there without asking"
 # What is saved unasked: documents and plain notes. A list of what may, not of what may not: a .url, a .lnk, a
 # script or a page that runs when it is opened is none of these, and neither is a name without an extension.
 FREE_WRITE_TYPES = (".docx", ".xlsx", ".xlsm", ".pptx", ".pdf", ".txt", ".md", ".csv", ".tsv")
@@ -788,10 +793,13 @@ def projects_folder_refusal(folder: str) -> str:
         real = os.path.realpath(folder)
         if not os.path.isabs(folder) or not os.path.isdir(real):
             return "is not a folder on this PC right now"
-        if os.path.normcase(real) != os.path.normcase(os.path.abspath(folder)) or security.paths._has_link_component(real):
+        # a drive letter mapped to a share resolves to the share's own name; that is the drive, not a link in the way
+        drive, rest = os.path.splitdrive(os.path.abspath(folder))
+        straight = os.path.join(os.path.realpath(drive + os.sep), rest.lstrip("\\/"))
+        if os.path.normcase(real) != os.path.normcase(straight) or security.paths._has_link_component(real):
             return "is reached through a link to another folder"
-        if security.paths._on_network_drive(real):
-            return "is on a network drive, which other people work on too"
+        if security.paths._on_network_drive(real) and not projects_on_network():
+            return f"is on a network drive, which other people work on too ({PROJECTS_NETWORK_HOW} if the folder is yours to change)"
         if os.path.dirname(real) == real:
             return "is a whole drive"
         if security.guard._is_under(os.path.realpath(os.path.expanduser("~")), real):
@@ -811,6 +819,11 @@ def projects_folder_refusal(folder: str) -> str:
 def projects_ask() -> bool:
     """Whether the user switched unasked work in the projects folder off (config.json "projects_ask")."""
     return core.config._read_config().get(PROJECTS_ASK_KEY) is True
+
+
+def projects_on_network() -> bool:
+    """Whether the user said a projects folder on a network drive is theirs to work in unasked."""
+    return core.config._read_config().get(PROJECTS_NETWORK_KEY) is True
 
 
 def projects_free_off() -> str:

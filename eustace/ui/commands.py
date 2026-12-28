@@ -2152,8 +2152,16 @@ def _cmd_permissions(state: dict, arg: str) -> None:
         core.term.console.print("  [dim cyan]✓ Eustace asks before each change in your projects folder, as it does anywhere else.[/dim cyan]" if ask
                                 else f"  [dim cyan]✓ While you work in your projects folder, Eustace {PROJECTS_FREE}.[/dim cyan]")
         return
+    if word.lower() == "projects" and rest.strip().lower() in ("network", "network on", "network off"):
+        on = {"network on": True, "network off": False}.get(rest.strip().lower(), not security.permissions.projects_on_network())
+        core.config._update_config(**{security.permissions.PROJECTS_NETWORK_KEY: on})
+        security.paths.log_event("projects_on_network", on=on)
+        core.term.console.print(f"  [dim cyan]✓ In a projects folder on a network drive, Eustace {PROJECTS_FREE}, as in one on this PC.[/dim cyan] "
+                                "[dim]Other people can change files there; /undo takes a change of Eustace's back.[/dim]" if on
+                                else "  [dim cyan]✓ In a projects folder on a network drive, Eustace asks before each change.[/dim cyan]")
+        return
     if word:
-        core.term.console.print("[dim yellow]Usage: /permissions, /permissions remove <number>, /permissions projects [on|off], or /permissions replay[/dim yellow]")
+        core.term.console.print("[dim yellow]Usage: /permissions, /permissions remove <number>, /permissions projects [on|off], /permissions projects network [on|off], or /permissions replay[/dim yellow]")
         return
     switch = ("  [red](auto mode unavailable: running as Administrator)[/red]" if security.permissions.ELEVATED
               else "  [dim](Shift+Tab or /auto to switch)[/dim]")
