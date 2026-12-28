@@ -1,5 +1,6 @@
 """Word and Excel: write_docx, fill_docx_template, update_excel."""
 
+import copy
 import io
 import os
 import re
@@ -12,15 +13,191 @@ from eustace import core, security, toolset
 # OFFICE DOCUMENT GENERATION AND EDITING (.docx, .xlsx)
 # =====================================================================
 
-def _add_formatted_runs(paragraph, text: str):
-    """Parses basic **bold** markdown spans into Word paragraph runs."""
-    parts = re.split(r"(\*\*.*?\*\*)", text)
-    for part in parts:
-        if part.startswith("**") and part.endswith("**") and len(part) > 4:
-            run = paragraph.add_run(part[2:-2])
-            run.bold = True
-        elif part:
-            paragraph.add_run(part)
+_MD_INLINE_RE = re.compile(
+    r"\\(?P<escaped>[\\`*_{}\[\]()#+\-.!|~>])"
+    r"|`(?P<code>[^`\n]+)`"
+    r"|\[(?P<label>[^\]\n]+)\]\((?P<url>(?:https?://|mailto:)[^\s)]+)\)"
+    r"|\*\*\*(?P<both>\S(?:.*?\S)?)\*\*\*"
+    r"|\*\*(?P<bold>\S(?:.*?\S)?)\*\*|__(?P<bold2>\S(?:.*?\S)?)__(?!\w)"
+    r"|~~(?P<strike>\S(?:.*?\S)?)~~"
+    r"|(?<![\w*])\*(?P<italic>[^\s*](?:[^*\n]*?[^\s*])?)\*(?![\w*])|(?<![\w_])_(?P<italic2>[^\s_](?:[^_\n]*?[^\s_])?)_(?![\w_])")
+_MD_HEADING_RE = re.compile(r"(#{1,6})\s+(.*?)\s*#*$")
+_MD_ITEM_RE = re.compile(r"(?P<indent>\s*)(?:(?P<bullet>[-*+])|(?P<number>\d{1,9})[.)])\s+(?P<text>.*)")
+_MD_RULE_RE = re.compile(r"(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,}")
+_MD_TABLE_RULE_RE = re.compile(r":?-{1,}:?")
+_DOCX_CODE_FONT = "Consolas"
+_DOCX_LINK_BLUE = "0563C1"
+
+
+def _docx_link(paragraph, text: str, url: str, look: dict) -> None:
+    """A link a reader can click, in Word's own blue and underlined."""
+    from docx.opc.constants import RELATIONSHIP_TYPE
+    from docx.shared import RGBColor
+    link = paragraph._p.makeelement(_W + "hyperlink")
+    link.set("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id",
+             paragraph.part.relate_to(url, RELATIONSHIP_TYPE.HYPERLINK, is_external=True))
+    run = paragraph.add_run(text)
+    for name, on in look.items():
+        setattr(run.font, name, on)
+    run.font.underline, run.font.color.rgb = True, RGBColor.from_string(_DOCX_LINK_BLUE)
+    paragraph._p.remove(run._r)
+    link.append(run._r)
+    paragraph._p.append(link)
+
+
+def _add_formatted_runs(paragraph, text: str, look: dict | None = None):
+    """Writes a line of Markdown into a Word paragraph: **bold**, *italic*, ***both***, `code`, ~~struck~~ and
+    [links](https://...). A mark that is never closed, or stands alone, stays as typed."""
+    look = look or {}
+
+    def plain(piece: str, **more) -> None:
+        if piece:
+            run = paragraph.add_run(piece)
+            for name, on in {**look, **more}.items():
+                setattr(run.font, name, on)
+
+    at = 0
+    for m in _MD_INLINE_RE.finditer(text):
+        plain(text[at:m.start()])
+        at = m.end()
+        kind = m.lastgroup if m.lastgroup != "url" else "label"
+        if kind == "escaped":
+            plain(m.group("escaped"))
+        elif kind == "code":
+            plain(m.group("code"), name=_DOCX_CODE_FONT)
+        elif kind == "label":
+            _docx_link(paragraph, m.group("label"), m.group("url"), look)
+        elif kind == "both":
+            _add_formatted_runs(paragraph, m.group("both"), {**look, "bold": True, "italic": True})
+        elif kind in ("bold", "bold2"):
+            _add_formatted_runs(paragraph, m.group(kind), {**look, "bold": True})
+        elif kind == "strike":
+            _add_formatted_runs(paragraph, m.group("strike"), {**look, "strike": True})
+        else:
+            _add_formatted_runs(paragraph, m.group(kind), {**look, "italic": True})
+    plain(text[at:])
+
+
+def _docx_fresh_list(doc, style_name: str):
+    """A numbering of its own for one numbered list, so that it starts at 1. Without it every numbered list in the
+    document counts on from the one before. None when the style has no numbering to copy."""
+    try:
+        style_num = doc.styles[style_name].element.find(f"{_W}pPr/{_W}numPr/{_W}numId")
+        numbering = doc.part.numbering_part.numbering_definitions._numbering
+        abstract = numbering.num_having_numId(int(style_num.get(_W + "val"))).abstractNumId.val
+        num = numbering.add_num(abstract)
+        num.add_lvlOverride(ilvl=0).add_startOverride(1)
+        return num.numId
+    except Exception:
+        return None
+
+
+def _docx_rule(paragraph) -> None:
+    """A line across the page: a paragraph with nothing in it but a border below."""
+    pPr = paragraph._p.get_or_add_pPr()
+    borders = pPr.makeelement(_W + "pBdr")
+    bottom = borders.makeelement(_W + "bottom")
+    for name, value in (("val", "single"), ("sz", "6"), ("space", "1"), ("color", "auto")):
+        bottom.set(_W + name, value)
+    borders.append(bottom)
+    pPr.append(borders)
+
+
+def _docx_from_markdown(doc, content: str) -> None:
+    """Writes Markdown into an open document: headings, lists (nested, numbered lists each from 1), tables, quotes,
+    code blocks, rules and inline formatting."""
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.shared import Pt
+    lines = content.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    numbers: dict = {}      # level -> the numbering of the numbered list now open at that level
+    i = 0
+    while i < len(lines):
+        line = lines[i].rstrip()
+        stripped = line.strip()
+        if not stripped:
+            i += 1
+            continue
+        item = _MD_ITEM_RE.fullmatch(line) if not _MD_RULE_RE.fullmatch(stripped) else None
+        if item is None:
+            numbers.clear()                 # anything but a list item ends the lists
+
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            fence, block = stripped[:3], []
+            i += 1
+            while i < len(lines) and not lines[i].strip().startswith(fence):
+                block.append(lines[i].rstrip("\n"))
+                i += 1
+            i += 1
+            paragraph = doc.add_paragraph()
+            for n, text in enumerate(block):
+                run = paragraph.add_run(text)
+                run.font.name, run.font.size = _DOCX_CODE_FONT, Pt(9.5)
+                if n < len(block) - 1:
+                    run.add_break()
+            continue
+
+        cells_of = lambda text: [c.strip().replace("\\|", "|") for c in re.split(r"(?<!\\)\|", text.strip()[1:-1])]   # noqa: E731
+        if stripped.startswith("|") and stripped.endswith("|") and len(stripped) > 1:
+            rows, align = [], []
+            while i < len(lines) and (row := lines[i].strip()).startswith("|") and row.endswith("|") and len(row) > 1:
+                cells = cells_of(row)
+                if rows and not align and len(rows) == 1 and all(_MD_TABLE_RULE_RE.fullmatch(c) for c in cells if c) and any(cells):
+                    align = [("center" if c.startswith(":") and c.endswith(":") else "right" if c.endswith(":") else "") for c in cells]
+                elif not (all(_MD_TABLE_RULE_RE.fullmatch(c) for c in cells if c) and any(cells)):
+                    rows.append(cells)
+                i += 1
+            if rows:
+                table = doc.add_table(rows=len(rows), cols=max(len(r) for r in rows))
+                table.style = "Table Grid"
+                for r, row in enumerate(rows):
+                    for c, value in enumerate(row):
+                        paragraph = table.cell(r, c).paragraphs[0]
+                        _add_formatted_runs(paragraph, value, {"bold": True} if r == 0 and len(rows) > 1 else None)
+                        if c < len(align) and align[c]:
+                            paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER if align[c] == "center" else WD_ALIGN_PARAGRAPH.RIGHT
+                if len(rows) > 1:           # the header row repeats when the table runs over a page
+                    trPr = table.rows[0]._tr.get_or_add_trPr()
+                    trPr.append(trPr.makeelement(_W + "tblHeader"))
+                doc.add_paragraph()         # two tables in a row would otherwise run together into one
+            continue
+
+        heading = _MD_HEADING_RE.fullmatch(stripped)
+        if heading:
+            _add_formatted_runs(doc.add_heading("", level=len(heading.group(1))), heading.group(2))
+        elif _MD_RULE_RE.fullmatch(stripped):
+            _docx_rule(doc.add_paragraph())
+        elif item:
+            level = min(len(item.group("indent").replace("\t", "    ")) // 2, 2)
+            for deeper in [k for k in numbers if k > level]:
+                del numbers[deeper]         # a list inside an item starts over under the next item
+            style = ("List Number" if item.group("number") else "List Bullet") + ("" if level == 0 else f" {level + 1}")
+            paragraph = doc.add_paragraph(style=style)
+            if item.group("number"):
+                if level not in numbers:
+                    numbers[level] = _docx_fresh_list(doc, style)
+                if numbers[level] is not None:
+                    numPr = paragraph._p.get_or_add_pPr().get_or_add_numPr()
+                    numPr.get_or_add_ilvl().val, numPr.get_or_add_numId().val = 0, numbers[level]
+            else:
+                numbers.pop(level, None)
+            _add_formatted_runs(paragraph, item.group("text").strip())
+        elif stripped.startswith(">"):
+            _add_formatted_runs(doc.add_paragraph(style="Quote"), stripped.lstrip("> ").strip())
+        else:
+            # Lines that follow one another are one paragraph, as in Markdown; two spaces or a backslash at the end
+            # of a line is a line break inside it.
+            paragraph = doc.add_paragraph()
+            while True:
+                hard = lines[i].endswith("  ") or stripped.endswith("\\")
+                _add_formatted_runs(paragraph, stripped.rstrip("\\").rstrip() if hard else stripped)
+                following = lines[i + 1].strip() if i + 1 < len(lines) else ""
+                if (not following or following.startswith(("#", "|", ">", "```", "~~~")) or _MD_ITEM_RE.fullmatch(lines[i + 1])
+                        or _MD_RULE_RE.fullmatch(following)):
+                    break
+                paragraph.add_run().add_break() if hard else paragraph.add_run(" ")
+                i += 1
+                stripped = lines[i].strip()
+        i += 1
 
 
 @toolset.registry.tool(
@@ -30,84 +207,47 @@ def _add_formatted_runs(paragraph, text: str):
     content="Markdown-formatted body content to render into the Word document.",
 )
 def write_docx(path: str, content: str, title: str = "") -> str:
-    """Create or overwrite a Microsoft Word (.docx) document from Markdown-formatted text. Supports #/##/###
-    headings, bullet lists (- ), numbered lists (1. ), **bold** text, and Markdown tables (| col | col |)."""
+    """Create or overwrite a Microsoft Word (.docx) document from Markdown-formatted text. Supports # to ######
+    headings, bullet and numbered lists (nested by indenting two spaces; each numbered list starts at 1),
+    **bold**, *italic*, `code`, ~~struck~~, [links](https://...), > quotes, ``` code blocks, --- rules and Markdown
+    tables (| col | col |). Overwriting replaces the whole document: nothing of the old one is kept."""
     try:
         Document = toolset.files._need("docx", "Word support").Document  # before any prompt: do not ask for what cannot be done
         target, err = security.paths._guard_write(path, ext=(".docx",))
         if err:
             return err
+        content, title = str(content or ""), str(title or "")
 
         action = f"Overwrite Word document: {target}" if os.path.exists(target) else f"Create Word document: {target}"
+        detail = ""
+        if os.path.isfile(target):
+            # What is there now goes away whole, with its formatting: the user is told what that is.
+            try:
+                old = toolset.files._open_docx(target)
+                held = [p.text.strip() for p in old.paragraphs if p.text.strip()]
+                detail = (f"Replaces the whole document that is there now ({len(held)} paragraph{'' if len(held) == 1 else 's'}"
+                          + (f", {len(old.tables)} table{'' if len(old.tables) == 1 else 's'}" if old.tables else "")
+                          + (f"; it begins: {held[0][:80]}" if held else "") + "). Its text and formatting are not kept.")
+            except Exception:
+                detail = "Replaces the file that is there now, which is not a readable Word document."
         # The approved preview must contain every model-controlled element that will be written, title included.
         preview_body = f"# {title.strip()}\n\n{content}" if title.strip() else content
         preview_diff = security.paths.build_unified_diff("", preview_body, target)
-        err = security.paths._approve_and_recheck(target, action, diff=preview_diff)
+        err = security.paths._approve_and_recheck(target, action, detail="[yellow]" + escape(detail) + "[/yellow]" if detail else "", diff=preview_diff)
         if err:
             return err
 
         doc = Document()
         if title.strip():
             doc.add_heading(title.strip(), 0)
+        _docx_from_markdown(doc, content)
 
-        lines = content.splitlines()
-        i = 0
-        while i < len(lines):
-            line = lines[i].rstrip()
-            stripped = line.strip()
-
-            if not stripped:
-                i += 1
-                continue
-
-            # Markdown Table block detection
-            if stripped.startswith("|") and stripped.endswith("|"):
-                table_rows = []
-                while i < len(lines) and lines[i].strip().startswith("|") and lines[i].strip().endswith("|"):
-                    row_line = lines[i].strip()[1:-1]
-                    cells = [c.strip() for c in row_line.split("|")]
-                    # Skip markdown separator row like |---|---|
-                    if not all(re.match(r"^:?-{2,}:?$", c) for c in cells if c):
-                        table_rows.append(cells)
-                    i += 1
-                if table_rows:
-                    cols = max(len(r) for r in table_rows)
-                    tbl = doc.add_table(rows=len(table_rows), cols=cols)
-                    tbl.style = "Table Grid"
-                    for r_idx, r_data in enumerate(table_rows):
-                        for c_idx, val in enumerate(r_data):
-                            cell_p = tbl.cell(r_idx, c_idx).paragraphs[0]
-                            _add_formatted_runs(cell_p, val)
-                            if r_idx == 0:
-                                for run in cell_p.runs:
-                                    run.bold = True
-                continue
-
-            # Headings
-            if stripped.startswith("### "):
-                doc.add_heading(stripped[4:].strip(), level=3)
-            elif stripped.startswith("## "):
-                doc.add_heading(stripped[3:].strip(), level=2)
-            elif stripped.startswith("# "):
-                doc.add_heading(stripped[2:].strip(), level=1)
-            # Bullet lists
-            elif stripped.startswith(("- ", "* ")):
-                p = doc.add_paragraph(style="List Bullet")
-                _add_formatted_runs(p, stripped[2:].strip())
-            # Numbered lists
-            elif re.match(r"^\d+\.\s+", stripped):
-                clean_item = re.sub(r"^\d+\.\s+", "", stripped)
-                p = doc.add_paragraph(style="List Number")
-                _add_formatted_runs(p, clean_item)
-            else:
-                p = doc.add_paragraph()
-                _add_formatted_runs(p, stripped)
-
-            i += 1
-
-        os.makedirs(os.path.dirname(target), exist_ok=True)
-        doc.save(target)
-        security.paths._mark_of_the_web(target)
+        data = io.BytesIO()
+        doc.save(data)
+        try:
+            toolset.textio._swap_in(data.getvalue(), target)
+        except PermissionError:
+            return _DOCX_LOCKED.format(path=target)
         core.term.console.print(f"[bold green]✓ Word document saved: {escape(target)}[/bold green]\n")
         return f"Success: Word document written to {target}"
     except Exception as e:
@@ -181,9 +321,10 @@ def _docx_set_text(node, text: str) -> None:
         run.getparent().remove(run)              # a run left with no content at all
 
 
-def _docx_fill_tree(root, pattern, values: dict, counts: dict) -> bool:
+def _docx_fill_tree(root, pattern, values: list, counts: dict) -> bool:
     """Replaces every placeholder under root (body, tables inside tables, text boxes, content controls, links).
-    counts gets one for each placeholder replaced. True when anything changed."""
+    pattern has one group per entry of values, named k0, k1 and so on; values holds (key, text) for each. counts
+    gets one for each placeholder replaced, under its key. True when anything changed."""
     changed = False
     for paragraph in list(root.iter(_W + "p")):
         counted = next(paragraph.iterancestors(_MC_FALLBACK), None) is None   # a text box is stored twice; count it once
@@ -200,16 +341,182 @@ def _docx_fill_tree(root, pattern, values: dict, counts: dict) -> bool:
             for m in matches:
                 for k in range(at, m.start()):
                     out[owner[k]].append(full[k])
-                out[owner[m.start()]].append(values[m.group()])
+                key, text = values[int(m.lastgroup[1:])]
+                out[owner[m.start()]].append(text)
                 at = m.end()
                 if counted:
-                    counts[m.group()] = counts.get(m.group(), 0) + 1
+                    counts[key] = counts.get(key, 0) + 1
             for k in range(at, len(full)):
                 out[owner[k]].append(full[k])
+            controls = {id(sdt): sdt for node in atoms for sdt in node.iterancestors(_W + "sdt")}
             for node, old, new in zip(atoms, texts, out):
                 if "".join(new) != old:
                     _docx_set_text(node, "".join(new))
+            for sdt in controls.values():
+                _docx_control_filled(sdt)
     return changed
+
+
+_W14 = "{http://schemas.microsoft.com/office/word/2010/wordml}"
+_DOCX_PLAIN_KEY = re.compile(r"\w[\w ]*")      # a key with no brackets or other marks around it: an ordinary word
+_DOCX_YES = {"true", "yes", "y", "x", "checked", "1", "on"}
+_DOCX_NO = {"false", "no", "n", "", "unchecked", "0", "off"}
+_DOCX_LOCKED = ("Error: '{path}' could not be saved because it is open in Word or marked read-only. Nothing was changed. "
+                "Ask the user to close it in Word, then try again.")
+
+
+def _docx_control_filled(sdt) -> None:
+    """A content control that now holds real text stops being marked as showing its prompt. Left marked, Word shows
+    the text in the grey prompt style and clears all of it at the first keystroke."""
+    pr = sdt.find(_W + "sdtPr")
+    if pr is not None:
+        for mark in pr.findall(_W + "showingPlcHdr"):
+            pr.remove(mark)
+    content = sdt.find(_W + "sdtContent")
+    for style in ([] if content is None else list(content.iter(_W + "rStyle"))):
+        if style.get(_W + "val") == "PlaceholderText" and next(style.iterancestors(_W + "sdt")) is sdt:
+            style.getparent().remove(style)
+
+
+def _docx_controls(root) -> dict:
+    """{name as compared: [content controls]} for the controls under root that have a name and take text."""
+    found: dict = {}
+    for sdt in root.iter(_W + "sdt"):
+        if next(sdt.iterancestors(_MC_FALLBACK), None) is not None:
+            continue
+        name, kind = toolset.files._docx_control(sdt)
+        if name and kind not in ("other", "picture"):
+            found.setdefault(name.casefold(), []).append(sdt)
+    return found
+
+
+def _docx_form_fields(root) -> dict:
+    """{name as compared: [the mark each old-style form field of that name begins with]}."""
+    found: dict = {}
+    for begin in root.iter(_W + "fldChar"):
+        if begin.find(_W + "ffData") is not None and next(begin.iterancestors(_MC_FALLBACK), None) is None:
+            name = toolset.files._docx_form_field(begin)[0]
+            if name:
+                found.setdefault(name.casefold(), []).append(begin)
+    return found
+
+
+def _docx_fill_form_field(begin, value: str) -> str | None:
+    """Puts a value into an old-style form field (a text box, a checkbox or a dropdown of a protected form).
+    Returns what is wrong with the value for this field, or None."""
+    name, kind, held = toolset.files._docx_form_field(begin)
+    data = begin.find(_W + "ffData")
+    if kind == "checkbox":
+        if value.strip().casefold() not in _DOCX_YES | _DOCX_NO:
+            return f"the field '{name}' is a checkbox: give it 'yes' or 'no', not {value!r}"
+        box = data.find(_W + "checkBox")
+        mark = box.find(_W + "checked")
+        if mark is None:
+            mark = box.makeelement(_W + "checked")
+            box.append(mark)
+        mark.set(_W + "val", "1" if value.strip().casefold() in _DOCX_YES else "0")
+        return None
+    if kind == "dropdown":
+        at = next((i for i, choice in enumerate(held[1]) if choice.strip().casefold() == value.strip().casefold()), None)
+        if at is None:
+            return f"the field '{name}' is a dropdown and {value!r} is not one of its choices ({' / '.join(held[1][:30])})"
+        picks = data.find(_W + "ddList")
+        result = picks.find(_W + "result")
+        if result is None:
+            result = picks.makeelement(_W + "result")
+            picks.insert(0, result)
+        result.set(_W + "val", str(at))
+        return None
+    # A text field: the runs between the field's 'separate' and 'end' marks are what it shows.
+    runs, state, end = [], "code", None
+    for run in begin.getparent().itersiblings(_W + "r"):
+        mark = run.find(_W + "fldChar")
+        if mark is not None and mark.get(_W + "fldCharType") == "separate":
+            state = "shown"
+        elif mark is not None and mark.get(_W + "fldCharType") == "end":
+            end = run
+            break
+        elif state == "shown":
+            runs.append(run)
+    if end is None or state != "shown":
+        return f"the field '{name}' is laid out in a way that cannot be filled safely"
+    if runs:
+        run = runs[0]
+        for other in runs[1:]:
+            other.getparent().remove(other)
+        for child in list(run):
+            if child.tag != _W + "rPr":
+                run.remove(child)
+    else:
+        run = end.makeelement(_W + "r")
+        end.addprevious(run)
+    text = run.makeelement(_W + "t")
+    run.append(text)
+    _docx_set_text(text, value or "\u2002" * 5)          # an empty text field shows five en spaces, as Word leaves it
+    return None
+
+
+def _docx_fill_control(sdt, value: str) -> str | None:
+    """Puts a value into a content control the way typing or picking it in Word does. Returns what is wrong with
+    the value for this control, or None."""
+    name, kind = toolset.files._docx_control(sdt)
+    pr, content = sdt.find(_W + "sdtPr"), sdt.find(_W + "sdtContent")
+    if content is None:
+        return f"the field '{name}' has no place for text"
+    if kind == "checkbox":
+        box = pr.find(_W14 + "checkbox")
+        if value.strip().casefold() not in _DOCX_YES | _DOCX_NO:
+            return f"the field '{name}' is a checkbox: give it 'yes' or 'no', not {value!r}"
+        on = value.strip().casefold() in _DOCX_YES
+        mark = box.find(_W14 + "checked")
+        if mark is None:
+            mark = box.makeelement(_W14 + "checked")
+            box.insert(0, mark)
+        mark.set(_W14 + "val", "1" if on else "0")
+        state = box.find(_W14 + ("checkedState" if on else "uncheckedState"))
+        code = state.get(_W14 + "val") if state is not None else None
+        value = chr(int(code, 16)) if code else ("\u2612" if on else "\u2610")
+    elif kind == "dropdown":
+        items = list(pr.iter(_W + "listItem"))
+        match = next((i for i in items if value.strip().casefold() in ((i.get(_W + "displayText") or "").strip().casefold(),
+                                                                       (i.get(_W + "value") or "").strip().casefold())), None)
+        if match is not None:
+            value = match.get(_W + "displayText") or match.get(_W + "value") or value
+        elif pr.find(_W + "dropDownList") is not None and value.strip():
+            choices = " / ".join(i.get(_W + "displayText") or i.get(_W + "value") or "" for i in items[:30])
+            return f"the field '{name}' is a dropdown and {value!r} is not one of its choices ({choices})"
+    elif kind == "date":
+        day = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", value.strip())
+        date = pr.find(_W + "date")
+        if day:
+            date.set(_W + "fullDate", f"{day.group()}T00:00:00Z")
+        else:
+            date.attrib.pop(_W + "fullDate", None)       # the date behind the text is no longer known
+
+    runs = [r for r in content.iter(_W + "r") if next(r.iterancestors(_W + "sdt")) is sdt and next(r.iterancestors(_MC_FALLBACK), None) is None]
+    if runs:
+        run = runs[0]
+        for other in runs[1:]:
+            other.getparent().remove(other)
+        for child in list(run):
+            if child.tag != _W + "rPr":
+                run.remove(child)
+    else:
+        home = content.find(".//" + _W + "p")
+        home = content if home is None else home
+        run = home.makeelement(_W + "r")
+        look = pr.find(_W + "rPr") if pr is not None else None
+        if look is not None:
+            run.append(copy.deepcopy(look))
+        home.append(run)
+    first = run.getparent() if run.getparent().tag == _W + "p" else None
+    for paragraph in [p for p in content.iterchildren(_W + "p") if p is not first and first is not None]:
+        content.remove(paragraph)                        # the prompt's other paragraphs
+    text = run.makeelement(_W + "t")
+    run.append(text)
+    _docx_set_text(text, value) if value else run.remove(text)
+    _docx_control_filled(sdt)
+    return None
 
 
 def _docx_left_placeholders(root) -> list[str]:
@@ -235,9 +542,11 @@ def _docx_stories(doc):
         yield name, part, part.element if hasattr(part, "element") else etree.fromstring(part.blob)
 
 
-def _fill_docx(doc, replacements: dict) -> tuple[dict, list[str]]:
+def _fill_docx(doc, replacements: dict, fields: dict | None = None, problems: list | None = None) -> tuple[dict, list[str]]:
     """Fills the open document. Returns how often each placeholder was replaced, and text that still looks like a
-    placeholder afterwards (with where it is, when not in the body)."""
+    placeholder afterwards (with where it is, when not in the body). A key that is the name of a content control
+    fills that control and nothing else; fields gets {key: how many controls}. A key that is an ordinary word
+    ('Name') is replaced only where it stands as a whole word. problems gets what could not be filled as asked."""
     from lxml import etree
     values = {}
     for key, val in (replacements or {}).items():
@@ -245,11 +554,52 @@ def _fill_docx(doc, replacements: dict) -> tuple[dict, list[str]]:
             text = "" if val is None else str(val).replace("\r\n", "\n").replace("\r", "\n")
             values[key] = _XML_FORBIDDEN.sub("", text)
     counts, left = {}, []
+    stories = list(_docx_stories(doc))
+    named = set()
+    for name, part, root in stories:
+        controls, old_fields, touched = _docx_controls(root), _docx_form_fields(root), False
+        for key, value in values.items():
+            wanted = key.strip().casefold()
+            for field, put in [(c, _docx_fill_control) for c in controls.get(wanted, [])] + [(f, _docx_fill_form_field) for f in old_fields.get(wanted, [])]:
+                named.add(key)
+                problem = put(field, value)
+                if problem is None:
+                    counts[key], touched = counts.get(key, 0) + 1, True
+                    if fields is not None:
+                        fields[key] = fields.get(key, 0) + 1
+                elif problems is not None and problem not in problems:
+                    problems.append(problem)
+        if touched and not hasattr(part, "element"):
+            part._blob = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+    # A key with no marks around it. 'Name' the field is not 'Name' the word. Where the template writes the blank
+    # with marks ({{ Name }}, «Name», [NAME]), those are what the key means. A single everyday word that is neither
+    # is part of the template's wording, and replacing it would rewrite sentences: it is refused. What is left
+    # ('NOMINEE', 'ACCT_NO', 'Insert name here') is replaced where it stands as a whole word.
+    written = "\n".join("".join(_docx_atom_text(a) for a in atoms) for _, _, root in stories
+                        for paragraph in root.iter(_W + "p") for atoms in _docx_segments(paragraph))
+    spelled = []
+    for key in sorted(values, key=len, reverse=True):
+        if not _DOCX_PLAIN_KEY.fullmatch(key):
+            spelled.append((key, re.escape(key)))
+            continue
+        if key in named:
+            continue
+        inner = r"\s*" + re.escape(key.strip()) + r"\s*"
+        marked = rf"(?i:\{{\{{{inner}\}}\}}|«{inner}»|<<{inner}>>|\[{inner}\]|\{{{inner}\}}|<{inner}>)"
+        whole = rf"(?<!\w){re.escape(key)}(?!\w)"
+        if re.search(marked, written):
+            spelled.append((key, marked))
+        elif key.isupper() or " " in key.strip() or re.search(r"[\d_]", key):
+            spelled.append((key, whole))
+        elif re.search(whole, written) and problems is not None:
+            problems.append(f"'{key}' is not a blank or a field of this template: it is an ordinary word of its text, and replacing it would "
+                            "rewrite the wording. Give each blank exactly as read_file shows it")
     # One pass, longest placeholder first: "[NAME]" never eats part of "[NAME] [RANK]", and a value that happens to
     # contain another placeholder is not filled a second time.
-    pattern = re.compile("|".join(re.escape(k) for k in sorted(values, key=len, reverse=True))) if values else None
-    for name, part, root in _docx_stories(doc):
-        if pattern is not None and _docx_fill_tree(root, pattern, values, counts) and not hasattr(part, "element"):
+    pattern = re.compile("|".join(f"(?P<k{i}>{regex})" for i, (_, regex) in enumerate(spelled))) if spelled else None
+    filling = [(key, values[key]) for key, _ in spelled]
+    for name, part, root in stories:
+        if pattern is not None and _docx_fill_tree(root, pattern, filling, counts) and not hasattr(part, "element"):
             part._blob = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
         for text in _docx_left_placeholders(root):
             note = text if name == "the body" else f"{text} (in {name})"
@@ -260,16 +610,18 @@ def _fill_docx(doc, replacements: dict) -> tuple[dict, list[str]]:
 
 @toolset.registry.tool(
     "Filling Word template",
-    template_path="Path to the existing .docx template file.",
+    template_path="Path to the existing Word template: .docx, .dotx, .docm or .dotm.",
     output_path="Path where the filled .docx file should be saved.",
-    replacements="Key-value dictionary mapping exact placeholder strings to their replacement text.",
+    replacements="Key-value dictionary. Each key is a placeholder exactly as written in the template, or the name of a "
+                 "form field as read_file shows it ([field \"Name\": ...]); each value is the text to put there.",
 )
 def fill_docx_template(template_path: str, output_path: str, replacements: dict) -> str:
-    """Fill placeholders (such as '{{DATE}}', '{{SUBJECT}}', '[NAME]') inside an existing Word (.docx) template
-    and save to a new .docx file. Everywhere in the document is filled (body, tables, headers, footers, footnotes,
-    text boxes) and all formatting is kept; the result names any placeholder that was not found."""
+    """Fill an existing Word template and save the result as a new .docx file. Fills placeholders (such as
+    '{{DATE}}', '{{SUBJECT}}', '[NAME]') everywhere in the document (body, tables, headers, footers, footnotes,
+    text boxes) and form fields by name (text, dropdown, date, checkbox: 'yes' or 'no'); all formatting is kept.
+    The user sees where each value goes before anything is saved; the result names what was not found."""
     try:
-        Document = toolset.files._need("docx", "Word support").Document
+        toolset.files._need("docx", "Word support")
         src, err = security.paths._resolve_model_path(template_path)
         if err:
             return err
@@ -280,30 +632,60 @@ def fill_docx_template(template_path: str, output_path: str, replacements: dict)
             return f"Error: Template file not found: {template_path}"
         if security.paths._is_sensitive_canon(src, reading=True):
             return f"Security Error: Template '{template_path}' is a protected file."
+        ext = os.path.splitext(src)[1].lower()
+        if ext not in toolset.files.WORD_EXTENSIONS:
+            return toolset.files._old_office_error(src, ext) or f"Error: '{template_path}' is not a Word file (.docx, .dotx, .docm or .dotm)."
+        if not isinstance(replacements, dict) or not replacements:
+            return "Error: 'replacements' must map at least one placeholder or field name to its text."
         if not security.paths._confirm_outside_workspace(src, "Use Word template"):
             return "Operation aborted: User did NOT approve using a template outside the working directory."
 
-        summary_lines = [f"Template: {src}", f"Output:   {dst}", "Replacements:"]
+        # Filled in memory first: the user is asked about what will really be saved.
+        try:
+            doc = toolset.files._open_docx(src)
+            before = toolset.files._DocxReader(toolset.files._open_docx(src)).read()
+        except ValueError as e:
+            return f"Error: '{template_path}': {e}."
+        fields, problems = {}, []
+        counts, left = _fill_docx(doc, replacements, fields, problems)
+        if problems:
+            return "Error: " + "; ".join(problems) + ". Nothing was saved."
+        count = sum(counts.values())
+        missing = [k for k in replacements if k not in counts]
+        if not count:
+            there = sorted(set(_LEFT_PLACEHOLDER.findall(before)) | {f'field "{n}"' for n in re.findall(r'\[field "([^"]+)":', before)})
+            return ("Error: none of these are in the template, so nothing was saved: " + ", ".join(repr(k) for k in missing[:20]) + ". "
+                    + ("The template has: " + ", ".join(there[:40]) + "." if there else "Read the template with read_file to see how its blanks are written."))
+        data = io.BytesIO()
+        doc.save(data)
+        after = toolset.files._DocxReader(toolset.files._open_docx(data.getvalue())).read()
+
+        summary_lines = [f"Template: {src}", f"Output:   {dst}" + (" (replaces the file that is there)" if os.path.exists(dst) else ""), "Replacements:"]
         for k, v in replacements.items():
-            summary_lines.append(f"  {k}  -->  {v}")
+            n = counts.get(k, 0)
+            where = "NOT FOUND in the template: not filled" if not n else (
+                f"form field{'s' if fields[k] != 1 else ''}" + (f" and {n - fields[k]} more place{'s' if n - fields[k] != 1 else ''}" if n > fields[k] else "")
+                if k in fields else f"{n} place{'s' if n != 1 else ''}")
+            summary_lines.append(f"  {k}  -->  {v}   ({where})")
+        if left:
+            summary_lines.append("Still looks like a blank afterwards: " + ", ".join(left[:20]) + (f" and {len(left) - 20} more" if len(left) > 20 else ""))
+        if ext in (".docm", ".dotm"):
+            summary_lines.append("The template's macros are not copied: the result is a plain .docx.")
 
         err = security.paths._approve_and_recheck(
             dst, f"Fill Word template -> {dst}",
             detail="[dim]" + escape(security.paths._visible_controls("\n".join(summary_lines))) + "[/dim]",
+            diff=security.paths.build_unified_diff(before, after, dst),
         )
         if err:
             return err
 
-        doc = Document(src)
-        counts, left = _fill_docx(doc, replacements)
-        count = sum(counts.values())
-
-        os.makedirs(os.path.dirname(dst), exist_ok=True)
-        doc.save(dst)
-        security.paths._mark_of_the_web(dst)
+        try:
+            toolset.textio._swap_in(data.getvalue(), dst)
+        except PermissionError:
+            return _DOCX_LOCKED.format(path=dst)
         core.term.console.print(f"[bold green]✓ Template filled ({count} replacements): {escape(dst)}[/bold green]\n")
         said = f"Success: Saved filled document to {dst} ({count} replacements made)."
-        missing = [k for k in replacements if k not in counts]
         if missing:
             said += " Not found in the template, so not filled: " + ", ".join(repr(k) for k in missing[:20]) + "."
         if left:

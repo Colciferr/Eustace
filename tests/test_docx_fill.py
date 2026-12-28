@@ -59,6 +59,8 @@ def fill(doc, replacements, footnotes_xml=None):
         with open("t.docx", "wb") as f:
             f.write(data)
         said = toolset.office.fill_docx_template("t.docx", "out.docx", replacements)
+        if not os.path.exists("out.docx"):
+            return said, None, {}
         with zipfile.ZipFile("out.docx") as z:
             parts = {n: z.read(n).decode("utf-8", "replace") for n in z.namelist() if n.endswith(".xml")}
         return said, docx.Document("out.docx"), parts
@@ -114,8 +116,8 @@ class SplitRunTests(unittest.TestCase):
         add(doc, run("[N", "") + "<w:r><w:drawing/></w:r>" + run("AME]", ""))
         add(doc, run("[N", "") + '<w:r><w:br w:type="page"/></w:r>' + run("AME]", ""))
         said, out, _ = fill(doc, {"[NAME]": "Pat"})
-        self.assertIn("(0 replacements made)", said)
-        self.assertIn("Not found in the template, so not filled: '[NAME]'", said)
+        self.assertIn("none of these are in the template, so nothing was saved: '[NAME]'", said)
+        self.assertIsNone(out)
 
     def test_tracked_changes_deleted_text_is_skipped_and_inserted_text_is_filled(self):
         doc = docx.Document()
@@ -172,15 +174,19 @@ class ValueTests(unittest.TestCase):
         _, out, _ = fill(doc, {"[OPTIONAL]": ""})
         self.assertEqual([(p.text, p.style.name) for p in out.paragraphs], [("", "Heading 2"), ("after", "Normal")])
 
-    def test_nothing_to_fill_saves_an_unchanged_copy_and_says_what_was_missing(self):
+    def test_nothing_to_fill_saves_nothing_and_says_what_the_template_has(self):
         doc = docx.Document()
         doc.add_paragraph("Dear {{NAME}}, see [REF NO] and «Unit» and <<Date>> and [1] and [sic]")
         said, out, _ = fill(doc, {"{{DATE}}": "1 Jan"})
-        self.assertIn("(0 replacements made)", said)
+        self.assertIsNone(out)
+        self.assertIn("none of these are in the template, so nothing was saved: '{{DATE}}'.", said)
+        self.assertIn("The template has: <<Date>>, [REF NO], {{NAME}}, «Unit».", said)
+        said, out, _ = fill(doc, {"{{DATE}}": "1 Jan", "{{NAME}}": "Pat"})
+        self.assertIn("(1 replacements made)", said)
         self.assertIn("Not found in the template, so not filled: '{{DATE}}'", said)
-        self.assertIn("still looks like a placeholder: {{NAME}}, [REF NO], «Unit», <<Date>>.", said)
-        said, _, _ = fill(doc, {})
-        self.assertIn("(0 replacements made)", said)
+        self.assertIn("still looks like a placeholder: [REF NO], «Unit», <<Date>>.", said)
+        said, out, _ = fill(doc, {})
+        self.assertIn("'replacements' must map at least one", said)
 
 
 class EveryPlaceTests(unittest.TestCase):
@@ -279,6 +285,226 @@ class EveryPlaceTests(unittest.TestCase):
         said, _, parts = fill(doc, {"[E]": "ok"})
         self.assertIn("(1 replacements made)", said)
         self.assertIn("<m:t>[E]</m:t>", parts["word/document.xml"])
+
+W14 = 'xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"'
+PROMPT = "Click or tap here to enter text."
+
+
+def control(name: str, kind: str = "<w:text/>", shown: str = PROMPT) -> str:
+    """A content control the way Word makes one that nobody has typed into yet."""
+    return (f'<w:sdt><w:sdtPr><w:alias w:val="{name}"/><w:tag w:val="{name}"/><w:showingPlcHdr/>{kind}</w:sdtPr><w:sdtContent>'
+            + run(shown, '<w:rStyle w:val="PlaceholderText"/>') + "</w:sdtContent></w:sdt>")
+
+
+def form_field(name: str, kind: str = "<w:textInput/>", shown: str = "\u2002" * 5) -> str:
+    """An old-style form field, as in a protected form."""
+    return (f'<w:r><w:fldChar w:fldCharType="begin"><w:ffData><w:name w:val="{name}"/><w:enabled/>{kind}</w:ffData></w:fldChar></w:r>'
+            '<w:r><w:instrText xml:space="preserve"> FORMTEXT </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+            + run(shown) + '<w:r><w:fldChar w:fldCharType="end"/></w:r>')
+
+
+def a_form():
+    doc = docx.Document()
+    add(doc, run("Name: ") + control("Name"))
+    add(doc, run("Status: ") + control("Status", '<w:dropDownList><w:listItem w:displayText="On track" w:value="1"/>'
+                                                 '<w:listItem w:displayText="Late" w:value="2"/></w:dropDownList>', "Choose an item."))
+    add(doc, run("Due: ") + control("Due", '<w:date><w:dateFormat w:val="d MMM yyyy"/></w:date>', "Click to enter a date."))
+    add(doc, run("Phone: ") + form_field("Phone"))
+    add(doc, run("Remote: ") + form_field("Remote", "<w:checkBox><w:default w:val=\"0\"/></w:checkBox>", ""))
+    doc.element.body.insert(len(doc.element.body) - 1, parse_xml(
+        f'<w:p {NS} {W14}>' + run("Approved ") + '<w:sdt><w:sdtPr><w14:checkbox><w14:checked w14:val="0"/><w14:checkedState w14:val="2612"/>'
+        '<w14:uncheckedState w14:val="2610"/></w14:checkbox></w:sdtPr><w:sdtContent>' + run("\u2610") + "</w:sdtContent></w:sdt></w:p>"))
+    add(doc, run("The Name on this form must match payroll. Ref {{REF}}."))
+    return doc
+
+
+class FormFieldTests(unittest.TestCase):
+    """A form's fields are filled by the names read_file shows, the way a person fills them in Word."""
+
+    def test_read_file_names_each_field_and_says_what_it_holds(self):
+        with sandbox(approval=RecordingApproval(default=True)):
+            a_form().save("form.docx")
+            self.assertEqual(toolset.files.read_file("form.docx").split("\n"), [
+                'Name: [field "Name": empty]', 'Status: [field "Status": empty; choices: On track / Late]', 'Due: [field "Due": empty]',
+                'Phone: [field "Phone": empty]', 'Remote: [field "Remote": not checked]', 'Approved [field "Approved": not checked]',
+                "The Name on this form must match payroll. Ref {{REF}}."])
+
+    def test_fields_are_filled_by_name_and_the_word_in_the_text_is_left_alone(self):
+        said, out, parts = fill(a_form(), {"name": "Dana Reyes", "Status": "late", "Due": "2027-01-15", "Phone": "555-0100", "Remote": "yes",
+                                           "Approved": "yes", "{{REF}}": "R-7"})
+        self.assertIn("(7 replacements made)", said)
+        xml = parts["word/document.xml"]
+        self.assertNotIn("showingPlcHdr", xml)              # left in, Word shows the answer in grey and wipes it at the first key
+        self.assertNotIn("PlaceholderText", xml)
+        self.assertNotIn(PROMPT, xml)
+        self.assertIn('w:fullDate="2027-01-15T00:00:00Z"', xml)
+        self.assertIn('w14:checked w14:val="1"', xml)
+        self.assertIn("\u2612", xml)
+        self.assertRegex(xml, r'<w:checkBox><w:default w:val="0"/><w:checked w:val="1"/></w:checkBox>')
+        with sandbox(approval=RecordingApproval(default=True)):
+            out.save("filled.docx")
+            self.assertEqual(toolset.files.read_file("filled.docx").split("\n"), [
+                'Name: [field "Name": Dana Reyes]', 'Status: [field "Status": Late; choices: On track / Late]', 'Due: [field "Due": 2027-01-15]',
+                'Phone: [field "Phone": 555-0100]', 'Remote: [field "Remote": checked]', 'Approved [field "Approved": checked]',
+                "The Name on this form must match payroll. Ref R-7."])
+
+    def test_a_value_a_field_cannot_take_saves_nothing(self):
+        for values, problem in (({"Status": "Done"}, "the field 'Status' is a dropdown and 'Done' is not one of its choices (On track / Late)"),
+                                ({"Approved": "maybe"}, "the field 'Approved' is a checkbox: give it 'yes' or 'no', not 'maybe'")):
+            said, out, _ = fill(a_form(), values)
+            self.assertIn(problem, said)
+            self.assertIsNone(out)
+
+    def test_an_everyday_word_is_not_a_blank(self):
+        doc = docx.Document()
+        doc.add_paragraph("Rank and Grade apply to the Grade shown. NOMINEE signs. Dear «Rank», {{ rank }}:")
+        said, out, _ = fill(doc, {"Grade": "E-5"})
+        self.assertIn("'Grade' is not a blank or a field of this template: it is an ordinary word of its text", said)
+        self.assertIsNone(out)
+        said, out, _ = fill(doc, {"Rank": "TSgt", "NOMINEE": "Dana"})     # written with marks: those are the blanks; a token in capitals is one
+        self.assertIn("(3 replacements made)", said)
+        self.assertEqual(out.paragraphs[0].text, "Rank and Grade apply to the Grade shown. Dana signs. Dear TSgt, TSgt:")
+
+    def test_the_user_is_shown_where_each_value_goes_before_anything_is_saved(self):
+        approval = RecordingApproval(default=False)
+        with sandbox(approval=approval):
+            a_form().save("form.docx")
+            said = toolset.office.fill_docx_template("form.docx", "out.docx", {"Name": "Dana", "{{REF}}": "R-7", "{{NONE}}": "x"})
+            self.assertIn("did NOT approve", said)
+            self.assertFalse(os.path.exists("out.docx"))
+            title, detail, diff = approval.calls[0]
+            self.assertIn("Name  -->  Dana   (form field)", detail)
+            self.assertIn("{{REF}}  -->  R-7   (1 place)", detail)
+            self.assertIn("{{NONE}}  -->  x   (NOT FOUND in the template: not filled)", detail)
+            self.assertIn('-Name: [field "Name": empty]', diff)
+            self.assertIn('+Name: [field "Name": Dana]', diff)
+
+
+def as_other_kind(data: bytes, content_type: str, macros: bool) -> bytes:
+    """The same document stored the way Word stores a template or a macro-enabled file."""
+    out = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(data)) as src, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as dst:
+        for name in src.namelist():
+            blob = src.read(name)
+            if name == "[Content_Types].xml":
+                blob = blob.replace(b"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml", content_type.encode())
+                if macros:
+                    blob = blob.replace(b"</Types>", b'<Default Extension="bin" ContentType="application/vnd.ms-office.vbaProject"/></Types>')
+            if name == "word/_rels/document.xml.rels" and macros:
+                blob = blob.replace(b"</Relationships>", b'<Relationship Id="rId901" Type="http://schemas.microsoft.com/office/2006/relationships/vbaProject" '
+                                                         b'Target="vbaProject.bin"/></Relationships>')
+            dst.writestr(name, blob)
+        if macros:
+            dst.writestr("word/vbaProject.bin", b"\xd0\xcf\x11\xe0 macros")
+    return out.getvalue()
+
+
+class OtherWordFilesTests(unittest.TestCase):
+    def test_templates_and_macro_files_are_read_and_filled_and_the_result_is_a_plain_docx(self):
+        doc = docx.Document()
+        doc.add_paragraph("Dear {{NAME}},")
+        buf = io.BytesIO()
+        doc.save(buf)
+        kinds = {"t.dotx": ("application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml", False),
+                 "t.docm": ("application/vnd.ms-word.document.macroEnabled.main+xml", True),
+                 "t.dotm": ("application/vnd.ms-word.template.macroEnabledTemplate.main+xml", True)}
+        for name, (content_type, macros) in kinds.items():
+            with self.subTest(name=name), sandbox(approval=RecordingApproval(default=True)) as (ws, _):
+                with open(name, "wb") as f:
+                    f.write(as_other_kind(buf.getvalue(), content_type, macros))
+                self.assertEqual(toolset.files.read_file(name), "Dear {{NAME}},")
+                self.assertIn("(1 replacements made)", toolset.office.fill_docx_template(name, "out.docx", {"{{NAME}}": "Pat"}))
+                self.assertEqual(docx.Document("out.docx").paragraphs[0].text, "Dear Pat,")     # opens as an ordinary document
+                with zipfile.ZipFile("out.docx") as z:
+                    self.assertEqual([n for n in z.namelist() if "vba" in n.lower()], [])
+                    self.assertNotIn("macro", z.read("[Content_Types].xml").decode())
+
+    def test_an_old_format_file_is_named_for_what_it_is_instead_of_read_as_noise(self):
+        with sandbox(approval=RecordingApproval(default=True)):
+            for name in ("old.doc", "old.xls", "old.ppt", "mystery.dat"):
+                with open(name, "wb") as f:
+                    f.write(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + bytes(600))
+            self.assertIn("an old-format Word document (.doc), which cannot be read. Open it in Word and save it as .docx", toolset.files.read_file("old.doc"))
+            self.assertIn("an old-format Excel workbook (.xls)", toolset.files.read_file("old.xls"))
+            self.assertIn("an old-format PowerPoint file (.ppt)", toolset.files.read_file("old.ppt"))
+            self.assertIn("old or password-protected Office format", toolset.files.read_file("mystery.dat"))
+            self.assertIn("an old-format Word document (.doc)", toolset.office.fill_docx_template("old.doc", "x.docx", {"a": "b"}))
+            with open("notes.txt", "w") as f:
+                f.write("plain")
+            self.assertEqual(toolset.files.read_file("notes.txt"), "plain")
+            self.assertIn("is not a Word file", toolset.office.fill_docx_template("notes.txt", "x.docx", {"a": "b"}))
+
+
+class ReadInOrderTests(unittest.TestCase):
+    def test_a_document_reads_in_the_order_it_is_written_with_its_structure(self):
+        doc = docx.Document()
+        doc.sections[0].header.paragraphs[0].text = "Form 12"
+        doc.sections[0].footer.paragraphs[0].text = "Page footer"
+        doc.add_heading("Review", 1)
+        doc.add_paragraph("Before the table.")
+        table = doc.add_table(rows=2, cols=3)
+        for r, row in enumerate([["Goal", "Result", "Score"], ["Uptime", "99.9%", "5"]]):
+            for c, text in enumerate(row):
+                table.cell(r, c).text = text
+        table.cell(0, 0).merge(table.cell(0, 1))                      # one cell across two columns says its text once
+        doc.add_paragraph("After the table.")
+        doc.add_paragraph("first", style="List Number")
+        doc.add_paragraph("second", style="List Number")
+        doc.add_paragraph("dot", style="List Bullet")
+        add(doc, run("kept ") + '<w:ins w:id="1" w:author="a">' + run("added") + '</w:ins><w:del w:id="2" w:author="a"><w:r><w:delText>removed</w:delText></w:r></w:del>')
+        noted = doc.add_paragraph("noted")
+        doc.add_comment(noted.runs[0], text="check this", author="Lee")
+        with sandbox(approval=RecordingApproval(default=True)):
+            doc.save("d.docx")
+            self.assertEqual(toolset.files.read_file("d.docx").split("\n"), [
+                "[Header] Form 12", "# Review", "Before the table.", "", "[Table 1]", "Goal / Result | Score", "Uptime | 99.9% | 5", "",
+                "After the table.", "1. first", "2. second", "- dot", "kept added", "noted[comment 0]", "[Footer] Page footer",
+                "[Comment 0 by Lee] check this",
+                "[Tracked changes that nobody has accepted yet: 1 insertion (shown above as part of the text) and 1 deletion (not shown).]"])
+
+
+class WriteDocxTests(unittest.TestCase):
+    def write(self, content, title=""):
+        self.assertIn("Success", toolset.office.write_docx("w.docx", content, title))
+        return docx.Document("w.docx")
+
+    def test_each_numbered_list_starts_at_one_and_a_list_inside_an_item_starts_over(self):
+        with sandbox(approval=RecordingApproval(default=True)):
+            self.write("1. a\n2. b\n   1. inner\n3. c\n   1. again\n\nText.\n\n1. new\n2. list\n\n- dot\n  - deeper")
+            self.assertEqual(toolset.files.read_file("w.docx").split("\n"),
+                             ["1. a", "2. b", "1. inner", "3. c", "1. again", "Text.", "1. new", "2. list", "- dot", "- deeper"])
+            doc = docx.Document("w.docx")
+            self.assertEqual([p.style.name for p in doc.paragraphs], ["List Number", "List Number", "List Number 2", "List Number", "List Number 2",
+                                                                      "Normal", "List Number", "List Number", "List Bullet", "List Bullet 2"])
+
+    def test_markdown_becomes_formatting_and_stray_marks_stay_as_typed(self):
+        with sandbox(approval=RecordingApproval(default=True)):
+            doc = self.write("A **bold** *it* ***both*** `code` ~~gone~~ [site](https://example.com/a_b) 2 * 3 * 4, snake_case_name, **open\nsame paragraph\n\n"
+                             "#### Four *deep*\n\n> quoted\n\n---\n\n```\nx = 1\n  y = 2\n```\n\n| A | B |\n|---|--:|\n| 1 | **2** |")
+            first = doc.paragraphs[0]
+            self.assertEqual(first.text, "A bold it both code gone site 2 * 3 * 4, snake_case_name, **open same paragraph")
+            looks = {r.text: (bool(r.bold), bool(r.italic), bool(r.font.strike), r.font.name) for r in first.runs}
+            self.assertEqual([looks[t] for t in ("bold", "it", "both", "code", "gone")],
+                             [(True, False, False, None), (False, True, False, None), (True, True, False, None), (False, False, False, "Consolas"),
+                              (False, False, True, None)])
+            link = first._p.find(qn("w:hyperlink"))
+            self.assertEqual(("".join(t.text for t in link.iter(qn("w:t"))), doc.part.rels[link.get(qn("r:id"))].target_ref), ("site", "https://example.com/a_b"))
+            self.assertEqual([(p.text, p.style.name) for p in doc.paragraphs[1:3]], [("Four deep", "Heading 4"), ("quoted", "Quote")])
+            self.assertIsNotNone(doc.paragraphs[3]._p.find(".//" + qn("w:pBdr")))
+            self.assertEqual(doc.paragraphs[4].text, "x = 1\n  y = 2")
+            table = doc.tables[0]
+            self.assertEqual([[c.text for c in row.cells] for row in table.rows], [["A", "B"], ["1", "2"]])
+            self.assertTrue(table.cell(0, 0).paragraphs[0].runs[0].bold and table.cell(1, 1).paragraphs[0].runs[0].bold)
+            self.assertIsNotNone(table.rows[0]._tr.find(".//" + qn("w:tblHeader")))
+
+    def test_overwriting_says_what_goes_away(self):
+        approval = RecordingApproval(default=True)
+        with sandbox(approval=approval):
+            self.write("# First\n\nOld text.\n\n| a |\n|---|\n| b |")
+            self.write("New")
+            self.assertEqual(approval.calls[0][1], "")
+            self.assertIn("Replaces the whole document that is there now (2 paragraphs, 1 table; it begins: First). Its text and formatting are not kept.",
+                          approval.calls[1][1])
 
 
 if __name__ == "__main__":
