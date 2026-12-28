@@ -1499,13 +1499,14 @@ def _clear_view(started: bool) -> None:
 def _replay_conversation(messages: list[dict]) -> None:
     """Draws a saved conversation the way it looked when it was held: what was asked, what Eustace answered, and
     one line for each thing it did (under Ctrl+O in the full-screen view). The results of what it did are not
-    drawn, and neither are messages Eustace wrote to itself."""
+    drawn, but for a chart that was shown in the conversation, and neither are messages Eustace wrote to itself."""
     asked = [i for i, m in enumerate(messages) if m.get("role") == "user" and agent.sessions._typed_request(m)]
     first = asked[-REPLAY_REQUESTS] if len(asked) > REPLAY_REQUESTS else 0
     if first:
         earlier = len(asked) - REPLAY_REQUESTS
         core.term.console.print(f"  [dim]{earlier} earlier request{'' if earlier == 1 else 's'} in this conversation "
                       f"{'is' if earlier == 1 else 'are'} not shown. Eustace still has {'it' if earlier == 1 else 'them'}.[/dim]")
+    answered = {m.get("tool_call_id", ""): _message_text(m) for m in messages if m.get("role") == "tool"}
     for m in messages[first:]:
         role, text = m.get("role"), _message_text(m)
         if role == "user":
@@ -1524,9 +1525,13 @@ def _replay_conversation(messages: list[dict]) -> None:
                     args = json.loads(call["function"].get("arguments") or "{}")
                 except (TypeError, ValueError):
                     args = {}
+                args = args if isinstance(args, dict) else {}
+                if name == "chart" and answered.get(call.get("id", ""), "").startswith(toolset.charts.CHART_SHOWN) and toolset.charts._chart_arguments(args):
+                    spec = toolset.charts.chart_spec(**args)[0]   # a chart that was drawn in the conversation is part of how it looked
+                    if spec is not None and spec["title"]:
+                        toolset.charts._chart_show(spec)
                 if name in agent.calls.SELF_DESCRIBING_TOOLS:
                     continue
-                args = args if isinstance(args, dict) else {}
                 if ui.view.SCREEN is None:
                     core.term.console.print(f"  [yellow]●[/yellow] {agent.calls._summarize_args(name, args)}")
                 else:

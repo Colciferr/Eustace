@@ -136,7 +136,7 @@ class SidePanelTests(BesideCase):
             page.until(lambda s: s["side"] and s["side"]["todos"], "the list after the first message")
             self.leave(page)
 
-    def test_a_chart_that_fits_goes_among_the_notes_and_is_sent_as_colored_text(self):
+    def test_a_chart_that_fits_goes_among_the_notes_and_is_sent_as_its_numbers_for_the_page_to_draw(self):
         with sandbox(client=ScriptedClient(), approval=RecordingApproval()):
             said = []
 
@@ -147,10 +147,28 @@ class SidePanelTests(BesideCase):
             self.assertIn("side panel", said[0])
             note = side["notes"][0]
             self.assertEqual(note["name"], "Spend by line")
-            rows = note["chart"]
-            self.assertIn("Cabling", "".join(text for _, text in rows[0]))
-            self.assertTrue(any(how.startswith("#") for row in rows for how, _ in row))        # a series' color, by name of the color only
-            self.assertTrue(all(how in ("", "dim") or how in toolset.charts.CHART_COLORS for row in rows for how, _ in row))
+            drawn = note["chart"]
+            self.assertEqual((drawn["type"], drawn["unit"], drawn["labels"]), ("bar", "$", ["Cabling", "Circuit"]))
+            self.assertEqual(drawn["series"], [{"name": "", "values": [48750, 3200]}])     # the numbers themselves: the page draws the shapes
+            self.assertIn("function drawChart(", wv.PAGE)
+            self.leave(page)
+
+    def test_a_chart_too_large_for_the_panel_is_a_drawn_item_in_the_conversation(self):
+        with sandbox(client=ScriptedClient(), approval=RecordingApproval()):
+            said = []
+            big = dict(type="bar", title="Spend by office", labels=[f"Office number {n}" for n in range(14)], values=list(range(14)))
+
+            def script(view):
+                said.append(toolset.charts.chart(**big))
+            view, page = self.sitting(script)
+            state = page.until(lambda s: any(i["kind"] == "chart" for i in s["items"]), "the chart in the conversation")
+            self.assertTrue(said[0].startswith(toolset.charts.CHART_SHOWN))
+            item = [i for i in state["items"] if i["kind"] == "chart"][0]
+            self.assertEqual((item["data"]["type"], item["data"]["title"], len(item["data"]["labels"])), ("bar", "Spend by office", 14))
+            self.assertEqual(item["data"]["series"][0]["values"], list(range(14)))
+            self.assertIn("Spend by office\n", view.plain_text())                 # a copy of the conversation holds the chart as text
+            self.assertIn("Office number 13", view.plain_text())
+            self.assertFalse(state["side"] and state["side"]["notes"])
             self.leave(page)
 
     def test_hidden_notes_say_how_to_bring_them_back(self):

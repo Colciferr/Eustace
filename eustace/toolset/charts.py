@@ -853,6 +853,42 @@ def _chart_styled(rows: list[Row], indent: str = "") -> Text:
     return out
 
 
+def chart_data(spec: dict) -> dict:
+    """The chart as a view that draws shapes takes it (the window's page): the checked description itself, cut to
+    what is drawn (the rows a text drawing would have, a pie's smallest parts added up) and safe to send as JSON.
+    The page draws from this alone, so the numbers on the picture are the numbers that were sent."""
+    kind, labels, series = spec["type"], list(spec["labels"]), spec["series"]
+    out = {"type": kind, "title": spec["title"], "unit": spec["unit"], "note": spec["note"], "more": 0}
+    if kind == "gantt":
+        shown = min(len(labels), MAX_CHART_ROWS)
+        return {**out, "labels": labels[:shown], "start": spec["start"][:shown], "end": spec["end"][:shown], "more": len(labels) - shown,
+                "today": datetime.date.today().isoformat()}
+    if kind == "scatter":
+        return {**out, "series": [{"name": s["name"], "values": [[x, y] for x, y in s["values"]]} for s in series]}
+    if kind == "share":
+        parts, _ = _chart_fold_parts([(label, v or 0) for label, v in zip(labels, series[0]["values"])])
+        return {**out, "labels": [label for label, _ in parts], "series": [{"name": "", "values": [v for _, v in parts]}]}
+    if kind in ("bar", "stacked"):
+        shown = min(len(labels), MAX_CHART_ROWS if kind == "stacked" else max(MAX_CHART_ROWS // len(series), 1))
+        return {**out, "labels": labels[:shown], "series": [{"name": s["name"], "values": s["values"][:shown]} for s in series], "more": len(labels) - shown}
+    return {**out, "labels": labels, "series": [{"name": s["name"], "values": list(s["values"])} for s in series]}
+
+
+def _chart_show(spec: dict) -> list[str]:
+    """Puts the chart in the conversation: drawn by the view where the view draws charts itself (the window), else
+    printed as text. Returns what of the data is not shown."""
+    width = max(min(core.term.console.width - 6, MAX_CHART_WIDTH), CHART_PANEL_WIDTH)
+    rows, _, left_out = chart_rows(spec, width, _chart_fine(), True)
+    card = {"data": chart_data(spec), "text": spec["title"] + "\n" + chart_text(rows)}   # the text is what a copy of the conversation holds
+    if ui.view.SCREEN is not None and ui.view.SCREEN.show_card("chart", card):
+        return left_out
+    core.term.console.print()
+    core.term.console.print(Text("  " + spec["title"], style="bold"))
+    core.term.console.print(_chart_styled(rows, "  "), no_wrap=True, overflow="crop", highlight=False)
+    core.term.console.print()
+    return left_out
+
+
 # chart_spec reads labels sent as one text, series sent as an object or as bare numbers, numbers written "$48,750"
 # or "45%", and x-y pairs; it says what is wrong with anything else.
 toolset.registry.OWN_SHAPES.update({"chart.labels", "chart.values", "chart.series", "chart.start", "chart.end"})
@@ -896,10 +932,5 @@ def chart(type: str, title: str, labels: list[str] | None = None, values: list[f
     if held is not None and isinstance(toolset.notes._PAD[held], ChartNote):   # the earlier chart of this title would show old numbers beside the new ones
         del toolset.notes._PAD[held]
         said += " " + CHART_TAKEN_OUT
-    width = max(min(core.term.console.width - 6, MAX_CHART_WIDTH), CHART_PANEL_WIDTH)
-    rows, _, left_out = chart_rows(spec, width, _chart_fine(), True)
-    core.term.console.print()
-    core.term.console.print(Text("  " + spec["title"], style="bold"))
-    core.term.console.print(_chart_styled(rows, "  "), no_wrap=True, overflow="crop", highlight=False)
-    core.term.console.print()
+    left_out = _chart_show(spec)
     return CHART_SHOWN + ". It is the user's to read there: do not draw it again in a note. " + said + (f" Not all of it fits: {'; '.join(left_out)}." if left_out else "")

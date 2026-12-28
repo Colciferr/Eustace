@@ -548,14 +548,6 @@ def _starts_on_home() -> bool:
 
 # ---- beside the conversation: the side panel and the preview pane -----------------------------------
 
-def _chart_parts(spec: dict) -> list[list[list[str]]]:
-    """A chart among the notes, drawn as the terminal's side panel draws it (toolset.charts): its rows, each a
-    list of [how it is colored, text]. How: a series' color, "dim", or "" for plain."""
-    colors = toolset.charts.CHART_COLORS
-    return [[[colors[key % len(colors)] if isinstance(key, int) else "dim" if key else "", part] for key, part in row]
-            for row in toolset.charts.chart_rows(spec, toolset.charts.CHART_PANEL_WIDTH, toolset.charts._chart_fine(), False)[0]]
-
-
 def _request_files() -> tuple[list[str], list[tuple[str, bool]]]:
     """What the request has read and what it has changed, oldest first (security.checkpoints keeps both)."""
     return ([str(u) for u in list(security.checkpoints._ACTIVITY["using"])],
@@ -575,7 +567,7 @@ def side_data() -> dict:
     notes = []
     for name, text in list(toolset.notes._PAD.items()):
         if isinstance(text, toolset.charts.ChartNote):
-            notes.append({"name": clean(str(text.spec["title"])), "chart": _chart_parts(text.spec)})
+            notes.append({"name": clean(str(text.spec["title"])), "chart": toolset.charts.chart_data(text.spec)})
         else:
             notes.append({"name": clean(str(name)), "text": str(text)})
     using, changed = _request_files()
@@ -1168,7 +1160,8 @@ class _WindowView(ui.view.View):
 
     def show_card(self, kind: str, data: dict) -> bool:
         """What the page draws itself. An approval's card waits for the question that follows it; the files a
-        request saved and a tip each become an item of the conversation with buttons of their own."""
+        request saved and a tip each become an item of the conversation with buttons of their own, and a chart one
+        the page draws in shapes (drawChart)."""
         clean = core.term.visible_controls
         with self._lock:
             if self._hush is not None:
@@ -1180,10 +1173,11 @@ class _WindowView(ui.view.View):
                               "counts": list(data.get("counts") or [0, 0]), "more": int(data.get("more") or 0),
                               "details": clean(str(data.get("details", "")))[:CARD_DETAIL_CHARS]}
                 return True
-            if kind in ("saved", "tip"):
+            if kind in ("saved", "tip", "chart"):
                 item = self._new_item(kind)
-                item["data"] = data
-                item["plain"].append("Saved: " + ", ".join(f["name"] for f in data["files"]) + "\n" if kind == "saved" else "Tip: " + data["text"] + "\n")
+                item["data"] = data["data"] if kind == "chart" else data   # a chart: what the page draws its shapes from
+                item["plain"].append("Saved: " + ", ".join(f["name"] for f in data["files"]) + "\n" if kind == "saved" else
+                                     "\n" + data["text"] + "\n\n" if kind == "chart" else "Tip: " + data["text"] + "\n")
                 item["printed"].append(None)
                 item["parts"].append({"h": "", "d": False})
                 self._tell_item(item)
@@ -1599,9 +1593,11 @@ PAGE = r"""<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
 :root{--ground:#1e2024;--panel:#272a2f;--raised:#30333a;--line:#3b3f47;--text:#c8cad1;--strong:#e6e7eb;--dim:#989ba6;--quiet:#737884;
---blue:#7fb2dc;--cyan:#79bcc6;--green:#8cc496;--yellow:#d6c07a;--red:#e08c8c;--magenta:#c3a3d4;--on-blue:#12212d;color-scheme:dark}
+--blue:#7fb2dc;--cyan:#79bcc6;--green:#8cc496;--yellow:#d6c07a;--red:#e08c8c;--magenta:#c3a3d4;--on-blue:#12212d;color-scheme:dark;
+--c1:#338ced;--c2:#e76624;--c3:#00a888;--c4:#d28e05;--c5:#e24d8b;--c6:#0aac23;--c7:#9887ef;--c8:#eb6263}
 @media (prefers-color-scheme:light){:root{--ground:#f7f6f3;--panel:#eceae4;--raised:#ffffff;--line:#cdcac2;--text:#33333a;--strong:#111114;
---dim:#6b6b74;--quiet:#8b8a92;--blue:#1d6fb3;--cyan:#0f7684;--green:#2f7d3b;--yellow:#8a6a00;--red:#c0392b;--magenta:#7d4e9e;--on-blue:#ffffff;color-scheme:light}}
+--dim:#6b6b74;--quiet:#8b8a92;--blue:#1d6fb3;--cyan:#0f7684;--green:#2f7d3b;--yellow:#8a6a00;--red:#c0392b;--magenta:#7d4e9e;--on-blue:#ffffff;color-scheme:light;
+--c1:#257de0;--c2:#f47230;--c3:#00b894;--c4:#f2a600;--c5:#ee7fac;--c6:#008a17;--c7:#6a4ce2;--c8:#ec4647}}
 *{box-sizing:border-box}
 html,body{height:100%;margin:0}
 body{background:var(--ground);color:var(--text);font:15px/1.5 "Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,sans-serif;
@@ -1764,8 +1760,44 @@ button.entry:hover{background:var(--raised)}
 #panel .note{margin:0 0 8px}
 #panel .note b{display:block;color:var(--blue);font-weight:600;font-size:.93em}
 #panel .note div{white-space:pre-wrap;overflow-wrap:anywhere;font-size:.93em}
-#panel .note pre{margin:0;line-height:1.2;font-size:13px;overflow:hidden}
 
+/* a chart drawn in shapes (drawChart): the series colors are --c1 to --c8, one set for each theme; text is never in a series' color */
+.item.chart{margin:12px 0 14px;font-family:"Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,sans-serif}
+.item.chart h5{margin:0 0 8px;color:var(--strong);font-size:15px;font-weight:600}
+.viz svg{display:block;max-width:100%;height:auto;overflow:visible}
+.viz text{font-family:"Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,sans-serif;fill:var(--text);font-size:12px}
+.viz .lab{font-size:12.5px}
+.viz .val{fill:var(--strong);font-variant-numeric:tabular-nums}
+.viz .val.small{font-size:11px}
+.viz .ax{fill:var(--dim);font-size:11px;font-variant-numeric:tabular-nums}
+.viz .grid{stroke:var(--line);stroke-width:1;opacity:.7}
+.viz .base{stroke:var(--quiet);stroke-width:1}
+.viz .row{stroke:var(--line);stroke-width:1;opacity:.4}
+.viz .mark{stroke:var(--dim);stroke-width:1.5;stroke-dasharray:6 4}
+.viz .line{fill:none;stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
+.viz .dot{stroke:var(--ground);stroke-width:2}
+#panel .viz .dot{stroke:var(--panel)}
+.viz .hit{fill:transparent}
+.viz .hit:hover{fill:color-mix(in srgb,var(--text) 7%,transparent)}
+.viz .in{fill:#fff;font-size:12px;font-weight:600}
+.viz .in.dark{fill:#0b0b0b}
+.viz .legend{display:flex;flex-wrap:wrap;gap:4px 16px;margin-top:8px;font-size:12.5px;color:var(--text)}
+.viz .legend i,.viz .parts i{display:inline-block;width:10px;height:10px;border-radius:2px;background:var(--c);margin-right:6px}
+.viz .legend i.line{height:3px;width:14px;border-radius:2px;vertical-align:middle}
+.viz .legend i.dot{border-radius:50%}
+.viz .parts{border-collapse:collapse;margin-top:8px;font-size:13px;color:var(--text)}
+.viz .parts td{padding:2px 16px 2px 0}
+.viz .parts .n{text-align:right;font-variant-numeric:tabular-nums;color:var(--strong)}
+.viz .parts .sum td{color:var(--dim);border-top:1px solid var(--line)}
+.viz .left{color:var(--dim);font-size:12.5px;margin-top:5px}
+.viz .numbers{margin-top:6px;font-size:12.5px;color:var(--dim)}
+.viz .numbers summary{cursor:pointer;width:max-content}
+.viz .numbers table{border-collapse:collapse;margin:6px 0 2px;color:var(--text);font-variant-numeric:tabular-nums}
+.viz .numbers th,.viz .numbers td{padding:2px 14px 2px 0;text-align:right;font-weight:400;border-bottom:1px solid color-mix(in srgb,var(--line) 60%,transparent)}
+.viz .numbers th:first-child{text-align:left;color:var(--dim)}
+.viz .numbers tr:first-child th{color:var(--dim)}
+.viz.small .parts{font-size:12.5px}
+#panel .note .viz{margin-top:4px}
 #scroll{flex:1 1 auto;overflow-y:auto;overflow-x:hidden;padding:18px 0 8px}
 #talk,#foot{width:min(940px,calc(100% - 36px));margin:0 auto}
 .item{margin:0}
@@ -2335,6 +2367,263 @@ function hello(kind) {
   step(began);
 }
 
+// ---- charts: drawn in shapes from the numbers Eustace was sent (toolset.charts.chart_data). Every name and label is put in as text ----
+// One baseline and thin bars with only the data end rounded, hairline grid, numbers in the text color and never in a
+// series' color, a legend for two series or more, the value of any mark under the pointer, and the numbers as a table
+// under every chart, so nothing is told by color or by hovering alone.
+const CNS = "http://www.w3.org/2000/svg", MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const CHART_FONT = '"Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,sans-serif';
+let chartInk = null;
+function textWide(text, size) { chartInk = chartInk || document.createElement("canvas").getContext("2d"); chartInk.font = (size || 12) + "px " + CHART_FONT; return chartInk.measureText(String(text)).width; }
+function fitText(text, wide, size) {   // text no wider than wide, cut with an ellipsis
+  text = String(text);
+  if (textWide(text, size) <= wide) return text;
+  while (text.length > 1 && textWide(text + "\u2026", size) > wide) text = text.slice(0, -1);
+  return text.trimEnd() + "\u2026";
+}
+function sv(tag, attrs, text) { const e = document.createElementNS(CNS, tag); for (const k in attrs || {}) e.setAttribute(k, attrs[k]); if (text != null) e.textContent = text; return e; }
+function seriesColor(n) { return "var(--c" + (n % 8 + 1) + ")"; }
+function chartNum(v, compact) {
+  const a = Math.abs(v);
+  if (compact && a >= 10000 || a >= 1e7) {
+    for (const [size, letter] of [[1e12, "T"], [1e9, "B"], [1e6, "M"], [1e3, "K"]]) if (a >= size || Math.round(a * 1000 / size) / 1000 >= 1000) return String(Math.round(v / size * 10) / 10) + letter;
+  }
+  return v.toLocaleString("en-US", {maximumFractionDigits: a >= 100 ? 1 : a >= 0.1 || a === 0 ? 2 : 4});
+}
+function chartVal(v, unit, compact) {
+  if (v == null) return "n/a";
+  const text = chartNum(v, compact);
+  if (["$", "\u20ac", "\u00a3", "\u00a5"].includes(unit)) return (v < 0 ? "-" : "") + unit + text.replace("-", "");
+  return text + (unit === "%" ? "%" : unit ? " " + unit : "");
+}
+function niceTicks(low, high, most) {   // round numbers that cover low to high, about `most` of them
+  if (!(high > low)) { high = low + 1; low = low - (low > 0 ? Math.min(low, 1) : 1); }
+  const rough = (high - low) / Math.max(most, 1), power = Math.pow(10, Math.floor(Math.log10(rough))), unit = rough / power;
+  const step = (unit <= 1 ? 1 : unit <= 2 ? 2 : unit <= 2.5 ? 2.5 : unit <= 5 ? 5 : 10) * power;
+  const first = Math.floor(low / step + 1e-9) * step, ticks = [];
+  for (let t = first; t < high + step * (1 - 1e-9); t += step) ticks.push(Math.abs(t) < step * 1e-9 ? 0 : Number(t.toPrecision(12)));
+  return ticks;
+}
+function isoDay(text) { const [y, m, d] = text.split("-").map(Number); return Date.UTC(y, m - 1, d) / 864e5; }
+function chartDay(n, year) { const d = new Date(n * 864e5); return d.getUTCDate() + " " + MONTHS[d.getUTCMonth()] + (year ? " " + d.getUTCFullYear() : ""); }
+function barPath(x0, x1, y, h) {   // a bar from the baseline x0 to its data end x1: square at the baseline, rounded at the end
+  const r = Math.min(3, Math.abs(x1 - x0), h / 2), s = x1 >= x0 ? 1 : -1;
+  return "M" + x0 + " " + y + "H" + (x1 - s * r) + "Q" + x1 + " " + y + " " + x1 + " " + (y + r) + "V" + (y + h - r) + "Q" + x1 + " " + (y + h) + " " + (x1 - s * r) + " " + (y + h) + "H" + x0 + "Z";
+}
+function columnPath(x, w, y0, y1) {   // a column standing on y0 with its cap at y1
+  const r = Math.min(3, w / 2, Math.abs(y0 - y1));
+  return "M" + x + " " + y0 + "V" + (y1 + r) + "Q" + x + " " + y1 + " " + (x + r) + " " + y1 + "H" + (x + w - r) + "Q" + (x + w) + " " + y1 + " " + (x + w) + " " + (y1 + r) + "V" + y0 + "Z";
+}
+function chartLegend(names, shape) {
+  const box = el("div", "legend");
+  names.forEach((name, n) => { const one = el("span"), key = el("i", shape || ""); key.style.setProperty("--c", seriesColor(n)); one.appendChild(key); one.appendChild(document.createTextNode(name)); box.appendChild(one); });
+  return box;
+}
+function chartTable(head, rows, most) {   // the numbers themselves, for reading exactly and for a screen reader
+  const more = el("details", "numbers"), table = el("table"), top = el("tr");
+  more.appendChild(el("summary", "", "Numbers"));
+  head.forEach(h => top.appendChild(el("th", "", h))); table.appendChild(top);
+  for (const row of rows.slice(0, most || 60)) { const tr = el("tr"); row.forEach((cell, i) => tr.appendChild(el(i ? "td" : "th", "", cell))); table.appendChild(tr); }
+  more.appendChild(table);
+  if (rows.length > (most || 60)) more.appendChild(el("div", "left", "and " + (rows.length - (most || 60)) + " more rows"));
+  return more;
+}
+function xLabels(svg, labels, at, y, low, high) {   // the labels under a plot: all when they fit, else the first, the last and those between with room
+  if (!labels.length) return;
+  const wide = labels.map(l => textWide(l, 11)), place = i => Math.max(low + wide[i] / 2, Math.min(high - wide[i] / 2, at(i)));
+  let step = 1;
+  while (step < labels.length && labels.some((l, i) => i % step === 0 && i + step < labels.length && place(i) + wide[i] / 2 + 8 > place(i + step) - wide[i + step] / 2)) step++;
+  const last = labels.length - 1, picks = [];
+  for (let i = 0; i <= last; i += step) picks.push(i);
+  if (picks[picks.length - 1] !== last) { while (picks.length > 1 && place(picks[picks.length - 1]) + wide[picks[picks.length - 1]] / 2 + 8 > place(last) - wide[last] / 2) picks.pop(); picks.push(last); }
+  for (const i of picks) svg.appendChild(sv("text", {x: place(i), y, "text-anchor": "middle", class: "ax"}, labels[i]));
+}
+function yAxis(svg, ticks, unit, x0, x1, yOf) {   // hairlines across the plot, each with its number at the left
+  const compact = Math.max(...ticks.map(Math.abs)) >= 10000;
+  for (const t of ticks) {
+    svg.appendChild(sv("line", {x1: x0, x2: x1, y1: yOf(t), y2: yOf(t), class: t === 0 ? "base" : "grid"}));
+    svg.appendChild(sv("text", {x: x0 - 6, y: yOf(t) + 4, "text-anchor": "end", class: "ax"}, chartVal(t, unit, compact)));
+  }
+}
+function yGutter(ticks, unit) { const compact = Math.max(...ticks.map(Math.abs)) >= 10000; return Math.max(...ticks.map(t => textWide(chartVal(t, unit, compact), 11))) + 10; }
+
+function drawChart(d, W, small) {
+  const box = el("div", "viz" + (small ? " small" : "")), unit = d.unit || "", series = d.series || [], labels = d.labels || [];
+  const names = series.map(s => s.name), many = series.length > 1, value = v => chartVal(v, unit, false);
+  const svg = sv("svg", {role: "img", "aria-label": d.title + ": " + (d.type === "share" ? "parts of a whole" : d.type + " chart") + ". The numbers are in the table under it."});
+  let H = 0, legend = null, table = null;
+  const tip = (node, text) => { node.setAttribute("data-tip", text); return node; };
+  if (d.type === "bar" || d.type === "stacked") {
+    const stacked = d.type === "stacked", thick = stacked ? 16 : many ? 11 : 16, group = stacked ? thick : series.length * thick + (series.length - 1) * 2, pitch = group + (many && !stacked ? 12 : 10);
+    const totals = labels.map((_, i) => series.reduce((sum, s) => sum + Math.max(s.values[i] || 0, 0), 0));
+    const all = stacked ? totals : series.flatMap(s => s.values.filter(v => v != null));
+    const low = Math.min(0, ...all), high = Math.max(0, ...all), span = (high - low) || 1;
+    const shown = stacked ? totals.map(value) : series.flatMap(s => s.values.map(value)), valueW = Math.max(...shown.map(t => textWide(t, 12))) + 8;
+    const labelW = Math.min(Math.max(...labels.map(l => textWide(l, 12.5))), W * (small ? 0.36 : 0.32)), x0 = labelW + 10 + (low < 0 ? valueW : 0), x1 = W - valueW, xOf = v => x0 + (v - low) / span * (x1 - x0);
+    H = labels.length * pitch + 2;
+    labels.forEach((label, i) => {
+      const top = i * pitch + 6;
+      const name = sv("text", {x: labelW, y: top + group / 2 + 4, "text-anchor": "end", class: "lab"}, fitText(label, labelW, 12.5));
+      if (textWide(label, 12.5) > labelW) tip(name, label);
+      svg.appendChild(name);
+      if (stacked) {
+        let at = xOf(0);
+        series.forEach((s, n) => {
+          const v = Math.max(s.values[i] || 0, 0), wide = v / span * (x1 - x0);
+          if (wide <= 0) return;
+          const lastOne = !series.slice(n + 1).some(later => (later.values[i] || 0) > 0), w = Math.max(wide - (lastOne ? 0 : 2), 1);
+          const mark = lastOne ? sv("path", {d: barPath(at, at + w, top, thick), fill: seriesColor(n)}) : sv("rect", {x: at, y: top, width: w, height: thick, fill: seriesColor(n)});
+          svg.appendChild(tip(mark, label + "\n" + s.name + ": " + value(s.values[i]) + (totals[i] ? " (" + Math.round(v / totals[i] * 100) + "% of " + value(totals[i]) + ")" : "")));
+          at += wide;
+        });
+        svg.appendChild(sv("text", {x: at + 6, y: top + thick / 2 + 4, class: "val"}, value(totals[i])));
+        return;
+      }
+      series.forEach((s, n) => {
+        const v = s.values[i], y = top + n * (thick + 2);
+        if (v == null) { svg.appendChild(sv("text", {x: xOf(0) + 6, y: y + thick / 2 + 4, class: "ax"}, "n/a")); return; }
+        const end = v > 0 ? Math.max(xOf(v), xOf(0) + 2) : v < 0 ? Math.min(xOf(v), xOf(0) - 2) : xOf(0);
+        if (v) svg.appendChild(tip(sv("path", {d: barPath(xOf(0), end, y, thick), fill: seriesColor(n)}), label + "\n" + (s.name ? s.name + ": " : "") + value(v)));
+        svg.appendChild(sv("text", {x: v < 0 ? end - 6 : end + 6, y: y + thick / 2 + 4, "text-anchor": v < 0 ? "end" : "start", class: "val"}, value(v)));
+      });
+    });
+    svg.insertBefore(sv("line", {x1: xOf(0), x2: xOf(0), y1: 2, y2: H, class: "base"}), svg.firstChild);
+    if (many) legend = chartLegend(names);
+    table = chartTable(["", ...(many ? names : [d.title])].concat(stacked ? ["Total"] : []), labels.map((l, i) => [l, ...series.map(s => value(s.values[i]))].concat(stacked ? [value(totals[i])] : [])));
+  } else if (d.type === "share") {
+    const parts = series[0].values.map(v => Math.max(v || 0, 0)), total = parts.reduce((a, b) => a + b, 0) || 1, tall = small ? 22 : 28;
+    const exact = parts.map(v => v / total * 100), percent = exact.map(Math.floor), order = exact.map((e, i) => i).sort((a, b) => (exact[b] - percent[b]) - (exact[a] - percent[a]));
+    for (let i = 0, left = 100 - percent.reduce((a, b) => a + b, 0); i < left; i++) percent[order[i % order.length]]++;   // whole percents that add up to 100
+    const said = parts.map((v, i) => v > 0 && percent[i] === 0 ? "<1%" : percent[i] + "%");
+    H = tall + 4;
+    let at = 0;
+    parts.forEach((v, n) => {
+      const wide = v / total * W; if (wide <= 0) return;
+      const w = Math.max(wide - 2, 1);
+      svg.appendChild(tip(sv("rect", {x: at, y: 2, width: w, height: tall, rx: 4, fill: seriesColor(n)}), labels[n] + "\n" + value(series[0].values[n]) + ", " + said[n]));
+      if (textWide(said[n], 12) + 12 <= w) svg.appendChild(sv("text", {x: at + 6, y: 2 + tall / 2 + 4, class: "in" + (n % 8 === 3 ? " dark" : "")}, said[n]));
+      at += wide;
+    });
+    const list = el("table", "parts"), same = unit === "%" && Math.abs(total - 100) < 1e-9;
+    parts.forEach((v, n) => {
+      const tr = el("tr"), key = el("td"), sw = el("i"); sw.style.setProperty("--c", seriesColor(n)); key.appendChild(sw); key.appendChild(document.createTextNode(labels[n]));
+      tr.appendChild(key); tr.appendChild(el("td", "n", said[n])); if (!same) tr.appendChild(el("td", "n", value(series[0].values[n]))); list.appendChild(tr);
+    });
+    const sum = el("tr", "sum"); sum.appendChild(el("td", "", "Total")); sum.appendChild(el("td", "n", "100%")); if (!same) sum.appendChild(el("td", "n", value(parts.reduce((a, b) => a + b, 0)))); list.appendChild(sum);
+    legend = list;
+  } else if (d.type === "column") {
+    const values = series[0].values, n = values.length, shownLabels = labels.length === n ? labels : values.map((_, i) => String(i + 1));
+    const ticks = niceTicks(0, Math.max(0, ...values.filter(v => v != null)), small ? 3 : 4), top = ticks[ticks.length - 1], x0 = yGutter(ticks, unit), x1 = W - 4, plot = small ? 110 : 190;
+    const yOf = v => 10 + (1 - v / top) * plot, band = (x1 - x0) / n, wide = Math.max(Math.min(24, band - (band > 6 ? 2 : 0)), 1), caps = n <= 14 && values.every(v => v == null || textWide(value(v), 11) <= band - 2);
+    H = plot + 30;
+    yAxis(svg, ticks, unit, x0, x1, yOf);
+    values.forEach((v, i) => {
+      const x = x0 + i * band + (band - wide) / 2;
+      if (v) svg.appendChild(sv("path", {d: columnPath(x, wide, yOf(0), Math.min(yOf(v), yOf(0) - 2)), fill: seriesColor(0)}));
+      if (caps && v != null) svg.appendChild(sv("text", {x: x + wide / 2, y: yOf(v || 0) - 5, "text-anchor": "middle", class: "val small"}, value(v)));
+      svg.appendChild(tip(sv("rect", {x: x0 + i * band, y: 10, width: band, height: plot, class: "hit"}), shownLabels[i] + "\n" + value(v)));
+    });
+    xLabels(svg, shownLabels, i => x0 + i * band + band / 2, plot + 26, x0, x1);
+    table = chartTable(["", d.title], shownLabels.map((l, i) => [l, value(values[i])]));
+  } else if (d.type === "line") {
+    const n = Math.max(...series.map(s => s.values.length)), real = series.flatMap(s => s.values.filter(v => v != null));
+    const ticks = niceTicks(Math.min(...real), Math.max(...real), small ? 3 : 4), low = ticks[0], top = ticks[ticks.length - 1], plot = small ? 120 : 200;
+    const ends = many ? 0 : textWide(value(series[0].values.filter(v => v != null).slice(-1)[0]), 12) + 12, x0 = yGutter(ticks, unit), x1 = W - Math.max(ends, 8);
+    const xOf = i => n > 1 ? x0 + 4 + i / (n - 1) * (x1 - x0 - 8) : (x0 + x1) / 2, yOf = v => 10 + (1 - (v - low) / (top - low)) * plot, dots = n <= 31;
+    H = plot + 30;
+    yAxis(svg, ticks, unit, x0, x1, yOf);
+    series.forEach((s, k) => {
+      let run = [];
+      const flush = () => { if (run.length > 1) svg.appendChild(sv("polyline", {points: run.map(([x, y]) => x.toFixed(1) + "," + y.toFixed(1)).join(" "), stroke: seriesColor(k), class: "line"})); run = []; };
+      s.values.forEach((v, i) => {
+        if (v == null) { flush(); return; }
+        run.push([xOf(i), yOf(v)]);
+        const alone = (i === 0 || s.values[i - 1] == null) && (i === s.values.length - 1 || s.values[i + 1] == null), lastOne = !s.values.slice(i + 1).some(later => later != null);
+        if (dots || alone || lastOne) svg.appendChild(sv("circle", {cx: xOf(i), cy: yOf(v), r: lastOne || alone ? 4 : 3, fill: seriesColor(k), class: "dot"}));
+        if (lastOne && !many) svg.appendChild(sv("text", {x: xOf(i) + 8, y: yOf(v) + 4, class: "val"}, value(v)));
+      });
+      flush();
+    });
+    const named = i => labels.length === n ? labels[i] : labels.length === 2 && n > 2 ? (i === 0 ? labels[0] : i === n - 1 ? labels[1] : "Point " + (i + 1) + " of " + n) : "Point " + (i + 1);
+    const band = n > 1 ? (x1 - x0 - 8) / (n - 1) : x1 - x0;
+    for (let i = 0; i < n; i++) svg.appendChild(tip(sv("rect", {x: xOf(i) - band / 2, y: 10, width: band, height: plot, class: "hit"}), named(i) + "\n" + series.map(s => (s.name ? s.name + ": " : "") + value(s.values[i])).join("\n")));
+    if (labels.length === n) xLabels(svg, labels, xOf, plot + 26, x0, W);
+    else if (labels.length === 2) { svg.appendChild(sv("text", {x: x0, y: plot + 26, class: "ax"}, labels[0])); svg.appendChild(sv("text", {x: x1, y: plot + 26, "text-anchor": "end", class: "ax"}, labels[1])); }
+    if (many) legend = chartLegend(names, "line");
+    table = chartTable(["", ...(many ? names : [d.title])], Array.from({length: n}, (_, i) => [named(i), ...series.map(s => value(s.values[i]))]));
+  } else if (d.type === "spark") {
+    const nameW = Math.min(Math.max(0, ...names.map(t => textWide(t, 12.5))), W * 0.4), ends = series.map(s => { const real = s.values.filter(v => v != null); return real.length ? chartVal(real[0], unit, true) + " \u2192 " + chartVal(real[real.length - 1], unit, true) : "n/a"; });
+    const endW = Math.max(...ends.map(t => textWide(t, 12))), x0 = nameW + (nameW ? 10 : 0), x1 = Math.min(W - endW - 12, x0 + 220), pitch = 30;
+    H = series.length * pitch;
+    series.forEach((s, k) => {
+      const real = s.values.filter(v => v != null), low = Math.min(...real), high = Math.max(...real), n = s.values.length, top = k * pitch + 5, tall = pitch - 12;
+      const xOf = i => n > 1 ? x0 + 3 + i / (n - 1) * (x1 - x0 - 6) : (x0 + x1) / 2, yOf = v => high > low ? top + (1 - (v - low) / (high - low)) * tall : top + tall / 2;
+      svg.appendChild(sv("text", {x: nameW, y: top + tall / 2 + 4, "text-anchor": "end", class: "lab"}, fitText(s.name, nameW, 12.5)));
+      let run = [];
+      const flush = () => { if (run.length > 1) svg.appendChild(sv("polyline", {points: run.join(" "), stroke: seriesColor(k), class: "line"})); run = []; };
+      s.values.forEach((v, i) => { if (v == null) flush(); else run.push(xOf(i).toFixed(1) + "," + yOf(v).toFixed(1)); });
+      flush();
+      const lastAt = s.values.reduce((at, v, i) => v != null ? i : at, -1);
+      if (lastAt >= 0) svg.appendChild(sv("circle", {cx: xOf(lastAt), cy: yOf(s.values[lastAt]), r: 3, fill: seriesColor(k), class: "dot"}));
+      svg.appendChild(sv("text", {x: x1 + 10, y: top + tall / 2 + 4, class: "val"}, ends[k]));
+      svg.appendChild(tip(sv("rect", {x: 0, y: k * pitch, width: W, height: pitch, class: "hit"}), s.name + "\n" + (real.length ? "From " + value(real[0]) + " to " + value(real[real.length - 1]) + "; lowest " + value(low) + ", highest " + value(high) : "No numbers")));
+    });
+    const longest = Math.max(...series.map(s => s.values.length));
+    table = chartTable(["", ...names], Array.from({length: longest}, (_, i) => [String(i + 1), ...series.map(s => i < s.values.length ? value(s.values[i]) : "")]));
+  } else if (d.type === "scatter") {
+    const points = series.flatMap(s => s.values), xs = niceTicks(Math.min(...points.map(p => p[0])), Math.max(...points.map(p => p[0])), small ? 3 : 5), ys = niceTicks(Math.min(...points.map(p => p[1])), Math.max(...points.map(p => p[1])), small ? 3 : 4);
+    const plot = small ? 130 : 220, x0 = yGutter(ys, unit), x1 = W - 12, xOf = v => x0 + 6 + (v - xs[0]) / (xs[xs.length - 1] - xs[0]) * (x1 - x0 - 12), yOf = v => 10 + (1 - (v - ys[0]) / (ys[ys.length - 1] - ys[0])) * plot;
+    H = plot + 30;
+    yAxis(svg, ys, unit, x0, x1, yOf);
+    const compact = Math.max(...xs.map(Math.abs)) >= 10000;
+    xLabels(svg, xs.map(t => chartNum(t, compact)), i => xOf(xs[i]), plot + 26, 0, W);
+    series.forEach((s, k) => s.values.forEach(([x, y]) => svg.appendChild(tip(sv("circle", {cx: xOf(x), cy: yOf(y), r: 4.5, fill: seriesColor(k), class: "dot"}), (s.name || d.title) + "\n" + chartNum(x, false) + ", " + value(y)))));
+    if (many) legend = chartLegend(names, "dot");
+    table = chartTable([many ? "Series" : "", "x", "y"], series.flatMap(s => s.values.map(([x, y]) => [s.name, chartNum(x, false), value(y)])));
+  } else if (d.type === "gantt") {
+    const starts = d.start.map(isoDay), ends = d.end.map(isoDay), first = Math.min(...starts), last = Math.max(...ends) + 1, span = last - first, years = new Date(first * 864e5).getUTCFullYear() !== new Date((last - 1) * 864e5).getUTCFullYear();
+    const dates = starts.map((a, i) => a === ends[i] ? chartDay(a, years) : chartDay(a, years && new Date(a * 864e5).getUTCFullYear() !== new Date(ends[i] * 864e5).getUTCFullYear()) + " to " + chartDay(ends[i], years));
+    const worded = !small && W >= 520, dateW = worded ? Math.max(...dates.map(t => textWide(t, 12))) + 12 : 0, labelW = Math.min(Math.max(...labels.map(l => textWide(l, 12.5))), W * (small ? 0.4 : 0.3));
+    const x0 = labelW + 10, x1 = W - dateW - 4, xOf = day => x0 + (day - first) / span * (x1 - x0), pitch = 24, head = 20;
+    H = head + labels.length * pitch + 4;
+    // the line of days: a tick at each month's first day (each week's Monday in a short schedule, each January in a long one)
+    const marks = [];
+    if (span <= 45) { for (let day = first + ((11 - first % 7) % 7); day < last; day += 7) marks.push([day, chartDay(day)]); }   // day 4 since 1970 was a Monday
+    else { const from = new Date(first * 864e5); for (let y = from.getUTCFullYear(), m = from.getUTCMonth(); ; m++) { const day = Date.UTC(y, m, 1) / 864e5; if (day >= last) break; if (day >= first && (span <= 800 || (m % 12 + 12) % 12 === 0 || span <= 1500 && m % 3 === 0)) { const at = new Date(day * 864e5); marks.push([day, MONTHS[at.getUTCMonth()] + (at.getUTCMonth() === 0 || !marks.length ? " " + at.getUTCFullYear() : "")]); } }
+    }
+    let edge = -1e9;
+    for (const [day, text] of marks) {
+      svg.appendChild(sv("line", {x1: xOf(day), x2: xOf(day), y1: head - 4, y2: H, class: "grid"}));
+      if (xOf(day) > edge && xOf(day) + textWide(text, 11) <= x1 + 4) { svg.appendChild(sv("text", {x: xOf(day) + 3, y: 11, class: "ax"}, text)); edge = xOf(day) + textWide(text, 11) + 10; }
+    }
+    labels.forEach((label, i) => {
+      const y = head + i * pitch + 5, a = xOf(starts[i]), b = xOf(ends[i] + 1), said = label + "\n" + dates[i] + (ends[i] > starts[i] ? " (" + (ends[i] - starts[i] + 1) + " days)" : "");
+      const name = sv("text", {x: labelW, y: y + 11, "text-anchor": "end", class: "lab"}, fitText(label, labelW, 12.5));
+      if (textWide(label, 12.5) > labelW) tip(name, label);
+      svg.appendChild(name);
+      if (i) svg.appendChild(sv("line", {x1: x0, x2: x1, y1: y - 5, y2: y - 5, class: "row"}));
+      if (ends[i] === starts[i]) { const c = (a + b) / 2; svg.appendChild(tip(sv("path", {d: "M" + c + " " + (y - 1) + "l7 8l-7 8l-7 -8Z", fill: seriesColor(0)}), said)); }   // one day: a milestone
+      else svg.appendChild(tip(sv("rect", {x: a, y, width: Math.max(b - a, 3), height: 14, rx: 3, fill: seriesColor(0)}), said));
+      if (worded) svg.appendChild(sv("text", {x: x1 + 12, y: y + 11, class: "val"}, dates[i]));
+    });
+    const today = d.today ? isoDay(d.today) + 0.5 : null;
+    if (today != null && today > first && today < last) {
+      svg.appendChild(sv("line", {x1: xOf(today), x2: xOf(today), y1: head - 4, y2: H, class: "mark"}));
+      svg.appendChild(sv("text", {x: xOf(today), y: H + 12, "text-anchor": "middle", class: "ax"}, "Today")); H += 14;
+    }
+    table = chartTable(["Step", "Starts", "Ends"], labels.map((l, i) => [l, chartDay(starts[i], true), chartDay(ends[i], true)]), 200);
+  }
+  svg.setAttribute("viewBox", "0 0 " + W + " " + Math.ceil(H)); svg.setAttribute("width", W); svg.setAttribute("height", Math.ceil(H));
+  box.style.maxWidth = W + "px";
+  box.appendChild(svg);
+  if (legend) box.appendChild(legend);
+  if (d.more) box.appendChild(el("div", "left", "The first " + labels.length + " of " + (labels.length + d.more) + " are drawn."));
+  if (d.note) box.appendChild(el("div", "left", d.note));
+  if (table) box.appendChild(table);
+  return box;
+}
+function chartWidth(type, room) { return Math.max(260, Math.min(room, type === "spark" ? 460 : type === "share" ? 560 : 640)); }
+
 const shownFolds = new Set();   // the closing lines whose steps are open
 function fileButton(label, command, title) { const b = el("button", "", label); b.dataset.run = command; if (title) b.title = title; return b; }
 function drawItem(item) {
@@ -2360,6 +2649,9 @@ function drawItem(item) {
       row.appendChild(fileButton("Open", "/open " + f.n)); row.appendChild(fileButton("Show in folder", "/show " + f.n)); node.appendChild(row);
     }
     if (item.data.more) node.appendChild(el("div", "savedfile", "and " + item.data.more + " more"));
+  } else if (item.kind === "chart" && item.data) {
+    node.appendChild(el("h5", "", item.data.title));
+    node.appendChild(drawChart(item.data, chartWidth(item.data.type, ($("talk").clientWidth || 640) - 4), false));
   } else if (item.kind === "tip" && item.data) {
     node.appendChild(document.createTextNode("Tip: " + item.data.text + " "));
     const stop = el("button", "", "Stop tips"); stop.dataset.run = "/tips off"; stop.dataset.stay = "1"; node.appendChild(stop);
@@ -3825,14 +4117,8 @@ function drawSide() {
       const s = section("notes", "EUSTACE'S NOTES");
       for (const n of d.notes) {
         const note = el("div", "note"); note.appendChild(el("b", "", n.name));
-        if (n.chart) {
-          const pre = el("pre", "mono");
-          n.chart.forEach((row, i) => {
-            if (i) pre.appendChild(document.createTextNode("\n"));
-            for (const [how, text] of row) { const part = el("span", how === "dim" ? "dim" : "", text); if (how && how !== "dim") part.style.color = how; pre.appendChild(part); }
-          });
-          note.appendChild(pre);
-        } else note.appendChild(el("div", "", n.text));
+        if (n.chart) note.appendChild(drawChart(n.chart, Math.max(220, (panel.clientWidth || 300) - 30), true));
+        else note.appendChild(el("div", "", n.text));
         s.appendChild(note);
       }
       panel.appendChild(s);

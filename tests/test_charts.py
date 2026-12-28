@@ -568,6 +568,40 @@ class Narrow:
     rows, columns = 44, 90
 
 
+class PageDataTests(Base):
+    """What a view that draws shapes is sent: the checked numbers, cut the way the text drawing cuts them."""
+    def data(self, **given):
+        spec, problem = toolset.charts.chart_spec(**given)
+        self.assertFalse(problem)
+        out = toolset.charts.chart_data(spec)
+        json.dumps(out, allow_nan=False)                                    # what the page is sent is plain JSON
+        return out
+
+    def test_bars_lines_and_points_are_sent_as_they_were_given(self):
+        self.assertEqual(self.data(**QUOTE), {"type": "bar", "title": "Quote by line item", "unit": "$", "note": "", "more": 0,
+                                              "labels": QUOTE["labels"], "series": [{"name": "", "values": QUOTE["values"]}]})
+        line = self.data(type="line", title="Open", labels=["Jan", "Feb", "Mar"], series=[{"name": "A", "values": [1, None, 3]}])
+        self.assertEqual(line["series"], [{"name": "A", "values": [1, None, 3]}])                     # a gap stays a gap
+        dots = self.data(type="scatter", title="Cost", labels=[1, 2], values=[5, 7])
+        self.assertEqual(dots["series"][0]["values"], [[1, 5], [2, 7]])
+
+    def test_long_bar_charts_are_cut_and_say_how_many_rows_are_left_out(self):
+        rows = toolset.charts.MAX_CHART_ROWS + 5
+        out = self.data(type="bar", title="Many", labels=[f"L{n}" for n in range(rows)], values=list(range(rows)))
+        self.assertEqual((len(out["labels"]), len(out["series"][0]["values"]), out["more"]), (toolset.charts.MAX_CHART_ROWS, toolset.charts.MAX_CHART_ROWS, 5))
+
+    def test_a_pie_with_many_parts_adds_the_smallest_up(self):
+        out = self.data(type="share", title="Twelve", labels=[f"P{n}" for n in range(12)], values=[30, 22, 14, 9, 7, 5, 4, 3, 2, 2, 1, 1])
+        self.assertTrue(out["labels"][-1].startswith("Other"))
+        self.assertLess(len(out["labels"]), 12)
+        self.assertEqual(sum(out["series"][0]["values"]), 100)
+
+    def test_a_schedule_carries_its_days_and_today(self):
+        out = self.data(**SCHEDULE)
+        self.assertEqual((out["type"], out["labels"], len(out["start"]), len(out["end"])), ("gantt", SCHEDULE["labels"], 4, 4))
+        self.assertEqual(out["today"], datetime.date.today().isoformat())
+
+
 class ToolTests(Base):
     def on_screen(self, screen, size=Wide):
         screen._size = lambda: size
