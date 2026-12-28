@@ -530,6 +530,14 @@ class ApprovalWordingTests(unittest.TestCase):
             asked = self.ask({"kind": "write", "target": target, "command": None}, rule, "update_excel")
             self.assertEqual(asked["options"]["rule"], "Yes, and never ask again for changes like this in Work or the folders in it")
             self.assertIn(rule, asked["notes"]["rule"])
+            # write_file saves whatever it is given, a script as much as a note: the choice says so
+            asked = self.ask({"kind": "write", "target": os.path.join(home, "Work", "a.txt"), "command": None}, f"write_file({home}/Work/**)", "write_file")
+            self.assertEqual(asked["options"]["rule"], "Yes, and never ask again before saving a file of any type in Work or the folders in it")
+            # a rule for one file (its folder is too wide to open up) says that it is for this file
+            asked = self.ask({"kind": "write", "target": os.path.join(home, "a.txt"), "command": None}, f"write_file({home}/a.txt)", "write_file")
+            self.assertEqual(asked["options"]["rule"], "Yes, and never ask again for changes like this to this file")
+            asked = self.ask({"kind": "read_outside", "target": os.path.join(home, "a.txt"), "command": None}, f"read({home}/a.txt)", "read_file")
+            self.assertEqual(asked["options"]["rule"], "Yes, and never ask again before reading this file")
             self.assertIn("/permissions", asked["notes"]["rule"])
             self.assertNotIn("update_excel", " ".join(v for k, v in asked["options"].items()))
             self.assertEqual(asked["options"]["all"], "Yes, and don't ask again for this kind of change this session")

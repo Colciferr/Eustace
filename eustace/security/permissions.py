@@ -289,6 +289,7 @@ _RAW_TEXT_TOOLS = ("read_file", "read_clipboard")
 # "outside": the call was let through to read outside the working folder (_confirm_outside_workspace)
 _OUTSIDE_TEXT = {"returned": False, "outside": False}
 OUTSIDE_FILE = "a file from outside the working folder"
+COMMAND_OUTPUT = "what a command printed"
 TODO_FROM_OUTSIDE = "a to-do item written while text from outside was in the conversation"
 # A path in a command that leaves the working folder however the folder is spelled: a drive, a share, the home
 # folder, a variable, or a step up. A drive path is then resolved, and one inside the working folder is no such path.
@@ -374,7 +375,12 @@ def _untrusted_label(name: str, args: dict, result: str, returned: bool | None =
             if not security.guard._is_under(canon, security.paths._workspace_root()):
                 return OUTSIDE_FILE
     if name == "run_powershell" and str(result).startswith("Exit code"):
-        return _command_reads_outside(str(args.get("command") or ""))
+        # A command Eustace can read as a plain look-up in the working folder prints what is already here, and a
+        # skill's own script is the user's. Any other command that printed something may have printed what someone
+        # else wrote (git log, the clipboard, a page it fetched), whatever it names.
+        command = str(args.get("command") or "")
+        printed = "\n--- std" in str(result) and bool(shell_not_read_only(command)) and not _skill_script_call(command)
+        return _command_reads_outside(command) or (COMMAND_OUTPUT if printed else "")
     if name == "update_todo_list" and any(t.get("outside") for t in toolset.todo.todo_items()):
         return TODO_FROM_OUTSIDE   # every answer of that tool holds the whole list
     return OUTSIDE_FILE if outside else ""
@@ -390,7 +396,8 @@ def note_untrusted(label: str) -> None:
     if first:
         security.paths.log_event("untrusted_text", source=label)
         if PERMISSION_MODE == "auto":
-            core.term.console.print(f"  [dim yellow]This conversation now contains {escape(label)}, which someone else wrote. Commands "
+            whose = "may hold someone else's words" if label == COMMAND_OUTPUT else "someone else wrote"
+            core.term.console.print(f"  [dim yellow]This conversation now contains {escape(label)}, which {whose}. Commands "
                           "ask before they run from here on; /new starts a conversation without it.[/dim yellow]")
 
 
@@ -736,7 +743,22 @@ def rule_candidate(kind: str, tool_name: str, target: str | None = None, command
     if not target:
         return None
     folder = target if os.path.isdir(target) else os.path.dirname(target)
+    if _too_wide_for_a_rule(folder):
+        # "Don't ask again" on a file that sits right in the home folder would cover everything the user has: the
+        # rule is for that one file. (A rule typed into config.json by hand can still name any folder.)
+        return None if os.path.isdir(target) else f"{_rule_name_for(kind, tool_name)}({target.replace(os.sep, '/')})"
     return f"{_rule_name_for(kind, tool_name)}({folder.replace(os.sep, '/')}/**)"
+
+
+def _too_wide_for_a_rule(folder: str) -> bool:
+    """A folder no one click should open up, with every folder in it: a whole drive, the user's home folder or a
+    folder that holds it, or a network drive that other people write to."""
+    try:
+        real = os.path.realpath(folder)
+        return (os.path.dirname(real) == real or security.guard._is_under(os.path.realpath(os.path.expanduser("~")), real)
+                or security.paths._on_network_drive(real))
+    except (OSError, ValueError):
+        return True
 
 
 # --- The projects folder. The user names the folder their projects are kept in (/project folder), and work on a

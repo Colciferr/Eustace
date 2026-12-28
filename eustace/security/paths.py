@@ -756,8 +756,12 @@ class CLIApprovalHandler:
         kind, target = (self.context or {}).get("kind"), (self.context or {}).get("target")
         if kind == "shell" or not target:
             return "Yes, and never ask again for this exact command" if kind == "shell" else f"Yes, and always allow {_visible_controls(rule)}"
+        if not rule.endswith("/**)"):   # too wide a folder to open up with one click (the home folder, a drive): this file only
+            return "Yes, and never ask again " + ("before reading this file" if kind == "read_outside" else "for changes like this to this file")
         folder = _visible_controls(security.checkpoints._friendly_folder(target if os.path.isdir(target) else os.path.dirname(target)))
-        what = "before reading" if kind == "read_outside" else "for changes like this"
+        # write_file and edit_file save whatever they are given: the rule covers a script as much as a note
+        what = ("before reading" if kind == "read_outside" else "before saving a file of any type" if self.current_tool in ("write_file", "edit_file")
+                else "for changes like this")
         return f"Yes, and never ask again {what} in {folder} or the folders in it"
 
     def _ask_typed(self, can_approve_all: bool, can_view: bool, rule: str | None = None) -> str:

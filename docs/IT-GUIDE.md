@@ -52,7 +52,7 @@ In `~/.eustace/config.json`, `"view": "textual"` always uses the terminal and `"
 * **Changes to files that instruct Eustace or run automatically:** `AGENT.md`, `AGENTS.md`, `system_prompt.md`, `.git`, `.github`, `.agents`, and `.eustace`.
 * **Outlook actions, the clipboard, opening files, and web searches.**
 
-**Text from other people:** Once an email, web result, clipboard text, or file from outside the working folder enters a conversation, every PowerShell command asks for the rest of that conversation. This overrides auto mode and saved allow rules, and it guards against instructions hidden in a document. `/new` starts a clean conversation.
+**Text from other people:** Once an email, web result, clipboard text, file from outside the working folder, or the output of an approved command that is not a plain look-up enters a conversation, every PowerShell command asks for the rest of that conversation. This overrides auto mode and saved allow rules, and it guards against instructions hidden in a document. `/new` starts a clean conversation.
 
 **The projects folder:** While a user works inside the folder they named as their projects folder, Eustace saves documents there (Word, Excel, PowerPoint, PDF, text, CSV), reads files there, and runs plain look-ups without asking, in either mode. Everything in the list above still asks, and so do a formula in a workbook or CSV, a note Eustace keeps for later conversations, and several files saved at once. The switch in Settings, `"projects_ask": true` in `config.json`, or `DisableAutoMode` turns this off; it is also off as Administrator and with `-p`. A folder that is a whole drive, the user folder, on a network drive, or in a place Windows or programs run from never qualifies.
 

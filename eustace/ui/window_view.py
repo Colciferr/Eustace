@@ -311,7 +311,7 @@ def asks_data() -> list[dict]:
         elif kind == "shell":
             goes, rules = (auto or free_here) and not outside, commands
             note = ("Not now: this conversation holds text someone else wrote" if outside and (auto or free_here) else
-                    "Until an email, a web page or a file from another folder is read" if goes else
+                    "Until an email, a web page, a file from another folder or what a command printed is read" if goes else
                     "Except while you work in your projects folder" if free else "")
         elif kind == "":
             rules = commands
