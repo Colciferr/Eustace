@@ -1124,17 +1124,17 @@
     "type": "function",
     "function": {
       "name": "chart",
-      "description": "Draw a chart for the user from numbers you already have. Send the data only: Eustace lays it out and puts a small chart in the side panel and a larger one in the conversation. Use one when the shape of the numbers is the point: which amounts are larger, what a total is made of, how something moved over time, how two measures relate. One or two numbers read better in a sentence, and figures to look up one by one in a table. The user sees the chart with its numbers, so your reply says what it shows without listing them again. A chart with the title of one already in the side panel replaces it. For a chart inside an Excel or PowerPoint file, give the same fields to update_excel or write_pptx, never a script. Needs no approval.",
+      "description": "Draw a chart for the user from numbers you already have, asked for or not, when their shape is the answer: a ranking, a make-up, a trend, a link between two measures, a schedule. One or two numbers read better in a sentence, and figures to look up one by one in a table. Send the data only. The answer says where Eustace drew it and which numbers the chart prints: your reply gives the finding, and only figures the chart does not print. The same title replaces the earlier chart in the side panel. Inside an Excel or PowerPoint file, give the same fields to update_excel or write_pptx, never a script. Needs no approval.",
       "parameters": {
         "type": "object",
         "properties": {
           "type": {
             "type": "string",
-            "description": "bar (compare amounts), stacked (what several totals are made of), share (the parts of one whole, as a pie would show), column or line (change over time), spark (one-row trends), scatter (how two measures relate), gantt (a schedule: a bar per step, from start and end)."
+            "description": "By the question. Which is larger, or plan against actual: bar (largest first; up to 4 series). What each total is made of: stacked. Parts of one whole, 6 at most: share (a pie). Over time: line (several series, many points, a burn-down) or column (one series, few periods). A trend per row: spark. Do two measures move together: scatter. When each step happens: gantt."
           },
           "title": {
             "type": "string",
-            "description": "What the chart shows, in a few words."
+            "description": "The measure and its scope, 24 characters at most: 'Spend vs plan, 2027'. The finding goes in your reply."
           },
           "labels": {
             "type": "array",

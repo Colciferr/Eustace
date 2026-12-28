@@ -25,14 +25,32 @@ from eustace import core, toolset, ui
 CHART_TYPES = ("bar", "stacked", "share", "column", "line", "spark", "scatter", "gantt")
 _CHART_ALIASES = {
     "bars": "bar", "hbar": "bar", "horizontal_bar": "bar", "barh": "bar", "grouped": "bar", "grouped_bar": "bar",
-    "stacked_bar": "stacked", "stack": "stacked",
+    "clustered_bar": "bar", "clustered_column": "bar", "grouped_column": "bar",   # what the spreadsheet programs call side by side
+    "stacked_bar": "stacked", "stack": "stacked", "stacked_column": "stacked", "column_stacked": "stacked",
     "pie": "share", "donut": "share", "doughnut": "share", "proportion": "share", "percent": "share", "shares": "share",
     "columns": "column", "vbar": "column", "vertical_bar": "column", "histogram": "column",
     "lines": "line", "trend": "line", "area": "line", "time_series": "line", "timeseries": "line",
+    "burndown": "line", "burn_down": "line", "burnup": "line", "burn_up": "line",
     "sparkline": "spark", "sparklines": "spark", "sparks": "spark",
     "scatterplot": "scatter", "scatter_plot": "scatter", "points": "scatter", "xy": "scatter",
     "timeline": "gantt", "schedule": "gantt", "roadmap": "gantt",
 }
+# A name above that loses something on the way is said in the answer, so the model does not describe a filled
+# area the user is not looking at. (A histogram of bare values is counted into ranges: see _chart_histogram.)
+_CHART_DRAWN_AS = {"area": "a line chart: the area under the line is not filled"}
+# Types there are none of yet, and what gives the same answer today. Said with the list of types, so the model's
+# second call is the right one.
+_CHART_INSTEAD = {
+    "waterfall": "For a walk from one total to another use bar, the rows in order: the starting total, each change (below zero for a cut), the final total.",
+    "combo": "For two measures use line with two series when they share a unit, else one chart for each.",
+    "bullet": "For actual against target use bar with two series, Actual and Target.",
+    "heatmap": "A grid of numbers reads best as a table in your reply; for the make-up of each row's total use stacked.",
+    "bubble": "Use scatter for the two measures and say the third in your reply.",
+    "funnel": "Use bar with the stages in order.",
+    "milestones": "Use gantt: a step with a start and no end is a one-day milestone.",
+}
+_CHART_INSTEAD.update({"bridge": _CHART_INSTEAD["waterfall"], "bar_line": _CHART_INSTEAD["combo"], "dual_axis": _CHART_INSTEAD["combo"],
+                       "milestone": _CHART_INSTEAD["milestones"]})
 # Eight hues in a fixed order, picked for a dark window and checked for people who do not see every color
 # (neighbors stay apart). A ninth part is never a new color: the smallest parts are added up as "Other".
 CHART_COLORS = ("#338ced", "#e76624", "#00a888", "#d28e05", "#e24d8b", "#0aac23", "#9887ef", "#eb6263")
@@ -403,7 +421,8 @@ def _chart_lines(spec: dict, width: int, _fine: bool, tall: bool) -> tuple[list[
     labels = spec["labels"]
     if labels:
         columns = [round(i * (plot - 1) / (len(labels) - 1)) if len(labels) > 1 else 0 for i in range(len(labels))]
-        rows.append([("dim", " " * cell_len(gutter[0]) + _chart_x_labels(labels, columns, plot))])
+        # One point is drawn three cells wide, which is no room for its label: that has the whole row.
+        rows.append([("dim", " " * cell_len(gutter[0]) + _chart_x_labels(labels, columns, plot if points > 1 else room))])
     if len(series) > 1:
         marks = [_CHART_LINES[n][0] * 2 if n < len(_CHART_LINES) else _CHART_MARKS[n % len(_CHART_MARKS)] * 2 for n in range(len(series))]
         rows += _chart_legend([s["name"] for s in series], marks, width)
@@ -579,15 +598,54 @@ def _chart_schedule(labels: list, start, end) -> tuple[list[str], list[str], lis
     return [a.isoformat() for a in starts], [b.isoformat() for b in ends], [float((b - a).days + 1) for a, b in zip(starts, ends)]
 
 
+def _chart_asked(type) -> str:
+    """The type as it was asked for, in one spelling: "Burn-down chart" is burn_down."""
+    asked = re.sub(r"[\s-]+", "_", type.strip().lower()) if isinstance(type, str) else ""
+    return asked[:-6] if asked.endswith("_chart") and asked not in _CHART_ALIASES else asked
+
+
+def _chart_histogram(values: list, unit: str) -> tuple[list[str], list[float]]:
+    """(the ranges, how many values fall in each) for a histogram of bare values: 3 to 8 ranges, about the square
+    root of how many values there are, each as wide as the others and starting on a round number. A range holds
+    its lower end and stops short of its upper one."""
+    real = [v for v in values if v is not None]
+    low, high = min(real), max(real)
+    money = unit if unit in ("$", "€", "£", "¥") else ""
+    if high - low <= max(max(abs(low), abs(high)) * 1e-12, 1e-290):   # all one value, or as good as: one range, and no dividing by nothing
+        return [_chart_value(low, unit, True)], [float(len(real))]
+    aim = min(max(round(math.sqrt(len(real))), 3), 8)
+    span, best = high - low, None
+    size = 10.0 ** math.floor(math.log10(span / aim))
+    for step in (size * m for m in (0.5, 1, 2, 2.5, 5, 10, 20)):
+        first = math.floor(low / step + 1e-9) * step
+        count = int((high - first) / step + 1e-9) + 1
+        if 3 <= count <= 8 and (best is None or abs(count - aim) < abs(best[2] - aim)):
+            best = (step, first, count)
+    step, first, count = best or (span / aim * (1 + 1e-9), low, aim)   # no round step gives 3 to 8: equal parts of what there is
+    counts = [0.0] * count
+    for v in real:
+        counts[min(int((v - first) / step + 1e-9), count - 1)] += 1
+    edge = lambda n: first + n * step
+    joined = " to " if first < 0 else "-"   # "-10--5" reads as nothing
+    return [f"{_chart_value(edge(n), money, True)}{joined}{_chart_value(edge(n + 1), unit, True)}" for n in range(count)], counts
+
+
+def chart_drawn_as(type, labels, spec: dict) -> str:
+    """What to tell the model when the type it asked for was drawn as something that is not quite it, else ""."""
+    asked = _chart_asked(type)
+    if asked == "histogram" and not labels and spec["type"] == "column":
+        return f"Drawn as a column chart of how many of the values fall in each of {len(spec['labels'])} ranges (a range holds its lower end)."
+    return f"Drawn as {_CHART_DRAWN_AS[asked]}." if asked in _CHART_DRAWN_AS else ""
+
+
 def chart_spec(type, title="", labels=None, values=None, series=None, unit="", note="", start=None, end=None) -> tuple[dict | None, str]:
     """What the model sent, checked and put in one shape: (spec, "") or (None, what is wrong with it). Nothing
     here raises, whatever comes in."""
-    kind = re.sub(r"[\s-]+", "_", type.strip().lower()) if isinstance(type, str) else ""
-    kind = _CHART_ALIASES.get(kind, kind)
-    if kind.endswith("_chart"):
-        kind = _CHART_ALIASES.get(kind[:-6], kind[:-6])
+    asked = _chart_asked(type)
+    kind = _CHART_ALIASES.get(asked, asked)
     if kind not in CHART_TYPES:
-        return None, f"Error: no chart type {toolset.plan._clean_line(repr(type), 40)}. The types are: {', '.join(CHART_TYPES)}."
+        instead = _CHART_INSTEAD.get(kind, "")
+        return None, f"Error: no chart type {toolset.plan._clean_line(repr(type), 40)}. {instead + ' ' if instead else ''}The types are: {', '.join(CHART_TYPES)}."
     scatter = kind == "scatter"
     if isinstance(labels, str):
         labels = [part.strip() for part in labels.split(",")]
@@ -633,6 +691,11 @@ def chart_spec(type, title="", labels=None, values=None, series=None, unit="", n
         return None, f"Error: a {kind} chart takes {most} series at most, and this has {len(out)}.{hint}"
     if len({s["name"].lower() for s in out}) < len(out):
         return None, "Error: two series have the same name."
+    if asked == "histogram" and not labels and any(v is not None for v in out[0]["values"]):
+        # The values of a histogram with no labels are what was measured, not the heights of its columns: drawn
+        # as they come they would be one column a value, which says nothing about how they are spread.
+        labels, counts = _chart_histogram(out[0]["values"], toolset.plan._clean_line(unit if isinstance(unit, str) else "", 8))
+        out, unit = [{"name": "", "values": counts}], ""
     if scatter:
         labels, out = [], [s for s in out if s["values"]]   # a series whose every point has a gap in it is not there
         if not out:
@@ -679,6 +742,24 @@ def _chart_call(spec: dict) -> dict:
     return {"type": spec["type"], "title": spec["title"], "labels": spec["labels"], "unit": spec["unit"], "note": spec["note"],
             **({"values": numbers(spec["series"][0])} if one else {"series": [{"name": s["name"], "values": numbers(s)} for s in spec["series"]]})}
 CHART_SHOWN = "Chart shown in the conversation"
+# What each type prints as text on the chart, and whether that leaves figures for the model's reply to give. It
+# is said in the tool's answer and nowhere else, so this table is the one place to change when a drawing changes.
+_CHART_PRINTS = {
+    "bar": ("every bar's number", False),
+    "stacked": ("each row's total, not its parts", True),
+    "share": ("every part's percent and number", False),
+    "column": ("the top of its scale and the labels, not each column's number", True),
+    "line": ("the top, middle and bottom of its scale, not each point's number", True),
+    "spark": ("each row's first and last number", False),
+    "scatter": ("the ends of its two scales, not each point's numbers", True),
+    "gantt": ("each step's dates", False),
+}
+
+
+def _chart_reads(spec: dict) -> str:
+    printed, more = _CHART_PRINTS[spec["type"]]
+    return f"The chart prints {printed}" + (": give the one or two figures that matter in your reply." if more else
+                                           ", so your reply gives the finding without listing them again.")
 
 
 class ChartNote(str):
@@ -728,6 +809,8 @@ def _chart_fits_panel(spec: dict, pad: dict[str, str]) -> bool:
     held = next((key for key in pad if key.lower() == name.lower()), None)
     if tight or left_out or len(rows) > CHART_PAD_ROWS or cell_len(spec["title"]) > CHART_PANEL_WIDTH:
         return False
+    if name != spec["title"]:   # a title longer than a note's name would sit under its first words, where the next such chart replaces it
+        return False
     if held is None and len(pad) >= toolset.notes.MAX_PAD_SECTIONS:
         return False
     others = sum(1 + len(toolset.notes._pad_rows(text, CHART_PANEL_WIDTH)) for key, text in pad.items() if key != held)
@@ -748,10 +831,11 @@ def _chart_styled(rows: list[Row], indent: str = "") -> Text:
 toolset.registry.OWN_SHAPES.update({"chart.labels", "chart.values", "chart.series", "chart.start", "chart.end"})
 @toolset.registry.tool(
     "Drawing chart",
-    type="bar (compare amounts), stacked (what several totals are made of), share (the parts of one whole, as a pie "
-         "would show), column or line (change over time), spark (one-row trends), scatter (how two measures relate), "
-         "gantt (a schedule: a bar per step, from start and end).",
-    title="What the chart shows, in a few words.",
+    type="By the question. Which is larger, or plan against actual: bar (largest first; up to 4 series). What each "
+         "total is made of: stacked. Parts of one whole, 6 at most: share (a pie). Over time: line (several series, many "
+         "points, a burn-down) or column (one series, few periods). A trend per row: spark. Do two measures move "
+         "together: scatter. When each step happens: gantt.",
+    title="The measure and its scope, 24 characters at most: 'Spend vs plan, 2027'. The finding goes in your reply.",
     labels="One label per value: the categories, or the dates along a line. For scatter, the x values.",
     values="The numbers, for one series.",
     series={"type": "array", "description": "For several series, instead of values.",
@@ -765,26 +849,26 @@ toolset.registry.OWN_SHAPES.update({"chart.labels", "chart.values", "chart.serie
 def chart(type: str, title: str, labels: list[str] | None = None, values: list[float] | None = None,
           series: list[dict] | None = None, unit: str = "", note: str = "", start: list[str] | None = None,
           end: list[str] | None = None) -> str:
-    """Draw a chart for the user from numbers you already have. Send the data only: Eustace lays it out and puts a
-    small chart in the side panel and a larger one in the conversation. Use one when the shape of the numbers is
-    the point: which amounts are larger, what a total is made of, how something moved over time, how two measures
-    relate. One or two numbers read better in a sentence, and figures to look up one by one in a table. The user
-    sees the chart with its numbers, so your reply says what it shows without listing them again. A chart with
-    the title of one already in the side panel replaces it. For a chart inside an Excel or PowerPoint file, give
+    """Draw a chart for the user from numbers you already have, asked for or not, when their shape is the answer: a
+    ranking, a make-up, a trend, a link between two measures, a schedule. One or two numbers read better in a
+    sentence, and figures to look up one by one in a table. Send the data only. The answer says where Eustace drew
+    it and which numbers the chart prints: your reply gives the finding, and only figures the chart does not
+    print. The same title replaces the earlier chart in the side panel. Inside an Excel or PowerPoint file, give
     the same fields to update_excel or write_pptx, never a script. Needs no approval."""
     spec, problem = chart_spec(type, title, labels, values, series, unit, note, start, end)
     if spec is None:
         return problem
     if not spec["title"]:
         return "Error: the chart needs a title that says what it shows."
+    said = " ".join(filter(None, (_chart_reads(spec), chart_drawn_as(type, labels, spec))))
     if _chart_fits_panel(spec, toolset.notes._PAD):
         name = _chart_into_pad(toolset.notes._PAD, spec)
         core.term.console.print(f"  [dim green]✓ Chart in the side panel: {escape(name)}[/dim green]")
-        return f"{CHART_IN_PANEL}, under {name}. It stays there until a chart or note of that name replaces it."
+        return f"{CHART_IN_PANEL}, under {name}. It stays there until a chart or note of that name replaces it. {said}"
     width = max(min(core.term.console.width - 6, MAX_CHART_WIDTH), CHART_PANEL_WIDTH)
     rows, _, left_out = chart_rows(spec, width, _chart_fine(), True)
     core.term.console.print()
     core.term.console.print(Text("  " + spec["title"], style="bold"))
     core.term.console.print(_chart_styled(rows, "  "), no_wrap=True, overflow="crop", highlight=False)
     core.term.console.print()
-    return CHART_SHOWN + ". It is the user's to read there: do not draw it again in a note." + (f" Not all of it fits: {'; '.join(left_out)}." if left_out else "")
+    return CHART_SHOWN + ". It is the user's to read there: do not draw it again in a note. " + said + (f" Not all of it fits: {'; '.join(left_out)}." if left_out else "")
