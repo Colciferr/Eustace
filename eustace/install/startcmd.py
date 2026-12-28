@@ -263,11 +263,16 @@ def _another_installs(text: str) -> bool:
     is still on this PC: they name a Python that is there and is not this one. Two copies can share one settings
     folder (an older one from pip beside a new one), and what belongs to the other copy is not this one's to
     take away. Lines that name this Python, or one that is gone, are this copy's to remove."""
-    for found in _STARTS_EUSTACE_RE.finditer(text):
-        python = found.group(1).replace("%%", "%").replace("''", "'")
-        if os.path.isfile(python) and not install.font._same_path(python, sys.executable):
-            return True
-    return False
+    return any(_another_python(found.group(1).replace("%%", "%").replace("''", "'"))
+               for found in _STARTS_EUSTACE_RE.finditer(text))
+
+
+def _another_python(python) -> bool:
+    """Whether this is the Python of another copy of Eustace that is still on this PC: a file that is there, in
+    another folder than this Python's. The folder is compared, not the file: the installer's removal runs under
+    pythonw.exe, and what python.exe beside it starts is this same copy."""
+    return (isinstance(python, str) and os.path.isfile(python)
+            and not install.font._same_path(os.path.dirname(python), os.path.dirname(sys.executable)))
 
 
 def _file_is_another_installs(path: str) -> bool:
@@ -795,7 +800,7 @@ def _remove_start_command(later: list | None = None) -> list[str]:
     if _remove_shim(later):
         removed.append(f"[ok] Removed {os.path.join(_shim_dir(), 'eustace.cmd')} and its PATH entry")
     other = record.get("python")
-    if isinstance(other, str) and os.path.isfile(other) and not install.font._same_path(other, sys.executable):
+    if _another_python(other):
         return removed   # the record and the command folder are another copy's, which started last
     shutil.rmtree(_shell_shim_dir(), ignore_errors=True)
     try:
