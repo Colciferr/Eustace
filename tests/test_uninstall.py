@@ -399,6 +399,14 @@ class TwoCopiesTests(unittest.TestCase):
                                    ("echo nothing of the kind", False)):
                 self.assertEqual(install.startcmd._another_installs(line), expected, line)
 
+    def test_pythonw_beside_this_python_is_this_copy(self):
+        # the installer's removal runs under pythonw.exe; the shortcuts and fix.cmd name python.exe in the same folder
+        python = os.path.realpath(sys.executable)
+        with mock.patch.object(sys, "executable", os.path.join(os.path.dirname(python), "pythonw.exe")):
+            self.assertFalse(install.startcmd._another_python(python))
+            self.assertFalse(install.startcmd._another_installs(f'"{python}" -P -m eustace --fix %*'))
+            self.assertFalse(install.startcmd._another_python(None))
+
     def test_the_typed_command_and_fix_file_of_another_copy_stay(self):
         other = os.path.realpath(sys.executable)
         with tempfile.TemporaryDirectory() as home, mock.patch.object(install.update, "_UPDATE_HOME", home), \
