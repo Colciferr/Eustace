@@ -193,12 +193,21 @@ class SelfUpdateTests(unittest.TestCase):
 class HelperTests(unittest.TestCase):
     """Runs the installer window's own script with pip replaced by a recorder."""
 
-    def _run(self, results, spec="git+https://example/x.git@" + MAIN, answers=None):
-        """answers: what the install says when asked its version after a failure (None: it does not answer)."""
-        calls, results = [], list(results)
+    def _run(self, results, spec="git+https://example/x.git@" + MAIN, answers=None, enter=False, start_in=None):
+        """answers: what the install says when asked its version after a failure (None: it does not answer).
+        enter: the person presses Enter at the end (else the window is closed, which ends what it waits for)."""
+        calls, results, asked = [], list(results), []
+        self.asked, self.was_in = asked, []
 
-        def fake_call(argv):
+        def fake_input(prompt=""):
+            asked.append(prompt)
+            if not enter:
+                raise EOFError
+            return ""
+
+        def fake_call(argv, cwd=None):
             calls.append(argv)
+            self.was_in.append(cwd)
             return results.pop(0) if results else 0
 
         def fake_version(argv, **kwargs):
@@ -216,8 +225,11 @@ class HelperTests(unittest.TestCase):
                 stack.enter_context(mock.patch.object(subprocess, "call", fake_call))
                 stack.enter_context(mock.patch.object(subprocess, "check_output", fake_version))
                 stack.enter_context(mock.patch("time.sleep", lambda s: None))
-                stack.enter_context(mock.patch("builtins.input", lambda *a: ""))
+                stack.enter_context(mock.patch("builtins.input", fake_input))
                 stack.enter_context(mock.patch.dict(os.environ))
+                os.environ.pop("EUSTACE_UPDATE_NO_PAUSE", None)
+                if start_in:
+                    os.environ["EUSTACE_UPDATE_START_IN"] = start_in
                 out = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
                 with self.assertRaises(SystemExit) as done:
                     exec(compile(install.update._UPDATE_HELPER, "<update helper>", "exec"), {"__name__": "__main__"})
@@ -226,6 +238,29 @@ class HelperTests(unittest.TestCase):
             finally:
                 os.chdir(cwd)
         return calls, done.exception.code, out.getvalue(), log
+
+    def test_one_enter_after_an_update_starts_eustace_again_in_the_folder_the_person_was_in(self):
+        with tempfile.TemporaryDirectory() as work:
+            calls, code, out, _ = self._run([0, 0, 0, 7], spec="eustace==1.7.0", enter=True, start_in=work)
+            self.assertEqual(calls[-1], [sys.executable, "-P", "-m", "eustace", "--window"])
+            self.assertEqual(self.was_in[-1], work)
+            self.assertEqual(self.was_in[:-1], [None] * (len(calls) - 1))
+        self.assertEqual(calls[-2][4], "--post-update")
+        self.assertEqual(self.asked, ["\nPress Enter to start Eustace again. (To leave it for later, close this window.)"])
+
+    def test_a_folder_that_is_gone_does_not_stop_eustace_from_coming_back(self):
+        calls, _, _, _ = self._run([0, 0, 0], spec="eustace==1.7.0", enter=True, start_in=os.path.join(os.sep, "no", "such", "folder"))
+        self.assertEqual((calls[-1][-1], self.was_in[-1]), ("--window", None))
+
+    def test_closing_the_window_after_an_update_starts_nothing(self):
+        calls, code, _, _ = self._run([0, 0], spec="eustace==1.7.0")
+        self.assertEqual((code, calls[-1][4]), (0, "--post-update"))
+
+    def test_an_update_that_failed_never_starts_eustace_and_only_offers_to_close(self):
+        calls, code, _, _ = self._run([1, 1, 1], spec="eustace==1.7.0", answers="Eustace v1.6.0", enter=True)
+        self.assertEqual(code, 1)
+        self.assertTrue(all("pip" in c for c in calls))
+        self.assertEqual(self.asked, ["\nPress Enter to close this window."])
 
     def test_dependencies_first_then_a_forced_reinstall_of_eustace_alone_then_the_new_version_reports(self):
         calls, code, out, log = self._run([0, 0, 0])
@@ -311,12 +346,13 @@ class PostUpdateTests(unittest.TestCase):
 
             with mock.patch("builtins.input", fake_input):
                 self.assertEqual(install.update._post_update(["1.6.0", old_hash]), 0)
-            return NS(mine=_read(mine_path), bak=_read(mine_path + ".bak"), asked=asked, out=p.out.getvalue())
+            return NS(mine=_read(mine_path), bak=_read(mine_path + ".bak"), asked=asked, out=p.out.getvalue(),
+                      beside=_read(os.path.join(install.update._UPDATE_HOME, "system_prompt.new.md")))
 
     def test_reports_the_version_change(self):
         r = self._run(self.NEW, self.NEW, "-")
         self.assertIn(f"Eustace updated: v1.6.0 -> v{core.base.VERSION}", r.out)
-        self.assertIn("Start Eustace again from its icon on your Desktop or in the Start menu", r.out)
+        self.assertIn("Next time, start Eustace from its icon on your Desktop or in the Start menu", r.out)
         self.assertEqual(r.asked, [])
 
     def test_an_unedited_copy_of_the_previous_persona_is_brought_up_to_date_without_asking(self):
@@ -326,29 +362,17 @@ class PostUpdateTests(unittest.TestCase):
         self.assertIsNone(r.bak)
         self.assertIn("yours had no changes of your own", r.out)
 
-    def test_an_edited_persona_is_shown_and_replaced_only_on_yes_with_a_backup(self):
+    def test_an_edited_persona_is_kept_and_the_new_one_is_put_beside_it_without_a_question(self):
         mine = "line one\nmy own line\n"
-        r = self._run(mine, self.NEW, install.update._persona_hash(self.OLD.strip()), answer="y")
-        self.assertEqual(r.mine, self.NEW)
-        self.assertEqual(r.bak, mine)
-        self.assertIn("  -my own line", r.out)
-        self.assertIn("  +line three", r.out)
-        self.assertEqual(len(r.asked), 1)
+        for old_hash in (install.update._persona_hash(self.OLD.strip()), "-"):   # "-": a first update, nothing to compare
+            with self.subTest(old_hash=old_hash):
+                r = self._run(mine, self.NEW, old_hash, answer=AssertionError("the update window asked a question"))
+                self.assertEqual((r.mine, r.bak, r.asked), (mine, None, []))
+                self.assertEqual(r.beside, self.NEW)
+                self.assertIn("Your own instructions file (system_prompt.md) is kept as it is", r.out)
+                self.assertIn("system_prompt.new.md", r.out)
+                self.assertNotIn("+line three", r.out)   # no page of differences in an update window
 
-    def test_no_or_no_answer_keeps_the_edited_persona(self):
-        mine = "line one\nmy own line\n"
-        for answer in ("", "n", "maybe", EOFError()):
-            with self.subTest(answer=answer):
-                r = self._run(mine, self.NEW, "-", answer=answer)
-                self.assertEqual(r.mine, mine)
-                self.assertIsNone(r.bak)
-                self.assertIn("Kept yours", r.out)
-
-    def test_a_first_update_has_no_previous_persona_to_compare_so_it_asks(self):
-        r = self._run(self.OLD, self.NEW, "-", answer="yes")
-        self.assertEqual(len(r.asked), 1)
-        self.assertEqual(r.mine, self.NEW)
-        self.assertEqual(r.bak, self.OLD)
 
     def test_nothing_is_offered_when_this_update_did_not_change_the_shipped_persona(self):
         r = self._run("entirely my own\n", self.NEW, install.update._persona_hash(self.NEW.strip()))

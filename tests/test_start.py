@@ -1023,7 +1023,7 @@ class UserInstallTests(unittest.TestCase):
                 stack.enter_context(mock.patch.object(sys, "argv", argv))
                 stack.enter_context(mock.patch.object(subprocess, "call", lambda a: calls.append(a) or 0))
                 stack.enter_context(mock.patch("time.sleep", lambda s: None))
-                stack.enter_context(mock.patch("builtins.input", lambda *a: ""))
+                stack.enter_context(mock.patch("builtins.input", mock.Mock(side_effect=EOFError)))   # the window is closed
                 stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
                 with self.assertRaises(SystemExit):
                     exec(compile(install.update._UPDATE_HELPER, "<update helper>", "exec"), {"__name__": "__main__"})
