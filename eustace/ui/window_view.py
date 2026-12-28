@@ -238,13 +238,19 @@ def settings_data() -> dict:
     models = [m_id for m_id, _ in core.backend.AVAILABLE_MODELS]
     try:
         tips = ui.tips.tips_enabled()
-        folders = [clean(security.checkpoints._friendly_folder(folder)) for folder in agent.projects.projects_folders()]
+        kept = agent.projects.projects_folders()
+        folders = [clean(security.checkpoints._friendly_folder(folder)) for folder in kept]
+        # "off": why the switch is not offered at all; "asks": the folders that do not qualify, each with its reason
+        asked = security.permissions.projects_ask()
+        projects = {"on": not asked, "off": "" if asked else clean(security.permissions.projects_free_off()),
+                    "asks": [[shown, clean(why)] for shown, why in ((shown, security.permissions.projects_folder_refusal(folder))
+                                                                    for shown, folder in zip(folders, kept)) if why]}
     except Exception:
-        tips, folders = True, []
+        tips, folders, projects = True, [], {"on": True, "off": "", "asks": []}
     return {"version": core.base.VERSION, "model": core.models.MODEL, "service": core.backend.BACKEND_NAME,
             "models": [[m_id, clean(core.models.short_model_label(m_id)) + (" (chat only)" if core.models.is_chat_only(m_id) else "")]
                        for m_id in models + ([core.models.MODEL] if core.models.MODEL not in models else [])],
-            "tips": tips, "folders": folders,
+            "tips": tips, "folders": folders, "projects": projects,
             "credits": service.limits.credits_label() or "", "api": service.limits.api_label(),
             "auto": security.permissions.PERMISSION_MODE == "auto", "elevated": bool(security.permissions.ELEVATED),
             "session": sorted(clean(str(t)) for t in getattr(security.paths.APPROVAL_HANDLER, "approved_tools", ())),
@@ -2663,6 +2669,11 @@ function drawSettings(d) {
     setRow("API key", d.api, stayButton("Check now", "/key"))]));
   const rows = [d.elevated ? setRow("Auto mode", "Not available while Eustace runs as Administrator")
     : setRow("Auto mode", "Eustace reads and saves files, and runs commands that only look things up, without asking first", switchOf(d.auto, "/auto", "Auto mode"))];
+  if (d.folders.length) {
+    rows.push(d.projects.off ? setRow("In your projects folder", "Eustace asks before each change, because " + d.projects.off)
+      : setRow("In your projects folder", "Eustace saves documents, reads files and runs commands that only look things up, without asking first", switchOf(d.projects.on, "/permissions projects", "Work in your projects folder without asking")));
+    for (const [folder, why] of d.projects.asks) rows.push(setRow("Still asks in", folder + ", because the folder " + why));
+  }
   if (d.session.length) rows.push(setRow("Allowed until Eustace closes", d.session.join(", ")));
   for (const rule of d.rules) rows.push(setRow(rule.valid ? "Never asks for" : "Not a valid rule, ignored", rule.rule, stayButton("Remove", "/permissions remove " + rule.n)));
   if (!d.rules.length) rows.push(setRow("Saved rules", "None. Choosing \u201cDon\u2019t ask again\u201d on an approval adds one here."));

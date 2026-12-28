@@ -1,5 +1,6 @@
 """Tools for local files: listing, reading, and writing."""
 
+import datetime
 import importlib
 import importlib.util
 import os
@@ -55,13 +56,15 @@ def list_directory(path: str = ".") -> str:
 _CHART_PARAM = {
     "type": "object",
     "description": "A chart: type (bar, stacked, pie, column, line or scatter), title, labels, and values for one series "
-                   "or series ([{name, values}]) for several.",
+                   "or series ([{name, values}]) for several. For a Gantt chart: type gantt, labels (the steps), and start and "
+                   "end (a date like 2027-01-11 for each step).",
     "properties": {"type": {"type": "string"}, "title": {"type": "string"},
                    "labels": {"type": "array", "items": {"type": "string"}},
                    "values": {"type": "array", "items": {"type": "number"}},
                    "series": {"type": "array", "items": {"type": "object", "properties": {
                        "name": {"type": "string"}, "values": {"type": "array", "items": {"type": "number"}}}}},
-                   "unit": {"type": "string"}},
+                   "unit": {"type": "string"},
+                   "start": {"type": "array", "items": {"type": "string"}}, "end": {"type": "array", "items": {"type": "string"}}},
     "required": ["type", "labels"],
 }
 
@@ -74,7 +77,7 @@ def _office_chart(raw, where: str) -> tuple[dict | None, str | None]:
     if unknown:
         return None, f"Error: {where} has unknown field(s): {', '.join(unknown)}. Allowed: {', '.join(toolset.charts._CHART_FIELDS)}."
     if "type" not in raw:
-        return None, f"Error: {where} needs a type: bar, stacked, pie, column, line or scatter."
+        return None, f"Error: {where} needs a type: bar, stacked, pie, column, line, scatter or gantt."
     spec, problem = toolset.charts.chart_spec(**raw)
     return (spec, None) if spec else (None, problem.replace("Error: ", f"Error: {where}: ", 1))
 
@@ -83,6 +86,8 @@ def _chart_table(spec: dict) -> list[list]:
     """The chart's numbers as the rows of a sheet: a header row, then one row a label (or a point's x) with a
     column for each series."""
     series = spec["series"]
+    if spec["type"] == "gantt":   # the bar of a step is its days, laid after its start
+        return [["Step", "Start", "Days", "End"]] + [list(row) for row in zip(spec["labels"], spec["start"], series[0]["values"], spec["end"])]
     if spec["type"] == "scatter":
         xs = sorted({x for s in series for x, _ in s["values"]})
         ys = [dict(s["values"]) for s in series]
@@ -91,6 +96,15 @@ def _chart_table(spec: dict) -> list[list]:
     labels = spec["labels"] if len(spec["labels"]) == count else [str(n + 1) for n in range(count)]
     return [[""] + [s["name"] or spec["title"] or "Value" for s in series]] + \
            [[labels[i]] + [s["values"][i] if i < len(s["values"]) else None for s in series] for i in range(count)]
+
+
+_GANTT_DAY_FORMAT = "d mmm"
+_GANTT_BAR_COLOR = "338CED"   # the first of toolset.charts.CHART_COLORS, the bars' color in the window
+
+
+def _excel_day(iso: str) -> int:
+    """The number Excel and PowerPoint keep for a date."""
+    return (datetime.date.fromisoformat(iso) - datetime.date(1899, 12, 30)).days
 
 
 def _chart_number_format(unit: str) -> str:
@@ -113,11 +127,29 @@ def _xl_add_chart(openpyxl, ws, spec: dict) -> str:
     for r, row in enumerate(table):
         for c, value in enumerate(row):
             cell = ws.cell(row=top + r, column=c + 1)
+            if r and spec["type"] == "gantt" and c:   # real dates and a formula, so the bar follows a date the user changes
+                cell.value, cell.number_format = (f"=D{top + r}-B{top + r}+1", "0") if c == 2 else (datetime.date.fromisoformat(value), "d mmm yyyy")
+                continue
             toolset.tracker._xl_set(cell, value)   # a label is text, also when it starts with "="
             if r and c:
                 cell.number_format = _chart_number_format(spec["unit"])
     last, columns, kind = top + len(table) - 1, len(table[0]), spec["type"]
-    if kind == "scatter":
+    if kind == "gantt":
+        # Excel has no Gantt chart. The usual way to one: bars stacked from two columns, the first (each step's
+        # start) drawn with no fill, so the second (its days) begins where the step does.
+        drawing = BarChart()
+        drawing.type, drawing.grouping, drawing.overlap, drawing.gapWidth = "bar", "stacked", 100, 60
+        drawing.x_axis.scaling.orientation = "maxMin"
+        drawing.add_data(Reference(ws, min_col=2, max_col=3, min_row=top, max_row=last), titles_from_data=True)
+        drawing.set_categories(Reference(ws, min_col=1, min_row=top + 1, max_row=last))
+        drawing.series[0].graphicalProperties.noFill = drawing.series[0].graphicalProperties.line.noFill = True
+        drawing.series[1].graphicalProperties.solidFill = _GANTT_BAR_COLOR
+        for column, least in (("A", min(max(len(label) for label in spec["labels"]) + 2, 40)), ("B", 13), ("D", 13)):   # a date in a narrow column shows as ###
+            ws.column_dimensions[column].width = max(ws.column_dimensions[column].width or 0, least)
+        drawing.y_axis.scaling.min, drawing.y_axis.scaling.max = _excel_day(min(spec["start"])), _excel_day(max(spec["end"])) + 1
+        drawing.y_axis.number_format, drawing.legend = _GANTT_DAY_FORMAT, None
+        drawing.height = min(max(8.5, 0.7 * (len(table) - 1) + 3), 20)
+    elif kind == "scatter":
         drawing = ScatterChart()
         drawing.style = 13
         xs = Reference(ws, min_col=1, min_row=top + 1, max_row=last)
@@ -140,7 +172,7 @@ def _xl_add_chart(openpyxl, ws, spec: dict) -> str:
     if columns == 2 and kind != "share":
         drawing.legend = None
     drawing.title = spec["title"] or None
-    drawing.width, drawing.height = 16, 8.5
+    drawing.width, drawing.height = (24, drawing.height) if kind == "gantt" else (16, 8.5)
     anchor = f"{openpyxl.utils.get_column_letter(columns + 2)}{top}"
     ws.add_chart(drawing, anchor)
     return f"data in A{top}:{openpyxl.utils.get_column_letter(columns)}{last}, chart at {anchor}"
@@ -151,7 +183,12 @@ def _pptx_add_chart(slide, spec: dict, left: int, top: int, width: int, height: 
     data_module, XL, LEGEND = _need("pptx.chart.data", toolset.slides.PPTX_FEATURE), _need("pptx.enum.chart", toolset.slides.PPTX_FEATURE).XL_CHART_TYPE, \
         _need("pptx.enum.chart", toolset.slides.PPTX_FEATURE).XL_LEGEND_POSITION
     kind, series = spec["type"], spec["series"]
-    if kind == "scatter":
+    if kind == "gantt":   # as in a workbook (_xl_add_chart): each step's days stacked on its start, which is not drawn
+        data = data_module.CategoryChartData(number_format=_GANTT_DAY_FORMAT)
+        data.categories = spec["labels"]
+        data.add_series("Start", [_excel_day(day) for day in spec["start"]])
+        data.add_series("Days", series[0]["values"], number_format="General")
+    elif kind == "scatter":
         data = data_module.XyChartData()
         for s in series:
             points = data.add_series(s["name"] or "y")
@@ -164,12 +201,21 @@ def _pptx_add_chart(slide, spec: dict, left: int, top: int, width: int, height: 
         for c in range(1, 2 if kind == "share" else len(table[0])):
             data.add_series(table[0][c], [row[c] for row in table[1:]])
     style = {"bar": XL.BAR_CLUSTERED, "stacked": XL.BAR_STACKED, "share": XL.PIE, "column": XL.COLUMN_CLUSTERED,
-             "line": XL.LINE_MARKERS, "spark": XL.LINE, "scatter": XL.XY_SCATTER}[kind]
+             "line": XL.LINE_MARKERS, "spark": XL.LINE, "scatter": XL.XY_SCATTER, "gantt": XL.BAR_STACKED}[kind]
     drawing = slide.shapes.add_chart(style, left, top, width, height, data).chart
     drawing.has_title = bool(spec["title"]) and not titled
     if drawing.has_title:
         drawing.chart_title.text_frame.text = spec["title"]
     drawing.has_legend = kind == "share" or len(series) > 1
+    if kind == "gantt":
+        plot, days = drawing.plots[0], drawing.value_axis
+        plot.overlap, plot.gap_width = 100, 60
+        plot.series[0].format.fill.background()
+        plot.series[1].format.fill.solid()
+        plot.series[1].format.fill.fore_color.rgb = _need("pptx.dml.color", toolset.slides.PPTX_FEATURE).RGBColor.from_string(_GANTT_BAR_COLOR)
+        days.minimum_scale, days.maximum_scale = _excel_day(min(spec["start"])), _excel_day(max(spec["end"])) + 1
+        days.tick_labels.number_format, days.tick_labels.number_format_is_linked = _GANTT_DAY_FORMAT, False
+        drawing.category_axis.reverse_order = True
     if drawing.has_legend:
         drawing.legend.position, drawing.legend.include_in_layout = LEGEND.BOTTOM, False
     if kind == "share":

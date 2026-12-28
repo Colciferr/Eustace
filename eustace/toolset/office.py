@@ -405,6 +405,7 @@ def update_excel(
         err = security.paths._approve_and_recheck(
             target, f"Update Excel workbook: {target}",
             detail="[cyan]" + escape(security.paths._visible_controls("\n".join(preview))) + "[/cyan]",
+            careful="it sets formulas, which Excel works out when the workbook opens" if formula_cells else "",
         )
         if err:
             return err

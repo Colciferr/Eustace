@@ -1,5 +1,6 @@
 """Charts drawn from a small description."""
 
+import datetime
 import math
 import re
 from rich.cells import cell_len, set_cell_size
@@ -21,7 +22,7 @@ from eustace import core, toolset, ui
 # conversation. Eustace decides that from the drawn size, so the model does not have to know the window.
 # =====================================================================
 
-CHART_TYPES = ("bar", "stacked", "share", "column", "line", "spark", "scatter")
+CHART_TYPES = ("bar", "stacked", "share", "column", "line", "spark", "scatter", "gantt")
 _CHART_ALIASES = {
     "bars": "bar", "hbar": "bar", "horizontal_bar": "bar", "barh": "bar", "grouped": "bar", "grouped_bar": "bar",
     "stacked_bar": "stacked", "stack": "stacked",
@@ -30,6 +31,7 @@ _CHART_ALIASES = {
     "lines": "line", "trend": "line", "area": "line", "time_series": "line", "timeseries": "line",
     "sparkline": "spark", "sparklines": "spark", "sparks": "spark",
     "scatterplot": "scatter", "scatter_plot": "scatter", "points": "scatter", "xy": "scatter",
+    "timeline": "gantt", "schedule": "gantt", "roadmap": "gantt",
 }
 # Eight hues in a fixed order, picked for a dark window and checked for people who do not see every color
 # (neighbors stay apart). A ninth part is never a new color: the smallest parts are added up as "Other".
@@ -42,6 +44,9 @@ MAX_CHART_SERIES = 4                 # series told apart by pattern: bar groups,
 MAX_CHART_PARTS = 8                  # parts of a whole, and the layers of a stacked bar
 MAX_CHART_ROWS = 30                  # labels drawn as rows; the rest are counted
 MAX_CHART_VALUES = 2000              # numbers in one series
+MAX_GANTT_STEPS = 200                # steps of a schedule: what a chart in a file takes; the window draws MAX_CHART_ROWS
+GANTT_DATES_WIDTH = 56               # a schedule this wide has each step's dates in words beside its bar
+MAX_GANTT_DAYS = 36600               # a schedule longer than a century has a mistyped year in it
 MAX_CHART_TITLE = 80
 MAX_CHART_WIDTH = 76
 CHART_MIN_WIDTH = 24                 # nothing is drawn narrower than this, whatever is asked
@@ -445,7 +450,42 @@ def _chart_scatter(spec: dict, width: int, _fine: bool, tall: bool) -> tuple[lis
     return rows, False, []
 
 
-_CHART_DRAW = {"bar": _chart_bars, "stacked": _chart_bars, "share": _chart_share, "column": _chart_columns,
+def _chart_day(day: datetime.date, year: bool = False) -> str:
+    return f"{day.day} {day:%b}" + (f" {day.year}" if year else "")
+
+
+def _chart_gantt(spec: dict, width: int, _fine: bool, _tall: bool) -> tuple[list[Row], bool, list[str]]:
+    """A schedule: one row a step, its bar from the day it starts to the day it ends on a line of days that all
+    the rows share, and its dates in words beside it, so nothing has to be read off the line."""
+    labels, notes = spec["labels"], []
+    starts, ends = ([datetime.date.fromisoformat(day) for day in spec[key]] for key in ("start", "end"))
+    first, last = min(starts), max(ends)
+    if len(labels) > MAX_CHART_ROWS:
+        notes.append(f"the first {MAX_CHART_ROWS} of {len(labels)} steps are drawn")
+        labels = labels[:MAX_CHART_ROWS]
+    years = first.year != last.year
+    dates = [_chart_day(a, years) if a == b else f"{_chart_day(a, years and a.year != b.year)} to {_chart_day(b, years)}"
+             for a, b in zip(starts, ends)][:len(labels)]
+    date_w = max(cell_len(text) for text in dates)
+    longest = max(cell_len(label) for label in labels)
+    worded = width >= GANTT_DATES_WIDTH   # narrower, the dates in words would leave no line to draw on
+    if not worded:
+        dates, date_w = [""] * len(labels), -1
+    label_w = min(longest, max(width - date_w - 2 - max(width // 4, 8), 4))
+    room = min(max(width - label_w - date_w - 2, 3), MAX_CHART_BAR)
+    days = (last - first).days + 1
+    rows: list[Row] = []
+    for label, a, b, text in zip(labels, starts, ends, dates):
+        before = min((a - first).days * room // days, room - 1)
+        cells = max(((b - first).days + 1) * room // days - before, 1)
+        rows.append([(None, _chart_fit(label, label_w) + " " + " " * before), (0, _CHART_FILLS[0] * cells),
+                     (None, " " * (room - before - cells + 1) + text)])
+    ends_at = _chart_day(last, True)
+    rows.append([("dim", " " * (label_w + 1) + _chart_axis([_chart_day(first, True), ends_at], [0, room - len(ends_at)], room))])
+    return rows, label_w < longest or not worded, notes
+
+
+_CHART_DRAW = {"gantt": _chart_gantt, "bar": _chart_bars, "stacked": _chart_bars, "share": _chart_share, "column": _chart_columns,
                "spark": _chart_spark, "line": _chart_lines, "scatter": _chart_scatter}
 
 
@@ -504,7 +544,42 @@ def _chart_series(raw, scatter: bool, where: str, xs: list = ()) -> list:
     return out
 
 
-def chart_spec(type, title="", labels=None, values=None, series=None, unit="", note="") -> tuple[dict | None, str]:
+def _chart_days(raw, where: str, count: int) -> list:
+    """The dates of a schedule as the model sent them, one for each step; None where it sent none."""
+    if isinstance(raw, str):
+        raw = [part.strip() for part in raw.split(",")]
+    if not isinstance(raw, list) or len(raw) != count:
+        raise ValueError(f"{where} must be a list of {count} dates, one for each label, written like 2027-01-11.")
+    out = []
+    for n, item in enumerate(raw, 1):
+        day = toolset.tracker._xl_date(item) if isinstance(item, str) else None
+        if day is None and not (item is None or isinstance(item, str) and item.strip().lower() in _CHART_MISSING):
+            raise ValueError(f"{where}: item {n} ({toolset.plan._clean_line(repr(item), 40)}) is not a date. Write it like 2027-01-11.")
+        out.append(day.date() if day else None)
+    return out
+
+
+def _chart_schedule(labels: list, start, end) -> tuple[list[str], list[str], list[float]]:
+    """(start days, end days, how many days each step takes with both counted) of a gantt chart. A step with no
+    end is one day: a milestone. Raises ValueError with what is wrong."""
+    if not labels:
+        raise ValueError("a gantt chart needs labels (the steps), and start and end with a date for each.")
+    if len(labels) > MAX_GANTT_STEPS:
+        raise ValueError(f"a gantt chart takes {MAX_GANTT_STEPS} steps at most, and this has {len(labels)}.")
+    starts = _chart_days(start, "start", len(labels))
+    ends = _chart_days(end, "end", len(labels)) if end else [None] * len(labels)
+    for n, (label, a, b) in enumerate(zip(labels, starts, ends), 1):
+        if a is None:
+            raise ValueError(f"start: item {n} ({label}) has no date. Every step needs the day it starts.")
+        if b is not None and b < a:
+            raise ValueError(f"step {n} ({label}) ends on {b} before it starts on {a}. Check both dates against their source.")
+    ends = [b or a for a, b in zip(starts, ends)]
+    if (max(ends) - min(starts)).days > MAX_GANTT_DAYS:
+        raise ValueError(f"the steps run from {min(starts)} to {max(ends)}, which is longer than a chart can show. Check the years.")
+    return [a.isoformat() for a in starts], [b.isoformat() for b in ends], [float((b - a).days + 1) for a, b in zip(starts, ends)]
+
+
+def chart_spec(type, title="", labels=None, values=None, series=None, unit="", note="", start=None, end=None) -> tuple[dict | None, str]:
     """What the model sent, checked and put in one shape: (spec, "") or (None, what is wrong with it). Nothing
     here raises, whatever comes in."""
     kind = re.sub(r"[\s-]+", "_", type.strip().lower()) if isinstance(type, str) else ""
@@ -520,6 +595,18 @@ def chart_spec(type, title="", labels=None, values=None, series=None, unit="", n
         return None, "Error: labels must be a list of short texts."
     xs = labels or []
     labels = [toolset.plan._clean_line(label if isinstance(label, str) else "" if label is None else str(label), 40) for label in xs]
+    if kind == "gantt":
+        if values or series:
+            return None, "Error: a gantt chart takes dates, not numbers: labels (the steps), start and end. Leave values and series out."
+        try:
+            starts, ends, days = _chart_schedule(labels, start, end)
+        except ValueError as e:
+            return None, f"Error: {e}"
+        return {"type": kind, "title": toolset.plan._clean_line(title if isinstance(title, str) else "", MAX_CHART_TITLE), "labels": labels,
+                "series": [{"name": "Days", "values": days}], "start": starts, "end": ends, "unit": "",
+                "note": toolset.plan._clean_line(note if isinstance(note, str) else "", 200)}, ""
+    if start or end:
+        return None, f"Error: start and end are the dates of a gantt chart. A {kind} chart takes labels and values."
     if isinstance(series, dict):
         series = [series] if "values" in series else [{"name": name, "values": vals} for name, vals in series.items()]
     if series is not None and not isinstance(series, list):
@@ -575,7 +662,7 @@ def chart_spec(type, title="", labels=None, values=None, series=None, unit="", n
             "series": out, "unit": unit, "note": toolset.plan._clean_line(note if isinstance(note, str) else "", 200)}, ""
 
 CHART_IN_PANEL = "Chart added to the side panel"
-_CHART_FIELDS = ("type", "title", "labels", "values", "series", "unit", "note")
+_CHART_FIELDS = ("type", "title", "labels", "values", "series", "unit", "note", "start", "end")
 
 
 def _chart_arguments(args) -> bool:
@@ -585,6 +672,8 @@ def _chart_arguments(args) -> bool:
 
 def _chart_call(spec: dict) -> dict:
     """The chart tool's arguments that give this chart again."""
+    if spec["type"] == "gantt":
+        return {key: spec[key] for key in ("type", "title", "labels", "start", "end", "note")}
     numbers = lambda s: [list(v) for v in s["values"]] if spec["type"] == "scatter" else s["values"]
     one = len(spec["series"]) == 1 and not spec["series"][0]["name"]
     return {"type": spec["type"], "title": spec["title"], "labels": spec["labels"], "unit": spec["unit"], "note": spec["note"],
@@ -656,11 +745,12 @@ def _chart_styled(rows: list[Row], indent: str = "") -> Text:
 
 # chart_spec reads labels sent as one text, series sent as an object or as bare numbers, numbers written "$48,750"
 # or "45%", and x-y pairs; it says what is wrong with anything else.
-toolset.registry.OWN_SHAPES.update({"chart.labels", "chart.values", "chart.series"})
+toolset.registry.OWN_SHAPES.update({"chart.labels", "chart.values", "chart.series", "chart.start", "chart.end"})
 @toolset.registry.tool(
     "Drawing chart",
     type="bar (compare amounts), stacked (what several totals are made of), share (the parts of one whole, as a pie "
-         "would show), column or line (change over time), spark (one-row trends), scatter (how two measures relate).",
+         "would show), column or line (change over time), spark (one-row trends), scatter (how two measures relate), "
+         "gantt (a schedule: a bar per step, from start and end).",
     title="What the chart shows, in a few words.",
     labels="One label per value: the categories, or the dates along a line. For scatter, the x values.",
     values="The numbers, for one series.",
@@ -669,17 +759,20 @@ toolset.registry.OWN_SHAPES.update({"chart.labels", "chart.values", "chart.serie
                       "required": ["name", "values"]}},
     unit="Unit of the numbers, such as $ or %.",
     note="A one-line caveat or source, shown under the chart.",
+    start={"type": "array", "items": {"type": "string"}, "description": "gantt only: each step's first day, like 2027-01-11."},
+    end={"type": "array", "items": {"type": "string"}, "description": "gantt only: each step's last day; null for a milestone."},
 )
 def chart(type: str, title: str, labels: list[str] | None = None, values: list[float] | None = None,
-          series: list[dict] | None = None, unit: str = "", note: str = "") -> str:
+          series: list[dict] | None = None, unit: str = "", note: str = "", start: list[str] | None = None,
+          end: list[str] | None = None) -> str:
     """Draw a chart for the user from numbers you already have. Send the data only: Eustace lays it out and puts a
     small chart in the side panel and a larger one in the conversation. Use one when the shape of the numbers is
     the point: which amounts are larger, what a total is made of, how something moved over time, how two measures
     relate. One or two numbers read better in a sentence, and figures to look up one by one in a table. The user
     sees the chart with its numbers, so your reply says what it shows without listing them again. A chart with
     the title of one already in the side panel replaces it. For a chart inside an Excel or PowerPoint file, give
-    the same fields to update_excel or write_pptx. Needs no approval."""
-    spec, problem = chart_spec(type, title, labels, values, series, unit, note)
+    the same fields to update_excel or write_pptx, never a script. Needs no approval."""
+    spec, problem = chart_spec(type, title, labels, values, series, unit, note, start, end)
     if spec is None:
         return problem
     if not spec["title"]:
