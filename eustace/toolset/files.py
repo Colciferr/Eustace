@@ -55,8 +55,10 @@ def list_directory(path: str = ".") -> str:
 # they can change.
 _CHART_PARAM = {
     "type": "object",
-    "description": "A chart: type (bar, stacked, pie, column, line or scatter), title, labels, and values for one series "
-                   "or series ([{name, values}]) for several. For a Gantt chart: type gantt, labels (the steps), and start and "
+    "description": "A chart: type (bar, stacked, stacked100, pie, donut, column, stacked_column, waterfall, line, area, combo "
+                   "or scatter), title, labels, and values for one series or series ([{name, values}]) for several. A waterfall "
+                   "takes the starting amount, then each change, and adds the total. A combo draws its first series as columns "
+                   "and the others as lines. For a Gantt chart: type gantt, labels (the steps), and start and "
                    "end (a date like 2027-01-11 for each step).",
     "properties": {"type": {"type": "string"}, "title": {"type": "string"},
                    "labels": {"type": "array", "items": {"type": "string"}},
@@ -77,7 +79,7 @@ def _office_chart(raw, where: str) -> tuple[dict | None, str | None]:
     if unknown:
         return None, f"Error: {where} has unknown field(s): {', '.join(unknown)}. Allowed: {', '.join(toolset.charts._CHART_FIELDS)}."
     if "type" not in raw:
-        return None, f"Error: {where} needs a type: bar, stacked, pie, column, line, scatter or gantt."
+        return None, f"Error: {where} needs a type: bar, stacked, stacked100, pie, donut, column, stacked_column, waterfall, line, area, combo, scatter or gantt."
     spec, problem = toolset.charts.chart_spec(**raw)
     return (spec, None) if spec else (None, problem.replace("Error: ", f"Error: {where}: ", 1))
 
@@ -88,14 +90,52 @@ def _scatter_paired(spec: dict) -> bool:
 
 
 def _ends_labeled(spec: dict) -> bool:
-    """True for a line given two labels for more than two values: they name its first and its last point."""
-    return spec["type"] == "line" and len(spec["labels"]) == 2 and max(len(s["values"]) for s in spec["series"]) > 2
+    """True for a line or an area given two labels for more than two values: they name its first and its last point."""
+    return spec["type"] in ("line", "area") and len(spec["labels"]) == 2 and max(len(s["values"]) for s in spec["series"]) > 2
+
+
+WATERFALL_BASE = "Base"   # the series under a waterfall's bars that lifts each to where it starts, and is not drawn
+_WATERFALL_COLUMNS = ("Increase", "Decrease", "Total", "Increase below zero", "Decrease below zero")
+_WATERFALL_COLORS = (2, 1, 0, 2, 1)   # which of the window's colors (and of a deck's accents) each of those wears: a rise, a cut, an amount
+
+
+def _waterfall_table(spec: dict) -> list[list]:
+    """A waterfall as the rows a stacked column chart draws it from: for each label where its bar starts (Base, which
+    is not drawn) and how tall it is, in the column of what it is: an increase, a decrease, or an amount (the
+    first value and the total the chart adds). Stacked columns pile what is above zero upward and what is below zero
+    downward, each from zero. So a bar wholly below zero has its Base and its height below zero, and a bar that
+    crosses zero has no Base and two parts: the one above zero in its own column, the one below in a column
+    that exists only when some bar crosses."""
+    values = [v or 0 for v in spec["series"][0]["values"]]
+    rows, running = [], 0
+    for n, (label, change) in enumerate(zip(spec["labels"], values)):
+        row = [label, None, None, None, None, None, None]
+        after = round(running + change, 9)   # so that 0.1 + 0.2 is written as 0.3
+        low, high = min(running, after), max(running, after)
+        column = 4 if n == 0 else 2 if change >= 0 else 3
+        if n == 0:
+            row[4] = change
+        elif low >= 0:
+            row[1], row[column] = low or None, round(high - low, 9)
+        elif high <= 0:
+            row[1], row[column] = high or None, round(low - high, 9)
+        else:
+            row[column], row[column + 3] = high, low
+        rows.append(row)
+        running = after
+    rows.append([toolset.charts.WATERFALL_TOTAL, None, None, None, running, None, None])
+    kept = [0, 1, 2, 3, 4] + [c for c in (5, 6) if any(row[c] is not None for row in rows)]
+    head = ["", WATERFALL_BASE, *_WATERFALL_COLUMNS]
+    return [[head[c] for c in kept]] + [[row[c] for c in kept] for row in rows]
 
 
 def _chart_table(spec: dict) -> list[list]:
     """The chart's numbers as the rows of a sheet: a header row, then one row a label (or a point's x) with a
-    column for each series. A scatter chart with two points at one x has an x and a y column for each series."""
+    column for each series. A scatter chart with two points at one x has an x and a y column for each series.
+    A waterfall has the columns its bars are stacked from (_waterfall_table)."""
     series = spec["series"]
+    if spec["type"] == "waterfall":
+        return _waterfall_table(spec)
     if spec["type"] == "gantt":   # the bar of a step is its days, laid after its start
         return [["Step", "Start", "Days", "End"]] + [list(row) for row in zip(spec["labels"], spec["start"], series[0]["values"], spec["end"])]
     if spec["type"] == "scatter" and _scatter_paired(spec):   # one x column would keep only the last point at each x
@@ -110,7 +150,7 @@ def _chart_table(spec: dict) -> list[list]:
     labels = spec["labels"] if len(spec["labels"]) == count else [str(n + 1) for n in range(count)]
     if _ends_labeled(spec):   # the points between the first and the last have no label, not a number that was never given
         labels = [spec["labels"][0]] + [""] * (count - 2) + [spec["labels"][1]]
-    if spec["type"] == "share":   # as the window draws it: a part with no number is left out, the smallest are added up
+    if spec["type"] in ("share", "donut"):   # as the window draws it: a part with no number is left out, the smallest are added up
         parts = toolset.charts._chart_fold_parts([(label, v) for label, v in zip(labels, series[0]["values"]) if v is not None])[0]
         if parts:
             return [["", series[0]["name"] or spec["title"] or "Value"]] + [list(part) for part in parts]
@@ -167,8 +207,9 @@ _XL_ROW_EMU = 190500  # the height of a row at Excel's usual row height, in the 
 def _xl_add_chart(openpyxl, ws, spec: dict) -> str:
     """Writes the chart's numbers under whatever the sheet holds and puts one of Excel's own charts beside them.
     Returns where, for the tool's answer."""
-    from openpyxl.chart import BarChart, LineChart, PieChart, Reference, ScatterChart, Series
+    from openpyxl.chart import AreaChart, BarChart, DoughnutChart, LineChart, PieChart, Reference, ScatterChart, Series
     from openpyxl.chart.label import DataLabelList
+    from openpyxl.chart.legend import LegendEntry
     from openpyxl.chart.series import DataPoint
     from openpyxl.chart.shapes import GraphicalProperties
     table = _chart_table(spec)
@@ -180,6 +221,9 @@ def _xl_add_chart(openpyxl, ws, spec: dict) -> str:
             rows_tall = to.row - start + 1 if to is not None else -(-int(ext.height) // _XL_ROW_EMU) + 1 if ext is not None else _XL_CHART_ROWS
             top = max(top, start + 1 + rows_tall + 1)
     kind, series = spec["type"], spec["series"]
+    if kind == "area" and len(table) == 2:
+        kind = "column"   # an area needs two points to have a width: one point is drawn as the one column it is
+    round_kind = kind in ("share", "donut")
     paired = kind == "scatter" and _scatter_paired(spec)
     number_format = _chart_number_format(spec["unit"], _chart_numbers(spec))
     for r, row in enumerate(table):
@@ -194,6 +238,9 @@ def _xl_add_chart(openpyxl, ws, spec: dict) -> str:
     last, columns = top + len(table) - 1, len(table[0])
     colors = [color.lstrip("#").upper() for color in toolset.charts.CHART_COLORS]   # the window's colors, in the window's order
     ws.column_dimensions["A"].width = max(ws.column_dimensions["A"].width or 0, min(max(len(str(row[0])) for row in table) + 2, 40))
+    for c, name in enumerate(table[0][1:], start=2):   # a series' name is read whole over its numbers
+        letter = openpyxl.utils.get_column_letter(c)
+        ws.column_dimensions[letter].width = max(ws.column_dimensions[letter].width or 0, min(len(str(name)) + 2, 32))
     if kind == "gantt":
         # Excel has no Gantt chart. The usual way to one: bars stacked from two columns, the first (each step's
         # start) drawn with no fill, so the second (its days) begins where the step does.
@@ -219,48 +266,71 @@ def _xl_add_chart(openpyxl, ws, spec: dict) -> str:
             one.marker.graphicalProperties.line.solidFill = colors[n % len(colors)]
             drawing.series.append(one)
     else:
-        drawing = PieChart() if kind == "share" else LineChart() if kind in ("line", "spark") else BarChart()
+        drawing = (PieChart() if kind == "share" else DoughnutChart(holeSize=55) if kind == "donut" else LineChart() if kind in ("line", "spark")
+                   else AreaChart() if kind == "area" else BarChart())
         if isinstance(drawing, BarChart):
-            drawing.type, drawing.gapWidth = "col" if kind == "column" else "bar", 60
-            if kind == "stacked":
-                drawing.grouping, drawing.overlap = "stacked", 100
+            drawing.type, drawing.gapWidth = "bar" if kind in ("bar", "stacked", "stacked100") else "col", 60
+            if kind in ("stacked", "stacked_column", "stacked100", "waterfall"):
+                drawing.grouping, drawing.overlap = "percentStacked" if kind == "stacked100" else "stacked", 100
             if drawing.type == "bar":
                 drawing.x_axis.scaling.orientation = "maxMin"   # the first label at the top, as in the sheet
                 drawing.y_axis.crosses = "max"                  # which would put the numbers over the bars: they go under them
-        drawing.add_data(Reference(ws, min_col=2, max_col=2 if kind == "share" else columns, min_row=top, max_row=last), titles_from_data=True)
+        if kind == "area":
+            drawing.grouping = "stacked" if len(series) > 1 else "standard"
+            drawing.y_axis.crossBetween = "midCat"   # the area runs from the first label to the last, with no margin at either end
+        # A combo's first series is its columns. The lines are a second chart laid over them further down.
+        drawing.add_data(Reference(ws, min_col=2, max_col=2 if round_kind or kind == "combo" else columns, min_row=top, max_row=last), titles_from_data=True)
         drawing.set_categories(Reference(ws, min_col=1, min_row=top + 1, max_row=last))
-        for n, one in enumerate(drawing.series):
+        lines = None
+        if kind == "combo":
+            lines = LineChart()
+            lines.add_data(Reference(ws, min_col=3, max_col=columns, min_row=top, max_row=last), titles_from_data=True)
+            lines.set_categories(Reference(ws, min_col=1, min_row=top + 1, max_row=last))
+        for n, one in enumerate(list(drawing.series) + (list(lines.series) if lines else [])):
             color = colors[n % len(colors)]
-            if kind in ("line", "spark"):
+            if kind in ("line", "spark") or (kind == "combo" and n):
                 # A point with a gap on both sides, or a line of one point, is drawn by its marker alone.
                 one.smooth, one.graphicalProperties.line.solidFill, one.graphicalProperties.line.width = False, color, 28575
                 one.marker.symbol, one.marker.size = ("circle" if len(table) - 1 <= 31 else "none"), 6
                 one.marker.graphicalProperties = GraphicalProperties(solidFill=color)
                 one.marker.graphicalProperties.line.solidFill = color
-            elif kind != "share":
+            elif kind == "waterfall" and n == 0:
+                one.graphicalProperties.noFill = one.graphicalProperties.line.noFill = True   # the Base lifts a bar and is not seen
+            elif kind == "waterfall":
+                one.graphicalProperties.solidFill, one.graphicalProperties.line.noFill = colors[_WATERFALL_COLORS[_WATERFALL_COLUMNS.index(table[0][n + 1])]], True
+            elif not round_kind:
                 one.graphicalProperties.solidFill, one.graphicalProperties.line.noFill = color, True
-        if kind == "share":
+        if lines:
+            # Both charts keep the axes a chart is given (the same two), so the lines are read on the columns' scale.
+            drawing += lines
+        if round_kind:
             for n in range(len(table) - 1):
                 part = DataPoint(idx=n, spPr=GraphicalProperties(solidFill=colors[n % len(colors)]))
                 part.graphicalProperties.line.solidFill = "FFFFFF"
                 drawing.series[0].dPt.append(part)
             drawing.dataLabels = DataLabelList(numFmt="0%", showPercent=True, showVal=False, showCatName=False, showSerName=False, showLegendKey=False, showLeaderLines=False)
+        if kind == "stacked100":
+            # Each row is its own whole: the axis runs from 0% to 100%, whatever unit the numbers have.
+            drawing.y_axis.scaling.min, drawing.y_axis.scaling.max, drawing.y_axis.number_format, drawing.y_axis.majorUnit = 0, 1, "0%", 0.25
         if _ends_labeled(spec):
             drawing.x_axis.tickLblSkip = 1   # every label is asked for, so the last one is not skipped; the ones between are empty
-    if kind != "share":
+    if not round_kind:
         drawing.x_axis.delete = drawing.y_axis.delete = False   # the library leaves the axes out otherwise
         drawing.x_axis.tickLblPos = "low"                       # the labels at the edge, not across the bars below zero
         if kind == "scatter":
             drawing.y_axis.tickLblPos = "low"
-    if kind == "gantt" or (len(series) == 1 and kind != "share"):
+    if kind == "gantt" or (len(series) == 1 and not round_kind and kind != "waterfall"):
         drawing.legend = None
     else:
         drawing.legend.position = "b"
+        if kind == "waterfall":
+            # The legend names what a color means. The Base has none, and the part of a bar below zero wears the color of the part above.
+            drawing.legend.legendEntry = [LegendEntry(idx=n, delete=True) for n, name in enumerate(table[0][1:]) if name == WATERFALL_BASE or name.endswith("below zero")]
     drawing.title = spec["title"] or None
     if drawing.title is not None:
         drawing.title.overlay = False   # the title over the plot, not on it
     rows = len(table) - 1
-    tall = min(max(8.5, 0.7 * rows * (len(series) if kind == "bar" else 1) ** 0.5 + 3), 24) if kind in ("bar", "stacked", "gantt") else 8.5
+    tall = min(max(8.5, 0.7 * rows * (len(series) if kind == "bar" else 1) ** 0.5 + 3), 24) if kind in ("bar", "stacked", "stacked100", "gantt") else 8.5
     drawing.width, drawing.height = 24 if kind == "gantt" else 16, tall
     anchor = f"{openpyxl.utils.get_column_letter(columns + 2)}{top}"
     ws.add_chart(drawing, anchor)
@@ -276,6 +346,11 @@ def _pptx_add_chart(slide, spec: dict, left: int, top: int, width: int, height: 
     kind, series = spec["type"], spec["series"]
     number_format = escape(_chart_number_format(spec["unit"], _chart_numbers(spec)))
     table = _chart_table(spec)
+    if kind == "area" and len(table) == 2:
+        kind = "column"   # as in a workbook: an area of one point is drawn as the one column it is
+    round_kind = kind in ("share", "donut")
+    C = "http://schemas.openxmlformats.org/drawingml/2006/chart"
+    parse = _need("pptx.oxml", toolset.slides.PPTX_FEATURE).parse_xml
     if kind == "gantt":   # as in a workbook (_xl_add_chart): each step's days stacked on its start, which is not drawn
         data = data_module.CategoryChartData(number_format=_GANTT_DAY_FORMAT)
         data.categories = spec["labels"]
@@ -290,15 +365,18 @@ def _pptx_add_chart(slide, spec: dict, left: int, top: int, width: int, height: 
     else:
         data = data_module.CategoryChartData(number_format=number_format)
         data.categories = [row[0] for row in table[1:]]
-        for c in range(1, 2 if kind == "share" else len(table[0])):
+        for c in range(1, 2 if round_kind else len(table[0])):
             data.add_series(table[0][c], [row[c] for row in table[1:]])
-    style = {"bar": XL.BAR_CLUSTERED, "stacked": XL.BAR_STACKED, "share": XL.PIE, "column": XL.COLUMN_CLUSTERED,
-             "line": XL.LINE_MARKERS, "spark": XL.LINE, "scatter": XL.XY_SCATTER, "gantt": XL.BAR_STACKED}[kind]
+    style = {"bar": XL.BAR_CLUSTERED, "stacked": XL.BAR_STACKED, "stacked100": XL.BAR_STACKED_100, "share": XL.PIE, "donut": XL.DOUGHNUT,
+             "column": XL.COLUMN_CLUSTERED, "stacked_column": XL.COLUMN_STACKED, "waterfall": XL.COLUMN_STACKED, "combo": XL.COLUMN_CLUSTERED,
+             "line": XL.LINE_MARKERS, "area": XL.AREA_STACKED if len(series) > 1 else XL.AREA, "spark": XL.LINE, "scatter": XL.XY_SCATTER,
+             "gantt": XL.BAR_STACKED}[kind]
     drawing = slide.shapes.add_chart(style, left, top, width, height, data).chart
     drawing.has_title = bool(spec["title"]) and not titled
     if drawing.has_title:
         drawing.chart_title.text_frame.text = spec["title"]
-    drawing.has_legend = kind == "share" or len(series) > 1
+    drawing.has_legend = round_kind or kind == "waterfall" or len(series) > 1
+    accents = (THEME.ACCENT_1, THEME.ACCENT_2, THEME.ACCENT_3, THEME.ACCENT_4, THEME.ACCENT_5, THEME.ACCENT_6)
     if kind == "gantt":
         plot, days = drawing.plots[0], drawing.value_axis
         plot.overlap, plot.gap_width = 100, 60
@@ -309,11 +387,51 @@ def _pptx_add_chart(slide, spec: dict, left: int, top: int, width: int, height: 
         days.tick_labels.number_format_is_linked = False
     if drawing.has_legend:
         drawing.legend.position, drawing.legend.include_in_layout = LEGEND.BOTTOM, False
-    if kind == "share":
+    if kind == "waterfall":
+        # As in a workbook: the Base lifts each bar to where it starts and is not seen, in the plot or in the legend,
+        # and the part of a bar below zero wears the color of the part above. The colors are the deck's own.
+        plot = drawing.plots[0]
+        plot.overlap, plot.gap_width = 100, 60
+        place = drawing.legend._element.find(f"{{{C}}}legendPos")
+        for n, one in enumerate(plot.series):
+            if n == 0:
+                one.format.fill.background()
+                one.format.line.fill.background()
+            else:
+                one.format.fill.solid()
+                one.format.fill.fore_color.theme_color = accents[_WATERFALL_COLORS[_WATERFALL_COLUMNS.index(table[0][n + 1])]]
+            if n == 0 or table[0][n + 1].endswith("below zero"):
+                entry = parse(f'<c:legendEntry xmlns:c="{C}"><c:idx val="{n}"/><c:delete val="1"/></c:legendEntry>')
+                place.addnext(entry)
+                place = entry
+    if kind == "combo":
+        # The library draws one kind of chart at a time. Every series is written as columns, and all but the first
+        # are then moved into a line chart in the same plot, on the same two axes, so one scale reads them all.
+        columns = drawing._chartSpace.xpath("//c:plotArea/c:barChart")[0]
+        lines = parse(f'<c:lineChart xmlns:c="{C}"><c:grouping val="standard"/><c:varyColors val="0"/><c:marker val="1"/></c:lineChart>')
+        for one in columns.xpath("c:ser")[1:]:
+            for flag in one.xpath("c:invertIfNegative"):   # a column's, which a line does not have
+                one.remove(flag)
+            one.append(parse(f'<c:smooth xmlns:c="{C}" val="0"/>'))
+            lines[-1].addprevious(one)
+        for axis in columns.xpath("c:axId"):
+            lines.append(parse(f'<c:axId xmlns:c="{C}" val="{axis.get("val")}"/>'))
+        columns.addnext(lines)
+    if kind == "area":
+        # The library writes an area chart's axis with no number format and with a margin at each end.
+        drawing.value_axis.tick_labels.number_format, drawing.value_axis.tick_labels.number_format_is_linked = _chart_number_format(spec["unit"], _chart_numbers(spec)), False
+        crosses = drawing.value_axis._element.find(f"{{{C}}}crosses")
+        if crosses is not None and drawing.value_axis._element.find(f"{{{C}}}crossBetween") is None:
+            crosses.addnext(parse(f'<c:crossBetween xmlns:c="{C}" val="midCat"/>'))
+    if kind == "stacked100":
+        # Each row is its own whole: the axis runs from 0% to 100%, whatever unit the numbers have.
+        drawing.value_axis.tick_labels.number_format, drawing.value_axis.tick_labels.number_format_is_linked = "0%", False
+        drawing.value_axis.minimum_scale, drawing.value_axis.maximum_scale, drawing.value_axis.major_unit = 0, 1, 0.25
+    if round_kind:
         drawing.plots[0].has_data_labels = True
         labels = drawing.plots[0].data_labels
         labels.show_percentage, labels.show_value, labels.number_format, labels.number_format_is_linked = True, False, "0%", False
-    elif kind in ("bar", "stacked", "gantt"):
+    elif kind in ("bar", "stacked", "stacked100", "gantt"):
         drawing.category_axis.reverse_order = True                    # the first label at the top
         # Which would put the numbers over the bars. They go under them: the value axis crosses at the last label.
         # (The library's own `crosses` sets it on the other axis, so it is set on the axis itself.)
@@ -327,18 +445,17 @@ def _pptx_add_chart(slide, spec: dict, left: int, top: int, width: int, height: 
     if kind == "scatter":
         for axis in (drawing.category_axis, drawing.value_axis):
             axis.tick_label_position = enum.XL_TICK_LABEL_POSITION.LOW
-        accents = (THEME.ACCENT_1, THEME.ACCENT_2, THEME.ACCENT_3, THEME.ACCENT_4, THEME.ACCENT_5, THEME.ACCENT_6)
         for n, one in enumerate(drawing.plots[0].series):   # a filled circle for every series, in the deck's colors
             one.marker.style, one.marker.size = enum.XL_MARKER_STYLE.CIRCLE, 9
             one.marker.format.fill.solid()
             one.marker.format.fill.fore_color.theme_color = accents[n % len(accents)]
-    elif kind != "share":
+    elif not round_kind:
         drawing.category_axis.tick_label_position = enum.XL_TICK_LABEL_POSITION.LOW   # the labels at the edge, not across the bars below zero
     if _ends_labeled(spec):
         # Every label is asked for, so PowerPoint does not skip the last one; the ones between are empty.
-        offset = drawing.category_axis._element.find("{http://schemas.openxmlformats.org/drawingml/2006/chart}lblOffset")
+        offset = drawing.category_axis._element.find(f"{{{C}}}lblOffset")
         if offset is not None:
-            offset.addnext(_need("pptx.oxml", toolset.slides.PPTX_FEATURE).parse_xml('<c:tickLblSkip xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" val="1"/>'))
+            offset.addnext(parse(f'<c:tickLblSkip xmlns:c="{C}" val="1"/>'))
 
 
 class ToolUnavailable(Exception):

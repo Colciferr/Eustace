@@ -296,7 +296,7 @@
           },
           "chart": {
             "type": "object",
-            "description": "Optional chart to add: its numbers are written under the sheet's rows and one of Excel's own charts is placed beside them. type (bar, stacked, pie, column, line or scatter), title, labels, and values for one series or series ([{name, values}]) for several. For a Gantt chart: type gantt, labels (the steps), and start and end (a date like 2027-01-11 for each step).",
+            "description": "Optional chart to add: its numbers are written under the sheet's rows and one of Excel's own charts is placed beside them. type (bar, stacked, stacked100, pie, donut, column, stacked_column, waterfall, line, area, combo or scatter), title, labels, and values for one series or series ([{name, values}]) for several. A waterfall takes the starting amount, then each change, and adds the total. A combo draws its first series as columns and the others as lines. For a Gantt chart: type gantt, labels (the steps), and start and end (a date like 2027-01-11 for each step).",
             "properties": {
               "type": {
                 "type": "string"
@@ -582,7 +582,7 @@
                 },
                 "chart": {
                   "type": "object",
-                  "description": "One of PowerPoint's own charts, in place of a table. type (bar, stacked, pie, column, line or scatter), title, labels, and values for one series or series ([{name, values}]) for several. For a Gantt chart: type gantt, labels (the steps), and start and end (a date like 2027-01-11 for each step).",
+                  "description": "One of PowerPoint's own charts, in place of a table. type (bar, stacked, stacked100, pie, donut, column, stacked_column, waterfall, line, area, combo or scatter), title, labels, and values for one series or series ([{name, values}]) for several. A waterfall takes the starting amount, then each change, and adds the total. A combo draws its first series as columns and the others as lines. For a Gantt chart: type gantt, labels (the steps), and start and end (a date like 2027-01-11 for each step).",
                   "properties": {
                     "type": {
                       "type": "string"

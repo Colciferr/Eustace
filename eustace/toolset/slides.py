@@ -99,7 +99,8 @@ def _pptx_text_lines(text_frame) -> list[str]:
             for p in text_frame.paragraphs if p.text.strip()]
 
 
-_PPTX_CHART_KINDS = (("BAR_STACKED", "stacked bar"), ("COLUMN_STACKED", "stacked column"), ("BAR", "bar"), ("COLUMN", "column"), ("LINE", "line"),
+_PPTX_CHART_KINDS = (("BAR_STACKED_100", "100% stacked bar"), ("COLUMN_STACKED_100", "100% stacked column"), ("AREA_STACKED_100", "100% stacked area"),
+                     ("BAR_STACKED", "stacked bar"), ("COLUMN_STACKED", "stacked column"), ("AREA_STACKED", "stacked area"), ("BAR", "bar"), ("COLUMN", "column"), ("LINE", "line"),
                      ("PIE", "pie"), ("DOUGHNUT", "donut"), ("XY_SCATTER", "scatter"), ("AREA", "area"), ("BUBBLE", "bubble"), ("RADAR", "radar"))
 
 
@@ -124,13 +125,25 @@ def _pptx_chart_lines(drawing) -> list[str]:
         show = lambda v: "" if v is None else toolset.charts._chart_num(v) if isinstance(v, (int, float)) else str(v)
         kind = _pptx_chart_kind(drawing)
         gantt = bool(labels) and [s.name for s in series] == ["Start", "Days"] and all(len(s.values) == len(labels) for s in series)
-        kind = "gantt" if gantt else kind
+        # A waterfall as Eustace writes one (_pptx_add_chart): stacked columns on a Base that is not drawn.
+        waterfall = bool(labels) and kind == "stacked column" and [s.name for s in series][:4] == [toolset.files.WATERFALL_BASE, *toolset.files._WATERFALL_COLUMNS[:3]] \
+            and all(len(s.values) == len(labels) for s in series)
+        drawn_as = {type(plot).__name__ for plot in drawing.plots}
+        kind = "gantt" if gantt else "waterfall" if waterfall else "combo" if drawn_as == {"BarPlot", "LinePlot"} else kind
         lines = [f"{kind} chart: {title}" if kind and title else f"{kind} chart" if kind else title] if kind or title else []
         if gantt:
             # a gantt chart as Eustace writes one (_pptx_add_chart): said in dates, the way it was asked for
             day = lambda number: (datetime.date(1899, 12, 30) + datetime.timedelta(days=int(number))).isoformat()
             lines.append(" | Start | End")
             lines += [f"{label} | {day(series[0].values[i])} | {day(series[0].values[i] + series[1].values[i] - 1)}" for i, label in enumerate(labels[:200])]
+        elif waterfall:
+            # Said as it was asked for: the starting amount, each change (a cut below zero), and the total. A bar's
+            # height is the sum of its parts, and the column it stands in says which way it went.
+            lines.append(" | Value")
+            for i, label in enumerate(labels[:200]):
+                parts = {s.name: s.values[i] for s in series[1:] if s.values[i] is not None}
+                size = sum(abs(v) for v in parts.values())
+                lines.append(f"{label} | {show(sum(parts.values()) if 'Total' in parts else -size if any(name.startswith('Decrease') for name in parts) else size)}")
         elif kind == "scatter":
             for s in series:   # the library gives a point's y; its x is read from the chart itself
                 at = lambda tag, s=s: {int(pt.get("idx")): float(pt.xpath("c:v")[0].text) for pt in s._element.xpath(f"c:{tag}//c:pt[c:v]")}

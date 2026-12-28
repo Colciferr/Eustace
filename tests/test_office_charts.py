@@ -286,5 +286,252 @@ class SlideChartTests(unittest.TestCase):
             self.assertEqual((len(labels), labels[-1]), (toolset.charts.MAX_CHART_PARTS, "Other (5)"))
 
 
+WALK = dict(type="waterfall", title="Budget walk", unit="$", labels=["Approved", "Change order", "Savings"], values=[120000, 30000, -45000])
+CROSSING = dict(type="waterfall", title="Cash", labels=["Opening", "Payroll", "Supplier", "Grant", "Tax"], values=[40, -65, -30, 120, -85.5])
+PLANS = [{"name": "Actual", "values": [10, 14, 18, 16, 22, 25]}, {"name": "Plan", "values": [12, 13, 17, 19, 21, 24]},
+         {"name": "Stretch", "values": [15, 16, 20, 22, 24, 28]}, {"name": "Floor", "values": [8, 9, None, 12, 14, 16]}]
+STATUS = dict(type="stacked100", title="Status", unit="$", labels=["North", "South", "Nothing yet"],
+              series=[{"name": "Done", "values": [12, 30, 0]}, {"name": "In progress", "values": [6, 10, 0]}, {"name": "Late", "values": [2, 0, 0]}])
+TWELVE = dict(type="donut", title="Parts", labels=[f"P{n}" for n in range(12)], values=[30, 22, 15, 9, 7, 5, 4, 3, 2, 1, 1, 1])
+WINDOW = [color.lstrip("#").upper() for color in toolset.charts.CHART_COLORS]
+
+
+def bar_tops(table):
+    """Where each bar of a waterfall's table is drawn, as stacked columns draw it: (its lowest point, its highest).
+    What is above zero piles upward from zero and what is below zero downward, the Base first and unseen."""
+    out = []
+    for row in table[1:]:
+        base, parts = row[1] or 0, [v for v in row[2:] if v is not None]
+        up, down = sum(v for v in parts if v > 0), sum(v for v in parts if v < 0)
+        out.append(((base if base < 0 and down else 0) + down if down else max(base, 0), (base if base > 0 and up else 0) + up if up else min(base, 0)))
+    return out
+
+
+def sheet_xml():
+    """The chart of the workbook sheet_chart wrote last, as the file holds it (the library reads less back than it writes)."""
+    with zipfile.ZipFile(sorted((n for n in os.listdir(".") if n.endswith(".xlsx")), key=lambda n: (len(n), n))[-1]) as z:
+        return z.read("xl/charts/chart1.xml").decode()
+
+
+class NewKindTableTests(unittest.TestCase):
+    def test_a_waterfall_is_written_as_where_each_bar_starts_and_how_far_it_goes(self):
+        self.assertEqual(toolset.files._chart_table(spec(**WALK)),
+                         [["", "Base", "Increase", "Decrease", "Total"], ["Approved", None, None, None, 120000], ["Change order", 120000, 30000, None, None],
+                          ["Savings", 105000, None, 45000, None], ["Total", None, None, None, 105000]])
+        self.assertEqual(toolset.files._chart_table(spec(**WALK))[-1][0], toolset.charts.WATERFALL_TOTAL)
+
+    def test_a_waterfall_bar_that_crosses_zero_is_split_and_one_below_zero_hangs_from_its_base(self):
+        table = toolset.files._chart_table(spec(**CROSSING))
+        self.assertEqual(table[0], ["", "Base", "Increase", "Decrease", "Total", "Increase below zero", "Decrease below zero"])
+        self.assertEqual(table[2], ["Payroll", None, None, 40, None, None, -25])           # from 40 down to -25: no base, a part on each side of zero
+        self.assertEqual(table[3], ["Supplier", -25, None, -30, None, None, None])         # from -25 down to -55: all of it below zero
+        self.assertEqual(table[4], ["Grant", None, 65, None, None, -55, None])             # from -55 up to 65
+        self.assertEqual(table[5], ["Tax", None, None, 65, None, None, -20.5])
+        self.assertEqual(table[6], ["Total", None, None, None, -20.5, None, None])
+        self.assertEqual(bar_tops(table), [(0, 40), (-25, 40), (-55, -25), (-55, 65), (-20.5, 65), (-20.5, 0)])   # each bar starts where the one before ended
+        below = toolset.files._chart_table(spec(type="waterfall", title="t", labels=["Start", "Up", "Up again"], values=[-50, 20, 100]))
+        self.assertEqual(below[0][5:], ["Increase below zero"])                            # only the column a bar needs
+        self.assertEqual(bar_tops(below), [(-50, 0), (-50, -30), (-30, 70), (0, 70)])
+
+    def test_a_waterfall_adds_up_cents_without_a_tail_of_digits_and_reads_a_gap_as_no_change(self):
+        table = toolset.files._chart_table(spec(type="waterfall", title="t", labels=["a", "b", "c", "d"], values=[0.1, 0.2, None, -0.3]))
+        self.assertEqual([row[1:] for row in table[1:]], [[None, None, None, 0.1], [0.1, 0.2, None, None], [0.3, 0, None, None], [None, None, 0.3, None], [None, None, None, 0]])
+
+    def test_a_donut_folds_its_smallest_parts_as_a_pie_does(self):
+        table = toolset.files._chart_table(spec(**TWELVE))
+        self.assertEqual((len(table) - 1, table[-1]), (toolset.charts.MAX_CHART_PARTS, ["Other (5)", 8]))
+        self.assertEqual(table, toolset.files._chart_table(spec(**dict(TWELVE, type="pie"))))
+
+    def test_an_area_given_its_first_and_last_label_keeps_them(self):
+        ends = spec(type="area", title="Year", labels=["Jan", "Dec"], values=[1, 4, 2, 6, 3])
+        self.assertEqual([row[0] for row in toolset.files._chart_table(ends)[1:]], ["Jan", "", "", "", "Dec"])
+        with sandbox(approval=RecordingApproval(default=True)):
+            sheet_chart(type="area", title="Year", labels=["Jan", "Dec"], values=[1, 4, 2, 6, 3])
+            self.assertIn('<tickLblSkip val="1"/></catAx>', sheet_xml())                    # so the last label is not skipped
+            _, (shape,) = slide_charts([{"title": "Year", "chart": dict(type="area", labels=["Jan", "Dec"], values=[1, 4, 2, 6, 3])}])
+            self.assertEqual(shape.chart.category_axis._element.find(C + "tickLblSkip").get("val"), "1")
+
+
+class NewKindExcelTests(unittest.TestCase):
+    def test_columns_of_several_series_stand_side_by_side_with_a_legend(self):
+        from openpyxl.chart import BarChart
+        with sandbox(approval=RecordingApproval(default=True)):
+            ws, drawing = sheet_chart(type="column", title="Hours", labels=MONTHS, unit="hrs", series=[dict(s, values=[v or 0 for v in s["values"]]) for s in PLANS])
+            self.assertIsInstance(drawing, BarChart)
+            self.assertEqual((drawing.type, drawing.grouping, drawing.legend.position), ("col", "clustered", "b"))
+            self.assertEqual([one.spPr.solidFill.srgbClr for one in drawing.series], WINDOW[:4])
+            self.assertEqual([c.value for c in ws[1]], [None, "Actual", "Plan", "Stretch", "Floor"])
+
+    def test_stacked_columns_pile_up_to_eight_parts(self):
+        with sandbox(approval=RecordingApproval(default=True)):
+            _, drawing = sheet_chart(type="stacked_column", title="Spend", labels=MONTHS, series=[{"name": f"Part {n}", "values": [n] * 6} for n in range(1, 9)])
+            self.assertEqual((drawing.type, drawing.grouping, drawing.overlap, drawing.legend.position), ("col", "stacked", 100, "b"))
+            self.assertEqual([one.spPr.solidFill.srgbClr for one in drawing.series], WINDOW)
+            self.assertIsNone(drawing.y_axis.crosses)                                       # columns stand on their axis
+            self.assertEqual(drawing.anchor.ext.height, int(8.5 * 360000))
+
+    def test_percent_stacked_bars_keep_the_numbers_in_the_sheet_and_run_from_0_to_100_percent(self):
+        with sandbox(approval=RecordingApproval(default=True)):
+            ws, drawing = sheet_chart(**STATUS)
+            self.assertEqual((drawing.type, drawing.grouping, drawing.overlap), ("bar", "percentStacked", 100))
+            self.assertEqual((drawing.y_axis.scaling.min, drawing.y_axis.scaling.max, drawing.y_axis.numFmt.formatCode, drawing.y_axis.crosses), (0, 1, "0%", "max"))
+            self.assertEqual([c.value for c in ws[2]], ["North", 12, 6, 2])                 # what was sent, not percents
+            self.assertEqual(ws["B2"].number_format, '"$"#,##0')
+            self.assertEqual([c.value for c in ws[4]], ["Nothing yet", 0, 0, 0])            # a row that adds up to nothing is written and draws no bar
+            self.assertGreaterEqual(ws.column_dimensions["C"].width, len("In progress") + 2)   # a series' name is read whole
+
+    def test_a_waterfall_is_stacked_columns_on_a_base_that_is_not_seen(self):
+        with sandbox(approval=RecordingApproval(default=True)):
+            ws, drawing = sheet_chart(**CROSSING)
+            self.assertEqual((drawing.type, drawing.grouping, drawing.overlap), ("col", "stacked", 100))
+            self.assertEqual([[c.value or "" if c.row == 1 else c.value for c in row] for row in ws.iter_rows(max_row=7)], toolset.files._chart_table(spec(**CROSSING)))
+            base, *seen = drawing.series
+            self.assertTrue(base.spPr.noFill and base.spPr.ln.noFill)
+            self.assertEqual([one.spPr.solidFill.srgbClr for one in seen], [WINDOW[2], WINDOW[1], WINDOW[0], WINDOW[2], WINDOW[1]])   # a rise, a cut, an amount; below zero as above
+            self.assertEqual(drawing.legend.position, "b")
+            self.assertEqual([(entry.idx, entry.delete) for entry in drawing.legend.legendEntry], [(0, True), (4, True), (5, True)])   # the legend: Increase, Decrease, Total
+            self.assertEqual(drawing.x_axis.tickLblPos, "low")                              # the labels under the plot, not across the bars below zero
+            _, drawing = sheet_chart(**WALK)
+            self.assertEqual((len(drawing.series), [entry.idx for entry in drawing.legend.legendEntry]), (4, [0]))
+
+    def test_an_area_is_filled_in_the_windows_colors_and_several_pile_up(self):
+        from openpyxl.chart import AreaChart, BarChart
+        with sandbox(approval=RecordingApproval(default=True)):
+            _, drawing = sheet_chart(type="area", title="Spend", labels=MONTHS, values=[10, 25, 45, 70, 82, 100])
+            self.assertIsInstance(drawing, AreaChart)
+            self.assertEqual((drawing.grouping, drawing.legend), ("standard", None))
+            self.assertIn('<crossBetween val="midCat"/></valAx>', sheet_xml())              # from the first label to the last, with no margin
+            self.assertEqual(drawing.series[0].spPr.solidFill.srgbClr, WINDOW[0])
+            _, drawing = sheet_chart(type="area", title="Issues", labels=MONTHS, series=[{"name": name, "values": [1, 2, 3, 4, 5, 6]} for name in ("Low", "Medium", "High")])
+            self.assertEqual((drawing.grouping, drawing.legend.position), ("stacked", "b"))
+            self.assertEqual([one.spPr.solidFill.srgbClr for one in drawing.series], WINDOW[:3])
+            _, drawing = sheet_chart(type="area", title="One month", labels=["Jan"], values=[42])
+            self.assertIsInstance(drawing, BarChart)                                        # an area of one point has no width: it is the one column
+            self.assertEqual(drawing.type, "col")
+
+    def test_a_combo_is_columns_and_lines_on_one_pair_of_axes(self):
+        with sandbox(approval=RecordingApproval(default=True)):
+            sheet_chart(type="combo", title="Hours", labels=MONTHS, unit="hrs", series=PLANS)
+            xml = sheet_xml()
+            self.assertEqual((xml.count("<barChart>"), xml.count("<lineChart>"), xml.count("<valAx>"), xml.count("<catAx>")), (1, 1, 1, 1))   # one scale: no second axis
+            columns, lines = xml.split("<lineChart>")[0], xml.split("<lineChart>")[1].split("</lineChart>")[0]
+            self.assertEqual((columns.count("<ser>"), lines.count("<ser>")), (1, 3))        # the first series as columns, the rest as lines
+            self.assertEqual(xml.split("<barChart>")[1].split("</barChart>")[0].count("<axId"), lines.count("<axId"))
+            self.assertEqual(sorted(set(part.split('"')[1] for part in xml.split("<axId val=")[1:])), ["10", "100"])
+            self.assertIn(f'srgbClr val="{WINDOW[0]}"', columns)
+            for n in (1, 2, 3):
+                self.assertIn(f'w="28575"><a:solidFill><a:srgbClr val="{WINDOW[n]}"', lines)
+            self.assertIn('<legendPos val="b"', xml)
+            self.assertIn("'Sheet'!E1<", lines)                                                # the fourth series is drawn too
+
+    def test_a_donut_is_a_ring_with_a_color_and_a_percent_for_each_part(self):
+        from openpyxl.chart import DoughnutChart
+        with sandbox(approval=RecordingApproval(default=True)):
+            ws, drawing = sheet_chart(**TWELVE)
+            self.assertIsInstance(drawing, DoughnutChart)
+            parts = drawing.series[0].dPt
+            self.assertEqual([part.spPr.solidFill.srgbClr for part in parts], WINDOW)       # eight parts, the last the smallest added up
+            self.assertEqual(ws["A9"].value, "Other (5)")
+            self.assertEqual((drawing.dataLabels.showPercent, drawing.dataLabels.showVal, drawing.legend.position), (True, False, "b"))
+            self.assertGreaterEqual(drawing.holeSize, 40)
+
+    def test_what_is_approved_for_a_waterfall_shows_the_columns_the_sheet_gets(self):
+        approval = RecordingApproval(default=True)
+        with sandbox(approval=approval):
+            toolset.office.update_excel("walk.xlsx", chart=WALK)
+            shown = approval.calls[0][1]
+            self.assertIn("Chart to add: waterfall", shown)
+            self.assertIn("|  | Base | Increase | Decrease | Total |", shown)
+            self.assertIn("| Savings | 105000 |  | 45000 |  |", shown)
+            self.assertIn("| Total |  |  |  | 105000 |", shown)
+
+
+class NewKindSlideTests(unittest.TestCase):
+    def test_each_new_kind_is_one_of_powerpoints_own_charts(self):
+        from pptx.enum.chart import XL_CHART_TYPE as XL, XL_LEGEND_POSITION
+        several = [{"name": name, "values": [1, 2, 3, 4, 5, 6]} for name in ("Low", "Medium", "High")]
+        with sandbox(approval=RecordingApproval(default=True)):
+            _, shapes = slide_charts([{"title": "t", "chart": chart} for chart in (
+                dict(type="column", labels=MONTHS, series=several), dict(type="stacked_column", labels=MONTHS, series=several), STATUS,
+                dict(type="area", labels=MONTHS, values=[1, 2, 3, 4, 5, 6], unit="$"), dict(type="area", labels=MONTHS, series=several),
+                dict(type="area", labels=["Jan"], values=[42]), TWELVE)])
+            self.assertEqual([s.chart.chart_type for s in shapes],
+                             [XL.COLUMN_CLUSTERED, XL.COLUMN_STACKED, XL.BAR_STACKED_100, XL.AREA, XL.AREA_STACKED, XL.COLUMN_CLUSTERED, XL.DOUGHNUT])
+            self.assertEqual([s.chart.has_legend for s in shapes], [True, True, True, False, True, False, True])
+            self.assertEqual({s.chart.legend.position for s in shapes if s.chart.has_legend}, {XL_LEGEND_POSITION.BOTTOM})
+            heads = [toolset.slides._pptx_chart_lines(s.chart)[0] for s in shapes]
+            self.assertEqual(heads, ["column chart", "stacked column chart", "100% stacked bar chart: Status", "area chart", "stacked area chart", "column chart", "donut chart: Parts"])
+
+    def test_percent_stacked_bars_run_from_0_to_100_percent_with_the_first_label_at_the_top(self):
+        with sandbox(approval=RecordingApproval(default=True)):
+            _, (shape,) = slide_charts([{"title": "t", "chart": STATUS}])
+            drawing = shape.chart
+            self.assertEqual((drawing.value_axis.tick_labels.number_format, drawing.value_axis.tick_labels.number_format_is_linked), ("0%", False))
+            self.assertEqual((drawing.value_axis.minimum_scale, drawing.value_axis.maximum_scale), (0, 1))
+            self.assertTrue(drawing.category_axis.reverse_order)
+            self.assertEqual(drawing.value_axis._element.find(C + "crosses").get("val"), "max")
+            self.assertEqual(toolset.slides._pptx_chart_lines(drawing)[1:], [" | Done | In progress | Late", "North | 12 | 6 | 2", "South | 30 | 10 | 0", "Nothing yet | 0 | 0 | 0"])
+
+    def test_an_area_has_its_unit_on_the_axis_and_runs_from_edge_to_edge(self):
+        with sandbox(approval=RecordingApproval(default=True)):
+            _, (shape,) = slide_charts([{"title": "t", "chart": dict(type="area", labels=MONTHS, values=[1, 2.5, 3, 4, 5, 6], unit="$")}])
+            axis = shape.chart.value_axis
+            self.assertEqual((axis.tick_labels.number_format, axis.tick_labels.number_format_is_linked), ('"$"#,##0.0', False))
+            self.assertEqual(axis._element.find(C + "crossBetween").get("val"), "midCat")
+
+    def test_a_waterfall_on_a_slide_hides_its_base_and_reads_back_as_it_was_asked_for(self):
+        from pptx.enum.chart import XL_CHART_TYPE as XL
+        from pptx.enum.dml import MSO_FILL, MSO_THEME_COLOR as THEME
+        with sandbox(approval=RecordingApproval(default=True)):
+            _, (shape, plain) = slide_charts([{"title": "t", "chart": CROSSING}, {"title": "t", "chart": WALK}])
+            drawing = shape.chart
+            self.assertEqual((drawing.chart_type, drawing.plots[0].overlap), (XL.COLUMN_STACKED, 100))
+            base, *seen = drawing.plots[0].series
+            self.assertEqual([one.name for one in drawing.plots[0].series], ["Base", "Increase", "Decrease", "Total", "Increase below zero", "Decrease below zero"])
+            self.assertEqual(base.format.fill.type, MSO_FILL.BACKGROUND)
+            self.assertEqual([one.format.fill.fore_color.theme_color for one in seen], [THEME.ACCENT_3, THEME.ACCENT_2, THEME.ACCENT_1, THEME.ACCENT_3, THEME.ACCENT_2])
+            hidden = drawing._chartSpace.xpath("//c:legend/c:legendEntry[c:delete/@val='1']/c:idx/@val")
+            self.assertEqual(hidden, ["0", "4", "5"])                                       # the legend: Increase, Decrease, Total
+            self.assertEqual(drawing._chartSpace.xpath("name(//c:legend/*[1])"), "c:legendPos")   # in the order PowerPoint reads a legend
+            self.assertEqual(toolset.slides._pptx_chart_lines(drawing),
+                             ["waterfall chart: Cash", " | Value", "Opening | 40", "Payroll | -65", "Supplier | -30", "Grant | 120", "Tax | -85.5", "Total | -20.5"])
+            self.assertEqual(toolset.slides._pptx_chart_lines(plain.chart)[2:], ["Approved | 120,000", "Change order | 30,000", "Savings | -45,000", "Total | 105,000"])
+            self.assertEqual(plain.chart._chartSpace.xpath("//c:ser/c:val//c:formatCode")[0].text, '"$"#,##0')
+
+    def test_a_combo_on_a_slide_is_columns_and_lines_on_one_pair_of_axes_and_the_deck_opens_again(self):
+        from pptx import Presentation
+        with sandbox(approval=RecordingApproval(default=True)):
+            _, (shape, two) = slide_charts([{"title": "t", "chart": dict(type="combo", title="Hours", labels=MONTHS, unit="hrs", series=PLANS)},
+                                            {"title": "t", "chart": dict(type="combo", labels=MONTHS, series=PLANS[:2])}])
+            space = shape.chart._chartSpace
+            self.assertEqual([el.tag.split("}")[1] for el in space.xpath("//c:plotArea/*")], ["barChart", "lineChart", "catAx", "valAx"])   # one scale: no second axis
+            self.assertEqual((len(space.xpath("//c:barChart/c:ser")), len(space.xpath("//c:lineChart/c:ser"))), (1, 3))
+            self.assertEqual(space.xpath("//c:barChart/c:axId/@val"), space.xpath("//c:lineChart/c:axId/@val"))
+            self.assertEqual(space.xpath("//c:ser/c:idx/@val"), ["0", "1", "2", "3"])       # each series keeps its own color of the deck
+            self.assertEqual(space.xpath("count(//c:lineChart/c:ser/c:invertIfNegative)"), 0)   # a column's, which a line does not have
+            self.assertEqual([el.tag.split("}")[1] for el in space.xpath("//c:lineChart/*")][-4:], ["ser", "marker", "axId", "axId"])
+            self.assertEqual(len(two.chart._chartSpace.xpath("//c:lineChart/c:ser")), 1)
+            self.assertTrue(shape.chart.has_legend)
+            again = next(s.chart for s in Presentation("deck.pptx").slides[0].shapes if s.has_chart)
+            self.assertEqual(toolset.slides._pptx_chart_lines(again),
+                             ["combo chart: Hours", " | Actual | Plan | Stretch | Floor", "Jan | 10 | 12 | 15 | 8", "Feb | 14 | 13 | 16 | 9", "Mar | 18 | 17 | 20 | ",
+                              "Apr | 16 | 19 | 22 | 12", "May | 22 | 21 | 24 | 14", "Jun | 25 | 24 | 28 | 16"])
+
+    def test_a_donut_on_a_slide_folds_its_smallest_parts_and_says_percents(self):
+        with sandbox(approval=RecordingApproval(default=True)):
+            _, (shape,) = slide_charts([{"title": "t", "chart": TWELVE}])
+            plot = shape.chart.plots[0]
+            labels = list(plot.categories)
+            self.assertEqual((len(labels), labels[-1]), (toolset.charts.MAX_CHART_PARTS, "Other (5)"))
+            self.assertEqual((plot.data_labels.show_percentage, plot.data_labels.show_value, plot.data_labels.number_format), (True, False, "0%"))
+            self.assertEqual(len(plot.series), 1)
+
+    def test_a_chart_with_no_type_is_told_every_kind_a_file_takes(self):
+        said = toolset.files._office_chart({"labels": ["a"], "values": [1]}, "chart")[1]
+        for kind in ("stacked100", "donut", "stacked_column", "waterfall", "area", "combo"):
+            self.assertIn(kind, said)
+            self.assertIn(kind, toolset.files._CHART_PARAM["description"])
+
+
 if __name__ == "__main__":
     unittest.main()
