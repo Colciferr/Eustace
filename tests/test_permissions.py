@@ -218,7 +218,10 @@ class AutoModeToolTests(unittest.TestCase):
             self.assertTrue(security.permissions._permission("shell", "Run PowerShell command", command="Get-ChildItem"))
             self.assertEqual(approval.calls, [])
             self.assertFalse(security.permissions._permission("shell", "Run PowerShell command", command="git push"))
-            self.assertIn("deny-list", approval.calls[0][1])
+            self.assertIn("Always asks, because this command changes git history or remotes (git push).", approval.calls[0][1])
+            self.assertNotIn("deny-list", approval.calls[0][1])           # the program's word for it, not the user's
+            self.assertEqual(security.permissions._deny_reason("certutil: certutil"), "this command uses certutil")
+            self.assertEqual(security.permissions._deny_reason("your pattern foo.*: foobar"), "this command matches your pattern foo.*")
             # not on the deny-list and not a look-up: asked like any command, and it can be saved as a rule
             self.assertFalse(security.permissions._permission("shell", "Run PowerShell command", command="git status"))
             self.assertNotIn("Always asks", approval.calls[1][1])

@@ -295,8 +295,8 @@ class FolderTests(unittest.TestCase):
             with mock.patch.object(security.paths, "_on_network_drive", lambda path: True):
                 self.assertEqual(P.projects_folder_refusal(kept), "is on a network drive, which other people work on too")
                 self.assertEqual(verdict("write", "notes.txt")[0], "ask")
-            self.assertEqual(P.projects_folder_refusal(os.path.join(kept, "Gone")), "is not a folder on this PC right now")
-            self.assertEqual(P.projects_folder_refusal("Projects"), "is not a folder on this PC right now")
+            self.assertEqual(P.projects_folder_refusal(os.path.join(kept, "Gone")), "is not on this PC right now")
+            self.assertEqual(P.projects_folder_refusal("Projects"), "is not on this PC right now")
             way = os.path.join(os.path.dirname(kept), "way-in")
             try:
                 os.symlink(kept, way, target_is_directory=True)

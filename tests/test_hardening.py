@@ -560,16 +560,16 @@ class ShellRiskLineTests(unittest.TestCase):
         with sandbox():
             for command, said in (
                 ("Get-ChildItem | Sort-Object Length", "Only looks things up"),
-                ("git status", "May change files or settings"),   # git runs what the folder's own .git/config names
+                ("git status", "can't tell what this does"),   # git runs what the folder's own .git/config names
                 ("Get-Content notes.txt | Select-String budget", "Only looks things up"),
                 ("Remove-Item old.txt", "Deletes files"),
                 ("Invoke-WebRequest https://example.com", "Sends data out of this PC"),
                 ("nslookup example.com", "Reaches out over the network"),
                 ("Copy-Item a.xlsx \\\\srv\\share\\", "another computer"),
-                ("Set-Content report.txt 'x'", "May change files or settings"),
-                ("Get-Content a.txt; Set-Content b.txt 'x'", "May change files or settings"),   # a second command
+                ("Set-Content report.txt 'x'", "can't tell what this does"),
+                ("Get-Content a.txt; Set-Content b.txt 'x'", "can't tell what this does"),   # a second command
                 ("Get-Content $(Remove-Item x)", "Deletes files"),
-                ("Get-ChildItem > list.txt", "May change files or settings"),
+                ("Get-ChildItem > list.txt", "can't tell what this does"),
                 ("python build.py", "Runs a script file"),
             ):
                 self.assertIn(said, security.permissions.shell_risk(command), command)

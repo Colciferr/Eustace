@@ -1294,6 +1294,7 @@ class _WindowView(ui.view.View):
             # one word for the whole of it, worst first: the page shows it with a dot, and the rest behind a click
             word = (["Key problem", "bad"] if state == "locked" else ["Low credits", credits_state] if credits_state != "ok"
                     else ["Service not reached", "warn"] if state == "unreachable" else ["Key expires soon", "warn"] if state == "ok" and service.limits.key_expiry()
+                    else ["Checking key", "busy"] if state == "checking" else ["Key not checked", "warn"] if state == "unknown"
                     else ["Ready", "ok"])
             return {"word": word, "folder": ui.commands._short_folder(), "project": _project_name(),
                     "model": core.models.short_model_label(core.models.MODEL),
@@ -1636,7 +1637,7 @@ PAGE = r"""<!doctype html>
 :root{--ground:#1e2024;--panel:#272a2f;--raised:#30333a;--line:#3b3f47;--text:#c8cad1;--strong:#e6e7eb;--dim:#989ba6;--quiet:#737884;
 --blue:#7fb2dc;--cyan:#79bcc6;--green:#8cc496;--yellow:#d6c07a;--red:#e08c8c;--magenta:#c3a3d4;--on-blue:#12212d;color-scheme:dark}
 @media (prefers-color-scheme:light){:root{--ground:#f7f6f3;--panel:#eceae4;--raised:#ffffff;--line:#cdcac2;--text:#33333a;--strong:#111114;
---dim:#6b6b74;--quiet:#8b8a92;--blue:#1d6fb3;--cyan:#0f7684;--green:#2f7d3b;--yellow:#8a6a00;--red:#c0392b;--magenta:#7d4e9e;--on-blue:#ffffff;color-scheme:light}}
+--dim:#63636c;--quiet:#8b8a92;--blue:#1d6fb3;--cyan:#0f7684;--green:#2f7d3b;--yellow:#8a6a00;--red:#c0392b;--magenta:#7d4e9e;--on-blue:#ffffff;color-scheme:light}}
 *{box-sizing:border-box}
 html,body{height:100%;margin:0}
 body{background:var(--ground);color:var(--text);font:15px/1.5 "Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,sans-serif;
@@ -1854,7 +1855,7 @@ button.entry:hover{background:var(--raised)}
 #home{display:none;flex:1 1 auto;overflow-y:auto;padding:22px 0 14px}
 body.home #home{display:block}
 body.home #scroll{display:none}
-#homein{width:min(1100px,calc(100% - 36px));margin:0 auto}
+#homein{width:min(1100px,calc(100% - 36px));margin:0 auto;padding-bottom:110px}
 #homein h1{font-size:24px;line-height:1.25;color:var(--strong);margin:0 0 4px}
 #homein .sub{color:var(--dim);margin-bottom:18px;font-size:13px}
 .cols{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,6fr);gap:22px;align-items:start}
@@ -1976,7 +1977,7 @@ box-shadow:0 6px 24px rgba(0,0,0,.3);pointer-events:none;white-space:pre-line}
 .may span button{border:0;border-radius:50%;width:20px;height:20px;padding:0;line-height:1;color:var(--dim);font-size:15px}
 .may span button:hover{color:var(--strong);background:var(--raised)}
 .cmdrow{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:12px;align-items:center}
-.cmdrow code{display:block;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--strong);background:var(--ground);border:1px solid var(--line);border-radius:6px;padding:3px 8px;margin-top:3px;max-height:4.6em;overflow:hidden}
+.cmdrow code{display:block;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--strong);background:var(--ground);border:1px solid var(--line);border-radius:6px;padding:3px 8px;margin-top:3px;max-height:4.6em;overflow:auto}
 .cmdrow button{padding:2px 10px;font-size:13px}
 .seg{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
 .seg button{border:0;border-radius:0;padding:5px 12px}
@@ -2220,7 +2221,7 @@ max-height:260px;overflow-y:auto;box-shadow:0 6px 24px rgba(0,0,0,.35);z-index:5
 <div id="top">
   <span class="name" role="img" aria-label="Eustace"><canvas id="mark"></canvas><canvas id="word"></canvas></span>
   <span id="tabs"><button id="tab-home">Home</button><button id="tab-talk" class="on">Conversation</button><button id="tab-mail">Inbox</button><button id="tab-map">Connections</button><button id="tab-people">People</button></span>
-  <span id="morewrap"><button id="more" aria-haspopup="true" aria-expanded="false" title="History, Settings, and Help">More &#9662;</button>
+  <span id="morewrap"><button id="more" aria-haspopup="menu" aria-controls="moremenu" aria-expanded="false" title="History, Settings, and Help">More &#9662;</button>
     <div id="moremenu" role="menu" hidden><button id="tab-log" role="menuitem">History</button><button id="tab-set" role="menuitem">Settings</button><button id="tab-help" role="menuitem">Help</button></div></span>
   <span id="gap"></span>
   <span id="badges"></span>
@@ -2691,7 +2692,16 @@ function menus(which) {   // More and the status: one of them open at most, and 
     const open = which === button && $(panel).hidden; $(panel).hidden = !open; $(button).setAttribute("aria-expanded", String(open));
   }
 }
-$("more").addEventListener("click", e => { e.stopPropagation(); menus("more"); });
+$("more").addEventListener("click", e => { e.stopPropagation(); menus("more"); if (!$("moremenu").hidden && e.detail === 0) $("moremenu").firstElementChild.focus(); });   // detail 0: opened with a key
+$("morewrap").addEventListener("focusout", e => { if (!$("moremenu").hidden && !$("morewrap").contains(e.relatedTarget)) menus(""); });
+$("morewrap").addEventListener("keydown", e => {   // a menu: the arrow keys walk it, Home and End jump, Esc gives the focus back to More
+  const items = [...$("moremenu").children], at = items.indexOf(document.activeElement);
+  if (e.key === "Escape" && !$("moremenu").hidden) { e.preventDefault(); e.stopPropagation(); menus(""); $("more").focus(); return; }
+  if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
+  if ($("moremenu").hidden) { if (e.key !== "ArrowDown" || e.target.id !== "more") return; menus("more"); }
+  e.preventDefault();
+  items[e.key === "Home" ? 0 : e.key === "End" ? items.length - 1 : at < 0 ? 0 : (at + (e.key === "ArrowDown" ? 1 : items.length - 1)) % items.length].focus();
+});
 $("state").addEventListener("click", e => { e.stopPropagation(); menus("state"); });
 document.addEventListener("click", e => { if (!e.target.closest("#statepanel")) menus(""); for (const h of document.querySelectorAll(".hint.on")) if (!h.contains(e.target)) h.classList.remove("on"); });
 $("talk").addEventListener("click", e => {
@@ -3214,17 +3224,21 @@ function loadHome() {
 function show(tab) {
   const side = tab !== "talk";
   if (side && screen !== tab && tab !== "map") $("homein").textContent = "";
+  if (screen !== tab) $("toast").classList.remove("on");   // a note about one screen does not follow to the next
   screen = tab; menus("");
   document.body.classList.toggle("home", side); document.body.classList.toggle("map", tab === "map");
   document.body.classList.toggle("people", tab === "people");
   for (const name of ["home", "talk", "mail", "map", "people", "log", "set", "help"]) $("tab-" + name).classList.toggle("on", tab === name);
+  for (const name of ["log", "set", "help"]) { if (tab === name) $("tab-" + name).setAttribute("aria-current", "page"); else $("tab-" + name).removeAttribute("aria-current"); }
   $("tab-talk").classList.toggle("on", tab === "talk" || tab === "earlier");
   $("more").classList.toggle("on", ["log", "set", "help"].includes(tab));
   if (side) loadHome(); else { measure(); toEnd(); $("box").focus(); }
   fitBar();
 }
 $("tab-home").addEventListener("click", () => { homeAt = null; show("home"); });
-for (const name of ["talk", "set", "map", "mail", "log", "help", "people"]) $("tab-" + name).addEventListener("click", () => show(name));
+for (const name of ["talk", "set", "map", "mail", "log", "help", "people"]) $("tab-" + name).addEventListener("click", e => {
+  const inMenu = !!e.target.closest("#moremenu"); show(name); if (inMenu) $("more").focus();   // the menu closes: the focus goes back to its button, not to nowhere
+});
 $("homein").addEventListener("input", e => {
   if (e.target.id === "pfind") { PP.query = e.target.value; return drawPeople(PP.data); }
   if (e.target.closest(".pform")) e.target.setCustomValidity("");

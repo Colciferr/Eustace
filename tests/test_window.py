@@ -276,12 +276,14 @@ class ConversationTests(WindowCase):
         with sandbox(client=ScriptedClient(), approval=RecordingApproval()):
             view, page = self.start(lambda view: view.read_input())
             page.until(lambda s: s["mode"] == "input")
-            self.assertEqual(page.state["bar"]["word"], ["Ready", "ok"])
+            # a key nobody has checked yet is not "Ready": the green word is for a key the service accepted
+            self.assertEqual(page.state["bar"]["word"], ["Key not checked", "warn"])
             saved = service.keystatus.API_STATUS["state"]
             try:
-                service.keystatus.API_STATUS["state"] = "locked"
-                view.invalidate()
-                page.until(lambda s: s["bar"]["word"] == ["Key problem", "bad"], "the key's trouble in one word")
+                for state, word in (("checking", ["Checking key", "busy"]), ("ok", ["Ready", "ok"]), ("locked", ["Key problem", "bad"])):
+                    service.keystatus.API_STATUS["state"] = state
+                    view.invalidate()
+                    page.until(lambda s: s["bar"]["word"] == word, f"the key's state in one word: {state}")
             finally:
                 service.keystatus.API_STATUS["state"] = saved
             page.post("send", {"text": "/exit"})

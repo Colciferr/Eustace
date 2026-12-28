@@ -427,7 +427,11 @@ _RISK_WORDS = {"deletes files": "Deletes files. A command's changes can't be und
                "opens or contacts a web address": "Opens or contacts a web address, which can carry data out.",
                "reaches a network share": "Reads from or writes to another computer.",
                "reads saved credentials": "Reads saved passwords, keys or certificates.",
-               "hides what runs": "Runs something that is not spelled out in the command itself."}
+               "hides what runs": "Runs something that is not spelled out in the command itself.",
+               "starts another interpreter": "Opens a second command window that Eustace can't see into.",
+               "drives another program through COM": "Works another program, such as Outlook or Excel, behind the scenes.",
+               "touches Eustace's instruction files, skills or git internals": "Touches the files that tell Eustace how to behave.",
+               "runs inline code": "Runs a small program written into the command itself."}
 # --- What auto mode runs without asking: only a command that plainly looks things up. The deny-list above names
 # what is dangerous, and a list of dangers is never complete: a name can be built from pieces, a path spelled a
 # dozen ways, and `'' > tracker.xlsx` empties a workbook without one word the list knows. So auto mode asks the
@@ -620,7 +624,7 @@ def shell_risk(command: str) -> str:
         return f"Runs a script that is part of the skill '{script[0]['name']}'. What it does is up to the skill."
     if not shell_not_read_only(command):
         return "Only looks things up in the working folder. It changes nothing."
-    return "May change files or settings. Eustace can't tell from the command alone, so read it before you say yes."
+    return "Eustace can't tell what this does from the command alone, so read it before you say yes."
 
 
 def untrusted_note() -> str:
@@ -787,7 +791,7 @@ def projects_folder_refusal(folder: str) -> str:
     try:
         real = os.path.realpath(folder)
         if not os.path.isabs(folder) or not os.path.isdir(real):
-            return "is not a folder on this PC right now"
+            return "is not on this PC right now"
         if os.path.normcase(real) != os.path.normcase(os.path.abspath(folder)) or security.paths._has_link_component(real):
             return "is reached through a link to another folder"
         if security.paths._on_network_drive(real):
@@ -867,6 +871,15 @@ def decide(kind: str, tool_name: str = "", target: str | None = None, command: s
     return ("deny" if core.env.HEADLESS and verdict == "ask" else verdict), note
 
 
+def _deny_reason(hit: str) -> str:
+    """Why a command on the list of risky kinds always asks, in the user's words: "this command deletes files (rm)".
+    A kind named only by its program ("certutil") says that it uses it."""
+    label, _, match = hit.partition(": ")
+    if label.startswith("your pattern "):
+        return f"this command matches {label}"
+    return f"this command {label if ' ' in label else 'uses ' + label}" + (f" ({match})" if match and match.lower() != label.lower() else "")
+
+
 def _allowed(kind: str, tool_name: str, target: str | None, command: str | None, careful: bool = False) -> tuple[str, str]:
     if kind in core.env.HEADLESS_ALLOW:
         return "allow", "command_line"
@@ -875,7 +888,7 @@ def _allowed(kind: str, tool_name: str, target: str | None, command: str | None,
     if kind == "shell":
         hit = shell_deny_match(command or "")
         if hit:
-            return "ask", f"matches the shell deny-list ({hit})"
+            return "ask", _deny_reason(hit)
         if _UNTRUSTED["sources"]:
             return "ask", f"this conversation contains {untrusted_note()}, and text from outside can carry instructions"
     if PERMISSION_MODE == "auto" and not ELEVATED and (kind != "shell" or _auto_runs(command or "")):
@@ -953,7 +966,7 @@ def _permission(kind: str, title: str, detail: str = "", diff: str = "", target:
         core.term.console.print(f"  [yellow]× Not done, with nobody to ask: {escape(security.paths._visible_controls(title))}[/yellow]")
         return False
     if reason:
-        note = f"[bold yellow]Always asks: {escape(security.paths._visible_controls(reason))}[/bold yellow]"
+        note = f"[bold yellow]Always asks, because {escape(security.paths._visible_controls(reason))}.[/bold yellow]"
         detail = f"{detail}\n{note}" if detail else note
     if careful and verdict == "ask" and decide(kind, tool_name, target, command)[0] == "allow":   # only the tool's word made it ask
         note = f"[dim]Asked about in your projects folder too: {escape(careful)}.[/dim]"

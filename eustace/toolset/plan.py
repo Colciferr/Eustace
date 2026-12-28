@@ -243,7 +243,7 @@ def propose_plan(summary: str, steps: list[str]) -> str:
                 "checklist current with update_tasks; it starts with every step pending." + _plan_notes_nudge())
     security.paths.APPROVAL_HANDLER.last_decision = "approved_user"
     core.term.console.print("  [dim green]✓ Plan approved[/dim green]")
-    return (f"{PLAN_APPROVED}. Carry it out; each change still asks for the user's approval. Keep the checklist "
+    return (f"{PLAN_APPROVED}. Carry it out. The user may still be asked about some changes. Keep the checklist "
             "current with update_tasks; it starts with every step pending." + _plan_notes_nudge())
 
 
