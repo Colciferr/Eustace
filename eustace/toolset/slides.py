@@ -1,5 +1,6 @@
 """PowerPoint: the outline reader, write_pptx, edit_pptx."""
 
+import datetime
 import io
 import os
 import re
@@ -106,7 +107,12 @@ def _pptx_chart_lines(drawing) -> list[str]:
         series = [s for plot in drawing.plots for s in plot.series]
         labels = [str(c) for c in drawing.plots[0].categories] if len(drawing.plots) else []
         show = lambda v: "" if v is None else toolset.charts._chart_num(v) if isinstance(v, (int, float)) else str(v)
-        if labels and all(len(s.values) == len(labels) for s in series):
+        if labels and [s.name for s in series] == ["Start", "Days"] and all(len(s.values) == len(labels) for s in series):
+            # a gantt chart as Eustace writes one (_pptx_add_chart): said in dates, the way it was asked for
+            day = lambda number: (datetime.date(1899, 12, 30) + datetime.timedelta(days=int(number))).isoformat()
+            lines.append(" | Start | End")
+            lines += [f"{label} | {day(series[0].values[i])} | {day(series[0].values[i] + series[1].values[i] - 1)}" for i, label in enumerate(labels[:200])]
+        elif labels and all(len(s.values) == len(labels) for s in series):
             lines.append(" | ".join([""] + [s.name for s in series]))
             lines += [" | ".join([label] + [show(s.values[i]) for s in series]) for i, label in enumerate(labels[:200])]
         else:

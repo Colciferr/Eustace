@@ -294,13 +294,19 @@ def settings_data() -> dict:
     models = [m_id for m_id, _ in core.backend.AVAILABLE_MODELS]
     try:
         tips = ui.tips.tips_enabled()
-        folders = [clean(security.checkpoints._friendly_folder(folder)) for folder in agent.projects.projects_folders()]
+        kept = agent.projects.projects_folders()
+        folders = [clean(security.checkpoints._friendly_folder(folder)) for folder in kept]
+        # "off": why the switch is not offered at all; "asks": the folders that do not qualify, each with its reason
+        asked = security.permissions.projects_ask()
+        projects = {"on": not asked, "off": "" if asked else clean(security.permissions.projects_free_off()),
+                    "asks": [[shown, clean(why)] for shown, why in ((shown, security.permissions.projects_folder_refusal(folder))
+                                                                    for shown, folder in zip(folders, kept)) if why]}
     except Exception:
-        tips, folders = True, []
+        tips, folders, projects = True, [], {"on": True, "off": "", "asks": []}
     return {"version": core.base.VERSION, "model": core.models.MODEL, "service": core.backend.BACKEND_NAME,
             "models": [[m_id, clean(core.models.short_model_label(m_id)) + (" (chat only)" if core.models.is_chat_only(m_id) else "")]
                        for m_id in models + ([core.models.MODEL] if core.models.MODEL not in models else [])],
-            "tips": tips, "folders": folders,
+            "tips": tips, "folders": folders, "projects": projects,
             "credits": service.limits.credits_label() or "", "api": service.limits.api_label(),
             "auto": security.permissions.PERMISSION_MODE == "auto", "elevated": bool(security.permissions.ELEVATED),
             "session": sorted(clean(str(t)) for t in getattr(security.paths.APPROVAL_HANDLER, "approved_tools", ())),
@@ -2993,6 +2999,11 @@ function drawSettings(d) {
   }
   const perms = group("Permissions", null, [mode]);
   if (d.elevated) perms.appendChild(el("div", "empty", "Auto mode is not available while Eustace runs as Administrator."));
+  if (d.folders.length) {
+    perms.appendChild(d.projects.off ? setRow("In your projects folder", "Eustace asks before each change, because " + d.projects.off)
+      : setRow("In your projects folder", "Eustace saves documents, reads files and runs commands that only look things up, without asking first", switchOf(d.projects.on, "/permissions projects", "Work in your projects folder without asking")));
+    for (const [folder, why] of d.projects.asks) perms.appendChild(setRow("Still asks in", folder + ", because the folder " + why));
+  }
   const now = el("h3", "", "What Eustace asks about now"); now.style.borderTop = "1px solid var(--line)"; perms.appendChild(now); perms.appendChild(asks);
   if (d.session.length) perms.appendChild(setRow("Allowed until Eustace closes", d.session.join(", ")));
   col.appendChild(perms);
