@@ -995,7 +995,7 @@ jobs:
             $one = Python-At "python" @()
             "PYTHON " + ($one.V -ge [version]"3.11") + " " + (Test-Path $one.P)
             "FOUND " + (Find-Python).V
-            "QUICK " + (Run "python" "-c `"import sys; print('said this'); sys.exit(3)`"" 60) + " " + ($last.said -join "|")
+            "QUICK " + (Run "python" "-c `"import sys, time; print('said this'); time.sleep(1); sys.exit(3)`"" 60) + " " + ($last.said -join "|")
             "STUCK " + (Run (Join-Path $env:SystemRoot "System32\ping.exe") "-n 120 127.0.0.1" 20)
             "PATH " + ((Saved-Path) -match "System32")
           }
@@ -1006,7 +1006,10 @@ jobs:
           [Environment]::SetEnvironmentVariable("__PSLockdownPolicy", $null, "Machine")
           $out
           foreach ($want in "MODE ConstrainedLanguage", "PYTHON True True", "FOUND 3\.\d+", "QUICK 3 said this", "STUCK stopped", "PATH True") {
-            if ($out -notmatch $want) { Write-Host "Missing: $want"; exit 1 }
+            # the log holds what Run caught. Seen once: "QUICK not started said this", a program that had run and
+            # ended before Windows PowerShell's Start-Process looked it up again by its number. The program above
+            # now lives for a second, which is still far quicker than any step of an install.
+            if ($out -notmatch $want) { Write-Host "Missing: $want"; "---- install.log"; Get-Content "$env:USERPROFILE\.eustace\install.log"; exit 1 }
           }
           if ($out -match "language mode|core types") { Write-Host "Something was refused."; exit 1 }
       - name: The install block, pasted where there is no Python, unpacks one and installs Eustace
