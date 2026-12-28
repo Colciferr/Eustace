@@ -250,6 +250,26 @@ class RightSheetRightTypeTests(unittest.TestCase):
             self.assertGreater(sheet.column_dimensions["B"].width, 25)
 
 
+class ProtectedViewTests(unittest.TestCase):
+    """A file Eustace makes opens in Protected View once. The user's own file, changed after they approved the
+    change, opens the way it did before."""
+
+    def test_a_new_file_is_marked_and_an_existing_file_keeps_the_state_it_had(self):
+        with sandbox(approval=RecordingApproval(default=True)):
+            self.assertIn("Success", toolset.office.update_excel("new.xlsx", sheet_name="Data", append_rows=[["a", "b"]]))
+            self.assertTrue(security.paths._has_mark_of_the_web("new.xlsx"))
+            self.assertIn("Success", toolset.office.update_excel("new.xlsx", sheet_name="Data", append_rows=[["c", "d"]]))
+            self.assertTrue(security.paths._has_mark_of_the_web("new.xlsx"))          # it had the mark: it keeps it
+
+            wb = openpyxl.Workbook()
+            wb.active.title = "Data"
+            wb.active.append(["a", "b"])
+            wb.save("mine.xlsx")
+            self.assertIn("Success", toolset.office.update_excel("mine.xlsx", sheet_name="Data", append_rows=[["c", "d"]]))
+            self.assertFalse(security.paths._has_mark_of_the_web("mine.xlsx"))
+            self.assertEqual([n for n in os.listdir(".") if "Zone.Identifier" in n], ["new.xlsx:Zone.Identifier"])
+
+
 class ReadExcelTests(unittest.TestCase):
     def test_rows_carry_their_numbers_and_a_formula_without_a_result_shows_its_text(self):
         with sandbox(approval=RecordingApproval(default=True)):

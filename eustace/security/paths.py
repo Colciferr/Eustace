@@ -173,6 +173,16 @@ def _mark_of_the_web(path: str) -> None:
         pass
 
 
+def _has_mark_of_the_web(path: str) -> bool:
+    """Whether a file carries the mark that makes Office open it in Protected View (any zone but this computer)."""
+    try:
+        with open(path + ":Zone.Identifier", "rb") as f:
+            zone = re.search(rb"ZoneId\s*=\s*(\d+)", f.read(512))
+        return zone is not None and int(zone.group(1)) >= 3
+    except OSError:
+        return False
+
+
 def _head_lines(text: str, limit: int) -> str:
     """The first `limit` lines of text, with an explicit count of what was left out. Approval previews use
     this so a cut-off preview never looks like the whole content."""
