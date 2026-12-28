@@ -940,6 +940,61 @@ class CommandTests(PeopleCase):
         self.assertEqual(core.config._read_config()["me"], "mara.lindqvist@port.example")
         self.assertEqual(self.find()["me"]["name"], "Mara Lindqvist")
 
+    def test_me_takes_no_piece_of_a_word_and_no_mailbox_and_can_be_cleared(self):
+        folder = self.usual()
+        self.save(folder, "h.msg", sender=("IT Help Desk", "helpdesk@port.example"), to=(ME,))
+        self.people("me", "lindqvist")
+        self.people("me", "gre")
+        self.assertIn("only part of a word in Tomas Greer", output())
+        self.people("me", "it", "help", "desk")
+        self.assertIn("shared mailbox", output())
+        self.assertEqual(core.config._read_config()["me"], "mara.lindqvist@port.example")
+        self.people("me", "clear")
+        self.assertIn("Eustace reads you as Jordan Avery", output())
+        self.assertEqual(self.find()["me"]["name"], "Jordan Avery")
+
+    def test_a_hint_names_a_person_by_the_number_the_next_command_will_read(self):
+        self.usual()
+        self.people()
+        listed = {name: n for n, (_, name) in enumerate(ui.commands._PEOPLE, start=1)}
+        greer = listed["Tomas Greer"]
+        self.people(str(listed["Dana Okafor"]), "office", "Aaa First Office")       # moves her ahead of Greer in the chart: the list on screen is now old
+        moved = self.who(self.find(), "Tomas Greer")["number"]
+        self.assertNotEqual(moved, greer)
+        output()
+        self.people(str(greer))
+        said = output()
+        self.assertIn("Tomas Greer", said)
+        self.assertIn(f"/people {greer} confirm", said)
+        self.assertNotIn(f"/people {moved} confirm", said)
+        ui.commands._PEOPLE[:] = [(mail, name) for mail, name in ui.commands._PEOPLE if name != "Tomas Greer"]       # a list he was not in
+        self.people("greer")
+        self.assertIn("/people tomas.greer@port.example confirm", output())
+
+    def test_reports_to_drops_the_to_and_an_address_on_record_is_not_changed(self):
+        self.usual()
+        self.people("greer", "reports", "to", "Mara", "Lindqvist")
+        greer = self.who(self.find(), "Tomas Greer")
+        self.assertEqual((greer["reports_name"], greer["reports_sure"]), ("Mara Lindqvist", True))
+        count = len(self.find()["people"])
+        output()
+        self.people("greer", "email", "tomas@elsewhere.example")
+        self.assertIn("Their address comes from those emails", output())
+        self.assertEqual((len(self.find()["people"]), self.who(self.find(), "Tomas Greer")["mail"]), (count, "tomas.greer@port.example"))
+
+    def test_a_list_keeps_its_numbers_at_80_columns_whatever_the_names(self):
+        folder = self.usual()
+        self.save(folder, "l.msg", sender=("Maximilian Featherstonehaugh-Montgomery", "max@port.example"), to=(ME,), text=signed(name="Maximilian Featherstonehaugh-Montgomery", title="Deputy Assistant Director for Environmental Compliance"))
+        self.save(folder, "m.msg", sender=ME, to=(("Vance, Nora", "nora.vance@port.example"),))
+        saved = core.term.console.width
+        core.term.console.width = 80
+        self.addCleanup(setattr, core.term.console, "width", saved)
+        self.people()
+        said = output()
+        count = len(self.find()["people"])
+        for n in range(1, count + 1):
+            self.assertRegex(said, rf"(?m)^\s*{n}\.\s", n)
+
     def test_draft_hands_the_model_a_name_and_address_marked_as_material_from_files(self):
         folder = self.usual()
         got = self.people("greer", "draft")

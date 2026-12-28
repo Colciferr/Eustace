@@ -566,7 +566,14 @@ def _fitted(rows: list[tuple], flex: int, titles: tuple = (), right: tuple = (),
     for i, most in (caps or {}).items():
         widths[i] = min(widths[i], most)
     room = core.term.console.width - indent - 2 * (count - 1) - sum(widths) + widths[flex]
-    widths[flex] = max(10, min(widths[flex], room))
+    widths[flex] = max(10, min(widths[flex], room)) if widths[flex] else 1       # a column with nothing in it takes next to no room (Rich reads 0 as "any width")
+    over = indent + 2 * (count - 1) + sum(widths) - core.term.console.width
+    while over > 0:       # still too wide (the column that gives had little or nothing in it): the widest other column gives, never the numbers
+        widest = max((i for i in range(count) if i not in right), key=lambda i: widths[i])
+        if widths[widest] <= 10:
+            break
+        cut = min(over, widths[widest] - 10)
+        widths[widest], over = widths[widest] - cut, over - cut
     table = Table(box=None, padding=(0, 2, 0, 0), header_style="dim", title_justify="left", pad_edge=False, show_header=bool(titles), title=title or None)
     for i in range(count):
         table.add_column(titles[i] if titles else "", width=widths[i], no_wrap=True, overflow="ellipsis", justify="right" if i in right else "left")
@@ -1111,7 +1118,7 @@ PEOPLE_USAGE = (
     "/people 7 confirm          keep person 7 as shown\n"
     "/people 7 leave out        stop listing person 7 (/people <their name> bring back lists them again)\n"
     "/people 7 draft            have Eustace draft an email to person 7\n"
-    "/people me 7               say which one is you\n"
+    "/people me 7               say which one is you (/people me clear leaves it to Eustace again)\n"
     f"What you set is kept in {agent.people.PEOPLE_FILE}, in the folder your projects are kept in. You can edit it by hand."
 )
 _PEOPLE: list[tuple[str, str]] = []      # (address, name) of the people /people last listed, by their numbers there
@@ -1126,6 +1133,15 @@ def _person_asked(found: dict, typed: str) -> dict | str:
         return next((p for p in found["people"] if (mail and p["mail"] == mail) or (not mail and not p["mail"] and p["name"] == name)),
                     f"{name} is no longer among the people found. /people lists who is.")
     return agent.people.pick(found, typed)
+
+
+def _person_handle(p: dict) -> str:
+    """What to type after /people for this person now: their number in the list last shown (numbers typed mean
+    that list, and a change may have moved everyone since), else their address, else their name."""
+    for n, (mail, name) in enumerate(_PEOPLE, start=1):
+        if (mail and p["mail"] == mail) or (not mail and not p["mail"] and p["name"] == name):
+            return str(n)
+    return str(p["number"]) if not _PEOPLE else p["mail"] or p["name"]       # with no list shown, a number typed is read off the chart as it is
 
 
 def _person_facts(p: dict) -> str:
@@ -1176,7 +1192,7 @@ def _print_people(found: dict, only_check: bool = False) -> None:
             if office or group["inside"]:
                 core.term.console.print(f"  [cyan]{_shown(office)}[/cyan]" if office else "  [dim cyan]Office not known[/dim cyan]")
             core.term.console.print(_fitted([(f"[dim]{p['number']}.[/dim]", _person_name(p), _person_title(p) if not only_check else f"[yellow]{_shown(p['check'])}[/yellow]", _person_facts(p))
-                                             for p in who], 2, right=(0,), indent=4))
+                                             for p in who], 2, right=(0,), caps={1: 34}, indent=4))
     if found["problem"]:
         core.term.console.print(f"  [yellow]{_shown(found['problem'])}, so nothing you set there is shown.[/yellow]")
     notes = []
@@ -1201,7 +1217,7 @@ def _print_people_by_project(found: dict) -> None:
         core.term.console.print(f"[bold cyan]{_shown(proj['name'])}[/bold cyan] [dim]{_plural(count, 'person').replace('persons', 'people')}[/dim]")
         for label, who in proj["roles"]:
             core.term.console.print(f"  [cyan]{label}[/cyan]")
-            core.term.console.print(_fitted([(f"[dim]{p['number']}.[/dim]", _person_name({**p, "depth": 0}), _person_title(p, proj["number"]), _person_facts(p)) for p in who], 2, right=(0,), indent=4))
+            core.term.console.print(_fitted([(f"[dim]{p['number']}.[/dim]", _person_name({**p, "depth": 0}), _person_title(p, proj["number"]), _person_facts(p)) for p in who], 2, right=(0,), caps={1: 34}, indent=4))
 
 
 def _print_person(p: dict) -> None:
@@ -1213,10 +1229,10 @@ def _print_person(p: dict) -> None:
     if reach:
         out(f"    {reach}")
     if p["reports_name"]:
-        out(f"    [dim]Reports To[/dim] {_shown(p['reports_name'])}" + ("" if p["reports_sure"] else " [dim](a guess from titles)[/dim]"))
+        out(f"    [dim]Reports To[/dim] {_shown(p['reports_name'])}" + ("" if p["reports_sure"] else " [dim](unconfirmed)[/dim]"))
     if p["notes"]:
         out(f"    [dim]Notes[/dim] {_shown(p['notes'])}")
-    n = p["number"]
+    n = _shown(_person_handle(p))
     if p["conflict"]:
         out(f"    [yellow]{_shown(p['check'])}.[/yellow] [dim]/people {n} confirm keeps {_shown(p['office'])}; /people {n} office {_shown(p['conflict']['other'])} changes it.[/dim]")
     elif p["check"]:
@@ -1262,12 +1278,22 @@ def _cmd_people(state: dict, arg: str) -> str | None:
             core.term.console.print(f"  You are {_shown(me['name'])}. [dim]/people me and a number or a name changes that.[/dim]" if me
                                     else "  [dim]Eustace cannot tell which one is you. /people me and a number or a name says.[/dim]")
             return None
-        person = _person_asked(found, " ".join(words[1:]))
+        asked = " ".join(words[1:])
+        if asked.lower() == "clear":      # back to Eustace's own reading of who the user is
+            core.config._update_config(**{agent.people.ME_KEY: ""})
+            me = agent.people.find()["me"]
+            core.term.console.print(f"  [green]✓[/green] Cleared. " + (f"Eustace reads you as {_shown(me['name'])}." if me else "Eustace cannot tell which one is you."))
+            return None
+        person = _person_asked(found, asked)
+        if not isinstance(person, str) and not (asked.isdigit() or "@" in asked or any(w in person["name"].lower().split() for w in asked.lower().split())):
+            person = f"'{asked}' is only part of a word in {person['name']}. Type their name, their number, or their address."      # "me" is in Mendez: too much rests on this to take a piece of a word
+        if not isinstance(person, str) and person["box"]:
+            person = f"{person['name']} is a shared mailbox, not a person."
         if isinstance(person, str):
             core.term.console.print(f"  [dim yellow]{_shown(person)}[/dim yellow]")
             return None
         core.config._update_config(**{agent.people.ME_KEY: person["mail"] or person["name"].lower()})
-        core.term.console.print(f"  [green]✓[/green] You are {_shown(person['name'])}. [dim]Their organization counts as yours.[/dim]")
+        core.term.console.print(f"  [green]✓[/green] You are {_shown(person['name'])}. [dim]Their organization is now shown as yours. /people me clear undoes this.[/dim]")
         return None
     if low[-2:] == ["bring", "back"] and len(words) > 2:      # someone left out is in no list: found by name among those
         asked = [w for w in low[:-2]]
@@ -1296,7 +1322,7 @@ def _cmd_people(state: dict, arg: str) -> str | None:
     name = _shown(person["name"])
     if verb == "draft" and not rest:
         if not person["mail"]:
-            core.term.console.print(f"  [dim yellow]No address is on record for {name}. /people {person['number']} email and the address keeps one.[/dim yellow]")
+            core.term.console.print(f"  [dim yellow]No address is on record for {name}. /people {_shown(_person_handle(person))} email and the address keeps one.[/dim yellow]")
             return None
         who = person["mail"] if person["box"] else f"{person['name']} <{person['mail']}>".replace('"', "'")      # a mailbox's name is free text; a person's is name words only
         return (f"Draft an email to this person, and ask me first what it should say if I have not told you. The name and address were read from "
@@ -1312,6 +1338,11 @@ def _cmd_people(state: dict, arg: str) -> str | None:
         if header == "Email" and rest and not agent.people._MAIL_RE.fullmatch(rest):
             core.term.console.print(f"  [dim yellow]'{_shown(rest)}' does not read as an email address.[/dim yellow]")
             return None
+        if header == "Email" and rest and person["mail"] and rest.lower() != person["mail"]:      # the address is how their emails are known to be theirs
+            core.term.console.print(f"  [dim yellow]{name} is on the saved emails as {_shown(person['mail'])}. Their address comes from those emails, so it is not changed here.[/dim yellow]")
+            return None
+        if header == "Reports to" and rest.lower().startswith("to "):       # "/people 3 reports to Nora Vance"
+            rest = rest[3:].strip()
         said = agent.people.set_field(person, header, rest)
         done = f"{name}: {header.lower()} is now {_shown(rest)}" if rest else f"{name}: {header.lower()} is left to what Eustace finds"
     else:
