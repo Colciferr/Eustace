@@ -511,7 +511,7 @@ class GanttTests(Base):
         with sandbox(approval=approval):
             said = toolset.office.update_excel("Alpha_Gantt.xlsx", chart=SCHEDULE)
             self.assertIn("chart added: data in A1:D5, chart at F1", said)
-            self.assertIn("| Site survey | 2026-09-14 | 9.0 | 2026-09-22 |", approval.calls[0][1])   # what is approved is what is written
+            self.assertIn("| Site survey | 2026-09-14 | 9 | 2026-09-22 |", approval.calls[0][1])   # what is approved is what is written
             ws = openpyxl.load_workbook("Alpha_Gantt.xlsx").active
             self.assertEqual([c.value for c in ws[1]], ["Step", "Start", "Days", "End"])
             self.assertEqual([c.value for c in ws[4]], ["Award", datetime.datetime(2026, 12, 9), "=D4-B4+1", datetime.datetime(2026, 12, 9)])
@@ -522,8 +522,8 @@ class GanttTests(Base):
             self.assertTrue(start.graphicalProperties.noFill)                                # the stretch before a step is not drawn
             self.assertEqual(days.graphicalProperties.solidFill.srgbClr, "338CED")
             first = (datetime.date(2026, 9, 14) - datetime.date(1899, 12, 30)).days
-            self.assertEqual((drawing.y_axis.scaling.min, drawing.y_axis.scaling.max), (first, first + 152))   # the line of days starts with the first step
-            self.assertEqual(drawing.y_axis.numFmt.formatCode, "d mmm")
+            self.assertEqual((drawing.y_axis.scaling.min, drawing.y_axis.scaling.max, drawing.y_axis.majorUnit), (first, first + 168, 28))   # from the first step's Monday, in whole four-week steps
+            self.assertEqual(drawing.y_axis.numFmt.formatCode, "d mmm yy")                   # the schedule runs into 2027
             self.assertEqual(drawing.x_axis.scaling.orientation, "maxMin")                   # the first step at the top
             self.assertIn("chart: step 3", toolset.office.update_excel("bad.xlsx", chart=dict(SCHEDULE, end=["2026-09-22", "2026-11-17", "2026-12-01", None])))
             self.assertFalse(os.path.exists("bad.xlsx"))
@@ -531,18 +531,18 @@ class GanttTests(Base):
     def test_on_a_slide_it_is_powerpoints_own_chart_and_reads_back_in_dates(self):
         from pptx import Presentation
         from pptx.enum.chart import XL_CHART_TYPE as XL
-        from pptx.enum.dml import MSO_FILL
+        from pptx.enum.dml import MSO_FILL, MSO_THEME_COLOR
         with sandbox(approval=RecordingApproval(default=True)):
             self.assertTrue(toolset.slides.write_pptx("deck.pptx", [{"title": "Schedule", "chart": SCHEDULE}]).startswith("Success"))
             drawing = next(s.chart for s in Presentation("deck.pptx").slides[0].shapes if s.has_chart)
             self.assertEqual(drawing.chart_type, XL.BAR_STACKED)
             start, days = drawing.plots[0].series
             self.assertEqual(start.format.fill.type, MSO_FILL.BACKGROUND)
-            self.assertEqual(str(days.format.fill.fore_color.rgb), "338CED")
+            self.assertEqual(days.format.fill.fore_color.theme_color, MSO_THEME_COLOR.ACCENT_1)   # the deck's own first color
             self.assertEqual(list(days.values), [9, 30, 1, 19])
             first = (datetime.date(2026, 9, 14) - datetime.date(1899, 12, 30)).days
-            self.assertEqual((drawing.value_axis.minimum_scale, drawing.value_axis.maximum_scale), (first, first + 152))
-            self.assertEqual(drawing.value_axis.tick_labels.number_format, "d mmm")
+            self.assertEqual((drawing.value_axis.minimum_scale, drawing.value_axis.maximum_scale, drawing.value_axis.major_unit), (first, first + 168, 28))
+            self.assertEqual(drawing.value_axis.tick_labels.number_format, "d mmm yy")
             self.assertFalse(drawing.has_legend)
             outline = toolset.files.read_file("deck.pptx")
             self.assertIn("     | Start | End\n    Site survey | 2026-09-14 | 2026-09-22\n", outline)
@@ -809,7 +809,7 @@ class ExcelTests(Base):
             said = toolset.office.update_excel("costs.xlsx", append_rows=[["Quote PRC-2026-0417"]], chart=dict(QUOTE, type="pie"))
             self.assertIn("chart added: data in A3:B7, chart at D3", said)
             self.assertIn('Chart to add: share, "Quote by line item"', approval.calls[0][1])
-            self.assertIn("| Cable | 21400.0 |", approval.calls[0][1])  # what is approved is what is written
+            self.assertIn("| Cable | 21400 |", approval.calls[0][1])  # what is approved is what is written
             ws = openpyxl.load_workbook("costs.xlsx").active
             self.assertEqual([[c.value for c in row] for row in ws.iter_rows(min_row=3)],
                              [[None, "Quote by line item"], ["Cable", 21400], ["Labor", 17250], ["Testing", 4600], ["Travel", 2300]])
@@ -882,7 +882,7 @@ class PowerPointTests(Base):
             self.assertLessEqual(body.top + body.height, pie.top)           # the text above, the chart under it
             self.assertLessEqual(pie.top + pie.height, deck.slide_height)
             outline = toolset.files.read_file("deck.pptx")
-            self.assertIn("(chart):\n     | Quote by line item\n    Cable | 21,400\n    Labor | 17,250", outline)
+            self.assertIn("(chart):\n    bar chart\n     | Quote by line item\n    Cable | 21,400\n    Labor | 17,250", outline)
             self.assertIn("     | 2025 | 2026\n    Jan | 30 | 35", outline)
             self.assertIn("Cable | 21,400", approval.calls[0][2])      # and the numbers are in what the user approves
             self.assertTrue(toolset.slides.edit_pptx("deck.pptx", [{"op": "add_slide", "title": "Added", "chart": ORDERS}]).startswith("Success"))

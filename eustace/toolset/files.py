@@ -82,18 +82,38 @@ def _office_chart(raw, where: str) -> tuple[dict | None, str | None]:
     return (spec, None) if spec else (None, problem.replace("Error: ", f"Error: {where}: ", 1))
 
 
+def _scatter_paired(spec: dict) -> bool:
+    """True when a scatter series has two points at one x: its points then cannot share one x column with the rest."""
+    return any(len({x for x, _ in s["values"]}) < len(s["values"]) for s in spec["series"])
+
+
+def _ends_labeled(spec: dict) -> bool:
+    """True for a line given two labels for more than two values: they name its first and its last point."""
+    return spec["type"] == "line" and len(spec["labels"]) == 2 and max(len(s["values"]) for s in spec["series"]) > 2
+
+
 def _chart_table(spec: dict) -> list[list]:
     """The chart's numbers as the rows of a sheet: a header row, then one row a label (or a point's x) with a
-    column for each series."""
+    column for each series. A scatter chart with two points at one x has an x and a y column for each series."""
     series = spec["series"]
     if spec["type"] == "gantt":   # the bar of a step is its days, laid after its start
         return [["Step", "Start", "Days", "End"]] + [list(row) for row in zip(spec["labels"], spec["start"], series[0]["values"], spec["end"])]
+    if spec["type"] == "scatter" and _scatter_paired(spec):   # one x column would keep only the last point at each x
+        count = max(len(s["values"]) for s in series)
+        return [[cell for s in series for cell in (f"{s['name']} x" if s["name"] else "x", s["name"] or "y")]] + \
+               [[cell for s in series for cell in (s["values"][i] if i < len(s["values"]) else (None, None))] for i in range(count)]
     if spec["type"] == "scatter":
         xs = sorted({x for s in series for x, _ in s["values"]})
         ys = [dict(s["values"]) for s in series]
         return [["x"] + [s["name"] or "y" for s in series]] + [[x] + [y.get(x) for y in ys] for x in xs]
     count = max(len(s["values"]) for s in series)
     labels = spec["labels"] if len(spec["labels"]) == count else [str(n + 1) for n in range(count)]
+    if _ends_labeled(spec):   # the points between the first and the last have no label, not a number that was never given
+        labels = [spec["labels"][0]] + [""] * (count - 2) + [spec["labels"][1]]
+    if spec["type"] == "share":   # as the window draws it: a part with no number is left out, the smallest are added up
+        parts = toolset.charts._chart_fold_parts([(label, v) for label, v in zip(labels, series[0]["values"]) if v is not None])[0]
+        if parts:
+            return [["", series[0]["name"] or spec["title"] or "Value"]] + [list(part) for part in parts]
     return [[""] + [s["name"] or spec["title"] or "Value" for s in series]] + \
            [[labels[i]] + [s["values"][i] if i < len(s["values"]) else None for s in series] for i in range(count)]
 
@@ -107,33 +127,73 @@ def _excel_day(iso: str) -> int:
     return (datetime.date.fromisoformat(iso) - datetime.date(1899, 12, 30)).days
 
 
-def _chart_number_format(unit: str) -> str:
-    return {"$": '"$"#,##0', "€": '"€"#,##0', "£": '"£"#,##0', "¥": '"¥"#,##0', "%": '0"%"'}.get(unit, "General")
+def _gantt_axis(spec: dict) -> tuple[int, int, int, str]:
+    """A gantt chart's line of days: (its first day, its last, the days between two marks, the format of a date).
+    The marks fall on days, weeks, four weeks, quarters or years by how long the schedule is, and from a week up they
+    start on a Monday. The year is said when the schedule runs into another year."""
+    first, final = _excel_day(min(spec["start"])), _excel_day(max(spec["end"])) + 1
+    span = final - first
+    step = 1 if span <= 14 else 7 if span <= 98 else 28 if span <= 400 else 91 if span <= 1460 else 364
+    if step > 1:
+        first -= datetime.date.fromisoformat(min(spec["start"])).weekday()
+    years = min(spec["start"])[:4] != max(spec["end"])[:4]
+    return first, first + -(-(final - first) // step) * step, step, _GANTT_DAY_FORMAT if not years else "mmm yy" if step >= 91 else "d mmm yy"
+
+
+def _chart_numbers(spec: dict) -> list:
+    """The numbers a chart shows with its unit: a scatter point's y, every other kind's values."""
+    return [v[1] if spec["type"] == "scatter" else v for s in spec["series"] for v in s["values"]]
+
+
+def _chart_number_format(unit: str, values=()) -> str:
+    """The number format of a chart's numbers: thousands apart, as many decimals (two at most) as the numbers have,
+    a currency sign in front and any other unit behind."""
+    numbers = [v for v in values if isinstance(v, (int, float)) and not isinstance(v, bool)]
+    places = max((len(f"{abs(v):.2f}".rstrip("0").split(".")[1]) for v in numbers), default=0)
+    number = "#,##0" + ("." + "0" * places if places else "")
+    if not unit:
+        return number
+    # The unit is the model's text. In a number format a quote ends a quoted run, so a quote or a backslash is written
+    # outside the quotes behind a backslash, where it stands for itself.
+    said = "".join("\\" + ch if ch in '"\\' else f'"{ch}"' for ch in (unit if unit in ("$", "€", "£", "¥", "%") else " " + unit))
+    said = re.sub(r'(?<!\\)""', "", said)   # "h""r""s" is "hrs"
+    return said + number if unit in ("$", "€", "£", "¥") else number + said
 
 
 _XL_CHART_ROWS = 18   # the rows a chart 8.5 cm tall covers at Excel's usual row height
+_XL_ROW_EMU = 190500  # the height of a row at Excel's usual row height, in the unit a chart's size is kept in
 
 
 def _xl_add_chart(openpyxl, ws, spec: dict) -> str:
     """Writes the chart's numbers under whatever the sheet holds and puts one of Excel's own charts beside them.
     Returns where, for the tool's answer."""
     from openpyxl.chart import BarChart, LineChart, PieChart, Reference, ScatterChart, Series
+    from openpyxl.chart.label import DataLabelList
+    from openpyxl.chart.series import DataPoint
+    from openpyxl.chart.shapes import GraphicalProperties
     table = _chart_table(spec)
     top = ws.max_row + 2 if any(c.value is not None for row in ws.iter_rows() for c in row) else 1
-    for earlier in ws._charts:   # clear of the charts already on the sheet, each about _XL_CHART_ROWS rows tall
+    for earlier in ws._charts:   # clear of the charts already on the sheet, each as tall as it really is
         start = getattr(getattr(earlier.anchor, "_from", None), "row", None)
         if isinstance(start, int):
-            top = max(top, start + 1 + _XL_CHART_ROWS + 1)
+            to, ext = getattr(earlier.anchor, "to", None), getattr(earlier.anchor, "ext", None)
+            rows_tall = to.row - start + 1 if to is not None else -(-int(ext.height) // _XL_ROW_EMU) + 1 if ext is not None else _XL_CHART_ROWS
+            top = max(top, start + 1 + rows_tall + 1)
+    kind, series = spec["type"], spec["series"]
+    paired = kind == "scatter" and _scatter_paired(spec)
+    number_format = _chart_number_format(spec["unit"], _chart_numbers(spec))
     for r, row in enumerate(table):
         for c, value in enumerate(row):
             cell = ws.cell(row=top + r, column=c + 1)
-            if r and spec["type"] == "gantt" and c:   # real dates and a formula, so the bar follows a date the user changes
+            if r and kind == "gantt" and c:   # real dates and a formula, so the bar follows a date the user changes
                 cell.value, cell.number_format = (f"=D{top + r}-B{top + r}+1", "0") if c == 2 else (datetime.date.fromisoformat(value), "d mmm yyyy")
                 continue
             toolset.tracker._xl_set(cell, value)   # a label is text, also when it starts with "="
-            if r and c:
-                cell.number_format = _chart_number_format(spec["unit"])
-    last, columns, kind = top + len(table) - 1, len(table[0]), spec["type"]
+            if r and (c % 2 if paired else c):     # the unit belongs to the y of a point, not to its x
+                cell.number_format = number_format
+    last, columns = top + len(table) - 1, len(table[0])
+    colors = [color.lstrip("#").upper() for color in toolset.charts.CHART_COLORS]   # the window's colors, in the window's order
+    ws.column_dimensions["A"].width = max(ws.column_dimensions["A"].width or 0, min(max(len(str(row[0])) for row in table) + 2, 40))
     if kind == "gantt":
         # Excel has no Gantt chart. The usual way to one: bars stacked from two columns, the first (each step's
         # start) drawn with no fill, so the second (its days) begins where the step does.
@@ -144,35 +204,64 @@ def _xl_add_chart(openpyxl, ws, spec: dict) -> str:
         drawing.set_categories(Reference(ws, min_col=1, min_row=top + 1, max_row=last))
         drawing.series[0].graphicalProperties.noFill = drawing.series[0].graphicalProperties.line.noFill = True
         drawing.series[1].graphicalProperties.solidFill = _GANTT_BAR_COLOR
-        for column, least in (("A", min(max(len(label) for label in spec["labels"]) + 2, 40)), ("B", 13), ("D", 13)):   # a date in a narrow column shows as ###
+        drawing.series[1].graphicalProperties.line.noFill = True
+        for column, least in (("B", 13), ("D", 13)):   # a date in a narrow column shows as ###
             ws.column_dimensions[column].width = max(ws.column_dimensions[column].width or 0, least)
-        drawing.y_axis.scaling.min, drawing.y_axis.scaling.max = _excel_day(min(spec["start"])), _excel_day(max(spec["end"])) + 1
-        drawing.y_axis.number_format, drawing.legend = _GANTT_DAY_FORMAT, None
-        drawing.height = min(max(8.5, 0.7 * (len(table) - 1) + 3), 20)
+        drawing.y_axis.scaling.min, drawing.y_axis.scaling.max, drawing.y_axis.majorUnit, drawing.y_axis.number_format = _gantt_axis(spec)
+        drawing.y_axis.crosses = "max"   # the dates under the bars, as the window draws them
     elif kind == "scatter":
         drawing = ScatterChart()
-        drawing.style = 13
-        xs = Reference(ws, min_col=1, min_row=top + 1, max_row=last)
-        for c in range(2, columns + 1):
-            one = Series(Reference(ws, min_col=c, min_row=top, max_row=last), xs, title_from_data=True)
-            one.marker.symbol, one.graphicalProperties.line.noFill = "circle", True
+        for n, s in enumerate(series):
+            x_col, y_col, end = (2 * n + 1, 2 * n + 2, top + len(s["values"])) if paired else (1, n + 2, last)
+            one = Series(Reference(ws, min_col=y_col, min_row=top, max_row=end), Reference(ws, min_col=x_col, min_row=top + 1, max_row=end), title_from_data=True)
+            one.marker.symbol, one.marker.size, one.graphicalProperties.line.noFill = "circle", 7, True
+            one.marker.graphicalProperties = GraphicalProperties(solidFill=colors[n % len(colors)])
+            one.marker.graphicalProperties.line.solidFill = colors[n % len(colors)]
             drawing.series.append(one)
     else:
         drawing = PieChart() if kind == "share" else LineChart() if kind in ("line", "spark") else BarChart()
         if isinstance(drawing, BarChart):
-            drawing.type = "col" if kind == "column" else "bar"
+            drawing.type, drawing.gapWidth = "col" if kind == "column" else "bar", 60
             if kind == "stacked":
                 drawing.grouping, drawing.overlap = "stacked", 100
             if drawing.type == "bar":
                 drawing.x_axis.scaling.orientation = "maxMin"   # the first label at the top, as in the sheet
+                drawing.y_axis.crosses = "max"                  # which would put the numbers over the bars: they go under them
         drawing.add_data(Reference(ws, min_col=2, max_col=2 if kind == "share" else columns, min_row=top, max_row=last), titles_from_data=True)
         drawing.set_categories(Reference(ws, min_col=1, min_row=top + 1, max_row=last))
+        for n, one in enumerate(drawing.series):
+            color = colors[n % len(colors)]
+            if kind in ("line", "spark"):
+                # A point with a gap on both sides, or a line of one point, is drawn by its marker alone.
+                one.smooth, one.graphicalProperties.line.solidFill, one.graphicalProperties.line.width = False, color, 28575
+                one.marker.symbol, one.marker.size = ("circle" if len(table) - 1 <= 31 else "none"), 6
+                one.marker.graphicalProperties = GraphicalProperties(solidFill=color)
+                one.marker.graphicalProperties.line.solidFill = color
+            elif kind != "share":
+                one.graphicalProperties.solidFill, one.graphicalProperties.line.noFill = color, True
+        if kind == "share":
+            for n in range(len(table) - 1):
+                part = DataPoint(idx=n, spPr=GraphicalProperties(solidFill=colors[n % len(colors)]))
+                part.graphicalProperties.line.solidFill = "FFFFFF"
+                drawing.series[0].dPt.append(part)
+            drawing.dataLabels = DataLabelList(numFmt="0%", showPercent=True, showVal=False, showCatName=False, showSerName=False, showLegendKey=False, showLeaderLines=False)
+        if _ends_labeled(spec):
+            drawing.x_axis.tickLblSkip = 1   # every label is asked for, so the last one is not skipped; the ones between are empty
     if kind != "share":
         drawing.x_axis.delete = drawing.y_axis.delete = False   # the library leaves the axes out otherwise
-    if columns == 2 and kind != "share":
+        drawing.x_axis.tickLblPos = "low"                       # the labels at the edge, not across the bars below zero
+        if kind == "scatter":
+            drawing.y_axis.tickLblPos = "low"
+    if kind == "gantt" or (len(series) == 1 and kind != "share"):
         drawing.legend = None
+    else:
+        drawing.legend.position = "b"
     drawing.title = spec["title"] or None
-    drawing.width, drawing.height = (24, drawing.height) if kind == "gantt" else (16, 8.5)
+    if drawing.title is not None:
+        drawing.title.overlay = False   # the title over the plot, not on it
+    rows = len(table) - 1
+    tall = min(max(8.5, 0.7 * rows * (len(series) if kind == "bar" else 1) ** 0.5 + 3), 24) if kind in ("bar", "stacked", "gantt") else 8.5
+    drawing.width, drawing.height = 24 if kind == "gantt" else 16, tall
     anchor = f"{openpyxl.utils.get_column_letter(columns + 2)}{top}"
     ws.add_chart(drawing, anchor)
     return f"data in A{top}:{openpyxl.utils.get_column_letter(columns)}{last}, chart at {anchor}"
@@ -180,23 +269,26 @@ def _xl_add_chart(openpyxl, ws, spec: dict) -> str:
 
 def _pptx_add_chart(slide, spec: dict, left: int, top: int, width: int, height: int, titled: bool) -> None:
     """Puts one of PowerPoint's own charts on the slide. titled: the slide's title already says what it shows."""
-    data_module, XL, LEGEND = _need("pptx.chart.data", toolset.slides.PPTX_FEATURE), _need("pptx.enum.chart", toolset.slides.PPTX_FEATURE).XL_CHART_TYPE, \
-        _need("pptx.enum.chart", toolset.slides.PPTX_FEATURE).XL_LEGEND_POSITION
+    data_module, enum = _need("pptx.chart.data", toolset.slides.PPTX_FEATURE), _need("pptx.enum.chart", toolset.slides.PPTX_FEATURE)
+    THEME = _need("pptx.enum.dml", toolset.slides.PPTX_FEATURE).MSO_THEME_COLOR
+    from xml.sax.saxutils import escape   # the library writes a number format into the chart's XML as it is given
+    XL, LEGEND = enum.XL_CHART_TYPE, enum.XL_LEGEND_POSITION
     kind, series = spec["type"], spec["series"]
+    number_format = escape(_chart_number_format(spec["unit"], _chart_numbers(spec)))
+    table = _chart_table(spec)
     if kind == "gantt":   # as in a workbook (_xl_add_chart): each step's days stacked on its start, which is not drawn
         data = data_module.CategoryChartData(number_format=_GANTT_DAY_FORMAT)
         data.categories = spec["labels"]
         data.add_series("Start", [_excel_day(day) for day in spec["start"]])
         data.add_series("Days", series[0]["values"], number_format="General")
     elif kind == "scatter":
-        data = data_module.XyChartData()
+        data = data_module.XyChartData(number_format=number_format)
         for s in series:
             points = data.add_series(s["name"] or "y")
             for x, y in s["values"]:
                 points.add_data_point(x, y)
     else:
-        table = _chart_table(spec)
-        data = data_module.CategoryChartData(number_format=_chart_number_format(spec["unit"]))
+        data = data_module.CategoryChartData(number_format=number_format)
         data.categories = [row[0] for row in table[1:]]
         for c in range(1, 2 if kind == "share" else len(table[0])):
             data.add_series(table[0][c], [row[c] for row in table[1:]])
@@ -212,20 +304,41 @@ def _pptx_add_chart(slide, spec: dict, left: int, top: int, width: int, height: 
         plot.overlap, plot.gap_width = 100, 60
         plot.series[0].format.fill.background()
         plot.series[1].format.fill.solid()
-        plot.series[1].format.fill.fore_color.rgb = _need("pptx.dml.color", toolset.slides.PPTX_FEATURE).RGBColor.from_string(_GANTT_BAR_COLOR)
-        days.minimum_scale, days.maximum_scale = _excel_day(min(spec["start"])), _excel_day(max(spec["end"])) + 1
-        days.tick_labels.number_format, days.tick_labels.number_format_is_linked = _GANTT_DAY_FORMAT, False
-        drawing.category_axis.reverse_order = True
+        plot.series[1].format.fill.fore_color.theme_color = THEME.ACCENT_1   # the deck's own first color, as its other charts use
+        days.minimum_scale, days.maximum_scale, days.major_unit, days.tick_labels.number_format = _gantt_axis(spec)
+        days.tick_labels.number_format_is_linked = False
     if drawing.has_legend:
         drawing.legend.position, drawing.legend.include_in_layout = LEGEND.BOTTOM, False
     if kind == "share":
         drawing.plots[0].has_data_labels = True
         labels = drawing.plots[0].data_labels
         labels.show_percentage, labels.show_value, labels.number_format, labels.number_format_is_linked = True, False, "0%", False
-    elif kind in ("bar", "stacked"):
-        drawing.category_axis.reverse_order = True   # the first label at the top
+    elif kind in ("bar", "stacked", "gantt"):
+        drawing.category_axis.reverse_order = True                    # the first label at the top
+        # Which would put the numbers over the bars. They go under them: the value axis crosses at the last label.
+        # (The library's own `crosses` sets it on the other axis, so it is set on the axis itself.)
+        drawing.value_axis._element._remove_crosses()
+        drawing.value_axis._element._add_crosses(val=enum.XL_AXIS_CROSSES.MAXIMUM)
         if kind == "bar" and len(series) == 1:
             drawing.plots[0].has_data_labels = True
+        if len(table) - 1 > 8:   # a long list: smaller letters, so every row keeps its label
+            rows = len(table) - 1
+            drawing.font.size = _need("pptx.util", toolset.slides.PPTX_FEATURE).Pt(14 if rows <= 14 else 11 if rows <= 22 else 9)
+    if kind == "scatter":
+        for axis in (drawing.category_axis, drawing.value_axis):
+            axis.tick_label_position = enum.XL_TICK_LABEL_POSITION.LOW
+        accents = (THEME.ACCENT_1, THEME.ACCENT_2, THEME.ACCENT_3, THEME.ACCENT_4, THEME.ACCENT_5, THEME.ACCENT_6)
+        for n, one in enumerate(drawing.plots[0].series):   # a filled circle for every series, in the deck's colors
+            one.marker.style, one.marker.size = enum.XL_MARKER_STYLE.CIRCLE, 9
+            one.marker.format.fill.solid()
+            one.marker.format.fill.fore_color.theme_color = accents[n % len(accents)]
+    elif kind != "share":
+        drawing.category_axis.tick_label_position = enum.XL_TICK_LABEL_POSITION.LOW   # the labels at the edge, not across the bars below zero
+    if _ends_labeled(spec):
+        # Every label is asked for, so PowerPoint does not skip the last one; the ones between are empty.
+        offset = drawing.category_axis._element.find("{http://schemas.openxmlformats.org/drawingml/2006/chart}lblOffset")
+        if offset is not None:
+            offset.addnext(_need("pptx.oxml", toolset.slides.PPTX_FEATURE).parse_xml('<c:tickLblSkip xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" val="1"/>'))
 
 
 class ToolUnavailable(Exception):

@@ -99,19 +99,43 @@ def _pptx_text_lines(text_frame) -> list[str]:
             for p in text_frame.paragraphs if p.text.strip()]
 
 
-def _pptx_chart_lines(drawing) -> list[str]:
-    """A chart on a slide as text: its title, then its numbers, one row a category (or one a series, when the
-    chart keeps no categories)."""
+_PPTX_CHART_KINDS = (("BAR_STACKED", "stacked bar"), ("COLUMN_STACKED", "stacked column"), ("BAR", "bar"), ("COLUMN", "column"), ("LINE", "line"),
+                     ("PIE", "pie"), ("DOUGHNUT", "donut"), ("XY_SCATTER", "scatter"), ("AREA", "area"), ("BUBBLE", "bubble"), ("RADAR", "radar"))
+
+
+def _pptx_chart_kind(drawing) -> str:
+    """What kind of chart it is, in a word or two, or "" when the library cannot say."""
     try:
-        lines = [drawing.chart_title.text_frame.text.strip()] if drawing.has_title and drawing.chart_title.has_text_frame else []
+        name = drawing.chart_type.name
+    except Exception:
+        return ""
+    return next((word for start, word in _PPTX_CHART_KINDS if name.startswith(start)), name.lower().replace("_", " "))
+
+
+def _pptx_chart_lines(drawing) -> list[str]:
+    """A chart on a slide as text: its kind and title, then its numbers, one row a category (or one a series, when
+    the chart keeps no categories; a scatter chart's series is said as its points)."""
+    try:
+        title = drawing.chart_title.text_frame.text.strip() if drawing.has_title and drawing.chart_title.has_text_frame else ""
         series = [s for plot in drawing.plots for s in plot.series]
-        labels = [str(c) for c in drawing.plots[0].categories] if len(drawing.plots) else []
+        # A label left empty (a line's points between its first and last) is read by the library as the word "None".
+        labels = ["" if getattr(getattr(c, "_pt", None), "v", None) is not None and c._pt.v.text is None else str(c)
+                  for c in drawing.plots[0].categories] if len(drawing.plots) else []
         show = lambda v: "" if v is None else toolset.charts._chart_num(v) if isinstance(v, (int, float)) else str(v)
-        if labels and [s.name for s in series] == ["Start", "Days"] and all(len(s.values) == len(labels) for s in series):
+        kind = _pptx_chart_kind(drawing)
+        gantt = bool(labels) and [s.name for s in series] == ["Start", "Days"] and all(len(s.values) == len(labels) for s in series)
+        kind = "gantt" if gantt else kind
+        lines = [f"{kind} chart: {title}" if kind and title else f"{kind} chart" if kind else title] if kind or title else []
+        if gantt:
             # a gantt chart as Eustace writes one (_pptx_add_chart): said in dates, the way it was asked for
             day = lambda number: (datetime.date(1899, 12, 30) + datetime.timedelta(days=int(number))).isoformat()
             lines.append(" | Start | End")
             lines += [f"{label} | {day(series[0].values[i])} | {day(series[0].values[i] + series[1].values[i] - 1)}" for i, label in enumerate(labels[:200])]
+        elif kind == "scatter":
+            for s in series:   # the library gives a point's y; its x is read from the chart itself
+                at = lambda tag, s=s: {int(pt.get("idx")): float(pt.xpath("c:v")[0].text) for pt in s._element.xpath(f"c:{tag}//c:pt[c:v]")}
+                xs, ys = at("xVal"), at("yVal")
+                lines.append(f"{s.name}: " + ", ".join(f"({show(xs[i])}, {show(ys[i])})" for i in sorted(set(xs) & set(ys))[:200]))
         elif labels and all(len(s.values) == len(labels) for s in series):
             lines.append(" | ".join([""] + [s.name for s in series]))
             lines += [" | ".join([label] + [show(s.values[i]) for s in series]) for i, label in enumerate(labels[:200])]
@@ -288,7 +312,13 @@ def _pptx_add_slide(prs, spec: dict, where: str, image: str | None = None):
         scale = min(img_w / pic.width, h / pic.height)
         pic.width, pic.height = int(pic.width * scale), int(pic.height * scale)
         pic.left, pic.top = img_left + (img_w - pic.width) // 2, top + (h - pic.height) // 2
-    text_h = int(h * 0.45) if (bullets and table) else int(h * 0.3) if (bullets and drawn) else h
+    # Text over a chart gets the height its bullets need, up to three of them. More than that goes beside the chart,
+    # as text goes beside a picture (a slide with a picture too has no room for that, and keeps the text on top).
+    beside = bool(drawn and len(bullets) > 3 and not image)
+    text_h = int(h * 0.45) if (bullets and table) else int(h * min(0.14 * len(bullets) + 0.04, 0.46)) if (bullets and drawn and not beside) else h
+    c_left, c_w = (left + int(w * 0.45), int(w * 0.55)) if beside else (left, w)
+    if beside:
+        w = int(w * 0.42)
     if bullets:
         if body is None:
             body = slide.shapes.add_textbox(left, top, w, text_h)
@@ -306,8 +336,14 @@ def _pptx_add_slide(prs, spec: dict, where: str, image: str | None = None):
             for c in range(cols):
                 frame.table.cell(r, c).text = str(row[c]) if c < len(row) else ""
     if drawn:
-        c_top = top + text_h if bullets else top
-        toolset.files._pptx_add_chart(slide, drawn, left, c_top, w, top + h - c_top, bool(title))
+        c_top = top + text_h if bullets and not beside else top
+        if not title and slide.shapes.title is not None:   # no title was asked for: its empty box goes, and a chart alone starts where it stood
+            holder = slide.shapes.title
+            if not bullets and holder.top is not None and holder.top < c_top:
+                c_top = holder.top
+            holder._element.getparent().remove(holder._element)
+        # The chart says its own title unless the slide's title says the same.
+        toolset.files._pptx_add_chart(slide, drawn, c_left, c_top, c_w, top + h - c_top, not drawn["title"] or drawn["title"].lower() == title.lower())
     for leftover in text_holders:
         leftover._element.getparent().remove(leftover._element)
 

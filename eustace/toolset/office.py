@@ -400,7 +400,11 @@ def update_excel(
                 preview.append(f"  ... (+{len(cell_items) - 25} more cells)")
         if drawn:
             preview.append(f"\nChart to add: {drawn['type']}, \"{drawn['title']}\", with its numbers under the sheet's rows:")
-            preview += ["  | " + " | ".join("" if c is None else str(c) for c in row) + " |" for row in toolset.files._chart_table(drawn)[:15]]
+            rows = toolset.files._chart_table(drawn)
+            plain = lambda c: "" if c is None else str(int(c)) if isinstance(c, float) and c.is_integer() else str(c)   # 9, not 9.0: as the sheet shows it
+            preview += ["  | " + " | ".join(plain(c) for c in row) + " |" for row in rows[:15]]
+            if len(rows) > 15:
+                preview.append(f"  ... (+{len(rows) - 15} more rows)")
 
         err = security.paths._approve_and_recheck(
             target, f"Update Excel workbook: {target}",
@@ -457,6 +461,8 @@ def update_excel(
         return (
             f"Success: Workbook '{target}' (sheet '{ws.title}') updated "
             f"({rows_added} rows appended, {cells_changed} cells updated{'; chart added: ' + charted if charted else ''})."
+            + (" The chart's numbers are under the sheet's rows, so rows appended later go below them; sheet_name gives a chart a sheet of its own."
+               if charted and not charted.startswith("data in A1:") else "")
             + (f" {as_text} value{'s' if as_text != 1 else ''} starting with '=' {'were' if as_text != 1 else 'was'} stored as text, "
                "not as a formula. If the user asked for formulas, set those cells with cell_updates and name them in formulas."
                if as_text else "")
