@@ -402,7 +402,8 @@ PEOPLE_SHOWN = 400              # people on the People screen: the chart's own o
 def people_data() -> dict:
     """What the People screen draws (eustace/agent/people.py): everyone the projects involve, by organization and
     office and by project, and each person's card. Worked out on this PC from saved emails and trackers, with no
-    request made. Nothing is changed from here: each change is the typed command /people, sent by the page with
+    request made. "review" is what about a person is the user's to settle ("" when nothing is), and "other_office"
+    the office on record against the one shown. Nothing is changed from here: each change is the typed command /people, sent by the page with
     the person's address (their name when no address is on record) in place of a number."""
     clean = security.paths._visible_controls
     text = lambda value: clean(str(value or ""))
@@ -419,11 +420,12 @@ def people_data() -> dict:
     for p in shown:
         count = p["from"] + p["to"] + p["cc"]
         people.append({
-            "key": text(p["mail"] or p["name"]), "name": text(p["name"]), "title": text(p["title"]), "office": text(p["office"]), "org": text(p["org"]),
-            "office_from": text(p["office_from"]), "mail": text(p["mail"]), "phone": text(p["phone"]), "notes": text(p["notes"]),
+            "key": text(p["mail"] or p["name"]), "name": text(p["name"]), "style": text(p["style"]), "title": text(p["title"]), "office": text(p["office"]), "org": text(p["org"]),
+            "mail": text(p["mail"]), "phone": text(p["phone"]), "notes": text(p["notes"]),
             "box": bool(p["box"]), "me": bool(p["me"]), "confirmed": bool(p["confirmed"]), "review": text(p["check"]), "depth": int(p.get("depth") or 0),
+            "other_office": text(p["conflict"]["other"]) if p["conflict"] else "", "placed": p["inside"] is not None,
             "reports": text(p["reports_name"]), "reports_sure": bool(p["reports_sure"]), "emails": count, "mostly_cc": p["cc"] > p["from"] + p["to"],
-            "last": text(p["last"]), "sources": [text(x) for x in p["sources"]],
+            "last": text(p["last"]),
             "projects": [{"number": number, "name": text(name), "role": text(p["roles_in"].get(number, ""))} for number, name in sorted(p["projects"].items())],
             "waiting": [action(a) for a in p["waiting"][:12]], "yours": [action(a) for a in p["yours"][:12]], "waiting_count": len(p["waiting"]), "yours_count": len(p["yours"]),
             "away": [{"from": text(a["from"]), "to": text(a["to"]), "why": text(a["why"]), "title": text(a["title"]), "project": text(a["project"])} for a in p["away"][:6]],
@@ -1827,7 +1829,7 @@ body.people #homein{width:min(1500px,calc(100% - 36px))}
 .porg>.pbox .pcards{grid-template-columns:repeat(auto-fill,minmax(230px,1fr))}
 .pcard{display:block;width:100%;text-align:left;background:var(--raised);border:1px solid var(--line);border-radius:8px;padding:7px 10px;min-width:0}
 .pcard:hover{border-color:var(--dim)}
-.pcard.guess{border-style:dashed;border-color:var(--yellow)}
+.pcard.rev{border-style:dashed;border-color:var(--yellow)}
 .pcard.me{border-color:var(--blue)}
 .pcard.on{outline:2px solid var(--blue);outline-offset:1px}
 .pcard.pdeep{width:calc(100% - 16px);margin-left:16px}
@@ -1838,13 +1840,13 @@ body.people #homein{width:min(1500px,calc(100% - 36px))}
 .pbadge.wait{border-color:var(--red);color:var(--red)}
 .pbadge.rev{border-color:var(--yellow);color:var(--yellow);border-style:dashed}
 .ptitle,.pmore{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.ptitle.none,.pmore,.pvalue.none{color:var(--dim)}
+.pmore{color:var(--dim)}
 .pmore{font-size:.88em}
 .pside{position:sticky;top:0;max-height:calc(100vh - 230px);overflow-y:auto;border:1px solid var(--line);border-radius:12px;background:var(--panel);padding:14px;min-width:0;overflow-wrap:anywhere}
 .pside h2{margin:0 0 2px;font-size:1.2em;color:var(--strong)}
 .pside h4{margin:14px 0 6px;font-size:.78em;letter-spacing:.07em;text-transform:uppercase;color:var(--dim)}
 .pnote{border:1px dashed var(--yellow);border-radius:10px;padding:8px 10px;margin-bottom:12px}
-.pnote button{margin-left:6px}
+.pdo{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
 .pfield{display:grid;grid-template-columns:104px minmax(0,1fr);gap:8px;align-items:baseline;padding:3px 0}
 .pform input{font:inherit;color:inherit;background:var(--ground);border:1px solid var(--line);border-radius:6px;padding:3px 8px;min-width:0;width:100%}
 .pitem .code{color:var(--dim);font-size:13px;margin-left:8px}
@@ -2873,19 +2875,20 @@ const FIELD = {name: "Name", title: "Title", office: "Office", organization: "Or
 function plural(n, word) { return n + " " + word + (n === 1 ? "" : "s"); }
 function personSeen(p) {
   const q = PP.query.trim().toLowerCase();
-  return !q || [p.name, p.title, p.office, p.org, p.mail].some(v => v.toLowerCase().includes(q));
+  return !q || [called(p), p.title, p.office, p.org, p.mail].some(v => v.toLowerCase().includes(q));
 }
+function called(p) { return (p.style ? p.style + " " : "") + p.name; }   // with how they are addressed: "Dr. Ana Lee"
 function badge(cls, text) { return el("span", "pbadge " + cls, text); }
 function personCard(i) {
-  const p = PP.data.people[i], b = el("button", "pcard" + (p.review ? " guess" : "") + (p.me ? " me" : "") + (p.key === PP.key ? " on" : "") + (p.depth ? " pdeep" : ""));
+  const p = PP.data.people[i], b = el("button", "pcard" + (p.review ? " rev" : "") + (p.me ? " me" : "") + (p.key === PP.key ? " on" : "") + (p.depth ? " pdeep" : ""));
   b.dataset.person = i;
-  const top = el("div", "ptop"); top.appendChild(el("span", "pname", p.name));
+  const top = el("div", "ptop"); top.appendChild(el("span", "pname", called(p)));
   if (p.me) top.appendChild(badge("you", "You"));
   if (p.waiting_count) top.appendChild(badge("wait", p.waiting_count + " waiting"));
-  if (p.review) { const g = badge("rev", "guess"); g.title = "Placed here on limited evidence: " + p.review + ". Open to confirm or correct."; top.appendChild(g); }
+  if (p.review) { const g = badge("rev", "review"); g.title = p.review + ". Open to settle it."; top.appendChild(g); }
   b.appendChild(top);
-  b.appendChild(el("div", "ptitle" + (p.title ? "" : " none"), p.title || (p.box ? "Shared mailbox" : "No title yet")));
-  b.appendChild(el("div", "pmore", p.emails ? plural(p.emails, "email") + (p.mostly_cc ? ", usually copied" : "") + (p.last ? "  \u00b7  last " + day(p.last).replace(/^Today$/, "today") : "") : "No saved email"));
+  if (p.title || p.box) b.appendChild(el("div", "ptitle", p.title || "Shared mailbox"));
+  if (p.emails) b.appendChild(el("div", "pmore", plural(p.emails, "email") + (p.mostly_cc ? ", usually copied" : "") + (p.last ? "  \u00b7  last " + day(p.last).replace(/^Today$/, "today") : "")));
   return b;
 }
 function personBox(title, small, list) {
@@ -2898,13 +2901,14 @@ function personBox(title, small, list) {
   const cards = el("div", "pcards"); for (const i of shown) cards.appendChild(personCard(i)); box.appendChild(cards);
   return box;
 }
-function fieldRow(p, field, value, note) {
+function fieldRow(p, field, value, note) {   // a detail nobody has on record is shown only where it can be typed in
+  if (!PP.edit && !value) return document.createDocumentFragment();
   const r = el("div", "pfield"); r.appendChild(el("span", "plabel", FIELD[field]));
   if (PP.edit) {
     const input = el("input"); input.type = "text"; input.autocomplete = "off"; input.maxLength = 200; input.value = value; input.dataset.field = field; input.dataset.was = value; input.setAttribute("aria-label", FIELD[field]);
     r.appendChild(input);
   } else {
-    const v = el("span", "pvalue" + (value ? "" : " none"), value || "Not known");
+    const v = el("span", "pvalue", value);
     if (note) v.appendChild(el("small", "", " " + note));
     r.appendChild(v);
   }
@@ -2924,15 +2928,19 @@ function personPanel() {
   const side = el("div", "pside"), d = PP.data, p = d.people.find(x => x.key === PP.key);
   if (!p) {
     const todo = d.people.filter(x => x.review);
-    side.appendChild(el("div", "pnote", todo.length ? plural(todo.length, "person").replace("persons", "people") + " marked \u201cguess\u201d. Open one to confirm or correct where they sit."
+    side.appendChild(el("div", "pnote", todo.length ? plural(todo.length, "person").replace("persons", "people") + " marked \u201creview\u201d. Open one to settle where they sit."
       : "Choose a person to see what is waiting on them, when they are away, and how to reach them."));
     return side;
   }
-  side.appendChild(el("h2", "", p.name));
-  side.appendChild(el("div", "sub", [p.title, p.office, p.org].filter(Boolean).join("  \u00b7  ") || "Not placed yet"));
-  if (p.review) {
-    const n = el("div", "pnote"); n.appendChild(el("b", "", "A guess: ")); n.appendChild(document.createTextNode(p.review + ". "));
-    const ok = el("button", "", "Confirm as shown"); ok.dataset.people = "confirm"; n.appendChild(ok); side.appendChild(n);
+  side.appendChild(el("h2", "", called(p)));
+  if (p.title || p.office || p.org) side.appendChild(el("div", "sub", [p.title, p.office, p.org].filter(Boolean).join("  \u00b7  ")));
+  if (p.review && !PP.edit) {   // what is theirs to settle, with the one step that settles it
+    const n = el("div", "pnote"), does = el("div", "pdo"); n.appendChild(document.createTextNode(p.review + "."));
+    if (p.other_office) {
+      const keep = el("button", "", "Keep " + p.office); keep.dataset.people = "confirm"; does.appendChild(keep);
+      const use = el("button", "", "Use " + p.other_office); use.dataset.people = "office " + p.other_office; does.appendChild(use);
+    } else { const set = el("button", "", p.placed ? "Add the office" : "Add the organization"); set.dataset.edit = "1"; does.appendChild(set); }
+    n.appendChild(does); side.appendChild(n);
   }
   // what is waiting on them and when they are away come first: that is what the screen is opened for
   if (!PP.edit) {
@@ -2946,9 +2954,7 @@ function personPanel() {
   const form = el("div", PP.edit ? "pform" : "");
   form.appendChild(el("h4", "", PP.edit ? "Edit " + p.name : "Contact"));
   if (!p.box) {
-    form.appendChild(fieldRow(p, "title", p.title));
-    form.appendChild(fieldRow(p, "office", p.office, p.office && p.office_from && p.office_from !== "you" ? "(from the " + p.office_from + ")" : ""));
-    form.appendChild(fieldRow(p, "organization", p.org));
+    if (PP.edit) for (const [field, value] of [["title", p.title], ["office", p.office], ["organization", p.org]]) form.appendChild(fieldRow(p, field, value));   // read, they are the line under the name
     form.appendChild(fieldRow(p, "reports", p.reports, p.reports && !p.reports_sure ? "(a guess from titles)" : ""));
   }
   form.appendChild(fieldRow(p, "email", p.mail));
@@ -2961,7 +2967,6 @@ function personPanel() {
     side.appendChild(el("div", "more", "Kept in " + d.file + ". A field left empty goes back to what Eustace finds."));
     return side;
   }
-  if (p.sources.length) { const r = el("div", "pfield"); r.appendChild(el("span", "plabel", "Sources")); r.appendChild(el("span", "pvalue", p.sources.join(", "))); side.appendChild(r); }
   if (p.projects.length && !p.me) { const r = el("div", "pfield"); r.appendChild(el("span", "plabel", "Projects")); r.appendChild(el("span", "pvalue", p.projects.map(x => x.name + " (" + x.role + ")").join("; "))); side.appendChild(r); }
   if (p.mail_list.length) {
     side.appendChild(el("h4", "", "Recent emails  \u00b7  " + p.emails + " saved"));
@@ -2991,15 +2996,15 @@ function drawPeople(d) {
     return;
   }
   const seg = el("span", "pseg");
-  for (const [view, label] of [["office", "By office"], ["project", "By project"], ["review", "Guesses" + (todo ? " " + todo : "")]]) { const b = el("button", PP.view === view ? "on" : "", label); b.dataset.view = view; seg.appendChild(b); }
+  for (const [view, label] of [["office", "By office"], ["project", "By project"], ["review", "Review" + (todo ? " " + todo : "")]]) { const b = el("button", PP.view === view ? "on" : "", label); b.dataset.view = view; seg.appendChild(b); }
   head.appendChild(seg);
   const find = el("input"); find.type = "search"; find.id = "pfind"; find.placeholder = "Find a person"; find.autocomplete = "off"; find.maxLength = 80; find.value = PP.query; find.setAttribute("aria-label", "Find a person"); head.appendChild(find);
   head.appendChild(el("span", "pcount", plural(d.people.length, "person").replace("persons", "people") + (d.me ? "  \u00b7  you are " + d.me : "")));
   root.appendChild(head);
   const sub = el("div", "sub", "From your saved emails and trackers. ");
   const how = el("span", "hint"), q = el("button", "", "?"); q.title = "How this works"; q.setAttribute("aria-label", "How this works"); how.appendChild(q);
-  how.appendChild(el("div", "", "Worked out on this PC from " + plural(d.mail, "saved email") + " and your trackers. Nothing is sent to the AI service for it. Names, titles, and offices come from signature blocks and tracker contacts. "
-    + "A dashed card marked \u201cguess\u201d was placed on limited evidence. What you correct is kept in " + d.file + "."
+  how.appendChild(el("div", "", "Worked out on this PC from " + plural(d.mail, "saved email") + " and your trackers. Nothing is sent to the AI service for it. Each person is put together from what the address book calls them, "
+    + "how they sign, how other people\u2019s emails speak of them, and what your trackers say. A card marked \u201creview\u201d has a detail for you to settle. What you correct is kept in " + d.file + "."
     + (d.unread ? " " + plural(d.unread, "saved email") + " could not be read." : "") + (d.more > 0 ? " " + d.more + " more people are not shown." : "")));
   sub.appendChild(how); root.appendChild(sub);
   if (d.problem) root.appendChild(el("div", "pnote", d.problem));
@@ -3007,7 +3012,10 @@ function drawPeople(d) {
   const wrap = el("div", "ppl"), main = el("div", "pmain");
   if (!d.people.length) main.appendChild(el("div", "empty", "No people found yet. They are read from the emails saved in your project folders and from the contacts in your trackers."));
   if (PP.view === "office") for (const g of d.orgs) {
-    const boxes = g.offices.map(o => personBox(g.inside === null ? "" : o.office, "", o.people)).filter(Boolean);
+    const boxes = g.offices.map(o => {
+      const b = personBox(g.inside === null ? "" : o.office, "", o.people);
+      if (b && g.inside === false && !o.office) b.removeChild(b.firstChild);   // an office is kept for the user's own organization: outside it, no heading says one is missing
+      return b; }).filter(Boolean);
     if (!boxes.length) continue;
     const org = el("div", "porg"), h = el("h3", "", orgName(g.org) || "Organization not known"); const n = g.offices.reduce((sum, o) => sum + o.people.length, 0);
     h.appendChild(el("small", "", (g.inside === true ? "Your organization  \u00b7  " : g.inside === false ? "Outside  \u00b7  " : "") + plural(n, "person").replace("persons", "people")));
@@ -3026,9 +3034,9 @@ function drawPeople(d) {
   }
   if (PP.view === "review") {
     const list = d.people.map((p, i) => i).filter(i => d.people[i].review);
-    const box = personBox("Placed on limited evidence", "", list);
+    const box = personBox("For you to settle", "", list);
     if (box) box.style.setProperty("--n", 4);
-    if (box) { const org = el("div", "porg"); org.appendChild(box); main.appendChild(org); } else main.appendChild(el("div", "empty", list.length ? "None of them match." : "No guesses to check."));
+    if (box) { const org = el("div", "porg"); org.appendChild(box); main.appendChild(org); } else main.appendChild(el("div", "empty", list.length ? "None of them match." : "Nothing to review."));
   }
   if (PP.view !== "review" && d.people.length && !main.querySelector(".pcard")) main.appendChild(el("div", "empty", "Nobody matches \u201c" + PP.query.trim() + "\u201d."));
   if (d.left_out.length) {

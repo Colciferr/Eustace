@@ -1104,7 +1104,7 @@ def _cmd_connections(state: dict, arg: str) -> str | None:
 PEOPLE_USAGE = (
     "/people                    the people your projects involve, by organization and office\n"
     "/people project            the same people by project, under the part each plays\n"
-    "/people review             the ones whose place is a guess, each with why\n"
+    "/people review             the ones with a detail for you to settle, each with what it is\n"
     "/people 7                  person 7 in full: how to reach them, what is waiting on them, when they are away\n"
     "/people greer              the same, by name\n"
     "/people 7 office Finance   set a detail: name, title, office, organization, reports, email, phone, or notes\n"
@@ -1148,7 +1148,9 @@ def _person_title(p: dict, project: int = 0) -> str:
 
 
 def _person_name(p: dict) -> str:
-    return ("  " if p.get("depth") else "") + (f"[bold cyan]{_shown(p['name'])}[/bold cyan] [cyan](you)[/cyan]" if p["me"] else f"[bold]{_shown(p['name'])}[/bold]") \
+    """A person's name as a list shows it, with how they are addressed in front ("Dr. Ana Lee")."""
+    name = _shown(" ".join(filter(None, [p["style"], p["name"]])))
+    return ("  " if p.get("depth") else "") + (f"[bold cyan]{name}[/bold cyan] [cyan](you)[/cyan]" if p["me"] else f"[bold]{name}[/bold]") \
         + ("[dim] ?[/dim]" if p.get("depth") and not p["reports_sure"] else "")
 
 
@@ -1185,7 +1187,7 @@ def _print_people(found: dict, only_check: bool = False) -> None:
     if found["me"] is None:
         core.term.console.print("  [dim yellow]Eustace cannot tell which of these is you, so none of the organizations is marked as yours. /people me and a number says.[/dim yellow]")
     core.term.console.print("  [dim]" + ("; ".join(notes) + ". " if notes else "") + "/people and a number shows one person; /people project sorts them by project"
-                            + ("; /people review lists the guesses" if to_check and not only_check else "") + ". A ? marks a reporting line guessed from titles.[/dim]")
+                            + ("; /people review lists the ones to review" if to_check and not only_check else "") + ". A ? marks a reporting line guessed from titles.[/dim]")
 
 
 def _print_people_by_project(found: dict) -> None:
@@ -1200,14 +1202,13 @@ def _print_people_by_project(found: dict) -> None:
         for label, who in proj["roles"]:
             core.term.console.print(f"  [cyan]{label}[/cyan]")
             core.term.console.print(_fitted([(f"[dim]{p['number']}.[/dim]", _person_name({**p, "depth": 0}), _person_title(p, proj["number"]), _person_facts(p)) for p in who], 2, right=(0,), indent=4))
-    core.term.console.print("  [dim]The headings are worked out from each person's title and what the tracker says of them.[/dim]")
 
 
 def _print_person(p: dict) -> None:
     out = core.term.console.print
     out(f"  {_person_name({**p, 'depth': 0})}" + (f"  {_shown(p['title'])}" if p["title"] else ""))
     where = " · ".join(_shown(x) for x in (p["office"], p["org"]) if x) or "[yellow]Not placed yet[/yellow]"
-    out(f"    {where}" + (f" [dim](office from {'you' if p['office_from'] == 'you' else 'the ' + p['office_from']})[/dim]" if p["office"] and p["office_from"] else ""))
+    out(f"    {where}")
     reach = "   ".join(_shown(x) for x in (p["mail"], p["phone"]) if x)
     if reach:
         out(f"    {reach}")
@@ -1215,10 +1216,12 @@ def _print_person(p: dict) -> None:
         out(f"    [dim]Reports To[/dim] {_shown(p['reports_name'])}" + ("" if p["reports_sure"] else " [dim](a guess from titles)[/dim]"))
     if p["notes"]:
         out(f"    [dim]Notes[/dim] {_shown(p['notes'])}")
-    if p["check"]:
-        out(f"    [yellow]Needs review: {_shown(p['check'])}.[/yellow]")
-    if p["sources"]:
-        out(f"    [dim]Sources[/dim] {_shown(', '.join(p['sources']))}")
+    n = p["number"]
+    if p["conflict"]:
+        out(f"    [yellow]{_shown(p['check'])}.[/yellow] [dim]/people {n} confirm keeps {_shown(p['office'])}; /people {n} office {_shown(p['conflict']['other'])} changes it.[/dim]")
+    elif p["check"]:
+        field = "organization" if p["inside"] is None else "office"
+        out(f"    [yellow]{_shown(p['check'])}.[/yellow] [dim]/people {n} {field} and its name sets it.[/dim]")
     if p["projects"] and not p["me"]:
         out("    [dim]Projects[/dim] " + "; ".join(f"{_shown(name)} [dim]({p['roles_in'][number]})[/dim]" for number, name in sorted(p["projects"].items())))
     for title, actions in ((f"Open Actions With {p['name']}", p["waiting"]), (f"Your Open Actions Involving {p['name']}", p["yours"])):
@@ -1235,7 +1238,6 @@ def _print_person(p: dict) -> None:
         out(f"    [bold]Recent Correspondence[/bold] [dim]({len(p['emails'])} saved)[/dim]")
         how = {"from": "from them", "to": "to them", "cc": "Cc to them"}
         out(_fitted([(f"[dim]{_shown(e['sent'])}[/dim]", f"[dim]{how[e['how']]}[/dim]", _shown(e["subject"]), f"[dim]{_shown(e['project'])}[/dim]") for e in p["emails"][:5]], 2, indent=6))
-    n = p["number"]
     out(f"    [dim]/people {n} confirm keeps this as shown; /people {n} office, title, reports, ... and the new text changes a detail" + (f"; /people {n} draft starts an email." if p["mail"] else ".") + "[/dim]")
 
 

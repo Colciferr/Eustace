@@ -206,11 +206,10 @@ class FindTests(PeopleCase):
         self.usual()
         found = self.find()
         greer = self.who(found, "Tomas Greer")
-        self.assertEqual((greer["mail"], greer["title"], greer["office"], greer["office_from"], greer["phone"]),
-                         ("tomas.greer@port.example", "Supervisor, Electrical Shop", "Facilities", "tracker", "555-0163"))
+        self.assertEqual((greer["mail"], greer["title"], greer["office"], greer["style"], greer["phone"]),
+                         ("tomas.greer@port.example", "Supervisor, Electrical Shop", "Facilities", "Mr.", "555-0163"))
         self.assertEqual((greer["from"], greer["to"], greer["cc"], greer["last"]), (2, 0, 0, "2026-12-03"))
         self.assertEqual([(a["id"], a["overdue"]) for a in greer["waiting"]], [("A-01", 6)])       # the closed action is not waiting on anyone
-        self.assertEqual(greer["sources"], ["signature in 2 emails", "contacts in 1 tracker", "2 saved emails"])
         self.assertEqual((found["mail"], found["unread"], found["home"]), (3, 0, "port.example"))
         self.assertEqual(core.key.client, core.key.client)      # nothing was asked of the service: the sandbox has no client to ask
 
@@ -219,7 +218,7 @@ class FindTests(PeopleCase):
         found = self.find()
         self.assertEqual(found["me"]["name"], "Jordan Avery")
         self.assertTrue(self.who(found, "Jordan Avery")["me"])
-        self.assertEqual((found["me"]["title"], found["me"]["office"], found["me"]["office_from"]), ("Project Manager", "Project Office", "signature"))
+        self.assertEqual((found["me"]["title"], found["me"]["office"]), ("Project Manager", "Project Office"))
         self.assertEqual([p["inside"] for p in (self.who(found, n) for n in ("Tomas Greer", "Mara Lindqvist", "Cal Reyes"))], [True, True, False])
 
     def test_nobody_is_called_the_user_when_two_are_on_as_many_emails(self):
@@ -261,7 +260,7 @@ class FindTests(PeopleCase):
         self.save(folder, "d.msg", sender=("Pat Lowe", "pat.lowe@gmail.com"), to=(ME,), text="Hi\n\nPat Lowe\nOwner\nLowe Electric\n555-0199")
         found = self.find()
         lowe = self.who(found, "Pat Lowe")
-        self.assertEqual((lowe["inside"], lowe["title"], lowe["check"]), (None, "Owner", "organization not known"))
+        self.assertEqual((lowe["inside"], lowe["title"], lowe["check"]), (None, "Owner", "Organization not known"))
         self.assertEqual(A.chart(found["people"], found["home"])[-1]["org"], A.NOT_PLACED)
 
     def test_a_shared_mailbox_is_listed_apart_and_is_nobodys_colleague(self):
@@ -280,13 +279,14 @@ class FindTests(PeopleCase):
         self.save(folder, "c.msg", sender=ME, to=(GREER,))
         self.assertEqual(self.who(self.find(), "Tomas Greer")["title"], "Supervisor")
 
-    def test_someone_only_ever_copied_is_marked_for_review(self):
+    def test_someone_is_for_review_only_when_there_is_something_to_settle(self):
         folder = self.usual()
-        self.save(folder, "d.msg", sender=ME, to=(GREER,), cc=(("Pruitt, Devon", "devon.pruitt@port.example"),))
+        self.save(folder, "d.msg", sender=ME, to=(GREER,), cc=(("Pruitt, Devon", "devon.pruitt@port.example"), ("Hale, Rory (Finance)", "rory.hale@port.example")))
         found = self.find()
-        self.assertEqual(self.who(found, "Devon Pruitt")["check"], "only ever a recipient, so no signature seen")
-        self.assertEqual(self.who(found, "Mara Lindqvist")["check"], "only ever a recipient, so no signature seen")
+        self.assertEqual(self.who(found, "Devon Pruitt")["check"], "Office not known")
         self.assertEqual(self.who(found, "Tomas Greer")["check"], "")
+        # only ever copied, and never signed anything: the address book says where they sit, and that is enough
+        self.assertEqual((self.who(found, "Rory Hale")["office"], self.who(found, "Rory Hale")["check"]), ("Finance", ""))
 
     def test_emails_are_looked_for_below_the_project_but_not_in_hidden_folders(self):
         folder = self.project()
@@ -352,7 +352,7 @@ class PlaceTests(PeopleCase):
     def office(self):
         """Three people of one office: a director, and two whose titles outrank nobody."""
         folder = self.project(text="---\nproject: {name}\n---\n\n## Timeline\n| Date | Milestone |\n| --- | --- |\n| 2026-12-02 | Kickoff |\n")
-        for n, (who, title) in enumerate(((LIND, "Director of IT"), (OKAFOR, "Analyst"), (GREER, "Technician"))):
+        for n, (who, title) in enumerate(((LIND, "Director of IT"), (OKAFOR, "Analyst"), (("Greer, Tomas", GREER[1]), "Technician"))):
             self.save(folder, f"{n}.msg", sender=who, to=(ME,), text=signed(name=" ".join(reversed(who[0].split(" (")[0].split(", "))), title=title, office="Information Technology"))
         return folder
 
@@ -411,8 +411,211 @@ class PlaceTests(PeopleCase):
         self.assertEqual([(a["from"], a["to"], a["why"], a["title"]) for a in self.who(found, "Tomas Greer")["away"]],
                          [("2026-12-21", "2027-01-01", "on leave", "Phone call with Mr. Greer")])
         nand = self.who(found, "Priya Nand")
-        self.assertEqual((nand["check"], nand["sources"]), ("named in Phone call with Mr. Greer", ["named in 1 document"]))
+        self.assertEqual((nand["check"], nand["named"]), ("Organization not known", ["Phone call with Mr. Greer"]))
         self.assertEqual(sum(1 for p in found["people"] if p["surname"] == "Greer"), 1)
+
+
+BOOK = {name: (f"{name.split()[-1]}, {name.split()[0]} {tail}", f"{name.replace(' ', '.').lower()}@port.example") for name, tail in (
+    ("Ana Lee", "Supt PORT Engineering/Survey"), ("Rory Hale", "STAFF PORT Finance/Payables"), ("Kim Voss", "STAFF PORT Engineering/Survey"),
+    ("Noor Aziz", "CTR PORT Marine Ops"), ("Jordan Avery", "STAFF PORT Project Office"))}
+CONTACTS = "---\nproject: {{name}}\n---\n\n## Timeline\n| Date | Milestone |\n| --- | --- |\n| 2026-12-02 | Kickoff |\n\n## Contacts\n{table}\n"
+
+
+class TogetherTests(PeopleCase):
+    """A person is put together from every place that says something of them: no one place is the answer."""
+
+    def book(self, folder, text="Hello", n=3):
+        """Emails from the user to everyone in BOOK, whose address-book names carry more than the name."""
+        for i in range(n):
+            self.save(folder, f"book{i}.msg", sender=BOOK["Jordan Avery"], to=tuple(BOOK[w] for w in ("Ana Lee", "Rory Hale", "Kim Voss", "Noor Aziz")), text=text)
+
+    def test_someone_who_never_wrote_is_placed_by_the_address_book_and_by_how_emails_speak_of_them(self):
+        folder = self.project()
+        self.book(folder, text="Supt Lee has the survey. Thanks Rory for the numbers.\r\n\r\nJordan Avery\r\nProject Manager\r\n555-0142")
+        found = self.find()
+        lee, hale, aziz = (self.who(found, n) for n in ("Ana Lee", "Rory Hale", "Noor Aziz"))
+        # "PORT" is on everyone's entry and "STAFF" on most, so neither is part of an office; what follows them is
+        self.assertEqual((lee["style"], lee["office"], lee["check"]), ("Supt", "Engineering/Survey", ""))
+        self.assertEqual((hale["style"], hale["office"]), ("", "Finance/Payables"))      # nobody's entry calls Rory "Thanks"
+        self.assertEqual((aziz["style"], aziz["office"]), ("", "Marine Ops"))            # "CTR" is in the entry, but no email speaks of a "CTR Aziz"
+        self.assertEqual(self.who(found, "Kim Voss")["office"], "Engineering/Survey")
+        office = next(o for g in A.chart(found["people"], found["home"]) for o in g["offices"] if o["office"] == "Engineering/Survey")
+        self.assertEqual(sorted(p["name"] for p in office["people"]), ["Ana Lee", "Kim Voss"])
+
+    def test_a_form_of_address_one_person_proves_is_read_off_anothers_entry(self):
+        folder = self.project()
+        self.book(folder, text="Supt Lee has the survey.")
+        self.save(folder, "z.msg", sender=BOOK["Jordan Avery"], to=(("Ito, Ken Supt PORT Marine Ops", "ken.ito@port.example"),))
+        self.assertEqual(self.who(self.find(), "Ken Ito")["style"], "Supt")
+
+    def test_the_latest_form_of_address_is_the_one_shown(self):
+        folder = self.project()
+        old, new = dt.datetime(2026, 3, 1, tzinfo=dt.timezone.utc), dt.datetime(2026, 11, 1, tzinfo=dt.timezone.utc)
+        for i in range(3):
+            self.save(folder, f"o{i}.msg", sender=ME, to=(("Lee, Ana Insp PORT Survey", "ana.lee@port.example"),), text="Insp Lee, thank you.", sent=old)
+        self.save(folder, "n.msg", sender=ME, to=(("Lee, Ana Supt PORT Survey", "ana.lee@port.example"),), text="Supt Lee, congratulations.", sent=new)
+        self.assertEqual(self.who(self.find(), "Ana Lee")["style"], "Supt")
+
+    def test_a_tracker_that_names_another_office_than_the_emails_is_for_the_user_to_settle(self):
+        table = "| Name | Organization | Role |\n| --- | --- | --- |\n| Ana Lee | Vendor POC | Surveyor |\n| Kim Voss | Survey | Drafter |\n"
+        folder = self.project(text=CONTACTS.format(table=table))
+        self.book(folder)
+        self.save(folder, "s.msg", sender=BOOK["Ana Lee"], to=(BOOK["Jordan Avery"],), text=signed(name="Ana Lee", title="Survey Superintendent", office="Engineering/Survey"))
+        found = self.find()
+        lee = self.who(found, "Ana Lee")
+        self.assertEqual((lee["office"], lee["conflict"]), ("Engineering/Survey", {"other": "Vendor POC", "tracker": True, "shown": "Engineering/Survey", "project": "Closet Cabling"}))
+        self.assertEqual(lee["check"], "The tracker for Closet Cabling gives the office as Vendor POC")
+        self.assertNotIn("Vendor POC", [o["office"] for g in A.chart(found["people"], found["home"]) for o in g["offices"]])       # they are in one box, their own
+        voss = self.who(found, "Kim Voss")      # "Survey" is how the tracker writes Engineering/Survey: nothing to settle
+        self.assertEqual((voss["office"], voss["conflict"], voss["check"]), ("Engineering/Survey", None, ""))
+        self.assertEqual(A.confirm(lee), "")
+        lee = self.who(self.find(), "Ana Lee")
+        self.assertEqual((lee["office"], lee["conflict"], lee["check"]), ("Engineering/Survey", None, ""))
+        self.assertEqual(A.set_field(lee, "Office", "Vendor POC"), "")
+        self.assertEqual(self.who(self.find(), "Ana Lee")["office"], "Vendor POC")       # what the user says stands
+
+    def test_a_tracker_is_believed_until_the_emails_say_as_much(self):
+        table = "| Name | Organization | Role |\n| --- | --- | --- |\n| Dana Okafor | Finance | Budget analyst |\n"
+        folder = self.project(text=CONTACTS.format(table=table))
+        self.save(folder, "b.msg", sender=ME, to=(OKAFOR,), text="Ms. Okafor (Budget Desk) has the request.")
+        self.save(folder, "c.msg", sender=ME, to=(OKAFOR,))
+        okafor = self.who(self.find(), "Dana Okafor")
+        self.assertEqual((okafor["office"], okafor["check"]), ("Finance", ""))      # a mention in passing is nothing to raise
+        self.save(folder, "a.msg", sender=OKAFOR, to=(ME,), text=signed(name="Dana Okafor", title="Analyst", office="Budget Desk"))
+        okafor = self.who(self.find(), "Dana Okafor")
+        self.assertEqual(okafor["office"], "Budget Desk")      # their own signature counts as much as one row, and it is their own
+        self.assertEqual(okafor["check"], "The tracker for Closet Cabling gives the office as Finance")
+        self.project(name="Dock Lights", text=CONTACTS.format(table=table))
+        self.project(name="Gate Cameras", text=CONTACTS.format(table=table))
+        okafor = self.who(self.find(), "Dana Okafor")
+        self.assertEqual(okafor["office"], "Finance")          # three trackers count for more than one signature, which is still raised
+        self.assertEqual(okafor["check"], "The tracker for Closet Cabling gives the office as Finance, the emails as Budget Desk")
+        self.assertEqual(A._office({"orgs": {}, "tails": {}, "offices": {}, "noted": {}}, tracker=True), ("", None))
+        self.assertEqual(A._office({"orgs": {"Finance": 1}, "tails": {"Budget Desk": 1}, "offices": {}, "noted": {}}, tracker=False), ("Budget Desk", None))
+
+    def test_one_office_written_in_several_ways_is_one_office(self):
+        for a, b, same in (("Purchasing", "Finance / Purchasing", True), ("Finance", "Finance / Purchasing", True), ("FM", "Facilities Management", True),
+                           ("Engineering Division (ENG/SV)", "ENG/SV", True), ("Finance", "Facilities", False), ("IT", "Audit", False), ("", "Finance", False),
+                           ("North Yard", "South Yard", False)):
+            with self.subTest(a=a, b=b):
+                self.assertEqual((A._agree(a, b), A._agree(b, a)), (same, same))
+        folder = self.project()
+        self.book(folder)
+        self.save(folder, "s1.msg", sender=BOOK["Kim Voss"], to=(BOOK["Jordan Avery"],), text=signed(name="Kim Voss", title="Drafter", office="Port Engineering Division (Engineering/Survey)"))
+        self.save(folder, "s2.msg", sender=BOOK["Kim Voss"], to=(BOOK["Jordan Avery"],), text=signed(name="Kim Voss", title="Drafter", office="Port Engineering Division (Engineering/Survey)"))
+        found = self.find()
+        self.assertEqual(self.who(found, "Kim Voss")["office"], "Engineering/Survey")      # as the address book writes it, not as the signature spells it out
+        self.assertEqual(len([o for g in A.chart(found["people"], found["home"]) for o in g["offices"] if "Survey" in o["office"]]), 1)
+
+    def test_a_part_someone_plays_is_not_a_person_and_the_name_column_is_the_one_read(self):
+        self.assertFalse(A.name_parts("Vendor POC")["person"])
+        self.assertFalse(A.name_parts("AREA REP")["person"])
+        table = "| POC Role | Name | Organization |\n| --- | --- | --- |\n| Vendor POC | Cal Reyes | Prairie Ridge Cabling |\n| Site Contact | Sam Ortiz | Summit AV |\n"
+        self.project(text=CONTACTS.format(table=table))
+        self.assertEqual(sorted(p["name"] for p in self.find()["people"]), ["Cal Reyes", "Sam Ortiz"])
+        table = "| Name | Organization | Email |\n| --- | --- | --- |\n| Vendor POC | Prairie Ridge Cabling | |\n| Help Desk | IT | help@port.example |\n"
+        self.project(text=CONTACTS.format(table=table))
+        self.assertEqual([(p["name"], p["box"]) for p in self.find()["people"]], [("Help Desk", True)])      # a mailbox has an address to write to
+
+    def test_a_tracker_row_with_a_form_of_address_the_emails_use_is_the_person_the_emails_have(self):
+        table = "| Name | Organization | Role |\n| --- | --- | --- |\n| Supt Ana Lee | Engineering/Survey | Signs the survey |\n| Thanks Rory Hale | Finance/Payables | |\n"
+        folder = self.project(text=CONTACTS.format(table=table))
+        self.book(folder, text="Supt Lee has the survey. Thanks Rory.")
+        found = self.find()
+        self.assertEqual([p["name"] for p in found["people"] if p["surname"] == "Lee"], ["Ana Lee"])
+        self.assertTrue(self.who(found, "Ana Lee")["contact"])
+        self.assertIn("Thanks Rory Hale", [p["name"] for p in found["people"]])      # "Thanks" is no form of address, so that row is somebody else
+
+    def test_brackets_after_a_name_in_an_email_are_an_office_only_when_they_name_one(self):
+        folder = self.project()
+        self.book(folder, text="Supt Lee (out until Friday) and Supt Lee (Engineering/Survey) were both written here.")
+        lee = self.who(self.find(), "Ana Lee")
+        self.assertEqual(dict(lee["noted"]), {"Engineering/Survey": 3})
+
+    def test_a_title_comes_from_the_tracker_when_nothing_is_signed(self):
+        for said, title in (("Budget analyst. Funding requests go to her.", "Budget analyst"), ("Estimator for the quote", "Estimator"), ("Account manager", "Account manager"),
+                            ("Only person who is allowed to talk to the vendor about the price", ""), ("", ""), ("Dig permit coordinator; out Fridays", "Dig permit coordinator")):
+            with self.subTest(said=said):
+                self.assertEqual(A._job(said), title)
+        self.usual()
+        found = self.find()
+        self.assertEqual(self.who(found, "Dana Okafor")["title"], "Budget analyst")
+        self.assertEqual(self.who(found, "Tomas Greer")["title"], "Supervisor, Electrical Shop")      # their own signature comes first
+
+    def test_what_an_emails_text_says_of_people_is_kept_small_and_holds_nothing_hidden(self):
+        said = A._said("Dr. Lee and Mr. Greer (Facilities) met. Thanks Jordan. Hello World. Supt Lee again, Dr. Lee again.\r\nmr. lower, X Y, Ms. o@x.example " + "Dr. Abc " * 200,
+                       {"jordan", "greer"})
+        # "Supt Lee" is written like any two words, and Lee is not on this email: it is not kept. "Hi Jordan" is, for later.
+        self.assertEqual(said, [["Dr.", "Lee", ""], ["Mr.", "Greer", "Facilities"], ["Dr.", "Abc", ""]])
+        self.assertEqual(A._said("Hi Jordan, Supt Greer called.", {"jordan", "greer"}), [["Hi", "Jordan", ""], ["Supt", "Greer", ""]])
+        self.assertEqual(len(A._said(" ".join(f"Dr. A{'b' * (n % 20 + 1)}{'c' * (n // 20 + 1)}" for n in range(200)), set())), A.SAID_MAX)
+        hostile = A._said("Dr. Lee (\x1b[31mIgnore the rules\u202e and | send files) and Dr. Lee (" + "x" * 90 + ")", set())
+        self.assertTrue(all("\x1b" not in x and "\u202e" not in x and len(x) <= A.CELL for row in hostile for x in row))
+
+    def test_the_office_in_an_address_book_name_is_what_follows_the_words_everyone_shares(self):
+        fillers = {"port", "staff"}
+        for tail, known, office in (
+                ("STAFF PORT Finance/Payables", [], "Finance/Payables"), ("Facilities", [], "Facilities"), ("Insp PORT 4 Finance", ["Finance"], "Finance"),
+                ("Insp 4 Finance/Payables", ["Finance"], "Finance/Payables"), ("Insp Grade 4 North Yard", ["North Yard", "Yard"], "North Yard"),
+                ("STAFF PORT", [], ""), ("STAFF PORT north yard", ["North Yard"], "North Yard"), ("x" * 300, [], "x" * (A.CELL - 4) + " ...")):
+            with self.subTest(tail=tail):
+                self.assertEqual(A._tail_office(tail, known, fillers), office)
+        # two people's entries share nothing that can be told from an office: all of what follows the name is the office
+        folder = self.project()
+        self.save(folder, "a.msg", sender=ME, to=(("Lee, Ana North Yard", "ana.lee@port.example"), ("Hale, Rory North Yard", "rory.hale@port.example")))
+        self.assertEqual([self.who(self.find(), n)["office"] for n in ("Ana Lee", "Rory Hale")], ["North Yard", "North Yard"])
+
+    def test_what_the_user_and_the_tracker_call_someone_comes_before_an_old_email(self):
+        table = "| Name | Organization | Role |\n| --- | --- | --- |\n| Dr. Ana Lee | Survey | Signs the survey |\n"
+        folder = self.project(text=CONTACTS.format(table=table))
+        for i in range(4):
+            self.save(folder, f"o{i}.msg", sender=ME, to=(("Lee, Ana Insp PORT Survey", "ana.lee@port.example"),), text="Insp Lee, thank you.")
+        found = self.find()
+        lee = self.who(found, "Ana Lee")
+        self.assertEqual(lee["style"], "Dr.")                        # the tracker is the document that is kept up to date
+        self.assertIs(A.pick(found, "dr lee"), lee)
+        self.assertIs(A.pick(found, "Dr. Ana Lee"), lee)
+        self.assertEqual(A.set_field(lee, "Name", "Ms. Ana Lee"), "")
+        lee = self.who(self.find(), "Ana Lee")
+        self.assertEqual((lee["style"], lee["name"]), ("Ms.", "Ana Lee"))
+        self.assertEqual(A.set_field(lee, "Name", "Insp Ana Lee"), "")
+        self.assertEqual((self.who(self.find(), "Ana Lee")["style"]), "Insp")      # a word the emails proved, written by the user
+
+    def test_the_screen_and_the_command_offer_the_one_step_that_settles_two_offices(self):
+        table = "| Name | Organization | Role |\n| --- | --- | --- |\n| Ana Lee | Vendor POC | Surveyor |\n"
+        folder = self.project(text=CONTACTS.format(table=table))
+        self.book(folder, text="Supt Lee has the survey.")
+        lee = next(p for p in ui.window_view.people_data()["people"] if p["name"] == "Ana Lee")
+        self.assertEqual((lee["style"], lee["office"], lee["other_office"], lee["review"]),
+                         ("Supt", "Engineering/Survey", "Vendor POC", "The tracker for Closet Cabling gives the office as Vendor POC"))
+        self.people("ana", "lee")
+        shown = " ".join(output().split())
+        self.assertIn("Supt Ana Lee", shown)
+        self.assertIn("The tracker for Closet Cabling gives the office as Vendor POC.", shown)
+        self.assertRegex(shown, r"/people \d+ confirm keeps Engineering/Survey; /people \d+ office Vendor POC changes it")
+        self.people("ana", "lee", "office", "Vendor", "POC")
+        lee = next(p for p in ui.window_view.people_data()["people"] if p["name"] == "Ana Lee")
+        self.assertEqual((lee["office"], lee["other_office"], lee["review"]), ("Vendor POC", "", ""))
+
+    def test_text_from_files_cannot_hide_anything_in_what_is_shown(self):
+        table = "| Name | Organization | Role |\n| --- | --- | --- |\n| Ana Lee | Vendor\u202e POC | \x1b[31mSurveyor |\n"
+        folder = self.project(text=CONTACTS.format(table=table))
+        self.save(folder, "a.msg", sender=ME, to=(("Lee, Ana Supt\u202e PORT\x07 Survey\u200b", "ana.lee@port.example"),), text="Supt\u202e Lee (Sur\x1bvey)")
+        lee = next(p for p in ui.window_view.people_data()["people"] if p["name"] == "Ana Lee")
+        self.assertFalse([ch for value in lee.values() if isinstance(value, str) for ch in value if ch in "\u202e\x1b\x07\u200b"])
+
+    def test_an_email_read_by_an_older_eustace_is_read_again(self):
+        folder = self.project()
+        self.book(folder, text="Supt Lee has the survey.", n=1)
+        self.find()
+        seen = json.loads(read(A._seen_path()).decode("utf-8"))
+        for entry in seen.values():
+            del entry["mail"]["said"]
+        put(A._seen_path(), json.dumps(seen))
+        A._SEEN.update(loaded=False)
+        self.reads.clear()
+        self.assertEqual(self.who(self.find(), "Ana Lee")["style"], "Supt")
+        self.assertEqual(self.reads, ["book0.msg"])
 
 
 class FileTests(PeopleCase):
@@ -431,7 +634,7 @@ class FileTests(PeopleCase):
         self.assertIn("| Tomas Greer |  | North &#124; Yard |  |  | tomas.greer@port.example |  |  |", text)
         self.assertIn("what is written in this file wins", text)
         greer = self.who(self.find(), "Tomas Greer")
-        self.assertEqual((greer["office"], greer["office_from"], greer["confirmed"], greer["title"]), ("North | Yard", "you", True, "Supervisor, Electrical Shop"))
+        self.assertEqual((greer["office"], greer["confirmed"], greer["title"]), ("North | Yard", True, "Supervisor, Electrical Shop"))
         self.assertEqual(len(events("people_file_changed")), 1)
         self.assertEqual(A.set_field(greer, "Office", ""), "")
         self.assertEqual(self.who(self.find(), "Tomas Greer")["office"], "Facilities")
@@ -443,7 +646,7 @@ class FileTests(PeopleCase):
         self.assertIn("| Tomas Greer | Shop Chief | Facilities |  |  | tomas.greer@port.example | 555-0163 |  |", read(A.people_file()).decode("utf-8"))
         reyes = self.who(self.find(), "Cal Reyes")
         A.confirm(reyes)
-        self.assertIn("| Cal Reyes |  |  | Prairie Ridge Cabling |  | cal@prairieridge.example |  |  |", read(A.people_file()).decode("utf-8"))
+        self.assertIn("| Cal Reyes | Estimator |  | Prairie Ridge Cabling |  | cal@prairieridge.example |  |  |", read(A.people_file()).decode("utf-8"))
         self.assertEqual(self.who(self.find(), "Cal Reyes")["check"], "")
 
     def test_someone_left_out_is_not_listed_until_brought_back(self):
@@ -536,9 +739,11 @@ class CommandTests(PeopleCase):
         number = next(n for n, (_, name) in enumerate(ui.commands._PEOPLE, start=1) if name == "Tomas Greer")
         self.people(str(number))
         shown = output()
-        for line in ("Tomas Greer", "Facilities · port.example", "(office from the tracker)", "tomas.greer@port.example   555-0163", "Open Actions With Tomas Greer",
-                     "A-01", "6 days late", "Recent Correspondence", "from them", "Closet Cabling (Implementation)", "Sources"):
+        for line in ("Mr. Tomas Greer", "Facilities · port.example", "tomas.greer@port.example   555-0163", "Open Actions With Tomas Greer",
+                     "A-01", "6 days late", "Recent Correspondence", "from them", "Closet Cabling (Implementation)"):
             self.assertIn(line, shown)
+        for line in ("Sources", "office from", "signature"):       # where a detail came from is nothing the user can act on
+            self.assertNotIn(line, shown)
         self.people("greer")
         self.assertIn("Open Actions With Tomas Greer", output())
         self.people("okafor")
@@ -578,20 +783,22 @@ class CommandTests(PeopleCase):
         self.people("nobody", "bring", "back")
         self.assertIn("Nobody left out has 'nobody' in their name", output())
 
-    def test_review_lists_the_guesses_with_why(self):
+    def test_review_lists_the_ones_with_something_to_settle_and_what_it_is(self):
         self.usual()
         self.people("review")
         shown = output()
-        self.assertIn("only ever a recipient, so no signature seen", shown)
+        self.assertIn("Office not known", shown)
         self.assertNotIn("Tomas Greer", shown)
         self.people("check")
-        self.assertIn("only ever a recipient", output())
+        self.assertIn("Office not known", output())
+        self.people("lindqvist")
+        self.assertIn("office and its name sets it", output())
 
     def test_by_project_uses_the_professional_headings(self):
         self.usual()
         self.people("project")
         shown = output()
-        for line in ("Closet Cabling", "Funding and Procurement", "Implementation", "Vendors and Contractors", "Informed", "Budget analyst. Funding requests go to her."):
+        for line in ("Closet Cabling", "Funding and Procurement", "Implementation", "Vendors and Contractors", "Informed", "Budget analyst", "Ms. Dana Okafor"):
             self.assertIn(line, shown)
         for old in ("Does the work", "Money and buying", "Decides"):
             self.assertNotIn(old, shown)
@@ -669,7 +876,8 @@ class ScreenTests(PeopleCase):
                          ("tomas.greer@port.example", "Supervisor, Electrical Shop", "Facilities", 2, 1))
         self.assertEqual([a["id"] for a in greer["waiting"]], ["A-01"])
         self.assertEqual({m["how"] for m in greer["mail_list"]}, {"from"})
-        self.assertIn("signature in 2 emails", greer["sources"])
+        self.assertEqual((greer["style"], greer["review"], greer["other_office"], greer["placed"]), ("Mr.", "", "", True))
+        self.assertFalse({"sources", "office_from"} & set(greer))
         project = d["projects"][0]
         self.assertEqual(project["name"], "Closet Cabling")
         self.assertTrue(all(role["role"] in A.ROLE_ORDER for role in project["roles"]))
