@@ -458,7 +458,7 @@ class MailCommandTests(MailCase):
         self.refuse = "Outlook has no window open."
         _, lines = self.said("/mail yes 1")
         self.assertIn("could not save that email. Drag it from Outlook into", lines[0])
-        self.assertIn("Later emails of this conversation go to Cabling Upgrade. What went wrong: Outlook has no window open.", lines[1])
+        self.assertIn("Later emails of this conversation go to Cabling Upgrade. What went wrong: Outlook has no window open.", " ".join(lines))      # a long folder path takes more than one row
         self.assertEqual(agent.filing.room()["asks"], [])
         self.refuse = ""
         self.inbox += self.mail(("", ""), ("2026-12-19 12:00:00", "RE: Okafor and the cabling"))[1:]
