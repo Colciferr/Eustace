@@ -285,6 +285,7 @@ def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
                             result = f"Error: Tool execution failed: {fe}"
 
                     security.checkpoints._note_reading(fn_name, fn_args or {}, result)
+                    agent.connections.saw(fn_name, fn_args or {}, str(result))
                     brought = "" if arg_err else security.permissions._untrusted_label(fn_name, fn_args or {}, str(result),
                                                                   **security.permissions._OUTSIDE_TEXT)
                     security.permissions.note_untrusted(brought)
@@ -385,6 +386,13 @@ def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
             _unsend()
         if security.checkpoints._TURN["actions"]:   # counted in the full-screen view only
             core.term.console.print(f"  [dim]{escape(_turn_summary(security.checkpoints._TURN['actions'], time.monotonic() - started))}[/dim]")
+        if finished:      # the facts of the project documents this request read, kept for Connections
+            try:
+                noted = agent.connections.pick_up(ui.status._show_status_line)
+            finally:
+                ui.status._clear_status_line()
+            if noted:
+                core.term.console.print(f"  [dim]Kept the facts of {noted} document{'' if noted == 1 else 's'} for Connections.[/dim]")
         agent.memory.log_turn(turn, messages)      # the line this conversation leaves in its project's record
         security.checkpoints._finalize_checkpoints(turn)
         changed = security.checkpoints.changed_files_note(turn)

@@ -440,17 +440,22 @@ def people_data() -> dict:
 
 
 def connections_data() -> dict:
-    """What the Connections screen draws (eustace/agent/connections.py): every item with facts on record, the
-    links between them, how near each pair of items is, and what is not read yet. Read on this PC at no cost;
-    reading new documents is the typed command /connections read, which says its count first."""
+    """What the Connections screen draws (eustace/agent/connections.py): every fact on record as a thing of its
+    own (what it says, its kind, and the document or record it came from), the links between facts, how near
+    each pair is, and what is not read yet. Read on this PC at no cost; reading new documents is the typed
+    command /connections read, which says its count first."""
     clean = security.paths._visible_controls
     found = agent.connections.items()
     links = agent.connections.links(found)
-    linked = {id(it) for link in links for it in link["items"]}
-    shown = sorted(found, key=lambda it: it["date"], reverse=True)          # when there are too many: the linked ones, the records, then the newest
-    shown = sorted(shown, key=lambda it: (id(it) not in linked, bool(it["doc"])))[:agent.connections.MAP_ITEMS]
-    shown.sort(key=lambda it: (it["number"], it["doc"]))
-    at = {id(it): n for n, it in enumerate(shown)}
+    cards = agent.connections.facts(found)
+    linked = {id(c) for link in links for c in link["claims"]}
+    one = lambda card: card["claims"][0]
+    shown = sorted(cards, key=lambda card: one(card).get("on") or card["date"], reverse=True)   # when there are too many: the linked ones, the records', then the newest
+    shown = sorted(shown, key=lambda card: (id(one(card)) not in linked, bool(card["doc"])))[:agent.connections.MAP_ITEMS]
+    order = {id(one(card)): n for n, card in enumerate(cards)}
+    shown.sort(key=lambda card: (card["number"], card["doc"], order[id(one(card))]))       # a source's facts together, in the order it gives them
+    at = {id(one(card)): n for n, card in enumerate(shown)}
+    sources: dict[int, int] = {}
     try:
         here = agent.projects.project_of(os.getcwd())
     except OSError:
@@ -460,12 +465,16 @@ def connections_data() -> dict:
     for it in found:
         projects.setdefault(it["number"], {"number": it["number"], "name": clean(it["project"]), "here": bool(here) and agent.projects._same(it["folder"], here),
                                            "unread": unread.get(it["number"], 0)})
-    return {"today": toolset.project._pf_today(), "projects": list(projects.values()), "left_out": len(found) - len(shown),
-            "most_read": agent.connections.MAX_READ, "near": agent.connections.nearness(shown),
-            "items": [{"project": it["number"], "record": not it["doc"], "title": clean(it["title"]), "doc": clean(it["doc"]), "date": it["date"],
-                       "loose": it["loose"], "facts": [[label, clean(line)] for label, line in agent.connections.claim_lines(it)]} for it in shown],
+    items = []
+    for card in shown:
+        kind, line = agent.connections.claim_lines(card)[0]
+        items.append({"project": card["number"], "record": not card["doc"], "kind": kind, "text": clean(line), "title": clean(card["title"]), "doc": clean(card["doc"]),
+                      "date": card["date"], "on": one(card).get("on") or "", "loose": card["loose"], "source": sources.setdefault(id(card["source"]), len(sources))})
+    return {"today": toolset.project._pf_today(), "projects": list(projects.values()), "left_out": len(cards) - len(shown),
+            "most_read": agent.connections.MAX_READ, "near": agent.connections.nearness(shown), "items": items,
+            "not_read": [{"doc": clean(os.path.basename(doc)), "why": clean(why)} for doc, why in agent.connections.FAILED[:6]], "not_read_count": len(agent.connections.FAILED),
             "links": [{"key": link["key"], "kind": link["kind"], "title": clean(link["title"]), "why": clean(link["why"]), "task": clean(link["task"]),
-                       "projects": [clean(name) for name in link["projects"]], "items": [at[id(it)] for it in link["items"] if id(it) in at]} for link in links]}
+                       "projects": [clean(name) for name in link["projects"]], "items": [at[id(c)] for c in link["claims"] if id(c) in at]} for link in links]}
 
 
 def _starts_on_home() -> bool:
@@ -2030,11 +2039,11 @@ max-height:260px;overflow-y:auto;box-shadow:0 6px 24px rgba(0,0,0,.35);z-index:5
 <div id="work"><div id="left">
 <div id="home"><div id="homein"></div></div>
 <div id="map">
-  <div id="mapbar"><span id="mapprojects"></span><input id="mapsearch" type="search" placeholder="Find in the items" autocomplete="off" spellcheck="false">
-    <button id="maplinked" aria-pressed="false" title="Show only the items a connection touches">Linked only</button>
-    <button id="maprecent" aria-pressed="false" title="Show only documents dated in the last 30 days">Last 30 days</button>
+  <div id="mapbar"><span id="mapprojects"></span><input id="mapsearch" type="search" placeholder="Find in the facts" autocomplete="off" spellcheck="false">
+    <button id="maplinked" aria-pressed="false" title="Show only the facts a connection touches">Linked only</button>
+    <button id="maprecent" aria-pressed="false" title="Show only facts from documents dated in the last 30 days">Last 30 days</button>
     <span id="mapcount"></span>
-    <span class="hint"><button title="How to read the map" aria-label="How to read the map">?</button><div>Each box is a project record or a document. Boxes that share words sit near each other. A red number on a box counts its conflicts, a yellow one its other connections. Drag to move, scroll to zoom.</div></span></div>
+    <span class="hint"><button title="How to read the map" aria-label="How to read the map">?</button><div>Each box is one fact, from a tracker or from a document Eustace has read. Facts that share words sit near each other. A red number on a box counts its conflicts, a yellow one its other connections. Drag to move, scroll to zoom.</div></span></div>
   <div id="mapview"><div id="stage"></div><div id="mapempty"></div><div id="mapnote"></div>
     <div id="mapzoom"><button id="zoomout" title="Zoom out">&minus;</button><button id="zoomin" title="Zoom in">+</button><button id="zoomfit" title="Show the whole map">Fit</button></div></div>
   <div id="mappanel"></div>
@@ -2080,7 +2089,7 @@ let S = {items: [], status: null, preview: "", mode: "busy", ask: null, queued: 
 let opened = false;   // the first screen has been chosen
 let shownAsk = 0, sent = [], sentAt = -1, draft = "", pick = -1, lost = false;
 const GRACE = 400;   // milliseconds
-let lastMode = "";
+let lastMode = "", readAt = "";
 
 function post(what, data) {
   return fetch(base + "api/" + what, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(data || {})}).catch(() => {});
@@ -2343,6 +2352,8 @@ function drawState() {
   document.body.classList.toggle("busy", busy);
   $("working").children[1].textContent = S.status || "";
   if (mode === "input" && lastMode !== "input" && document.body.classList.contains("home")) loadHome();
+  else if (document.body.classList.contains("map") && busy && S.status !== readAt && /^Reading \d+ of \d+/.test(S.status)) loadMap();   // each document's facts land on the map as it is read
+  readAt = S.status;
   if (mode !== lastMode) drawBar();
   lastMode = mode;
   $("over").classList.toggle("on", !!S.ended || lost);
@@ -3072,7 +3083,7 @@ function savePerson() {   // one Save for the whole form: each field that change
   run(commands[0], true, commands.slice(1)); PP.edit = false; drawPeople(PP.data);
 }
 
-// ---- connections: the items, placed so that near ones sit together, and the links drawn between them ----
+// ---- connections: the facts, each a box, placed so that near ones sit together, and the links drawn between them ----
 const KIND = {clash: ["Conflict", "var(--red)"], tight: ["No room", "var(--yellow)"], behind: ["Tracker behind", "var(--cyan)"],
               due: ["Due", "var(--yellow)"], unlogged: ["Not logged", "var(--dim)"]};
 const HUES = ["var(--blue)", "var(--magenta)", "var(--green)", "var(--cyan)", "var(--yellow)"];
@@ -3128,7 +3139,8 @@ function assign(cost) {
 function near(i, j) { return i === j ? 100 : i < j ? M.data.near[i][j - i - 1] : M.data.near[j][i - j - 1]; }
 function projectOf(number) { return M.data.projects.find(p => p.number === number) || {name: "", number}; }
 function hue(number) { return HUES[Math.max(0, M.data.projects.findIndex(p => p.number === number)) % HUES.length]; }
-function label(it) { return it.record ? projectOf(it.project).name + ": the tracker" : it.title; }
+function label(it) { return it.text; }
+function from(it) { return it.record ? projectOf(it.project).name + ": the tracker" : it.title; }
 function place() {   // each item's spot between 0 and 1 both ways, from how near the items are, then one cell each
   const n = M.data.items.length, view = $("mapview"), W = view.clientWidth || 800, H = view.clientHeight || 500;
   if (n < 4) M.Y = Array.from({length: n}, (_, i) => [n > 1 ? i / (n - 1) : 0.5, 0.5]);
@@ -3154,10 +3166,10 @@ function build() {   // the cells, where place() put them
     const s = M.slot[i], c = el("button", "cell" + (M.of[i].length ? " has" : "")); c.dataset.item = i; c.style.setProperty("--c", hue(it.project));
     it.cx = (s % M.cols) * CW + CW / 2; it.cy = Math.floor(s / M.cols) * CH + CH / 2;
     c.style.left = (it.cx - CW / 2 + 4) + "px"; c.style.top = (it.cy - CH / 2 + 4) + "px";
-    const k = el("div", "k"); k.appendChild(el("span", "", it.record ? "Record" : day(it.date) || "Document"));
+    const k = el("div", "k"); k.appendChild(el("span", "", it.kind));
     if (M.of[i].length) { const f = el("span", "flag" + (M.of[i].some(l => l.kind === "clash") ? "" : " soft"), String(M.of[i].length)); k.appendChild(f); }
     c.appendChild(k); c.appendChild(el("b", "", label(it)));
-    c.title = label(it) + "\n" + projectOf(it.project).name + (M.of[i].length ? "\n" + M.of[i].length + (M.of[i].length === 1 ? " connection" : " connections") : "");
+    c.title = label(it) + "\nFrom " + from(it) + (it.record ? "" : "\n" + projectOf(it.project).name) + (M.of[i].length ? "\n" + M.of[i].length + (M.of[i].length === 1 ? " connection" : " connections") : "");
     stage.appendChild(c); return c;
   });
   const bar = $("mapprojects"); bar.textContent = "";
@@ -3194,7 +3206,7 @@ function seen(i) {   // whether the filters leave this item in
   if (M.linked && !M.of[i].length) return false;
   if (M.recent && !it.record && !(it.date && (new Date(M.data.today + "T12:00:00") - new Date(it.date + "T12:00:00")) / 864e5 <= 30)) return false;
   const q = M.query.trim().toLowerCase();
-  return !q || [label(it), it.doc, ...it.facts.map(f => f[1])].join(" ").toLowerCase().includes(q);
+  return !q || [label(it), it.kind, it.title, it.doc].join(" ").toLowerCase().includes(q);
 }
 function paint() {
   const d = M.data; if (!d) return;
@@ -3219,7 +3231,7 @@ function paint() {
   }
   $("stage").classList.toggle("focus", !!active);
   const shown = ok.filter(Boolean).length;
-  $("mapcount").textContent = (shown === d.items.length ? shown + (shown === 1 ? " item" : " items") : shown + " of " + d.items.length + " items")
+  $("mapcount").textContent = (shown === d.items.length ? shown + (shown === 1 ? " fact" : " facts") : shown + " of " + d.items.length + " facts")
     + (d.left_out ? "  \u00b7  " + d.left_out + " older ones are not on the map" : "");
   panel(ok);
 }
@@ -3256,27 +3268,38 @@ function panel(ok) {
     chip("", "All", all.length);
     for (const kind in KIND) { const n = all.filter(l => l.kind === kind).length; if (n) chip(kind, KIND[kind][0], n, KIND[kind][1]); }
     if (all.length) root.appendChild(kinds);
-    for (const p of d.projects) if (p.unread) {
-      const u = el("div", "unread", p.unread + (p.unread === 1 ? " document" : " documents") + " of " + p.name + (p.unread === 1 ? " is" : " are") + " not read yet, so "
-        + (p.unread === 1 ? "its" : "their") + " facts are not here.");
-      const some = Math.min(p.unread, d.most_read), b = el("button", "", p.here ? "Read " + (some === 1 ? "it" : (some < p.unread ? "the first " : "all ") + some) + " (one request each)" : "Open " + p.name + " to read " + (p.unread === 1 ? "it" : "them"));
-      b.dataset.command = p.here ? "/connections read" : "/project " + p.number; u.appendChild(b); root.appendChild(u);
+    const waits = d.projects.filter(p => p.unread), unread = waits.reduce((n, p) => n + p.unread, 0);
+    if (unread) {   // what is not read yet, in one place, with one button that reads it wherever it is
+      const u = el("div", "unread", unread + (unread === 1 ? " document is" : " documents are") + " not read yet, so " + (unread === 1 ? "its" : "their") + " facts are not here: "
+        + waits.map(p => p.name + " " + p.unread).join(", ") + ".");
+      const some = Math.min(unread, d.most_read), b = el("button", "", "Read " + (some === 1 ? "it" : (some < unread ? "the first " : "all ") + some) + " (one request each)");
+      b.dataset.command = "/connections read all"; b.dataset.stay = "1"; u.appendChild(b); root.appendChild(u);
     }
-    if (!list.length) root.appendChild(el("div", "empty", d.links.length ? "Nothing among the items shown." : "No connections found in the facts on record."));
+    if (d.not_read_count) {   // what the last reading could not take in, and why: a map that stays empty says so
+      const u = el("div", "unread", d.not_read_count + (d.not_read_count === 1 ? " document" : " documents") + " could not be read the last time:");
+      for (const f of d.not_read) u.appendChild(el("div", "", (f.doc ? f.doc + ": " : "") + f.why));
+      root.appendChild(u);
+    }
+    if (!list.length) root.appendChild(el("div", "empty", d.links.length ? "Nothing among the facts shown." : "No connections found in the facts on record."));
     for (const link of list) root.appendChild(card(link));
   } else {
     const it = d.items[M.item], back = el("button", "", "\u2190 All connections"); back.id = "mapback"; root.appendChild(back);
     const head = el("div", "find still"); head.style.setProperty("--c", hue(it.project)); head.style.marginTop = "10px";
-    const tag = el("div", "tag", projectOf(it.project).name); tag.appendChild(el("span", "", it.record ? "the project's record" : it.loose ? "not in the tracker" : day(it.date))); head.appendChild(tag);
-    head.appendChild(el("button", "title", label(it))); if (it.doc) head.appendChild(el("p", "", it.doc));
-    root.appendChild(head);
-    if (it.facts.length) {
-      root.appendChild(el("h6", "", "Its facts"));
-      const rows = el("div", "factrows"); for (const [k, v] of it.facts.slice(0, 40)) { rows.appendChild(el("span", "", k)); rows.appendChild(el("div", "", v)); } root.appendChild(rows);
-    }
+    const tag = el("div", "tag", it.kind); tag.appendChild(el("span", "", projectOf(it.project).name)); head.appendChild(tag);
+    head.appendChild(el("button", "title", label(it)));
+    const rows = el("div", "factrows"); rows.appendChild(el("span", "", "From")); rows.appendChild(el("div", "", it.record ? "the tracker" : it.title + (it.date ? ", " + day(it.date) : "")));
+    if (it.doc) { rows.appendChild(el("span", "", it.loose ? "Not filed" : "File")); rows.appendChild(el("div", "", it.doc)); }
+    head.appendChild(rows); root.appendChild(head);
     root.appendChild(el("h6", "", M.of[M.item].length ? "Its connections" : "No connections found"));
     for (const link of M.of[M.item]) root.appendChild(card(link));
-    const others = d.items.map((_, i) => i).filter(i => i !== M.item && near(M.item, i) > 0).sort((a, b) => near(M.item, b) - near(M.item, a)).slice(0, 4);
+    const others = d.items.map((_, i) => i).filter(i => i !== M.item && d.items[i].source !== it.source && near(M.item, i) > 0).sort((a, b) => near(M.item, b) - near(M.item, a)).slice(0, 4);
+    const same = d.items.map((_, i) => i).filter(i => i !== M.item && d.items[i].source === it.source && d.items[i].project === it.project);
+    if (same.length) {
+      root.appendChild(el("h6", "", it.record ? "Also in the tracker" : "Also in this document"));
+      const chips = el("div", "chips"); for (const i of same.slice(0, 12)) { const b = el("button", "", label(d.items[i])); b.dataset.item = i; b.style.setProperty("--c", hue(d.items[i].project)); chips.appendChild(b); }
+      if (same.length > 12) chips.appendChild(el("span", "more", "and " + (same.length - 12) + " more"));
+      root.appendChild(chips);
+    }
     if (others.length) {
       root.appendChild(el("h6", "", "Nearest by shared words"));
       const chips = el("div", "chips"); for (const i of others) { const b = el("button", "", label(d.items[i])); b.dataset.item = i; b.style.setProperty("--c", hue(d.items[i].project)); chips.appendChild(b); } root.appendChild(chips);
@@ -3291,12 +3314,12 @@ function drawMap(data) {
     M.data = null; M.sig = ""; $("stage").textContent = ""; $("mappanel").textContent = ""; $("mapprojects").textContent = ""; $("mapcount").textContent = "";
     empty.textContent = "";
     if (data && data.error) empty.textContent = "Connections could not be read: " + data.error;
-    else empty.appendChild(blank("Nothing to connect yet", "Eustace looks for dates, amounts, and people that conflict across your projects. Choose the folder your project folders are in to start.",
+    else empty.appendChild(blank("Nothing to connect yet", "Eustace keeps the facts it finds in your trackers and documents, one by one, and looks for dates, amounts, and people that conflict across your projects. Choose the folder your project folders are in to start.",
       "Choose your projects folder", "/project folder choose", true));
     empty.classList.add("on"); $("map").classList.add("none"); return;
   }
   empty.classList.remove("on"); $("map").classList.remove("none");
-  const sig = JSON.stringify([data.items.map(it => [it.project, it.doc, it.title]), data.near]), fresh = sig !== M.sig;
+  const sig = JSON.stringify([data.items.map(it => [it.project, it.doc, it.text]), data.near]), fresh = sig !== M.sig;
   M.data = data;
   if (fresh) { M.sig = sig; M.pick = null; M.item = null; place(); }
   else { if (!data.links.some(l => l.key === M.pick)) M.pick = null; if (M.item != null && M.item >= data.items.length) M.item = null; }
@@ -3325,7 +3348,7 @@ $("mapsearch").addEventListener("input", e => { M.query = e.target.value; paint(
 $("mappanel").addEventListener("click", e => {
   if (!M.data) return;
   const command = e.target.closest("[data-command]");
-  if (command) { if (S.mode === "input") run(command.dataset.command); else toast("Eustace is working. Try again when it is done."); return; }
+  if (command) { if (S.mode === "input") run(command.dataset.command, command.dataset.stay === "1"); else toast("Eustace is working. Try again when it is done."); return; }
   const kind = e.target.closest("[data-kind]");
   if (kind) { M.kind = kind.dataset.kind; M.pick = null; return paint(); }
   if (e.target.closest("#mapback")) { M.item = null; M.pick = null; return paint(); }
