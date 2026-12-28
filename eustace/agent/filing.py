@@ -31,6 +31,7 @@ REF_SCORE, NAME_SCORE, WORD_SCORE, PERSON_SCORE = 5, 4, 1, 2
 _REF_RE = re.compile(r"\b([A-Za-z]{1,10})(?:[-#/ ]|\.? ?|:? ?)(\d{3,}(?:[-/]\d+)*)\b")
 _REF_LABELS = {"bldg", "rm", "suite", "po", "wo", "ticket", "case", "quote", "contract", "order", "invoice", "task", "req", "requisition", "no", "work order"}
 _SAME_LABEL = (("building", "bldg"), ("room", "rm"))      # the long word and the short one are one label
+_PLACE_LABELS = {"bldg", "building", "rm", "room", "suite"}      # a number that says where, which many an email not about the project says too
 _DATE_RE = re.compile(r"\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}")
 _PLAIN = {"project", "projects", "the", "and", "for", "with", "from", "new", "update", "upgrade", "phase", "site", "plan", "work", "team",
           "this", "that", "your", "our", "request", "meeting", "status", "report", "review", "email", "question", "follow", "reply"}
@@ -101,9 +102,10 @@ def ignore(folder: str, name: str) -> str:
 def keys_of(name: str, tables: list) -> dict:
     """What a project's record gives to match an email by: {"refs": its reference numbers as compared (letters
     and digits run together) with how each is written, "people": surnames of the people it names, "name": the
-    project's name as compared, "words": the name's telling words}."""
+    project's name as compared, "words": the name's telling words, "places": the reference numbers that are a
+    place (a building, a room), "run": the name's words in order}."""
     chats = toolset.tracker._xl_norm(toolset.project.PF_CHATS)
-    refs, people = {}, set()
+    refs, people, places = {}, set(), set()
     for t in tables:
         if toolset.tracker._xl_norm(t.title) == chats:
             continue
@@ -116,9 +118,11 @@ def keys_of(name: str, tables: list) -> dict:
                     if _DATE_RE.fullmatch(m.group(2)) or label in _NOT_A_REF or not ((label.isupper() and len(label) <= 6) or label.lower() in _REF_LABELS or label.lower() in dict(_SAME_LABEL)):
                         continue
                     refs.setdefault(_flat(m.group(0)), " ".join(m.group(0).split()))
+                    if label.lower() in _PLACE_LABELS:
+                        places.add(_flat(m.group(0)))
             people.update(filter(None, (_surname(row[i]) for i in cols)))
     words = [w.lower() for w in re.findall(r"[A-Za-z0-9]+", name) if (len(w) >= 4 or (len(w) == 3 and w.isupper())) and w.lower() not in _PLAIN]
-    return {"refs": refs, "people": sorted(people), "name": _flat(name), "words": words}
+    return {"refs": refs, "people": sorted(people), "name": _flat(name), "words": words, "places": places, "run": [w.lower() for w in re.findall(r"[A-Za-z0-9]+", name)]}
 
 
 def _scores(subject: str, projects: list[dict], shared_too: bool = False) -> list[tuple[int, int, str]]:
@@ -189,6 +193,111 @@ def triage(subject: str, projects: list[dict], filed: dict | None = None) -> tup
         return FILE, [n for _, n, _ in own[:AMONG]], own[0][2]
     could = own or [s for s in _scores(subject, projects, shared_too=True) if s[0] >= FILE_AT]
     return (ASK, sorted(n for _, n, _ in could[:AMONG]), could[0][2]) if could else (IGNORE, [], "")
+
+
+# ---- the second look: an email whose subject line does not settle it is read, on this PC -------------------
+#
+# The subject line settles an email that carries a project's own reference number or its name. One that carries
+# less (the building a project is in, two or three words of its name, a person's surname) is unsure: it may be
+# the project's, or a notice to everyone in that building. The mail room then has the email itself read (the
+# caller exports it to a file that is deleted afterwards; nothing of it leaves this PC) and goes by who sent it
+# and what it says, against what the project's saved emails show: who writes about the project, and which
+# conversations it already holds.
+
+LOOK_TEXT = 20000            # characters of an email's text that are looked through
+LOOKS = 15                   # the most emails one check reads; past that the subject line alone decides
+
+
+def sure(subject: str, keys: dict) -> bool:
+    """Whether a subject line names the project outright: one of its reference numbers that is not a place, or
+    its whole name."""
+    flat = _flat(subject)
+    return any(ref in flat for ref in keys["refs"] if ref not in keys["places"]) or (len(keys["name"]) >= 6 and keys["name"] in flat)
+
+
+def hint(subject: str, projects: list[dict]) -> bool:
+    """Whether a subject line that triage ignores still says enough of some project to be worth reading the
+    email for: two of its words, a surname, a place, or two words of its name side by side ("Gate 3")."""
+    if any(s[0] >= 2 for s in _scores(subject, projects, shared_too=True)):
+        return True
+    said = re.findall(r"[a-z0-9]+", subject.lower())
+    pairs = set(zip(said, said[1:]))
+    return any(pair in pairs and not (pair[0] in _PLAIN and pair[1] in _PLAIN) for keys in projects for pair in zip(keys["run"], keys["run"][1:]))
+
+
+def known(projects: list[dict]) -> list[dict]:
+    """What each project's saved emails show (agent.people reads them once and keeps what it read): {"from":
+    the addresses that wrote them, "topics": the conversations they belong to, "mail": each as (conversation,
+    day sent, sender's address, the file)}."""
+    out = [{"from": set(), "topics": set(), "mail": []} for _ in projects]
+    try:
+        saved, _ = agent.people._mail([{**p, "number": n} for n, p in enumerate(projects)])
+    except Exception:
+        return out
+    for m in saved:
+        of = out[m["project"]]
+        if m["from"][1]:
+            of["from"].add(m["from"][1])
+        of["topics"].add(topic(m["subject"]))
+        of["mail"].append((topic(m["subject"]), m["sent"], m["from"][1], m["path"]))
+    return out
+
+
+def second_look(subject: str, email: dict, projects: list[dict], shown: list[dict], asked: bool) -> tuple[str, list[int], str]:
+    """What to do with an unsure email now that it has been read: `email` as toolset.emailpdf._read_msg_people
+    gives it, `shown` as known() gives it, `asked` whether the subject line alone would have asked the user.
+    FILE where the text names a project outright or the email belongs to a conversation the project already
+    holds, or where enough of it is the project's (words of its name, its people, its place, who sent it) and
+    of no other project; ASK where what there is still does not say; IGNORE where neither the text nor the
+    sender has anything to do with a project."""
+    body = str(email.get("text") or "")[:LOOK_TEXT]
+    text, said = _flat(subject + " " + body), set(_WORD_RE.findall(body.lower()))      # the subject line has had its say: what counts now is what the email itself adds
+    sender = str((email.get("from") or ("", ""))[1]).strip().lower()
+    shared, shared_words, shared_people = _shared(projects, "refs"), _shared(projects, "words"), _shared(projects, "people")
+    by_subject = {n: (score, why) for score, n, why in _scores(subject, projects, shared_too=True)}
+    own = {n for _, n, _ in _scores(subject, projects)} | {n for n, keys in enumerate(projects) if any(place in _flat(subject) for place in keys["places"])}
+    named, fits = [], []
+    for n, keys in enumerate(projects):
+        refs = [written for ref, written in keys["refs"].items() if len(ref) >= 5 and ref not in keys["places"] and ref not in shared and ref in text]
+        whole = len(keys["name"]) >= 6 and keys["name"] in text
+        held = bool(topic(subject)) and topic(subject) in shown[n]["topics"]
+        if refs or whole or held:
+            named.append((len(refs) * REF_SCORE + whole * NAME_SCORE + held * REF_SCORE + by_subject.get(n, (0, ""))[0], n, refs[0] if refs else "its name" if whole else "a conversation saved there"))
+        elif n in own:      # the subject line says something of this project that is its own, or names its place
+            words = [w for w in keys["words"] if w in said and w not in shared_words and not w.isdigit()]
+            people = [p for p in keys["people"] if p in said and p not in shared_people]
+            wrote = sender and sender in shown[n]["from"]
+            only = wrote and not any(sender in other["from"] for i, other in enumerate(shown) if i != n)
+            there = any(place in text for place in keys["places"] if place not in shared)
+            fits.append((len(words) + len(people) + there + (2 if only else 1 if wrote else 0), bool(words or people), n,
+                         ", ".join([f"'{w}'" for w in words[:2]] + [p.capitalize() for p in people[:1]]) or by_subject[n][1]))
+    if named:
+        named.sort(key=lambda found: -found[0])
+        return FILE, [n for _, n, _ in named[:AMONG]], named[0][2]
+    fits.sort(key=lambda found: -found[0])
+    enough = 2 if fits and by_subject[fits[0][2]][0] >= FILE_AT else 3      # a subject line that would have filed it needs less from the text
+    if fits and fits[0][0] >= enough and fits[0][1] and (len(fits) == 1 or fits[0][0] - fits[1][0] >= 2):
+        return FILE, [fits[0][2]], fits[0][3]
+    could = [(n, why) for fit, _, n, why in fits if fit >= 2]
+    if not could and asked:      # a project with no saved email yet has nobody to know the sender by: the subject line's question stands
+        could = [(n, why) for score, n, why in _scores(subject, projects) if score >= MATCH_AT and not shown[n]["from"]]
+    return (ASK, sorted(n for n, _ in could[:AMONG]), could[0][1]) if could else (IGNORE, [], "")
+
+
+def already(email: dict, held: list) -> str:
+    """The file a project already has this very email in ("" when it has not), from known()'s "mail": the same
+    conversation, day and sender, and then, read from the file, the same moment sent and the same text."""
+    sent = email.get("sent")
+    mine = (topic(str(email.get("subject") or "")), sent.date().isoformat() if sent else "", str((email.get("from") or ("", ""))[1]).strip().lower())
+    for conversation, day, sender, path in held:
+        if (conversation, day, sender) == mine:
+            try:
+                there = toolset.emailpdf._read_msg_people(path)
+            except Exception:
+                continue
+            if there["sent"] == sent and there["text"].strip() == str(email.get("text") or "").strip():
+                return path
+    return ""
 
 
 def _shared(projects: list[dict], kind: str) -> set:
@@ -285,9 +394,12 @@ def _one_check_at_a_time():
     return ""
 
 
-def check_mail(mail: list[dict], save, now: datetime | None = None) -> dict:
+def check_mail(mail: list[dict], save, now: datetime | None = None, look=None) -> dict:
     """One check of the mail room over `mail` (as toolset.outlook._recent_mail gives it). `save(email, folder)`
-    puts the email in a project's folder and returns "" or why it could not. Returns {"filed": [(the email,
+    puts the email in a project's folder and returns "" or why it could not. `look(email)`, when given, reads
+    an email whose subject line does not settle it (as toolset.emailpdf._read_msg_people gives a saved one, or
+    None when it cannot be read); `save` may then be handed `held`, the files the project already has that the
+    email could be a second copy of. Returns {"filed": [(the email,
     the project)], "asks": how many emails now wait to be asked about, "failed": why the check stopped short
     or what it could not save}."""
     out = {"filed": [], "asks": len(room()["asks"]), "failed": ""}
@@ -295,7 +407,7 @@ def check_mail(mail: list[dict], save, now: datetime | None = None) -> dict:
     if not mark:
         return out
     try:
-        return _check(mail, save, now, out)
+        return _check(mail, save, now, out, look)
     finally:
         try:
             os.remove(mark)
@@ -303,7 +415,7 @@ def check_mail(mail: list[dict], save, now: datetime | None = None) -> dict:
             pass
 
 
-def _check(mail: list[dict], save, now: datetime | None, out: dict) -> dict:
+def _check(mail: list[dict], save, now: datetime | None, out: dict, look=None) -> dict:
     kept, (projects, keys, unread) = room(), _recorded()
     if unread:      # read nothing past a project that cannot say what its email looks like: its email would be passed over for good
         out["failed"] = f"the record of {unread[0]} could not be read"
@@ -317,6 +429,7 @@ def _check(mail: list[dict], save, now: datetime | None, out: dict) -> dict:
         if went == "" or there:
             settled[t] = there or -1
     waits = []      # when the emails that are to be tried again came in
+    shown, looks = known(projects) if look else None, 0
     began = {a["entry_id"] for a in kept["asks"]}
 
     def keep():
@@ -329,6 +442,15 @@ def _check(mail: list[dict], save, now: datetime | None, out: dict) -> dict:
         _keep_room(kept)
     for m in fresh if projects else ():
         verdict, which, why = triage(m["subject"], keys, settled)
+        unsure = look and why != "the same conversation" and (verdict == ASK or (verdict == FILE and not any(sure(m["subject"], keys[n]) for n in which))
+                                                             or (verdict == IGNORE and settled.get(topic(m["subject"])) is None and hint(m["subject"], keys)))
+        if unsure:
+            read = look(m) if looks < LOOKS else None
+            looks += 1
+            if read is not None:
+                verdict, which, why = second_look(m["subject"], read, keys, shown, verdict != IGNORE)
+            elif verdict == FILE:
+                verdict = ASK      # it could not be read, and the subject line alone is not enough to file by
         if topic(m["subject"]) in kept["settled"]:
             kept["settled"][topic(m["subject"])] = kept["settled"].pop(topic(m["subject"]))      # put last: the conversations longest unused are the ones let go
         if verdict == FILE:
@@ -336,7 +458,7 @@ def _check(mail: list[dict], save, now: datetime | None, out: dict) -> dict:
             for n in which:
                 if [m["entry_id"], folders[n]] in kept["saved"]:
                     continue      # this copy was made in a check that could not finish the email
-                said = save(m, folders[n])
+                said = save(m, folders[n], shown[n]["mail"]) if look else save(m, folders[n])
                 if said:
                     break
                 kept["saved"].append([m["entry_id"], folders[n]])

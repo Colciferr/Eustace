@@ -1092,18 +1092,66 @@ def _msg_by_copying(app, ns, item, path: str) -> None:
             toolset.desktop._set_clipboard_text(text or "")     # the email is not left where the next Ctrl+V would drop it
 
 
-def save_email_file(entry_id: str, folder: str, unattended: bool = False) -> tuple[str, str]:
+def _export(app, ns, item, entry_id: str, made: str, unattended: bool) -> tuple[str, str]:
+    """Writes the email to the file `made` by the way that changes least, falling back to the other: (the way it
+    went, "") or ("", why not). An email that was unread is unread afterwards."""
+    unread, why = bool(toolset.outlook._safe_prop(item, "UnRead", False)), []
+    ways = [("copy", _msg_by_copying), ("embed", _msg_by_embedding)]
+    for name, way in ways[1:] if unattended else ways if unread else ways[::-1]:
+        try:
+            way(app, ns, item, made)
+            with open(made, "rb") as f:
+                if f.read(8) != _OLE_FILE_START:
+                    raise RuntimeError("what Outlook handed over is not an email file")
+            if os.path.getsize(made) > MAX_MSG_BYTES:
+                return "", f"the email is larger than {MAX_MSG_BYTES // (1024 * 1024)} MB"
+            return name, ""
+        except Exception as e:
+            why.append(f"{'Copying it in Outlook' if name == 'copy' else 'Saving it through a new message'}: {str(e).strip() or type(e).__name__}")
+            try:
+                if os.path.lexists(made):
+                    os.remove(made)
+            except OSError:
+                made = made + "2"      # something holds the file: the other way writes beside it
+        finally:
+            if unread:
+                try:
+                    now = ns.GetItemFromID(entry_id.strip())    # asked for again: the one in hand still says what it said before
+                    if not now.UnRead:
+                        now.UnRead = True
+                        now.Save()
+                except Exception:
+                    security.paths.log_event("email_left_read")
+                    why.append("Outlook may have marked the email read, and it could not be marked unread again")
+    return "", ". ".join(why)
+
+
+def export_email(entry_id: str, made: str) -> str:
+    """Writes one Outlook email to the file `made` (in a folder of the caller's own, which the caller deletes)
+    for Eustace to read on this PC, the way that needs no window and leaves the clipboard alone. Returns "" or
+    why not. Nothing about the email is changed."""
+    try:
+        app, ns = toolset.outlook._get_outlook_ns()
+        item = ns.GetItemFromID(entry_id.strip())
+        return _export(app, ns, item, entry_id, made, unattended=True)[1]
+    except Exception as e:
+        return str(e).strip() or type(e).__name__
+
+
+def save_email_file(entry_id: str, folder: str, unattended: bool = False, made: str = "", same=None) -> tuple[str, str]:
     """Saves one Outlook email into a folder as the .msg file dragging it there would make, named by its subject.
     (the file's path, "") when that worked, else ("", why not). Nothing of the email is read by Eustace but its
     subject, and nothing about it is changed: an existing file is never replaced. `unattended` is for a save
     nobody asked for just now (the mail room's): it goes by embed alone, since the copy route takes the clipboard
-    and the window's selection for a moment, and the person at the PC may be using either."""
+    and the window's selection for a moment, and the person at the PC may be using either. `made` is the email
+    as export_email already wrote it, when it did. `same(file)`, when given, says which file of the folder is
+    this very email already ("" when none): that file's path is then returned and no second copy is made."""
     try:
         app, ns = toolset.outlook._get_outlook_ns()
         item = ns.GetItemFromID(entry_id.strip())
     except Exception as e:
         return "", str(e)
-    subject, unread = str(toolset.outlook._safe_prop(item, "Subject", "")), bool(toolset.outlook._safe_prop(item, "UnRead", False))
+    subject = str(toolset.outlook._safe_prop(item, "Subject", ""))
     where, err = security.paths._guard_write(folder)
     if err:
         return "", err
@@ -1116,33 +1164,17 @@ def save_email_file(entry_id: str, folder: str, unattended: bool = False) -> tup
     target = _unused_path(where, stem, ".msg", set())
     work = tempfile.mkdtemp(prefix="eustace-msg-")
     try:
-        made, route, why = os.path.join(work, "email.msg"), "", []
-        ways = [("copy", _msg_by_copying), ("embed", _msg_by_embedding)]
-        for name, way in ways[1:] if unattended else ways if unread else ways[::-1]:
-            try:
-                way(app, ns, item, made)
-                with open(made, "rb") as f:
-                    if f.read(8) != _OLE_FILE_START:
-                        raise RuntimeError("what Outlook handed over is not an email file")
-                if os.path.getsize(made) > MAX_MSG_BYTES:
-                    return "", f"the email is larger than {MAX_MSG_BYTES // (1024 * 1024)} MB"
-                route = name
-                break
-            except Exception as e:
-                why.append(f"{'Copying it in Outlook' if name == 'copy' else 'Saving it through a new message'}: {str(e).strip() or type(e).__name__}")
-                if os.path.lexists(made):
-                    os.remove(made)
-            finally:
-                if unread:
-                    try:
-                        now = ns.GetItemFromID(entry_id.strip())    # asked for again: the one in hand still says what it said before
-                        if not now.UnRead:
-                            now.UnRead = True
-                            now.Save()
-                    except Exception:
-                        why.append("Outlook may have marked the email read, and it could not be marked unread again")
+        route = "embed" if made and os.path.isfile(made) else ""
         if not route:
-            return "", ". ".join(why)
+            made = os.path.join(work, "email.msg")
+            route, why = _export(app, ns, item, entry_id, made, unattended)
+            if not route:
+                return "", why
+            made = made if os.path.isfile(made) else made + "2"
+        there = same(made) if same else ""
+        if there:
+            security.paths.log_event("email_already_saved", path=there)
+            return there, ""
         err = security.paths._recheck_after_approval(target)
         if err:
             return "", err
@@ -1150,8 +1182,17 @@ def save_email_file(entry_id: str, folder: str, unattended: bool = False) -> tup
             data = f.read()
         security.checkpoints._checkpoint(target)
         security.permissions.remember_from_email([target])
-        with open(target, "xb") as f:      # as a drag leaves it: with no mark of the web, which Outlook's own file never has
-            f.write(data)
+        try:
+            with open(target, "xb") as f:      # as a drag leaves it: with no mark of the web, which Outlook's own file never has
+                f.write(data)
+        except FileExistsError:
+            raise
+        except OSError:
+            try:
+                os.remove(target)      # half an email is not left to pass for a whole one
+            except OSError:
+                pass
+            raise
         security.paths.log_event("email_saved_as_msg", path=target, route=route, bytes=len(data))
         return target, ""
     except Exception as e:

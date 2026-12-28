@@ -350,13 +350,21 @@ class MailCommandTests(MailCase):
         self.inbox, self.open, self.how = [], True, []
         saved = (toolset.outlook._get_outlook_ns, toolset.mailsetup._mail_folder, toolset.outlook._recent_mail, toolset.outlook._outlook_is_open,
                  toolset.emailpdf.save_email_file, ui.commands._MAIL["at"], agent.filing.FIRST_DAYS, ui.view.SCREEN)
+        self.texts, self.looked = {}, []      # what the emails Eustace reads say, by subject: (the sender's address, the text)
+        for name, stub in (("export_email", self.export), ("_read_msg_people", self.read_back)):
+            patch = mock.patch.object(toolset.emailpdf, name, stub)
+            patch.start()
+            self.addCleanup(patch.stop)
         self.addCleanup(lambda: (setattr(toolset.outlook, "_get_outlook_ns", saved[0]), setattr(toolset.mailsetup, "_mail_folder", saved[1]), setattr(toolset.outlook, "_recent_mail", saved[2]),
                                  setattr(toolset.outlook, "_outlook_is_open", saved[3]), setattr(toolset.emailpdf, "save_email_file", saved[4]), ui.commands._MAIL.update(at=saved[5]),
                                  setattr(agent.filing, "FIRST_DAYS", saved[6]), setattr(ui.view, "SCREEN", saved[7])))
         case = self
 
-        def save(entry_id, folder, unattended=False):
+        def save(entry_id, folder, unattended=False, made="", same=None):
             case.how.append(unattended)
+            if same and made and same(made):
+                case.saved.append((entry_id[:2], "already in " + os.path.basename(folder)))
+                return same(made), ""
             if case.refuse:
                 return "", case.refuse
             case.saved.append((entry_id[:2], os.path.basename(folder)))
@@ -367,6 +375,56 @@ class MailCommandTests(MailCase):
         toolset.outlook._outlook_is_open = lambda: case.open
         toolset.emailpdf.save_email_file = save
         agent.filing.FIRST_DAYS, ui.commands._MAIL["at"], self.reads = 100000, None, []
+
+    def export(self, entry_id, made):
+        """Stands for Outlook handing the email over: the file holds the email's subject, for read_back."""
+        subject = next(m["subject"] for m in self.inbox if m["entry_id"] == entry_id)
+        self.looked.append(subject)
+        if subject not in self.texts:
+            return "Outlook would not hand it over"
+        put(made, subject)
+        return ""
+
+    def read_back(self, path):
+        subject = read(path).decode()
+        sender, text = self.texts[subject]
+        return {"subject": subject, "from": ("", sender), "to": [], "cc": [], "sent": None, "text": text}
+
+    def test_an_unsure_email_is_read_and_goes_by_what_it_says(self):
+        self.inbox = self.mail(("2026-12-19 08:00:00", "Bldg 1220 fire drill Thursday"), ("2026-12-19 09:00:00", "Bldg 1220 outage Saturday"), ("2026-12-19 10:00:00", "Okafor and the cabling"),
+                               ("2026-12-19 11:00:00", "WO 88123 done"), ("2026-12-19 12:00:00", "Lunch?"), ("2026-12-19 13:00:00", "Second floor closed for cleaning"))
+        self.texts = {"Bldg 1220 fire drill Thursday": ("notices@example.org", "All occupants of Building 1220: leave by the east stairs."),
+                      "Bldg 1220 outage Saturday": ("crew@example.org", "The crew pulls cable for quote PRC-2026-0417 on Saturday, so closet 2B is down."),
+                      "Okafor and the cabling": ("okafor@example.org", "Mr. Greer can install the circuit once the cabling is in."),
+                      "Second floor closed for cleaning": ("notices@example.org", "The carpets are being cleaned.")}
+        _, lines = self.said("/mail")
+        self.assertEqual(self.looked, ["Bldg 1220 fire drill Thursday", "Bldg 1220 outage Saturday", "Okafor and the cabling", "Second floor closed for cleaning"])      # the sure and the plainly unrelated are not read
+        self.assertEqual(self.saved, [("01", "Cabling Upgrade"), ("03", "Cabling Upgrade")])      # the outage by its text; the work order by its subject
+        self.assertEqual([a["subject"] for a in agent.filing.room()["asks"]], ["Okafor and the cabling", "Second floor closed for cleaning"])      # the first: its text is the project's, but not enough to file unasked; the second: two words of a project that has no saved email to know a sender by
+        self.assertNotIn("fire drill", read(agent.filing._room_path()).decode())
+        self.assertEqual([name for name in os.listdir(__import__("tempfile").gettempdir()) if name.startswith("eustace-look-")], [])      # what was read is gone
+
+    def test_which_subject_lines_are_sure_and_which_are_worth_a_read(self):
+        keys = agent.filing._recorded()[1]
+        cabling = keys[0]
+        self.assertEqual([agent.filing.sure(subject, cabling) for subject in ("FW: Quote PRC-2026-0417", "Cabling Upgrade kickoff", "Bldg 1220 fire drill", "Okafor and the cabling")], [True, True, False, False])
+        self.assertEqual([agent.filing.hint(subject, keys) for subject in ("Greer out next week", "Second Floor reopening", "Bldg 1220 fire drill", "Lunch?", "Upgrade your plan today")], [True, True, True, False, False])
+
+    def test_an_unsure_email_that_cannot_be_read_is_asked_about_and_only_so_many_are_read(self):
+        os.remove(os.path.join(self.wireless, "PROJECT.md"))                                   # one project: its building is its own, and the subject alone would file
+        agent.board._SEEN.update(loaded=False, entries={})
+        self.inbox = self.mail(*[(f"2026-12-19 09:{n:02d}:00", f"Bldg 1220 notice {n}") for n in range(agent.filing.LOOKS + 2)])
+        self.said("/mail")
+        self.assertEqual((len(self.looked), self.saved, len(agent.filing.room()["asks"])), (agent.filing.LOOKS, [], agent.filing.LOOKS + 2))      # unread, each is a question: none is filed on its building alone
+
+    def test_an_email_the_project_already_holds_is_not_saved_again(self):
+        self.inbox = self.mail(("2026-12-19 09:00:00", "WO 88123 done"))
+        held = [(agent.filing.topic("WO 88123 done"), "", "greer@example.org", os.path.join(self.cabling, "WO 88123 done.msg"))]
+        email = {"subject": "WO 88123 done", "from": ("", "greer@example.org"), "sent": None, "text": "Done."}
+        with mock.patch.object(toolset.emailpdf, "_read_msg_people", lambda path: dict(email)):
+            self.assertEqual(agent.filing.already(email, held), held[0][3])
+            self.assertEqual(agent.filing.already({**email, "text": "Done, again."}, held), "")      # another email of the same day and sender
+            self.assertEqual(agent.filing.already({**email, "from": ("", "okafor@example.org")}, held), "")
 
     def test_mail_files_now_and_lists_what_it_asks_about(self):
         self.inbox = self.mail(("2026-12-19 08:00:00", "Mail security: You have messages in quarantine"), ("2026-12-19 09:00:00", "WO 88123 [bold]done[/bold]"),

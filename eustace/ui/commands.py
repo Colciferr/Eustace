@@ -4,6 +4,8 @@ from datetime import datetime
 import json
 import os
 import re
+import shutil
+import tempfile
 import time
 from rich.cells import cell_len, set_cell_size
 from rich.markup import escape
@@ -129,7 +131,35 @@ def _check_mail(quiet: bool) -> None:
         if read_to and len(mail) >= MAIL_READ and min(str(m["received"]) for m in mail) > read_to:
             mail, _ = toolset.outlook._recent_mail(inbox, MAIL_FIRST_READ)      # more came in than one check reads (a weekend, a leave): read further back
         usable = lambda m: bool(re.fullmatch(r"[0-9A-Fa-f]{16,}", str(m["entry_id"])))
-        done = agent.filing.check_mail([m for m in mail if usable(m)], lambda m, folder: toolset.emailpdf.save_email_file(m["entry_id"], folder, unattended=quiet)[1])
+        work, read = tempfile.mkdtemp(prefix="eustace-look-"), {}      # the emails read to decide, each kept until the check is done
+
+        def look(m):
+            """An unsure email, read on this PC: who sent it and what it says, or None when it cannot be read."""
+            made = os.path.join(work, f"{len(read)}.msg")
+            try:
+                if toolset.emailpdf.export_email(m["entry_id"], made):
+                    return None
+                email = toolset.emailpdf._read_msg_people(made)
+                if security.paths._check_phi_guardrail(made, email["subject"] + "\n" + email["text"]):
+                    return None
+                read[m["entry_id"]] = (made, email)
+                return email
+            except Exception:
+                return None
+
+        def save(m, folder, held=()):
+            made, email = read.get(m["entry_id"], ("", None))
+
+            def same(path):
+                try:
+                    return agent.filing.already(email or toolset.emailpdf._read_msg_people(path), held)
+                except Exception:
+                    return ""      # an export that cannot be read back is saved as it is
+            return toolset.emailpdf.save_email_file(m["entry_id"], folder, unattended=quiet, made=made, same=same if held else None)[1]
+        try:
+            done = agent.filing.check_mail([m for m in mail if usable(m)], save, look=look)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
     except Exception as e:
         if not quiet:
             core.term.console.print(f"  [yellow]Outlook could not be checked: {_shown(e)}[/yellow]")
