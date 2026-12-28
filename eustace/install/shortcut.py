@@ -11,7 +11,7 @@ from eustace import core, install
 # --- The shortcut ---
 # Someone who does not live in PowerShell should not have to open it and type a word to get Eustace. The shortcut
 # starts this install through its own Python (python.exe -P -m eustace), never through eustace.exe, which some
-# PCs refuse to run, and it starts in the Documents folder. --window says the console window is Eustace's own, so
+# PCs refuse to run, and it starts in the Eustace folder in Documents. --window says the console window is Eustace's own, so
 # a start that fails waits for Enter before the window, and what it said, is gone. It is made by Windows' own shell-link object, reached
 # with ctypes: no PowerShell (whose restricted language mode on a managed PC cannot make COM objects) and no
 # compiled package. The first start of an install makes it, once; after that it is the user's to keep or delete.
@@ -153,10 +153,22 @@ def _icon_path() -> str:
     return ""
 
 
+START_FOLDER_NAME = "Eustace"
+
+
 def _start_folder() -> str:
-    """Where a start from the shortcut works: the Documents folder, or the account's own folder without one."""
+    """Where a start from the shortcut works: a folder named Eustace in Documents, made here when it is not
+    there. All of Documents is often the whole of someone's OneDrive, which is more than a first request should
+    reach over. Documents itself when the folder cannot be made, and the account's own folder without Documents."""
     documents = install.startcmd._documents_dir()
-    return documents if documents and os.path.isdir(documents) else os.path.expanduser("~")
+    if not documents or not os.path.isdir(documents):
+        return os.path.expanduser("~")
+    folder = os.path.join(documents, START_FOLDER_NAME)
+    try:
+        os.makedirs(folder, exist_ok=True)
+    except OSError:
+        return documents
+    return folder if os.path.isdir(folder) else documents
 
 
 def _is_ours(path: str) -> bool:
@@ -209,7 +221,10 @@ def _make_shortcuts(only_existing: bool = False) -> tuple[list[str], list[str]]:
         try:
             if only_existing and install.font._same_path(_read_link(path)["program"], sys.executable):
                 continue   # it starts this install already
-            _write_link(path, sys.executable, SHORTCUT_ARGUMENTS, _start_folder(), _icon_path(), SHORTCUT_ABOUT)
+            # one that is there keeps the folder it starts in: that is where the person's work has been
+            before = (_read_link(path).get("folder") or "") if exists else ""
+            _write_link(path, sys.executable, SHORTCUT_ARGUMENTS, before if before and os.path.isdir(before) else _start_folder(),
+                        _icon_path(), SHORTCUT_ABOUT)
             made.append(where)
         except Exception as e:
             problems.append(f"Could not write {path} ({type(e).__name__}: {e}).")
@@ -252,7 +267,7 @@ def _shortcut_command() -> int:
     for line in problems:
         print(f"[!!] {line}")
     if made:
-        print(f"[ok] Eustace is now on {' and in '.join(made)}. A double click starts it in your Documents folder.\n"
+        print(f"[ok] Eustace is now on {' and in '.join(made)}. A double click starts it in the Eustace folder in your Documents.\n"
               '     "Fix Eustace" in the Start menu checks this install when something is wrong.\n'
               "     eustace --remove-shortcut takes both away again.")
     elif not problems:

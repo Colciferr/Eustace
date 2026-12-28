@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import winreg
 
 import eustace.install.uninstall  # noqa: F401  (the module before this one: see eustace/__init__.py)
@@ -751,16 +752,37 @@ def _start_went_bad(record: dict) -> bool:
     return False
 
 
+_BACKGROUND_CHECK = {"thread": None}   # the check a start from the icon left running, for a test to wait for
+
+
+def _check_quietly() -> None:
+    """The check with nobody asked and nothing said: what it found is in the start log, where --fix shows it."""
+    try:
+        _fix_start(ask=None)
+    except Exception as e:  # never a reason not to start
+        install.font._LOG.warning("the start command check failed: %s: %s", type(e).__name__, e)
+        _write_start_record({"python": sys.executable, "version": core.base.VERSION, "kind": "none", "profiles": []})
+
+
 def _check_start_command() -> None:
     """At every start of an install, however it was started: makes sure the short command the user types next
-    time does not rest on eustace.exe, and says what it is before the screen is taken over. The whole check runs
-    once per install, and again when the way that was set up has stopped working (_start_went_bad)."""
+    time does not rest on eustace.exe. The whole check runs once per install, again when the way that was set
+    up has stopped working (_start_went_bad), and again after an update when no way could be set up before.
+
+    Someone who started Eustace from its icon (--window) typed nothing and is waiting for a window: for them
+    the check runs in the background, says nothing and waits for nothing. Someone who typed a command is told
+    what was set up before the screen is taken over."""
     if not _on_windows() or not _is_installed():
         return
     record = _read_start_record()
-    if install.font._same_path(record.get("python"), sys.executable):
-        if not _start_went_bad(record):
-            return
+    again = install.font._same_path(record.get("python"), sys.executable)
+    if again and not _start_went_bad(record) and not (record.get("kind") == "none" and record.get("version") != core.base.VERSION):
+        return
+    if "--window" in sys.argv[1:]:
+        _BACKGROUND_CHECK["thread"] = threading.Thread(target=_check_quietly, name="eustace-start-check", daemon=True)
+        _BACKGROUND_CHECK["thread"].start()
+        return
+    if again:
         print('Checking that typing "eustace" still starts Eustace on this PC, and setting it up again if not (it can '
               "take a little while)...")
     else:
@@ -773,10 +795,14 @@ def _check_start_command() -> None:
         return
     if result["works"] and not result["changed"]:
         return  # the short command already works; nothing to tell
-    # when it now works, only what was set up; when it does not, everything that was found
-    print("\n".join(n for n in result["notes"] if not (result["works"] and n.startswith("[..]"))))
-    if result["works"] and "--window" in sys.argv[1:]:
-        return  # started by a shortcut or by the installer's last page: nobody typed anything, and the window is what they wait for
+    if result["works"]:
+        print("\n".join(n for n in result["notes"] if not n.startswith("[..]")))   # only what was set up
+    else:
+        # Eustace is installed and is about to start: this is not a failed install, and must not read as one.
+        # What each PowerShell answered is in the log, for whoever helps; the person needs the way that works.
+        print('[..] The typed word "eustace" could not be set up on this PC. Eustace itself is installed and works.\n'
+              "     Start it from the Eustace icon on your Desktop or in the Start menu.\n"
+              f"     What was tried is in {os.path.join(install.update._UPDATE_HOME, _START_LOG)}")
     try:
         input("\nPress Enter to start Eustace.")
     except EOFError:
