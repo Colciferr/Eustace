@@ -503,6 +503,17 @@ def _file_name(path: str) -> str:
     return security.paths._visible_controls(os.path.basename(path.rstrip("\\/")) or path)
 
 
+# What the list under a typed "/" offers in the window: the commands that have no button anywhere, each said in
+# plain words. Every other command still works when typed in full; Help lists them all.
+TYPED_MENU = (("/remember", "Keep a note for next time. Example: /remember the vendor needs 10 days' notice"),
+              ("/notes", "See what Eustace remembers about this project and about you"),
+              ("/todo", "Add to your own to-do list. Example: /todo call the vendor"),
+              ("/copy", "Copy Eustace's last reply"),
+              ("/undo", "Take back your last request and the files it changed"),
+              ("/save", "Save this conversation under a name. Example: /save budget review"),
+              ("/fork", "Try something in a copy of this conversation"),
+              ("/compact", "Shorten a very long conversation so Eustace keeps up"),
+              ("/forget", "Delete a conversation from this PC for good"))
 SIDE_WIDTH_RANGE = (240, 4000)   # the widths of the side column a person can have set, in the page's pixels
 
 
@@ -1139,10 +1150,13 @@ class _WindowView(ui.view.View):
                               "cells_more": int(data.get("cells_more") or 0),
                               "details": clean(str(data.get("details", "")))[:CARD_DETAIL_CHARS]}
                 return True
-            if kind in ("saved", "tip"):
+            if kind in ("saved", "tip", "error"):
                 item = self._new_item(kind)
+                if kind == "error":   # what went wrong, in words, with the request it stopped: the page offers to send it again
+                    data = {"head": clean(str(data.get("head", ""))), "text": clean(str(data.get("text", ""))), "request": str(data.get("request", ""))[:SENT_LIMIT]}
                 item["data"] = data
-                item["plain"].append("Saved: " + ", ".join(f["name"] for f in data["files"]) + "\n" if kind == "saved" else "Tip: " + data["text"] + "\n")
+                item["plain"].append("Saved: " + ", ".join(f["name"] for f in data["files"]) + "\n" if kind == "saved"
+                                     else data["head"] + "\n" + data["text"] + "\n" if kind == "error" else "Tip: " + data["text"] + "\n")
                 item["printed"].append(None)
                 item["parts"].append({"h": "", "d": False})
                 self._tell_item(item)
@@ -1497,7 +1511,7 @@ class _WindowView(ui.view.View):
         serving = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True)
         serving.start()
         try:
-            self.hub.set(commands=[[name, entry[0]] for name, entry in ui.tips.COMMANDS.items()], bar=self._bar(),
+            self.hub.set(commands=[list(row) for row in TYPED_MENU if row[0] in ui.tips.COMMANDS], bar=self._bar(),
                          start="home" if _starts_on_home() else "talk")
             self.launch(self.server.url)
             if not self.hub.connected.wait(CONNECT_SECONDS):
@@ -1761,8 +1775,15 @@ button.entry:hover{background:var(--raised)}
 .savedfile b{color:var(--strong);font-weight:600;overflow-wrap:anywhere;flex:0 1 auto;min-width:0}
 .savedfile small{color:var(--dim);font-size:13px;margin-right:auto;flex:1 1 0;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .savedfile button{flex:none}
+.forgood{color:var(--dim);font-size:13px;margin:2px 0 6px}.forgood button{display:block;margin-top:4px;padding:2px 10px;font-size:13px}
+.savedfile.dim{color:var(--dim);font-size:13px;opacity:1}
 .item.saved button{padding:1px 10px;font-size:13px}
 .item.saved.old button{display:none}
+.item.error{margin:10px 0;border:1px solid color-mix(in srgb,var(--red) 55%,var(--line));border-radius:12px;background:var(--panel);padding:8px 12px;font-family:"Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,sans-serif;font-size:15px}
+.item.error h6{margin:0 0 4px;font-size:13px;color:var(--red);font-weight:600}
+.item.error p{margin:0 0 6px;color:var(--strong);white-space:pre-wrap;overflow-wrap:anywhere}
+.item.error button{padding:1px 10px;font-size:13px}
+.item.error.old button{display:none}
 .item.tip{margin:8px 0;color:var(--dim);font-size:13px}
 .item.tip button{border:0;padding:0 4px;color:var(--blue);font-size:13px}
 .item.starter{margin:6px 0}
@@ -2212,13 +2233,19 @@ function drawItem(item) {
     node.textContent = item.data.text;
   } else if (item.kind === "saved" && item.data) {
     // the files a request changed: each with what can be done next. What a file is called is put in as text.
-    const head = el("h6", "", "Saved"), undo = fileButton("Undo", "/undo", "Puts back every file this request changed");
+    const head = el("h6", "", "Saved"), undo = fileButton("Undo", item.data.turn ? "/undo card " + item.data.turn : "/undo", "Puts back every file this request changed. Asks first.");
     head.appendChild(undo); node.appendChild(head);
     for (const f of item.data.files) {
-      const row = el("div", "savedfile"); row.appendChild(el("b", "", f.name === "PROJECT.md" ? "Project notes (kept by Eustace)" : f.name)); row.appendChild(el("small", "", (f.new ? "New" : "Changed") + " \u00b7 " + f.folder));
+      if (f.name === "PROJECT.md") continue;   // Eustace's own record of the project: said in one line below, not offered as a file
+      const row = el("div", "savedfile"); row.appendChild(el("b", "", f.name)); row.appendChild(el("small", "", (f.new ? "New" : "Changed") + " \u00b7 " + f.folder));
       row.appendChild(fileButton("Open", "/open " + f.n)); row.appendChild(fileButton("Show in folder", "/show " + f.n)); node.appendChild(row);
     }
     if (item.data.more) node.appendChild(el("div", "savedfile", "and " + item.data.more + " more"));
+    if (item.data.files.some(f => f.name === "PROJECT.md")) node.appendChild(el("div", "savedfile dim", "Project notes updated"));
+  } else if (item.kind === "error" && item.data) {
+    // a request that could not be finished: what happened, what to do, and one button that sends it again
+    node.appendChild(el("h6", "", item.data.head)); node.appendChild(el("p", "", item.data.text));
+    if (item.data.request) { const again = el("button", "", "Try again"); again.dataset.again = item.n; again.title = "Sends the same request again"; node.appendChild(again); }
   } else if (item.kind === "tip" && item.data) {
     node.appendChild(document.createTextNode("Tip: " + item.data.text + " "));
     const stop = el("button", "", "Stop tips"); stop.dataset.run = "/tips off"; stop.dataset.stay = "1"; node.appendChild(stop);
@@ -2235,6 +2262,7 @@ function drawItem(item) {
   }
   if (fresh) $("talk").insertBefore(node, $("preview"));
   if (item.kind === "saved" || item.kind === "summary") ageSaved();
+  if (item.kind === "you" && fresh) document.querySelectorAll("#talk .item.error").forEach(node => node.classList.add("old"));   // Try again is for the newest request only
   hasSteps();
 }
 function ageSaved() {   // Open, Show in folder and Undo mean the newest request: an older request's card keeps its names and loses its buttons
@@ -2305,23 +2333,30 @@ function approvalCard(ask, shownAt) {
     body.appendChild(pre);
   }
   const verb = /undo/i.test(label("yes")) ? "Undo" : /save/i.test(label("yes")) ? "Save" : /run/i.test(label("yes")) ? "Run" : /search/i.test(label("yes")) ? "Search" : "Allow";
-  const again = keys.filter(k => k === "all" || k === "rule");
-  let pick = null, box = null;
+  // "Don't ask again" beside the buttons lasts only until Eustace is closed. A rule for good is a step of its own,
+  // behind a link, with its own button and what it means in words: never one stray click from Save.
+  const session = keys.includes("all"), rules = keys.filter(k => k === "rule");
+  let box = null;
   const answer = key => { if (performance.now() - Math.max(shownAt, uncovered) >= GRACE) post("answer", {id: ask.id, key}); };
   const yes = el("button", "main", verb); yes.dataset.key = "yes";
-  yes.addEventListener("click", () => answer(box && box.checked ? (pick ? pick.value : again[0]) : "yes"));
+  yes.addEventListener("click", () => answer(box && box.checked ? "all" : "yes"));
   const no = el("button", "", "Don\u2019t " + verb.toLowerCase()); no.dataset.key = "no";
   no.addEventListener("click", () => answer(null));
   choices.appendChild(yes); choices.appendChild(no);
-  if (again.length) {
-    // "Yes, and never ask again for changes like this in <folder>..." reads here as the end of "Don't ask again ..."
-    const tail = key => key === "all" ? "for this kind of change, until I close Eustace" : label(key).replace(/^Yes, and (never ask again |always allow )?/, "") || label(key);
-    const row = el("label"); box = el("input"); box.type = "checkbox"; row.appendChild(box); row.appendChild(document.createTextNode("Don\u2019t ask again"));
-    if (again.length > 1) { pick = el("select"); pick.setAttribute("aria-label", "How long"); for (const k of again) pick.appendChild(new Option(tail(k), k)); pick.addEventListener("change", () => { box.checked = true; say(); }); row.appendChild(pick); }
-    else row.appendChild(document.createTextNode(" " + tail(again[0])));
-    const say = () => { $("note").textContent = box.checked ? (ask.notes || {})[pick ? pick.value : again[0]] || "" : ""; };
-    box.addEventListener("change", say);
+  if (session) {
+    const row = el("label"); box = el("input"); box.type = "checkbox"; row.appendChild(box);
+    row.appendChild(document.createTextNode("Don\u2019t ask again for this kind of change, until I close Eustace"));
+    box.addEventListener("change", () => { $("note").textContent = box.checked ? (ask.notes || {}).all || "" : ""; });
     more.appendChild(row);
+  }
+  for (const key of rules) {
+    // "Yes, and never ask again for changes like this in <folder>" reads here as the end of "Never ask again ..."
+    const tail = label(key).replace(/^Yes, and (never ask again |always allow )?/, "") || label(key);
+    const open = el("button", "link", "Never ask again\u2026"), rule = el("div", "forgood"); rule.hidden = true; open.setAttribute("aria-expanded", "false");
+    rule.appendChild(document.createTextNode(verb + " this, and never ask again " + tail + ", on any day. Settings, under Permissions, lists these and removes them. "));
+    const always = el("button", "", verb + " and never ask again"); always.addEventListener("click", () => answer(key)); rule.appendChild(always);
+    open.addEventListener("click", () => { rule.hidden = !rule.hidden; open.setAttribute("aria-expanded", String(!rule.hidden)); toEnd(); });
+    more.appendChild(open); more.appendChild(rule);
   }
   if (keys.includes("tell")) { const tell = el("button", "link", "Tell Eustace what to do instead"); tell.addEventListener("click", () => answer("tell")); more.appendChild(tell); }
   if (card.details) {
@@ -2441,6 +2476,7 @@ function send(text, stay) {
   text = text == null ? $("box").value : text;
   if (!text.trim() || S.ended) return;
   if (text === $("box").value) { $("box").value = ""; grow(); }
+  if (/^\/help\s*$/i.test(text)) { hideSuggest(); return show("help"); }   // typed /help is the Help screen, not the terminal's manual
   sent.push(text); if (sent.length > 200) sent.shift();
   sentAt = -1; hideSuggest();
   // a message Eustace did not take (too long, or the page lost it) goes back into the box: nothing typed is lost unsaid
@@ -2554,6 +2590,8 @@ $("more").addEventListener("click", e => { e.stopPropagation(); menus("more"); }
 $("state").addEventListener("click", e => { e.stopPropagation(); menus("state"); });
 document.addEventListener("click", e => { if (!e.target.closest("#statepanel")) menus(""); for (const h of document.querySelectorAll(".hint.on")) if (!h.contains(e.target)) h.classList.remove("on"); });
 $("talk").addEventListener("click", e => {
+  const again = e.target.closest("[data-again]");
+  if (again) { const failed = S.items.find(i => i.n === Number(again.dataset.again)); if (failed && S.mode === "input") send(failed.data.request); return; }
   const fill = e.target.closest("[data-fill]");
   if (fill) { $("box").value = fill.dataset.fill; grow(); $("box").focus(); return; }
   const act = e.target.closest("[data-run]");

@@ -358,15 +358,20 @@ def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
         err_line = service.client._format_api_error(e)
         service.keystatus.note_api_error(e)
         # What happened and what to do next, in plain words; the service's own account goes under Ctrl+O
-        core.term.console.print(f"\n  [bold red]■ {FAILED_HEADING}[/bold red]")
-        core.term.console.print(Padding(f"[yellow]{escape(_sentence(_explain_failure(e)))}[/yellow]", (0, 2)))
-        if ui.view.SCREEN is not None:
-            # the window has no Ctrl+O: its switch above the conversation shows the same lines
-            core.term.console.print("  [dim]The Up key brings your request back. " + ("Show steps, above, has the technical details."
-                                    if getattr(ui.view.SCREEN, "cards", False) else "Ctrl+O shows the technical details.") + "[/dim]")
+        asked = request or next((agent.sessions._typed_request(m) for m in reversed(messages)
+                                 if m.get("role") == "user" and agent.sessions._typed_request(m).strip()), "")
+        said = _sentence(_explain_failure(e))
+        if ui.view.SCREEN is not None and ui.view.SCREEN.show_card("error", {"head": FAILED_HEADING, "text": said, "request": asked}):
+            # the window says it on a card with a Try again button; the service's own account is among the steps
             ui.view._detail(f"  [dim]{escape(err_line)}[/dim]")
         else:
-            core.term.console.print(f"  [dim]{escape(err_line)}[/dim]")
+            core.term.console.print(f"\n  [bold red]■ {FAILED_HEADING}[/bold red]")
+            core.term.console.print(Padding(f"[yellow]{escape(said)}[/yellow]", (0, 2)))
+            if ui.view.SCREEN is not None:
+                core.term.console.print("  [dim]The Up key brings your request back. Ctrl+O shows the technical details.[/dim]")
+                ui.view._detail(f"  [dim]{escape(err_line)}[/dim]")
+            else:
+                core.term.console.print(f"  [dim]{escape(err_line)}[/dim]")
         if partial_reply:
             core.term.console.print(agent.calls._render_markdown(partial_reply))
             core.term.console.print("[dim](partial reply)[/dim]")

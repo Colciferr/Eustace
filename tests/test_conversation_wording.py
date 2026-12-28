@@ -60,8 +60,9 @@ class WordingTests(unittest.TestCase):
 
     def test_the_window_is_not_told_of_a_key_it_does_not_have(self):
         source = pathlib.Path(agent.loop.__file__).read_text(encoding="utf-8")
-        self.assertIn('"Show steps, above, has the technical details."', source)
-        self.assertIn('if getattr(ui.view.SCREEN, "cards", False) else "Ctrl+O shows the technical details."', source)
+        failed = source.split('show_card("error"')[1].split("if partial_reply")[0]
+        self.assertLess(failed.index("else:"), failed.index("Ctrl+O shows the technical details."))   # said only where the card is not drawn
+        self.assertIn('"Try again"', wv.PAGE)                                                          # the window's card has the way back
         self.assertNotIn("ctrlKey && e.key === \"o\"", wv.PAGE)   # and the page indeed has no Ctrl+O
 
     def test_a_no_is_said_in_the_words_of_the_question(self):

@@ -163,7 +163,7 @@ def _change_label(manifest: dict) -> str:
     """How a turn is named to the user: when it happened and what they asked for."""
     when = ""
     try:
-        when = datetime.fromisoformat(manifest["created"]).astimezone().strftime("%b %d %H:%M")
+        when = datetime.fromisoformat(manifest["created"]).astimezone().strftime("%b %d %I:%M %p").replace(" 0", " ")
     except (KeyError, TypeError, ValueError):
         pass
     request = toolset.plan._clean_line(manifest.get("request") or "", 60)
@@ -317,7 +317,8 @@ def _saved_card(turn_dir: str) -> list[dict] | None:
         return None
     shown = [{"n": n, "name": security.paths._visible_controls(os.path.basename(e["path"])), "new": not e["existed"],
               "folder": security.paths._visible_controls(_friendly_folder(os.path.dirname(e["path"])))} for n, e in enumerate(files[:6], 1)]
-    if ui.view.SCREEN is None or not ui.view.SCREEN.show_card("saved", {"files": shown, "more": max(len(files) - 6, 0)}):
+    turn = "/".join(os.path.normpath(turn_dir).split(os.sep)[-2:])   # names the request to the card's Undo button (/undo card)
+    if ui.view.SCREEN is None or not ui.view.SCREEN.show_card("saved", {"files": shown, "more": max(len(files) - 6, 0), "turn": turn}):
         return None
     _LAST_RESULT[:] = [e["path"] for e in files]
     return files

@@ -19,7 +19,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from _harness import ScriptedClient, RecordingApproval, sandbox, text, call
-from eustace import core, program, security, service, ui
+from eustace import agent, core, program, security, service, ui
 
 wv = importlib.import_module("eustace.ui.window_view")
 
@@ -155,7 +155,9 @@ class ConversationTests(WindowCase):
         self.assertEqual([i["kind"] for i in state["items"]], ["plain", "starter", "starter"])
         self.assertEqual(state["items"][2]["fill"], "Draft a reply to ")
         self.assertIn('<span class="c6 bold">Eustace</span> is here', state["items"][0]["parts"][0]["h"])
-        self.assertIn(["/help", ui.tips.COMMANDS["/help"][0]], state["commands"])
+        self.assertIn("/remember", [name for name, _ in state["commands"]])      # the list under "/": what has no button, in plain words
+        self.assertNotIn("/status", [name for name, _ in state["commands"]])
+        self.assertTrue(all(name in ui.tips.COMMANDS and "[" not in what for name, what in state["commands"]))
         self.assertEqual(page.post("send", {"text": "Where does it stand?"}), 200)
         state = page.until(lambda s: s["mode"] == "input" and s["ask"]["id"] == 2)
         self.assertEqual(got, ["Where does it stand?"])
@@ -1036,6 +1038,63 @@ class CardTests(WholeSittingTests):
             self.assertNotIn("/resume", said)
             page.post("send", {"text": "/exit"})
             self.ended()
+
+    def test_a_saved_cards_undo_goes_straight_to_its_own_request(self):
+        client = ScriptedClient([call("write_file", json.dumps({"path": "one.txt", "content": "1"}), id="a")], [text("First.")],
+                                [call("write_file", json.dumps({"path": "two.txt", "content": "2"}), id="b")], [text("Second.")])
+        with sandbox(client=client, approval=RecordingApproval(default=True)) as (ws, _):
+            view, page = self.sitting()
+            page.until(lambda s: s["mode"] == "input")
+            page.post("send", {"text": "make one"})
+            page.until(lambda s: s["mode"] == "input" and "First." in page.html())
+            page.post("send", {"text": "make two"})
+            state = page.until(lambda s: s["mode"] == "input" and "Second." in page.html())
+            card = [i for i in state["items"] if i["kind"] == "saved"][-1]
+            self.assertRegex(card["data"]["turn"], r"^auto_\d{8}_\d{6}/turn_\d{5}$")
+            page.post("send", {"text": "/undo card " + card["data"]["turn"]})     # what its Undo button sends: no list first
+            page.until(lambda s: s["mode"] == "input" and "Took back your last request" in page.html())
+            self.assertFalse(os.path.exists(os.path.join(ws, "two.txt")))
+            self.assertTrue(os.path.exists(os.path.join(ws, "one.txt")))
+            self.assertEqual(len(security.paths.APPROVAL_HANDLER.calls), 3)          # the two saves, and the one question before files go back
+            page.post("send", {"text": "/undo card auto_20000101_000000/turn_00001"})   # a request this conversation does not have: the list
+            asked = page.until(lambda s: s["mode"] == "menu")["ask"]
+            self.assertIn("Take this back?", asked["question"])
+            page.post("answer", {"id": asked["id"], "key": None})
+            page.until(lambda s: s["mode"] == "input")
+            self.assertTrue(os.path.exists(os.path.join(ws, "one.txt")))
+            page.post("send", {"text": "/exit"})
+            self.ended()
+        draw = wv.PAGE.split('item.kind === "saved"')[1].split('item.kind === "error"')[0]
+        self.assertIn('"/undo card " + item.data.turn', draw)
+        self.assertIn('if (f.name === "PROJECT.md") continue;', draw)                # Eustace's own record is one line, not a file to open
+        self.assertIn('"Project notes updated"', draw)
+
+    def test_a_failure_is_a_card_that_offers_the_request_again(self):
+        class Refused(Exception):
+            pass
+        client = ScriptedClient(Refused("no"))
+        with sandbox(client=client, approval=RecordingApproval()):
+            view, page = self.sitting()
+            page.until(lambda s: s["mode"] == "input")
+            page.post("send", {"text": "do the thing"})
+            state = page.until(lambda s: s["mode"] == "input" and any(i["kind"] == "error" for i in s["items"]))
+            failed = [i for i in state["items"] if i["kind"] == "error"][0]
+            self.assertEqual(failed["data"]["head"], agent.loop.FAILED_HEADING)
+            self.assertEqual(failed["data"]["request"], "do the thing")
+            self.assertTrue(failed["data"]["text"])
+            self.assertNotIn("Up key", view.plain_text())
+            self.assertNotIn("Ctrl+O", view.plain_text())
+            page.post("send", {"text": "/exit"})
+            self.ended()
+        self.assertIn('if (failed && S.mode === "input") send(failed.data.request)', wv.PAGE)
+
+    def test_dont_ask_again_ends_with_the_session_and_a_rule_for_good_is_its_own_step(self):
+        draw = wv.PAGE.split("function approvalCard")[1].split("\n}\n")[0]
+        self.assertIn('answer(box && box.checked ? "all" : "yes")', draw)            # the tick beside Save can only mean: until Eustace closes
+        self.assertIn('always.addEventListener("click", () => answer(key))', draw)   # a rule for good: behind a link, by a button of its own
+        self.assertNotIn("<select", draw)
+        self.assertNotIn('el("select")', draw)
+        self.assertIn('if (/^\\/help\\s*$/i.test(text)) { hideSuggest(); return show("help"); }', wv.PAGE)   # typed /help is the Help screen
 
     def test_only_the_cells_that_differ_are_named_with_their_column(self):
         cells = security.paths._changed_cells

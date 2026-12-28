@@ -1849,6 +1849,12 @@ def _cmd_undo(state: dict, arg: str) -> None:
     a = arg.strip()
     listed = a.lower() == "list"
     a = "" if listed else a
+    if a.lower().startswith("card "):
+        # the Undo button of a Saved card: that card's own request, straight to the one confirmation (the files
+        # it puts back). A request the conversation no longer has gets the list instead.
+        folder = os.path.normcase(os.path.join(security.checkpoints._checkpoints_base(), *a[5:].strip().split("/"))) if _TURN_KEY.fullmatch(a[5:].strip()) else ""
+        at = next((n for n, p in enumerate(_undo_points(state.get("messages") or [])[:9], 1) if p["turn_dir"] and os.path.normcase(p["turn_dir"]) == folder), 0)
+        a, listed = (str(at), False) if at else ("", True)
     if a and not a.isdigit():
         core.term.console.print("[dim yellow]Usage: /undo \\[number], or /undo list[/dim yellow]")
         return
