@@ -456,6 +456,53 @@ class HomeTests(WindowCase):
             page.post("send", {"text": "/exit"})
             self.ended()
 
+    def test_the_home_charts_say_their_states_without_color_alone_and_keep_every_late_step(self):
+        page = wv.PAGE
+        home = page.split("function merged(items)")[1].split("function drawProject(p)")[0]
+        # one row for an action and the step of the same name due the same day; never for two actions, or for another day (as agent.board.ahead counts)
+        self.assertIn('String(item.task || item.what).trim().toLowerCase() + "\\n" + String(item.date || "")', home)
+        self.assertIn("if (first && first.kind !== item.kind) {", home)
+        # a late step that is not finished is drawn however long ago it was to end, and steps at the same time get up to six rows, then one bar for the rest
+        self.assertIn("till: !s.done && s.late ? Math.max(s.to, now - 1) : s.to", home)
+        self.assertIn("all.filter(s => s.till >= first && s.from <= last)", home)
+        self.assertIn("const LANES = 6;", home)
+        self.assertIn('" at the same time\\n"', home)
+        for said in ('"Every step is done. The last ended "', '"Next step starts "', '"The last step ended "', '"This project\'s folder cannot be reached now."',
+                     '"Nothing new falls due in the next "', '"Other people\\u2019s"', 't.setAttribute("aria-pressed", String(name === shown))', '.title = p.name'):
+            self.assertIn(said, home)
+        self.assertNotIn('"Waiting on others")); h.appendChild(keys)', home)      # the key of the column chart is not named as the tab that means long waits
+        # "To come" is a hollow bar, in the key too; the button of a row stays in the name column, off the bars
+        self.assertIn(".bar.planned{background:var(--panel);border:1.5px solid var(--blue);box-sizing:border-box}", page)
+        self.assertIn(".key i.hollow{background:none;border:1.5px solid var(--c);box-sizing:border-box}", page)
+        self.assertIn('["var(--blue)", "To come", true]', home)
+        self.assertIn(".planrow .go{position:absolute;left:300px;", page)
+        self.assertIn(".planrow .go{left:200px}", page)
+        # the marks against the panel are 3 to 1 or more in both themes, worked out from the page's own colors
+        import re
+        dark, light = page.split(":root{", 1)[1].split("}", 1)[0], page.split("@media (prefers-color-scheme:light)", 1)[1].split("}", 1)[0]
+
+        def colors(rule):
+            return {name: tuple(int(value[i:i + 2], 16) for i in (0, 2, 4)) for name, value in re.findall(r"--([a-z-]+):#([0-9a-f]{6})", rule)}
+
+        def mix(a, b, share):
+            return tuple(a[i] * share + b[i] * (1 - share) for i in range(3))
+
+        def light_of(c):
+            return sum(w * (v / 255 / 12.92 if v / 255 <= 0.04045 else ((v / 255 + 0.055) / 1.055) ** 2.4) for w, v in zip((0.2126, 0.7152, 0.0722), c))
+
+        def contrast(a, b):
+            hi, lo = sorted((light_of(a), light_of(b)), reverse=True)
+            return (hi + 0.05) / (lo + 0.05)
+        self.assertIn('const GREY = "color-mix(in srgb,var(--dim) 50%,var(--quiet))";', home)
+        self.assertIn("color-mix(in srgb,var(--red) 80%,var(--panel)) 0 3px", page)
+        self.assertIn(".days14 div.off{opacity:.85}", page)
+        for theme in (colors(dark), {**colors(dark), **colors(light)}):
+            panel = theme["panel"]
+            marks = {"done": mix(theme["dim"], theme["quiet"], .5), "under way": theme["blue"], "to come (outline)": theme["blue"], "late": theme["red"],
+                     "overrun stripe": mix(theme["red"], panel, .8), "weekend day name": mix(theme["dim"], panel, .85)}
+            for name, color in marks.items():
+                self.assertGreaterEqual(contrast(color, panel), 3, name)
+
     def test_a_saved_rule_is_said_in_words(self):
         home = os.path.expanduser("~")
         said = lambda rule: (lambda r: (r["valid"], r["kind"], r["what"], r["target"], r["under"]))(wv.rule_data(1, rule))

@@ -1868,9 +1868,10 @@ background:color-mix(in srgb,var(--c,var(--quiet)) 22%,transparent);border:1px s
 .tile b i{width:8px;height:8px;border-radius:50%;background:var(--c,transparent);flex:none}
 .tile span{display:block;color:var(--dim);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .tile.none b{color:var(--dim);font-weight:400}
-.tile.on{border-color:var(--blue)}
+.tile.on{border-color:var(--blue);box-shadow:inset 0 0 0 1px var(--blue)}
 .key{display:inline-flex;align-items:center;gap:6px;color:var(--dim);font-size:13px;white-space:nowrap}
 .key i{width:10px;height:10px;border-radius:3px;background:var(--c);flex:none}
+.key i.hollow{background:none;border:1.5px solid var(--c);box-sizing:border-box}
 .cols14{display:grid;grid-template-columns:repeat(var(--n,14),minmax(0,1fr));align-items:end;height:112px;border-bottom:1px solid var(--line)}
 .col14{display:flex;flex-direction:column;align-items:center;justify-content:flex-end;gap:2px;height:100%;min-width:0;cursor:default}
 .col14 em{font-style:normal;font-size:12px;color:var(--text);line-height:1.2;font-variant-numeric:tabular-nums}
@@ -1878,7 +1879,7 @@ background:color-mix(in srgb,var(--c,var(--quiet)) 22%,transparent);border:1px s
 .col14 i:first-of-type{border-radius:4px 4px 0 0}
 .col14:hover i{filter:brightness(1.15)}
 .days14{display:grid;grid-template-columns:repeat(var(--n,14),minmax(0,1fr));margin-top:4px;font-size:12px;color:var(--dim);text-align:center;line-height:1.3;font-variant-numeric:tabular-nums}
-.days14 div.off{opacity:.55}
+.days14 div.off{opacity:.85}
 .days14 div.now{color:var(--strong);font-weight:600}
 .days14 small{display:block;font-size:11px}
 .chartnone{color:var(--dim);font-size:13px;margin-top:8px}
@@ -1895,9 +1896,13 @@ background:color-mix(in srgb,var(--c,var(--quiet)) 22%,transparent);border:1px s
 .track .lane{position:relative;height:10px;margin:2px 0}
 .track .none{color:var(--dim);font-size:13px;display:flex;gap:10px;align-items:center}
 .track .none button{padding:1px 10px;font-size:13px}
-.bar{position:absolute;top:0;height:10px;border-radius:3px;background:var(--quiet);min-width:6px;box-shadow:0 0 0 1px var(--panel)}
-.bar.now{background:var(--blue)}.bar.planned{background:color-mix(in srgb,var(--blue) 55%,var(--panel))}.bar.late{background:var(--red)}
-.bar.over{background:repeating-linear-gradient(135deg,color-mix(in srgb,var(--red) 55%,var(--panel)) 0 3px,color-mix(in srgb,var(--red) 22%,var(--panel)) 3px 6px);border-radius:0 3px 3px 0;min-width:0;box-shadow:none}
+.bar{position:absolute;top:0;height:10px;border-radius:3px;background:color-mix(in srgb,var(--dim) 50%,var(--quiet));min-width:6px;box-shadow:0 0 0 1px var(--panel)}
+.bar.now{background:var(--blue)}.bar.planned{background:var(--panel);border:1.5px solid var(--blue);box-sizing:border-box}.bar.late{background:var(--red)}
+.bar.over{background:repeating-linear-gradient(135deg,color-mix(in srgb,var(--red) 80%,var(--panel)) 0 3px,color-mix(in srgb,var(--red) 30%,var(--panel)) 3px 6px);border-radius:0 3px 3px 0;min-width:0;box-shadow:none}
+.bar.more{background:repeating-linear-gradient(90deg,var(--dim) 0 5px,transparent 5px 8px);box-shadow:none}
+.bar.cutl{border-top-left-radius:0;border-bottom-left-radius:0}.bar.cutr{border-top-right-radius:0;border-bottom-right-radius:0}
+.bar.cutl::before,.bar.cutr::after{content:"";position:absolute;top:50%;margin-top:-4px;border:4px solid transparent}
+.bar.cutl::before{right:100%;margin-right:2px;border-left:0;border-right:5px solid var(--dim)}.bar.cutr::after{left:100%;margin-left:2px;border-right:0;border-left:5px solid var(--dim)}
 .bar:hover{filter:brightness(1.2)}
 .axis{position:relative;height:18px}
 .axis span{position:absolute;top:0;white-space:nowrap;padding-left:5px;border-left:1px solid var(--line);height:18px}
@@ -1906,9 +1911,10 @@ background:color-mix(in srgb,var(--c,var(--quiet)) 22%,transparent);border:1px s
 .todayline{border-left:1.5px dashed var(--dim)}
 .planbody{position:relative}
 .planlines{position:absolute;left:316px;right:0;top:0;bottom:0;pointer-events:none}
-.planrow .go{position:absolute;right:6px;top:50%;transform:translateY(-50%);visibility:hidden;font-size:13px;padding:1px 10px;background:var(--raised);z-index:2}
+.planrow .go{position:absolute;left:300px;top:50%;transform:translate(-100%,-50%);visibility:hidden;font-size:13px;padding:1px 10px;background:var(--raised);z-index:2;white-space:nowrap}
 .planrow:hover .go,.planrow:focus-within .go{visibility:visible}
-@media (max-width:900px){.planrow,.planhead{grid-template-columns:200px minmax(0,1fr)}.planlines{left:216px}}
+.planrow:hover .planname,.planrow:focus-within .planname{padding-right:108px}
+@media (max-width:900px){.planrow,.planhead{grid-template-columns:200px minmax(0,1fr)}.planlines{left:216px}.planrow .go{left:200px}}
 .tabs{display:flex;gap:4px;flex-wrap:wrap;margin:-2px 0 8px}
 .tabs button{border-color:transparent;border-radius:999px;padding:2px 12px;color:var(--dim)}
 .tabs button small{margin-left:6px;color:var(--dim)}
@@ -2708,12 +2714,14 @@ function group(title, count, rows, empty, most) {
   return g;
 }
 function merged(items) {
-  // an action and the schedule step for the same work are one row: the first is kept, with the other's number beside its own
+  // an action and the schedule step for the same work (same project, same words, same day) are one row: the first is kept, with the
+  // other's number beside its own. Two actions with the same words stay two rows, and so does a task that comes round again on a later
+  // day: the column chart counts them the same way (agent.board.ahead).
   const seen = new Map(), out = [];
   for (const item of items) {
-    const key = item.number + "\n" + String(item.task || item.what).trim().toLowerCase(), first = seen.get(key);
-    if (first) { if (item.code && !first.codes.includes(item.code)) first.codes.push(item.code); continue; }
-    const row = Object.assign({}, item, {codes: item.code ? [item.code] : []}); seen.set(key, row); out.push(row);
+    const key = item.number + "\n" + String(item.task || item.what).trim().toLowerCase() + "\n" + String(item.date || ""), first = seen.get(key);
+    if (first && first.kind !== item.kind) { if (item.code && !first.codes.includes(item.code)) first.codes.push(item.code); continue; }
+    const row = Object.assign({}, item, {codes: item.code ? [item.code] : []}); if (!first) seen.set(key, row); out.push(row);
   }
   return out;
 }
@@ -2741,7 +2749,7 @@ function owner(item) {   // whose move it is, in one form: "Yours" or "Waiting o
 let dueTab = "";   // the list shown under the charts: "" is the first that has anything
 const DAY = 86400000, dayNo = text => Math.round(Date.parse(String(text).slice(0, 10) + "T00:00:00Z") / DAY), dayText = n => new Date(n * DAY).toISOString().slice(0, 10);
 function tag(kind, text) { return el("span", "tag " + kind, text); }
-function key(color, text) { const k = el("span", "key"); const i = el("i"); i.style.setProperty("--c", color); k.appendChild(i); k.appendChild(document.createTextNode(text)); return k; }
+function key(color, text, hollow) { const k = el("span", "key"); const i = el("i", hollow ? "hollow" : ""); i.style.setProperty("--c", color); k.appendChild(i); k.appendChild(document.createTextNode(text)); return k; }
 function said(item, kind) { return kind === "overdue" ? days(item.days) + " late" : kind === "waiting" ? "Waiting " + days(item.days) : kind === "due_today" ? "Due today" : "Due " + day(item.date); }
 function firstThings(lists) {
   // what to start with: the user's own work before what waits on someone else, the latest of it first
@@ -2780,16 +2788,19 @@ function firstCard(lists) {
   return card;
 }
 const DUE_TABS = [["overdue", "Overdue", "var(--red)", "Overdue"], ["due_today", "Due today", "var(--yellow)", "Due today"], ["week", "Next 7 days", "", "Next 7 days"], ["waiting", "Waiting on others", "", "Long waits"]];
+const GREY = "color-mix(in srgb,var(--dim) 50%,var(--quiet))";   // a mark that is not the user's or is finished: 3 to 1 against the panel in both themes, which --quiet alone is not in light
+function dueShown(lists) { return lists[dueTab] && lists[dueTab].length ? dueTab : (DUE_TABS.find(([name]) => lists[name].length) || [""])[0]; }
 function aheadCard(lists, ahead) {
-  const card = el("div", "card"), tiles = el("div", "tiles");
+  const card = el("div", "card"), tiles = el("div", "tiles"), shown = dueShown(lists);
   for (const [name, title, color, label] of DUE_TABS) {
-    const n = lists[name].length, t = el("button", "tile" + (n ? "" : " none")); t.dataset.due = name; t.title = title;
+    const n = lists[name].length, t = el("button", "tile" + (n ? "" : " none") + (name === shown ? " on" : "")); t.dataset.due = name; t.title = title;
+    t.setAttribute("aria-pressed", String(name === shown));   // the tile of the list shown under the charts
     const b = el("b"); if (n && color) { const i = el("i"); i.style.setProperty("--c", color); b.appendChild(i); } b.appendChild(document.createTextNode(String(n)));
     t.appendChild(b); t.appendChild(el("span", "", label)); tiles.appendChild(t);
   }
   card.appendChild(tiles);
   const h = el("h2", "", "Due in the next " + ahead.days.length + " days"), keys = el("span");
-  keys.appendChild(key("var(--blue)", "Yours")); keys.appendChild(key("var(--quiet)", "Waiting on others")); h.appendChild(keys); card.appendChild(h);
+  keys.appendChild(key("var(--blue)", "Yours")); keys.appendChild(key(GREY, "Other people\u2019s")); h.appendChild(keys); card.appendChild(h);
   const most = Math.max(1, ...ahead.days.map(d => d.mine + d.others)), unit = Math.min(22, 84 / most);
   const cols = el("div", "cols14"), names = el("div", "days14"); cols.style.setProperty("--n", ahead.days.length); names.style.setProperty("--n", ahead.days.length);
   cols.setAttribute("role", "img");
@@ -2797,31 +2808,40 @@ function aheadCard(lists, ahead) {
   ahead.days.forEach((d, n) => {
     const date = new Date(d.date + "T12:00:00"), total = d.mine + d.others, col = el("div", "col14"), off = [0, 6].includes(date.getDay());
     const full = date.toLocaleDateString(undefined, {weekday: "long", month: "long", day: "numeric"});
-    col.dataset.tip = (n ? full : "Today, " + full) + "\n" + (total ? [d.mine ? d.mine + " yours" : "", d.others ? d.others + " waiting on others" : ""].filter(Boolean).join(", ") : "Nothing due");
-    if (total) { col.appendChild(el("em", "", String(total))); spoken.push(full + ": " + total); }
-    for (const [count, color] of [[d.others, "var(--quiet)"], [d.mine, "var(--blue)"]]) if (count) { const bar = el("i"); bar.style.height = Math.max(4, count * unit - 2) + "px"; bar.style.setProperty("--c", color); col.appendChild(bar); }
+    const split = [d.mine ? d.mine + " yours" : "", d.others ? d.others + " other people\u2019s" : ""].filter(Boolean).join(", ");
+    col.dataset.tip = (n ? full : "Today, " + full) + "\n" + (total ? split : "Nothing due");
+    if (total) { col.appendChild(el("em", "", String(total))); spoken.push(full + ": " + total + " (" + split + ")"); }
+    // the least height that can be seen is the whole column's, not each part's: a day of 2 is never taller than a day of 3
+    // (a column too short for the 2px between its two parts has them touching: the second part is pulled up over the gap)
+    const tall = Math.max(4, total * unit - 2), both = d.mine && d.others, gap = both && tall >= 8 ? 2 : 0, part = both ? Math.max(1, Math.min(tall - gap - 1, Math.round((tall - gap) * d.mine / total))) : tall;
+    for (const [count, color, height] of [[d.others, GREY, both ? tall - gap - part : tall], [d.mine, "var(--blue)", part]]) if (count) { const bar = el("i"); bar.style.height = height + "px"; bar.style.setProperty("--c", color); if (both && !gap && color !== GREY) bar.style.marginTop = "-2px"; col.appendChild(bar); }
     cols.appendChild(col);
     const name = el("div", (off ? "off" : "") + (n ? "" : " now"), n ? date.toLocaleDateString(undefined, {weekday: "short"}).slice(0, 2) : "Today"); name.appendChild(el("small", "", String(date.getDate()))); names.appendChild(name);
   });
-  cols.setAttribute("aria-label", "Things due on each of the next " + ahead.days.length + " days. " + (spoken.join("; ") || "Nothing is due."));
+  // what is already overdue has no column here: the sentence for an empty plot must not read as "nothing to do" beside an Overdue tile that says otherwise
+  const late = lists.overdue.length, none = late ? "Nothing new falls due in the next " + ahead.days.length + " days; " + late + (late === 1 ? " is" : " are") + " overdue." : "Nothing is due in the next " + ahead.days.length + " days.";
+  cols.setAttribute("aria-label", "Things due on each of the next " + ahead.days.length + " days. " + (spoken.join("; ") || none));
   card.appendChild(cols); card.appendChild(names);
-  if (!spoken.length) card.appendChild(el("div", "chartnone", "Nothing is due in the next " + ahead.days.length + " days."));
+  if (!spoken.length) card.appendChild(el("div", "chartnone", none));
   return card;
 }
-function lanes(steps) {   // steps that run at the same time go on rows of their own, three at most
-  const rows = [];
+const LANES = 6;
+function lanes(steps) {   // steps that run at the same time go on rows of their own, LANES at most: [the rows, the steps there was no row for]
+  const rows = [], rest = [];   // "till" is the last day a step's marks reach: a late step's overrun runs on to today
   for (const step of steps.slice().sort((a, b) => a.from - b.from)) {
-    let row = rows.find(r => r[r.length - 1].to < step.from);
-    if (!row) { if (rows.length < 3) { row = []; rows.push(row); } else row = rows.reduce((a, b) => a[a.length - 1].to <= b[b.length - 1].to ? a : b); }
-    row.push(step);
+    let row = rows.find(r => r[r.length - 1].till < step.from);
+    if (!row && rows.length < LANES) { row = []; rows.push(row); }
+    (row || rest).push(step);
   }
-  return rows;
+  return [rows, rest];
 }
 function planCard(rows, plans, today) {
   const card = el("div", "card plan"), now = dayNo(today), of = new Map(plans.map(p => [p.number, p]));
   const h = el("h2", "", "Projects"), keys = el("span");
+  // a project whose folder cannot be reached now has number 0, as every such project does: its last-seen schedule is found by its folder
+  const planOf = p => p.number ? of.get(p.number) : plans.find(q => !q.number && q.folder === p.folder);
   const steps = plans.flatMap(p => p.steps.map(s => Object.assign({}, s, {from: dayNo(s.start), to: Math.max(dayNo(s.end), dayNo(s.start))})));
-  if (steps.length) for (const [c, t] of [["var(--quiet)", "Done"], ["var(--blue)", "Under way"], ["color-mix(in srgb,var(--blue) 55%,var(--panel))", "To come"], ["var(--red)", "Late"]]) keys.appendChild(key(c, t));
+  if (steps.length) for (const [c, t, hollow] of [[GREY, "Done"], ["var(--blue)", "Under way"], ["var(--blue)", "To come", true], ["var(--red)", "Late"]]) keys.appendChild(key(c, t, hollow));
   h.appendChild(keys); card.appendChild(h);
   // the time line: from six weeks back, or the first step if that is later, to the last step (at least four weeks on, at most six months)
   const first = Math.max(Math.min(now - 14, ...steps.map(s => s.from)), now - 42), last = Math.min(Math.max(now + 28, ...steps.map(s => s.to + 1)), now + 183) + 3, span = last - first;
@@ -2844,7 +2864,7 @@ function planCard(rows, plans, today) {
     const row = el("div", "planrow"); row.dataset.project = p.number; row.setAttribute("role", "button"); row.tabIndex = 0;
     const ok = p.set_up && !p.error, name = el("div", "planname"), l1 = el("div", "l1");
     l1.appendChild(el("span", "dot " + (ok ? p.flag || "" : "")));
-    l1.appendChild(el("span", "name", p.name)); if (p.here) l1.appendChild(el("span", "here", "Open now"));
+    l1.appendChild(el("span", "name", p.name)).title = p.name; if (p.here) l1.appendChild(el("span", "here", "Open now"));
     name.appendChild(l1);
     const more = !p.set_up ? "Not set up yet" : p.error ? p.error : p.next ? p.next.task : p.open ? p.open + " open" : "Nothing open";
     const l2 = el("div", "more");
@@ -2853,25 +2873,40 @@ function planCard(rows, plans, today) {
     l2.appendChild(document.createTextNode(more + (p.as_of ? "  \u00b7  as of " + day(p.as_of) : "")));
     name.appendChild(l2);
     row.appendChild(name);
-    const track = el("div", "track"), plan = of.get(p.number);
+    const track = el("div", "track"), plan = planOf(p);
     if (plan && steps.length) {
-      const mine = plan.steps.map(s => Object.assign({}, s, {from: dayNo(s.start), to: Math.max(dayNo(s.end), dayNo(s.start))})).filter(s => s.to >= first && s.from <= last);
+      // a late step that is not finished is always drawn, however long ago it was to end: its overrun reaches today
+      const all = plan.steps.map(s => Object.assign({}, s, {from: dayNo(s.start), to: Math.max(dayNo(s.end), dayNo(s.start))})).map(s => Object.assign(s, {till: !s.done && s.late ? Math.max(s.to, now - 1) : s.to}));
+      const mine = all.filter(s => s.till >= first && s.from <= last);
       const done = plan.steps.filter(s => s.done).length;
-      track.setAttribute("role", "img"); track.setAttribute("aria-label", "Schedule: " + done + " of " + plan.steps.length + " steps done. " + plan.steps.filter(s => !s.done).map(s => s.name + (s.late ? ", " + days(s.late) + " late" : ", ends " + day(s.end))).join("; "));
-      for (const lane of lanes(mine)) {
+      track.setAttribute("role", "img"); track.setAttribute("aria-label", "Schedule" + (p.as_of ? " as of " + day(p.as_of) : "") + ": " + done + " of " + plan.steps.length + " steps done. " + plan.steps.filter(s => !s.done).map(s => s.name + (s.late ? ", " + days(s.late) + " late" : ", ends " + day(s.end))).join("; "));
+      const [rows2, rest] = lanes(mine);
+      for (const lane of rows2) {
         const l = el("div", "lane");
         for (const s2 of lane) {
           const state = s2.done ? "done" : s2.late ? "late" : s2.state === "now" ? "now" : "planned", bar = el("div", "bar " + state);
           const x = at(s2.from), w = at(s2.to + 1) - x; bar.style.left = x + "%"; bar.style.width = w + "%";
+          // a bar that runs off either end of the time line has a square end and a small mark there: it goes on
+          if (s2.from < first) bar.classList.add("cutl"); if (s2.to + 1 > last) bar.classList.add("cutr");
           bar.dataset.tip = "Step " + s2.n + ": " + s2.name + "\n" + (s2.owner ? s2.owner + "\n" : "") + (s2.start === s2.end ? day(s2.start) : day(s2.start) + " to " + day(s2.end)) + "\n"
-            + (s2.done ? "Done" : s2.late ? days(s2.late) + " late" : s2.state === "now" ? "Under way" : "To come");
-          l.appendChild(bar);
-          if (state === "late" && now > s2.to + 1) { const over = el("div", "bar over"); over.style.left = at(s2.to + 1) + "%"; over.style.width = at(now) - at(s2.to + 1) + "%"; over.dataset.tip = bar.dataset.tip; l.appendChild(over); }
+            + (s2.done ? "Done" : s2.late ? days(s2.late) + " late" : s2.state === "now" ? "Under way" : "To come") + (p.as_of ? "\nAs last seen on " + day(p.as_of) : "");
+          if (s2.to + 1 > first) l.appendChild(bar);   // one that ended before the time line starts has only its overrun to show
+          if (state === "late" && now > s2.to + 1) { const over = el("div", "bar over"); over.style.left = at(s2.to + 1) + "%"; over.style.width = at(now) - at(s2.to + 1) + "%"; over.dataset.tip = bar.dataset.tip; if (s2.to + 1 <= first) over.classList.add("cutl"); l.appendChild(over); }
         }
         track.appendChild(l);
       }
+      if (rest.length) {   // more at once than there are rows for: one bar over the days they cover, and how many they are
+        const l = el("div", "lane"), bar = el("div", "bar more"), a = Math.min(...rest.map(s => s.from)), z = Math.max(...rest.map(s => s.till));
+        bar.style.left = at(a) + "%"; bar.style.width = at(z + 1) - at(a) + "%"; if (a < first) bar.classList.add("cutl"); if (z + 1 > last) bar.classList.add("cutr");
+        bar.dataset.tip = rest.length + " more " + (rest.length === 1 ? "step runs" : "steps run") + " at the same time\n" + rest.slice(0, 6).map(s => "Step " + s.n + ": " + s.name).join("\n") + (rest.length > 6 ? "\nand " + (rest.length - 6) + " more" : "") + "\nSee the project for all of them";
+        l.appendChild(bar); track.appendChild(l);
+      }
+      if (!mine.length) {   // every step is off the time line: say where they are, an empty row says nothing
+        const open = all.filter(s => !s.done), next = open.filter(s => s.from > last), ended = Math.max(...all.map(s => s.to));
+        track.appendChild(el("div", "none", !open.length ? "Every step is done. The last ended " + day(dayText(ended)) + "." : next.length ? "Next step starts " + day(dayText(Math.min(...next.map(s => s.from)))) + "." : "The last step ended " + day(dayText(ended)) + "."));
+      }
     } else {
-      const none = el("div", "none", !p.set_up ? "Eustace has not written this project's record yet." : p.error ? "" : "No schedule in this project's record.");
+      const none = el("div", "none", !p.set_up ? "Eustace has not written this project's record yet." : p.error ? "" : p.as_of ? "This project's folder cannot be reached now." : "No schedule in this project's record.");
       track.appendChild(none);
     }
     row.appendChild(track);
@@ -2885,7 +2920,7 @@ function planCard(rows, plans, today) {
 }
 function dueCard(lists) {
   const card = el("div", "card"); card.id = "due"; card.appendChild(el("h2", "", "What is due"));
-  const shown = lists[dueTab] && lists[dueTab].length ? dueTab : (DUE_TABS.find(([name]) => lists[name].length) || [""])[0];
+  const shown = dueShown(lists);
   const tabs = el("div", "tabs"); tabs.setAttribute("role", "tablist");
   for (const [name, label] of DUE_TABS) {
     if (!lists[name].length) continue;
@@ -2900,7 +2935,9 @@ function dueCard(lists) {
   return card;
 }
 function drawHome(data) {
-  const root = $("homein"); root.textContent = "";
+  // drawing again throws away the button that was pressed: remember which list's tile or tab had the focus, and give it back below
+  const root = $("homein"), had = root.contains(document.activeElement) && document.activeElement.dataset.due ? [document.activeElement.dataset.due, document.activeElement.classList.contains("tile")] : null;
+  root.textContent = "";
   if (data.error) { root.appendChild(el("div", "empty", "Home could not be read: " + data.error)); return; }
   const t = data.today, b = data.board;
   TODAY = t.day;
@@ -2922,6 +2959,10 @@ function drawHome(data) {
   const under = el("div", also.length ? "cols" : ""); under.appendChild(dueCard(lists));
   if (also.length) { const card = el("div", "card"); card.appendChild(el("h2", "", "Also")); for (const row of also) card.appendChild(row); under.appendChild(card); }
   root.appendChild(under);
+  if (had) {   // a pressed tile hands the focus to the tab of the list it opened; a tile that was only stood on keeps it
+    const find = kind => root.querySelector(kind + '[data-due="' + had[0] + '"]'), to = had[1] && had[0] !== dueTab ? find(".tile") : find("[role=tab]") || find(".tile");
+    if (to) to.focus({preventScroll: true});
+  }
 }
 function cells(row, values) { for (const v of values) { const td = el("td", v[1] || "", v[0]); row.appendChild(td); } return row; }
 function drawProject(p) {
