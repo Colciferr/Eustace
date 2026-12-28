@@ -232,16 +232,24 @@ def _chart_bars(spec: dict, width: int, fine: bool, tall: bool) -> tuple[list[Ro
     return rows, tight, notes
 
 
+def _chart_fold_parts(parts: list[tuple[str, float]]) -> tuple[list[tuple[str, float]], int]:
+    """At most MAX_CHART_PARTS parts of a whole: the largest as they stand, in their order, and the smallest added up
+    as one "Other (n)". Returns the parts and how many were added up. One rule for the window, a sheet and a slide."""
+    if len(parts) <= MAX_CHART_PARTS:
+        return parts, 0
+    keep = sorted(sorted(range(len(parts)), key=lambda i: -parts[i][1])[:MAX_CHART_PARTS - 1])
+    rest = [p for i, p in enumerate(parts) if i not in keep]
+    return [parts[i] for i in keep] + [(f"Other ({len(rest)})", sum(v for _, v in rest))], len(rest)
+
+
 def _chart_share(spec: dict, width: int, _fine: bool, tall: bool) -> tuple[list[Row], bool, list[str]]:
     """Parts of one whole: a strip the width of the chart cut into the parts, and under it each part's pattern,
     name, percent and number. It is what a pie is for, in a shape a row of text can show."""
     unit, notes = spec["unit"], []
     parts = [(label, v or 0) for label, v in zip(spec["labels"], spec["series"][0]["values"])]
-    if len(parts) > MAX_CHART_PARTS:
-        keep = sorted(sorted(range(len(parts)), key=lambda i: -parts[i][1])[:MAX_CHART_PARTS - 1])
-        rest = [p for i, p in enumerate(parts) if i not in keep]
-        parts = [parts[i] for i in keep] + [(f"Other ({len(rest)})", sum(v for _, v in rest))]
-        notes.append(f"the {len(rest)} smallest parts are added up as Other")
+    parts, folded = _chart_fold_parts(parts)
+    if folded:
+        notes.append(f"the {folded} smallest parts are added up as Other")
     total = sum(v for _, v in parts)
     strip = _chart_split([v for _, v in parts], min(width, MAX_CHART_BAR + 12))
     rows: list[Row] = [[(n, _CHART_FILLS[n % len(_CHART_FILLS)] * c) for n, c in enumerate(strip) if c]]
