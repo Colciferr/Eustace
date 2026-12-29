@@ -340,7 +340,9 @@ class ProfileBlockTests(unittest.TestCase):
 
 class ShimTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        # Windows can still be letting go of a file a test has just removed when the folder is taken away
+        # (WinError 145, "the directory is not empty"); what is left then is the runner's to clear, not a failure
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(self.tmp.cleanup)
         for patcher in (mock.patch.object(install.update, "_UPDATE_HOME", self.tmp.name),
                         mock.patch.object(sys, "executable", PYTHON)):
