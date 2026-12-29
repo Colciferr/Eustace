@@ -136,8 +136,27 @@ class BlockTextTests(unittest.TestCase):
         self.assertIn("& $run -P -m cli --version", self.text)
         self.assertIn("is still installed and unchanged", self.text)
 
-    def test_any_python_from_3_11_counts(self):
-        self.assertIn('[version]"3.11"', self.text)
+    def test_any_python_from_3_11_up_to_the_newest_the_tests_run_on_counts(self):
+        self.assertIn('$_.V -ge [version]"3.11"', self.text)
+        # the ceiling is the newest Python the unit tests run on: raise both together
+        with open(os.path.join(REPO, ".github", "workflows", "test.yml"), encoding="utf-8") as f:
+            matrices = re.findall(r"python: \[([^\]]+)\]", f.read())
+        newest = max(tuple(int(n) for n in v.strip(" '\"").split(".")) for matrix in matrices for v in matrix.split(","))
+        ceiling = "%d.%d" % newest
+        self.assertIn(f'$_.V -gt [version]"{ceiling}"', self.text)
+        self.assertIn(f'$_.V -le [version]"{ceiling}"', self.text)
+
+    def test_the_microsoft_store_python_is_never_chosen(self):
+        self.assertIn(r'$_.P -notmatch "\\WindowsApps\\"', self.text)
+
+    def test_a_python_newer_than_the_ceiling_is_used_only_when_none_could_be_fetched(self):
+        self.assertLess(self.text.index("if (Unpack-Python)"), self.text.index("if (-not $python -and $state.newer)"))
+        self.assertLess(self.text.index("if (-not $python -and $state.newer)"), self.text.index('$wargs = "install -e --id Python.Python.'))
+        self.assertIn("which is newer than Eustace has been tested with", self.text)
+
+    def test_only_a_signature_windows_calls_valid_is_accepted(self):
+        self.assertIn('"$($signed.Status)" -ne "Valid" -or', self.text)
+        self.assertNotIn('"NotSigned", "HashMismatch"', self.text)
 
     def test_python_is_unpacked_before_any_installer_is_tried_and_one_series_is_named_throughout(self):
         # locked-down PCs refuse the python.org installer ("Bad Image ... 0xc0e90002") but run a signed python.exe
@@ -149,7 +168,7 @@ class BlockTextTests(unittest.TestCase):
         pinned = re.search(r'\$release = "([\d.]+)"', self.text).group(1)
         self.assertTrue(pinned.startswith(series + "."))
         for mine in (f'Python{series.replace(".", "")}-eustace', "^" + series.replace(".", r"\.") + r"\.\d+$",
-                     "https://api.nuget.org/v3-flatcontainer", "$env:EUSTACE_PYTHON_FEED", '"NotSigned", "HashMismatch"',
+                     "https://api.nuget.org/v3-flatcontainer", "$env:EUSTACE_PYTHON_FEED",
                      'AMD64 = "python"; ARM64 = "pythonarm64"', "Open the Software Center (Start menu)"):
             self.assertIn(mine, self.text)
         # the folder is one the block already searches, so a second run finds the Python and downloads nothing
