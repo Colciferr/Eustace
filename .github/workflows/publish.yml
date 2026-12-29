@@ -118,8 +118,19 @@ jobs:
         run: |
           cd installer
           sha256sum --check "Eustace-$VERSION.msi.sha256"
+          # The top of the release page, the same for every release: which file a person should take, and what
+          # Windows may say about it. The list of changes that GitHub writes follows it.
+          cat > notes.md <<EOF
+          ## Which file to download
+
+          - **Install-Eustace.cmd** is the one to try first, above all on a work PC. Download it and double-click it. It needs no admin rights.
+          - **Eustace-$VERSION.msi** is an ordinary Windows installer. If Windows answers "The system administrator has set policies to prevent this installation", use Install-Eustace.cmd instead.
+          - Windows may show a blue box that says "Windows protected your PC", because these files are not signed yet. Choose "More info", then "Run anyway". If there is no "Run anyway", the rules on your PC do not allow it: ask whoever looks after the PC.
+          - The .sha256 file is only for checking the download. You do not need it.
+
+          EOF
           gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1 \
-            || gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Eustace $VERSION" --generate-notes
+            || gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Eustace $VERSION" --notes-file notes.md --generate-notes
           gh release upload "v$VERSION" --repo "$GITHUB_REPOSITORY" --clobber "Eustace-$VERSION.msi" "Eustace-$VERSION.msi.sha256" "Install-Eustace.cmd"
 
   installs-from-pypi:
