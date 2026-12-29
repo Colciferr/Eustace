@@ -131,6 +131,19 @@ def _set_clipboard_text(text: str) -> str | None:
     return None
 
 
+def _give_clipboard_back(text: str | None) -> None:
+    """Leaves a clipboard that was borrowed holding what it held before: its text, or nothing when it held none
+    (`text` is what _clipboard_text_raw gave). Nothing is not the same as "": Windows keeps "" as a text entry
+    with no characters, and _clipboard_holds_other then takes the clipboard for one that cannot be borrowed."""
+    if text:
+        _set_clipboard_text(text)
+    elif _user32.OpenClipboard(None):
+        try:
+            _user32.EmptyClipboard()
+        finally:
+            _user32.CloseClipboard()
+
+
 @toolset.registry.tool("Copying to clipboard", text="The text to place onto the Windows clipboard.")
 def write_clipboard(text: str) -> str:
     """Copy text directly onto the user's Windows clipboard so they can immediately Ctrl+V paste it into

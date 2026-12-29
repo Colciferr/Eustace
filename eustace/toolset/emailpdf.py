@@ -1091,7 +1091,7 @@ def _msg_by_copying(app, ns, item, path: str) -> None:
         except Exception:
             pass
         if changes() != mark:
-            toolset.desktop._set_clipboard_text(text or "")     # the email is not left where the next Ctrl+V would drop it
+            toolset.desktop._give_clipboard_back(text)      # the email is not left where the next Ctrl+V would drop it
 
 
 def _export(app, ns, item, entry_id: str, made: str, unattended: bool) -> tuple[str, str]:

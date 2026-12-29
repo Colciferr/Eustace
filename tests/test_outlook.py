@@ -1,6 +1,7 @@
 """Outlook reads and drafts: what a calendar line says, which appointments belong to a day, how drafts are
 ordered and kept, and what Eustace says when Outlook cannot be reached."""
 import os
+import time
 import unittest
 from datetime import datetime
 from unittest import mock
@@ -260,6 +261,60 @@ class ClipboardTests(unittest.TestCase):
             self.assertFalse(holds(""))             # empty
             user32.CountClipboardFormats.side_effect = OSError()
             self.assertFalse(holds(""))
+
+    def test_an_empty_clipboard_that_was_borrowed_is_empty_again_and_can_be_borrowed_twice(self):
+        # The copy route once put "" back on a clipboard that had held nothing. Windows keeps that as a text entry
+        # with no characters, which the check above takes for a picture or copied files, so the second email (and
+        # every one after it) was refused until the user copied some text. This runs on the real clipboard.
+        desk, mail = toolset.desktop, toolset.emailpdf
+
+        read = desk._clipboard_text_raw
+
+        def held():     # Windows' own clipboard history opens the clipboard for a moment after each change
+            for _ in range(40):
+                text = read()
+                if text is not None:
+                    return text
+                time.sleep(0.05)
+
+        was = held()
+        if desk._clipboard_holds_other(was):
+            self.skipTest("the clipboard is in use, or holds something that is not text")
+
+        class Window:
+            """As much of Outlook's window as the copy route asks of it. Its Copy command puts something on the clipboard."""
+            class Selection:
+                Count = 1
+
+                @staticmethod
+                def Item(_):
+                    return mock.Mock(EntryID="AB12")
+
+            class CommandBars:
+                @staticmethod
+                def ExecuteMso(_):
+                    desk._set_clipboard_text("the email, as Outlook copies it")
+
+            IsItemSelectableInView = ClearSelection = AddToSelection = staticmethod(lambda *_: True)
+
+        try:
+            if desk._set_clipboard_text("something"):
+                self.skipTest("this session has no clipboard to write to")
+            desk._give_clipboard_back("")                           # start from a clipboard that holds nothing
+            self.assertEqual(held(), "")
+            with mock.patch.object(toolset.outlook, "_outlook_window", lambda app: Window), \
+                    mock.patch.object(toolset.outlook, "_com_items", lambda found: []), \
+                    mock.patch.object(mail, "_clipboard_email_to", lambda path: None), \
+                    mock.patch.object(desk, "_clipboard_text_raw", held):
+                for _ in range(2):      # the second one is the one that was refused
+                    mail._msg_by_copying(None, None, mock.Mock(EntryID="AB12"), "email.msg")
+                    self.assertEqual(held(), "")
+                    self.assertFalse(desk._clipboard_holds_other(""))
+                desk._set_clipboard_text("the user's own text")
+                mail._msg_by_copying(None, None, mock.Mock(EntryID="AB12"), "email.msg")
+                self.assertEqual(held(), "the user's own text")     # text is still put back
+        finally:
+            desk._give_clipboard_back(was)
 
 
 if __name__ == "__main__":
