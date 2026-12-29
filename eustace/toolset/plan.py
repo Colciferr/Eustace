@@ -274,6 +274,9 @@ def update_tasks(tasks: list[dict]) -> str:
         now = next((t["text"] for t in clean if t["status"] == "in_progress"), "")
         if now:
             core.term.console.print(f"  [cyan]❯[/cyan] [dim]{escape(now)}[/dim]")   # the side panel holds the whole list
+    elif getattr(ui.view.SCREEN, "cards", False):
+        # the window with no room for its side panel: the list as ordinary lines of the conversation, not a frame
+        core.term.console.print(Text.assemble((f"Progress: {done} of {len(clean)} done\n", "bold"), _render_tasks(clean)))
     else:
         core.term.console.print(Panel(_render_tasks(clean), title=f"[cyan]Progress {done}/{len(clean)}[/cyan]", title_align="left",
                             border_style="dim cyan", box=ui.status._panel_box(), padding=(0, 1)))

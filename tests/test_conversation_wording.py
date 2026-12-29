@@ -4,6 +4,7 @@ import os
 import pathlib
 import tempfile
 import unittest
+from rich.panel import Panel
 from unittest import mock
 
 from _harness import sandbox
@@ -34,14 +35,56 @@ class WordingTests(unittest.TestCase):
 
     def test_the_side_column_is_kept_from_one_start_to_the_next(self):
         with sandbox():
-            self.assertEqual(wv.kept_side(), {"on": True, "side": None, "pane": None})
-            self.assertEqual(wv.kept_side({"on": False, "pane": 512.4, "other": 1}), {"on": False, "side": None, "pane": 512})
-            self.assertEqual(core.config._read_config()["window_side"], {"on": False, "side": None, "pane": 512})   # the next start reads it
-            self.assertEqual(wv._Hub().state["kept"], {"on": False, "side": None, "pane": 512})
-            self.assertEqual(wv.kept_side({"side": 99999, "pane": "wide"}), {"on": False, "side": None, "pane": None})   # not a width: the page's own
+            self.assertEqual(wv.kept_side(), {"on": True, "side": None, "pane": None, "tech": False})
+            self.assertEqual(wv.kept_side({"on": False, "pane": 512.4, "other": 1}), {"on": False, "side": None, "pane": 512, "tech": False})
+            self.assertEqual(core.config._read_config()["window_side"], {"on": False, "side": None, "pane": 512, "tech": False})   # the next start reads it
+            self.assertEqual(wv._Hub().state["kept"], {"on": False, "side": None, "pane": 512, "tech": False})
+            self.assertEqual(wv.kept_side({"side": 99999, "pane": "wide"}), {"on": False, "side": None, "pane": None, "tech": False})   # not a width: the page's own
             core.config._update_config(window_side="nonsense")
-            self.assertEqual(wv.kept_side(), {"on": True, "side": None, "pane": None})
+            self.assertEqual(wv.kept_side(), {"on": True, "side": None, "pane": None, "tech": False})
         self.assertNotIn("localStorage", wv.PAGE)   # a browser keeps that by address, and the port is new at every start
+
+    def test_the_window_is_sized_to_the_screen(self):
+        self.assertEqual(wv.window_arguments(None), ["--window-size=" + wv.WINDOW_SIZE])          # not known: as before
+        self.assertEqual(wv.window_arguments((1280, 720)), ["--start-maximized"])               # 1920 by 1080 at 150%
+        self.assertEqual(wv.window_arguments((1366, 768)), ["--start-maximized"])
+        self.assertEqual(wv.window_arguments((1920, 1080)), ["--window-size=1600,950"])
+        self.assertEqual(wv.window_arguments((3840, 2160)), ["--window-size=1600,1040"])
+        self.assertLessEqual(wv.SIDE_MIN_PIXELS, 853)                                           # a 1280 window at 150% keeps its side panel
+
+    def test_words_are_set_by_the_page_and_drawings_stay_as_drawn(self):
+        from rich.padding import Padding
+        from rich.panel import Panel
+        prose = lambda *objects, **kwargs: wv._WindowView._prose(mock.Mock(), objects, kwargs)
+        self.assertEqual(prose("  [bold]Good morning.[/bold] What do you need done?"), '<span class="bold">Good morning.</span> What do you need done?')
+        long = "word " * 80
+        self.assertNotIn("\n", prose("  " + long))                                               # no line is broken for a width: the page wraps
+        self.assertEqual(prose(Padding("first\nsecond", (0, 2))), "first\nsecond")
+        self.assertIsNone(prose(Panel("framed")))
+        self.assertIsNone(prose("name      value"))                                             # columns kept apart by spaces
+        self.assertIsNone(prose(""))
+        self.assertIsNone(prose("unfinished", end=""))
+        self.assertIn(".item pre.p{font-family:", wv.PAGE)
+
+    def test_show_steps_is_plain_and_the_raw_details_have_their_own_switch(self):
+        self.assertIn("body.tech .item.open .d,body.details.tech .item .d,body.details .item .d.r{display:block}", wv.PAGE)
+        self.assertNotIn("\nbody.details .item .d{display:block}", wv.PAGE)
+        self.assertIn('post("keep", {tech: box.checked})', wv.PAGE)
+        with sandbox():
+            self.assertTrue(wv.kept_side({"tech": True})["tech"])
+            self.assertFalse(wv.kept_side({"tech": "yes"})["tech"])
+
+    def test_without_its_side_panel_the_window_gets_the_list_as_lines(self):
+        view = mock.Mock(cards=True)
+        view.side_shown.return_value = False
+        said = []
+        with sandbox(), mock.patch.object(ui.view, "SCREEN", view), mock.patch.object(core.term.console, "print", lambda *a, **k: said.extend(a)):
+            toolset.plan.update_tasks([{"text": "Read the tracker", "status": "done"}, {"text": "Update G-05", "status": "in_progress"}])
+            toolset.plan.set_tasks([])
+        self.assertEqual(len(said), 1)
+        self.assertNotIsInstance(said[0], Panel)
+        self.assertIn("Progress: 1 of 2 done", said[0].plain)
+        self.assertIn("Update G-05", said[0].plain)
 
     def test_a_conversation_is_dated_by_the_twelve_hour_clock(self):
         from datetime import datetime

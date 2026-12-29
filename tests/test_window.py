@@ -1466,10 +1466,15 @@ class ChoosingTheViewTests(unittest.TestCase):
 
 class FindingEdgeTests(unittest.TestCase):
     def test_edge_is_started_with_one_page_and_nothing_else(self):
-        with mock.patch.object(wv, "find_edge", lambda: r"C:\Edge\msedge.exe"), mock.patch.object(wv.subprocess, "Popen") as started:
+        with mock.patch.object(wv, "find_edge", lambda: r"C:\Edge\msedge.exe"), mock.patch.object(wv.subprocess, "Popen") as started, \
+                mock.patch.object(wv, "screen_size", lambda: None):
             wv.open_window("http://127.0.0.1:5/key/")
         (argv,), kwargs = started.call_args
         self.assertEqual(argv, [r"C:\Edge\msedge.exe", "--app=http://127.0.0.1:5/key/", f"--window-size={wv.WINDOW_SIZE}"])
+        with mock.patch.object(wv, "find_edge", lambda: r"C:\Edge\msedge.exe"), mock.patch.object(wv.subprocess, "Popen") as started, \
+                mock.patch.object(wv, "screen_size", lambda: (1280, 720)):
+            wv.open_window("http://127.0.0.1:5/key/")
+        self.assertEqual(started.call_args[0][0], [r"C:\Edge\msedge.exe", "--app=http://127.0.0.1:5/key/", "--start-maximized"])   # a small screen
         self.assertNotIn("shell", kwargs)
         with mock.patch.object(wv, "find_edge", lambda: r"C:\Edge\msedge.exe"), mock.patch.object(wv.subprocess, "Popen", side_effect=OSError("blocked")):
             with self.assertRaises(ui.view.NoWindow):

@@ -62,7 +62,7 @@ PREVIEW_SECONDS = 0.1            # a reply being streamed is sent again at most 
 DEFAULT_COLUMNS = 96             # how wide prints are made until the page has said how wide it is
 REDRAW_SECONDS = 0.2             # a width that changes (the preview opens, the window is dragged) settles before prints are drawn again
 COLUMN_RANGE = (40, 160)
-SIDE_MIN_PIXELS = 1000          # how wide the window must be for the side column, in the page's own pixels
+SIDE_MIN_PIXELS = 840           # how wide the window must be for the side column, in the page's own pixels
 ROW_PIXELS = 22                  # about the height of a row of the side panel
 PREVIEW_POLL_SECONDS = 1.0       # how often the file in the preview is looked at for changes
 TODO_ROWS_KEPT = 6               # rows the user's list always has under Eustace's notes
@@ -105,6 +105,32 @@ def find_edge() -> str | None:
     return None
 
 
+SMALL_SCREEN = (1440, 900)    # a screen no larger than this, either way, gets the window maximized
+LARGEST_WINDOW = (1600, 1040)
+
+
+def screen_size() -> tuple[int, int] | None:
+    """The main screen's width and height as Windows tells a program (scaled by the display setting unless the
+    program asked for real pixels); None anywhere else, or when Windows does not say."""
+    try:
+        import ctypes
+        user = ctypes.windll.user32
+        size = int(user.GetSystemMetrics(0)), int(user.GetSystemMetrics(1))
+        return size if min(size) > 0 else None
+    except Exception:
+        return None
+
+
+def window_arguments(screen: tuple[int, int] | None) -> list[str]:
+    """How Edge is told to size the window: maximized on a small screen (a laptop, or a display scaled up), most
+    of a large one, and the fixed size when the screen is not known."""
+    if not screen:
+        return [f"--window-size={WINDOW_SIZE}"]
+    if screen[0] <= SMALL_SCREEN[0] or screen[1] <= SMALL_SCREEN[1]:
+        return ["--start-maximized"]
+    return [f"--window-size={min(int(screen[0] * 0.85), LARGEST_WINDOW[0])},{min(int(screen[1] * 0.88), LARGEST_WINDOW[1])}"]
+
+
 def open_window(url: str) -> None:
     """Edge with one page and no tabs or address bar. When Edge is already running this hands the page to it
     and returns at once, so the process started here is not something to wait on."""
@@ -112,7 +138,7 @@ def open_window(url: str) -> None:
     if edge is None:
         raise NoWindow("Microsoft Edge was not found on this PC.")
     try:
-        subprocess.Popen([edge, f"--app={url}", f"--window-size={WINDOW_SIZE}"],
+        subprocess.Popen([edge, f"--app={url}", *window_arguments(screen_size())],
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except OSError as e:
         raise NoWindow(f"Microsoft Edge could not be started: {e}") from e
@@ -514,6 +540,8 @@ TYPED_MENU = (("/remember", "Keep a note for next time. Example: /remember the v
               ("/fork", "Try something in a copy of this conversation"),
               ("/compact", "Shorten a very long conversation so Eustace keeps up"),
               ("/forget", "Delete a conversation from this PC for good"))
+PROSE_COLUMNS = 2000             # the width words are drawn at for the page to wrap them itself: no line of them is that long
+_DRAWN_FOR_A_WIDTH = re.compile(r"\S {3,}\S|[\u2500-\u259f]")   # columns kept apart by spaces, or a frame's own characters
 SIDE_WIDTH_RANGE = (240, 4000)   # the widths of the side column a person can have set, in the page's pixels
 
 
@@ -525,7 +553,8 @@ def kept_side(changes: dict | None = None) -> dict:
     def checked(found) -> dict:
         found = found if isinstance(found, dict) else {}
         width = lambda v: int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and SIDE_WIDTH_RANGE[0] <= v <= SIDE_WIDTH_RANGE[1] else None
-        return {"on": found.get("on") is not False, "side": width(found.get("side")), "pane": width(found.get("pane"))}
+        return {"on": found.get("on") is not False, "side": width(found.get("side")), "pane": width(found.get("pane")),
+                "tech": found.get("tech") is True}   # tech: each step also shows its raw details (Help has the switch)
     kept = checked(core.config._read_config().get("window_side"))
     if changes:
         merged = checked({**kept, **{k: v for k, v in changes.items() if k in kept}})
@@ -1016,6 +1045,25 @@ class _WindowView(ui.view.View):
         text = Text.from_ansi(printed[:-1] if whole else printed)
         return text_html(text), text.plain + ("\n" if whole else "")
 
+    def _prose(self, objects, kwargs) -> str | None:
+        """The HTML of a print that is only words (a greeting, a note, what went wrong), for the page to set in its
+        own typeface and wrap itself; None for anything drawn for a width (a table, a panel, a rule, columns kept
+        apart by spaces), which stays as the terminal would show it."""
+        words = lambda o: isinstance(o, (str, Text)) or (isinstance(o, Padding) and isinstance(o.renderable, (str, Text)))
+        if not objects or not all(words(o) for o in objects) or not str(kwargs.get("end", "\n")).endswith("\n"):
+            return None
+        sink = core.term.Console(file=io.StringIO(), width=PROSE_COLUMNS, **_SINK)
+        with sink.capture() as capture:
+            sink.print(*objects, **{k: v for k, v in kwargs.items() if k not in ("no_wrap", "overflow", "crop")})
+        lines = [line for line in Text.from_ansi(capture.get().replace("\r", "").rstrip("\n")).split("\n")]
+        for line in lines:
+            line.rstrip()
+        said = [line.plain for line in lines]
+        if not any(said) or any(_DRAWN_FOR_A_WIDTH.search(line) for line in said):
+            return None
+        indent = min(len(line) - len(line.lstrip(" ")) for line in said if line)
+        return text_html(Text("\n").join(line[indent:] for line in lines))
+
     def _printed(self, objects, kwargs, detail: bool) -> None:
         """Takes one print into the conversation. Called on any thread. Prints are grouped as the Textual view
         groups them: a line left unfinished takes what is printed next, and the detail lines after the line
@@ -1025,6 +1073,7 @@ class _WindowView(ui.view.View):
                 self._hush.append((objects, kwargs, detail))
                 return
         whole = str(kwargs.get("end", "\n")).endswith("\n")
+        result = False
         reply = None if detail else _reply_of(objects)
         try:
             drawn, plain = (reply_html(reply), reply.rstrip("\n") + "\n") if reply is not None else self._drawn(objects, kwargs)
@@ -1041,10 +1090,10 @@ class _WindowView(ui.view.View):
             elif detail and last is not None and last["kind"] in ("tool", "detail"):
                 item = last
             elif not detail and whole and last is not None and last["kind"] in ("tool", "detail") and plain.lstrip().startswith(DONE_MARK):
-                item, detail = last, True    # "✓ ..." under an action is that action's result: one of its details
+                item, detail, result = last, True, True    # "✓ ..." under an action is that action's result: one of its details, in plain words
             elif not detail and len(objects) == 1 and isinstance(objects[0], ui.commands._UserMessage):
                 item = self._new_item("you")   # what the person sent: the page draws it in its own type
-                item["data"] = {"text": core.term.visible_controls(objects[0].text)}
+                item["data"] = {"text": core.term.visible_controls(objects[0].text), "when": core.term.visible_controls(str(getattr(objects[0], "when", "")))}
             elif not detail and whole and plain.lstrip().startswith(SUMMARY_MARK):
                 item = self._new_item("summary")   # the line that closes a request: its steps fold under it
                 item["data"] = {"text": plain.strip().lstrip(SUMMARY_MARK).strip()}
@@ -1054,7 +1103,13 @@ class _WindowView(ui.view.View):
                         self._tell_item(step)
             else:
                 item = self._new_item("detail" if detail else "plain")
-            item["parts"].append({"h": drawn, "d": bool(detail)})
+            prose = None
+            if reply is None and not detail and item["kind"] == "plain" and not item["open"]:   # not the rest of a line left unfinished
+                try:
+                    prose = self._prose(objects, kwargs)
+                except Exception:
+                    prose = None
+            item["parts"].append({"h": prose, "d": False, "p": True} if prose is not None else {"h": drawn, "d": True, "r": True} if result else {"h": drawn, "d": bool(detail)})
             item["plain"].append(plain)
             # what was printed and how wide it was drawn, for _redraw; a reply is HTML that the page wraps itself
             item["printed"].append(None if reply is not None else (objects, kwargs, self.columns))
@@ -1087,7 +1142,9 @@ class _WindowView(ui.view.View):
                     except Exception:   # it was drawn once; it stays as it was
                         continue
                     item["printed"][at] = (printed[0], printed[1], self.columns)
-                    if drawn != item["parts"][at]["h"]:
+                    if item["parts"][at].get("p"):   # words the page wraps itself: only the copy kept as text has a width
+                        item["plain"][at] = plain
+                    elif drawn != item["parts"][at]["h"]:
                         item["parts"][at] = {**item["parts"][at], "h": drawn}
                         item["plain"][at] = plain
                         changed = True
@@ -1757,17 +1814,20 @@ button.entry:hover{background:var(--raised)}
 .reply th{background:var(--panel);color:var(--strong)}
 .reply blockquote{margin:8px 0;padding:2px 12px;border-left:3px solid var(--line);color:var(--dim)}
 .reply hr{border:0;border-top:1px solid var(--line);margin:14px 0}
-.item.tool pre:first-child{cursor:pointer;color:var(--dim)}
-.item.tool pre:first-child:hover{color:var(--text)}
+.item.tool pre:first-child{color:var(--dim)}
+body.tech .item.tool pre:first-child{cursor:pointer}
+body.tech .item.tool pre:first-child:hover{color:var(--text)}
+.item pre.p{font-family:"Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,sans-serif;font-size:15px;line-height:1.45;white-space:pre-wrap;overflow-wrap:anywhere;overflow-x:visible}
 .item .d{display:none;color:var(--dim)}
-.item.open .d,body.details .item .d{display:block}
+body.tech .item.open .d,body.details.tech .item .d,body.details .item .d.r{display:block}
 .item.tool pre:first-child,.item.summary pre,.item.you,.item.saved,.item.tip{font-family:"Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,sans-serif;font-size:15px}
 .item.folded{display:none}
 .item.folded.show,body.details .item.folded{display:block}
 .item.summary{margin:6px 0 4px}
 .item.summary button{border:0;padding:2px 8px;color:var(--dim);font-size:13px;border-radius:6px}
 .item.summary button:hover{color:var(--text)}
-.item.you{margin:2px 0 8px;padding:8px 12px;background:var(--panel);border-left:3px solid var(--blue);border-radius:0 8px 8px 0;color:var(--strong);white-space:pre-wrap;overflow-wrap:anywhere}
+.item.you .when{float:right;margin:2px 0 0 14px;color:var(--dim);font-size:12px;font-weight:400}
+.item.you{margin:14px 0 8px;padding:8px 12px;background:var(--panel);border-left:3px solid var(--blue);border-radius:0 8px 8px 0;color:var(--strong);white-space:pre-wrap;overflow-wrap:anywhere}
 .item.saved{margin:10px 0;border:1px solid color-mix(in srgb,var(--green) 55%,var(--line));border-radius:12px;background:var(--panel);padding:8px 12px}
 .item.saved h6{margin:0 0 4px;font-size:13px;color:var(--green);font-weight:600;display:flex;align-items:center;gap:8px}
 .item.saved h6 button{margin-left:auto}
@@ -2230,7 +2290,8 @@ function drawItem(item) {
   } else if (item.kind === "starter") {
     const b = el("button"); b.innerHTML = item.parts[0].h; b.dataset.fill = item.fill; node.appendChild(b);
   } else if (item.kind === "you" && item.data) {
-    node.textContent = item.data.text;
+    if (item.data.when) node.appendChild(el("span", "when", item.data.when));   // when it was sent, set by the page: no ruled line of terminal type
+    node.appendChild(document.createTextNode(item.data.text));
   } else if (item.kind === "saved" && item.data) {
     // the files a request changed: each with what can be done next. What a file is called is put in as text.
     const head = el("h6", "", "Saved"), undo = fileButton("Undo", item.data.turn ? "/undo card " + item.data.turn : "/undo", "Puts back every file this request changed. Asks first.");
@@ -2256,7 +2317,7 @@ function drawItem(item) {
     node.appendChild(b);
   } else {
     for (const part of item.parts) {
-      const pre = el("pre", part.d ? "d" : ""); pre.innerHTML = part.h; node.appendChild(pre);
+      const pre = el("pre", part.d ? (part.r ? "d r" : "d") : part.p ? "p" : ""); pre.innerHTML = part.h; node.appendChild(pre);
     }
     if (item.kind === "detail") node.classList.add("alld");
   }
@@ -2271,7 +2332,7 @@ function ageSaved() {   // Open, Show in folder and Undo mean the newest request
 }
 function hasSteps() {
   const any = S.items.some(i => i.kind === "tool" || i.kind === "detail"), b = $("details");
-  b.disabled = !any; b.title = any ? "Show every step Eustace took, and what each one did" : "Nothing to show yet";
+  b.disabled = !any; b.title = any ? "Show every step Eustace took" : "Nothing to show yet";
 }
 function drawAll() {
   const talk = $("talk"); talk.textContent = "";
@@ -2808,6 +2869,11 @@ function drawHelp(d) {
   const fix = el("div"); fix.appendChild(el("div", "row", d.fix));
   for (const p of d.problems) { const r = el("div", "row"); r.appendChild(el("div", "what", "A saved procedure did not load: " + p.name)); r.appendChild(el("div", "more", p.why + ". " + p.fix)); r.lastChild.style.whiteSpace = "normal"; fix.appendChild(r); }
   root.appendChild(fold("Fix a problem", fix, d.problems.length > 0));
+  // Show steps lists what Eustace did in plain words. The raw account of each step is for whoever supports Eustace.
+  const tech = el("label", "row"), box = el("input"); box.type = "checkbox"; box.checked = document.body.classList.contains("tech");
+  box.addEventListener("change", () => { document.body.classList.toggle("tech", box.checked); (S.kept = S.kept || {}).tech = box.checked; post("keep", {tech: box.checked}); });
+  tech.appendChild(box); tech.appendChild(document.createTextNode(" Show the technical details of each step (tool data and service messages) when Show steps is on"));
+  root.appendChild(fold("Technical details", tech));
   root.appendChild(el("div", "sub", "Eustace " + d.version));
 }
 // ---- earlier conversations: a list of its own, not a question printed into the conversation ----
@@ -3476,6 +3542,7 @@ let sideOn = true, toldAll = "";
 function useKept() {   // the side column as it was left at the last start (Eustace keeps it: the page's address changes)
   const kept = S.kept || {};
   sideOn = kept.on !== false;
+  document.body.classList.toggle("tech", kept.tech === true);
   for (const name of ["pane", "side"]) if (kept[name] > 0) document.documentElement.style.setProperty("--" + name + "-width", kept[name] + "px");
 }
 function measure() {

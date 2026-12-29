@@ -23,8 +23,8 @@ class _UserMessage:
     the panel's shade behind it. It is the only marked thing in the conversation, so the eye
     finds the user's messages when scrolling back, and everything between two of them is Eustace."""
 
-    def __init__(self, text: str):
-        self.text = text
+    def __init__(self, text: str, when: str = ""):
+        self.text, self.when = text, when   # when: the time it was sent, for a view that sets it itself (the window)
 
     def __rich_console__(self, rich_console, options):
         shade = Style(bgcolor=ui.theme.THEME["panel"])
@@ -93,7 +93,7 @@ def _read_user_input(messages: list[dict], prefill: str = "") -> str:
     if ui.view.SCREEN is not None:
         text = ui.view.SCREEN.read_input(prefill)
         if not ui.view.SCREEN.take_unshown():   # a button's command was not typed, so it is not shown as typed
-            _show_user_message(text, f"{datetime.now():%H:%M}")
+            _show_user_message(text, f"{datetime.now():%I:%M %p}".lstrip("0"))
         return text
     badge = ("[bold red]ADMIN[/bold red] " if security.permissions.ELEVATED else "") + ("[bold yellow]AUTO[/bold yellow] " if security.permissions.PERMISSION_MODE == "auto" else "")
     core.term.console.print(f"\n{badge}[bold cyan]>[/bold cyan] ", end="")
@@ -105,10 +105,13 @@ def _show_user_message(text: str, when: str = "") -> None:
     if ui.view.SCREEN is None:
         core.term.console.print("[bold cyan]>[/bold cyan] " + escape(security.paths._sanitize_for_display(text)).replace("\n", "\n  "))
         return
-    core.term.console.print()
-    core.term.console.print(Rule(Text(f" {when} ", style=ui.theme.THEME["dim"]) if when else "", align="right", style=ui.theme.THEME["line"]))
     typed, dropped = ui.widgets.split_dropped(text)   # files dragged in are shown by name, under what was typed
     shown = "\n".join([typed] + [f"File: {ui.widgets.dropped_label(path)}" for path in dropped])
+    if getattr(ui.view.SCREEN, "cards", False):   # the window sets the time on the message itself
+        core.term.console.print(_UserMessage(security.paths._sanitize_for_display(shown), when))
+        return
+    core.term.console.print()
+    core.term.console.print(Rule(Text(f" {when} ", style=ui.theme.THEME["dim"]) if when else "", align="right", style=ui.theme.THEME["line"]))
     core.term.console.print(_UserMessage(security.paths._sanitize_for_display(shown)))
 
 

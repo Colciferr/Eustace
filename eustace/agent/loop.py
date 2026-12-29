@@ -46,7 +46,7 @@ def _take_steering(messages: list[dict]) -> None:
     it) joins the conversation, so the next step is taken with it in mind. The model sees it as the user's, with
     a note saying when it came."""
     for text in ui.view.SCREEN.take_steering() if ui.view.SCREEN is not None else []:
-        ui.commands._show_user_message(text.strip(), f"{datetime.now():%H:%M} · while Eustace worked")
+        ui.commands._show_user_message(text.strip(), f"{datetime.now():%I:%M %p}".lstrip("0") + " · while Eustace worked")
         messages.append({"role": "user", "content": STEERING_NOTE + text.strip(), agent.cost.MARK: {"steer": True}})
 
 
@@ -346,10 +346,11 @@ def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
             break
 
     except KeyboardInterrupt:
-        core.term.console.print("\n  [bold red]■ Stopped by user[/bold red]")
+        window = getattr(ui.view.SCREEN, "cards", False)   # the window says it to the person, in a sentence
+        core.term.console.print("\n  [bold red]■ " + ("You stopped Eustace." if window else "Stopped by user") + "[/bold red]")
         if partial_reply:
             core.term.console.print(agent.calls._render_markdown(partial_reply))
-            core.term.console.print("[dim](partial reply)[/dim]")
+            core.term.console.print("[dim]" + ("The reply ends where you stopped it." if window else "(partial reply)") + "[/dim]")
         # Keep what already happened: tool calls that ran changed real files, and the model must still know.
         agent.calls._close_open_tool_calls(messages, turn_start_len)
         note = "(Response interrupted by the user before completion.)"
@@ -374,7 +375,7 @@ def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
                 core.term.console.print(f"  [dim]{escape(err_line)}[/dim]")
         if partial_reply:
             core.term.console.print(agent.calls._render_markdown(partial_reply))
-            core.term.console.print("[dim](partial reply)[/dim]")
+            core.term.console.print("[dim]" + ("The reply ends where it failed." if getattr(ui.view.SCREEN, "cards", False) else "(partial reply)") + "[/dim]")
         # Roll the turn back so a request the API rejected cannot poison every later one, but carry a plain-text
         # record of the tool calls that did run.
         ran = agent.calls._ran_tool_calls(messages, turn_start_len)
