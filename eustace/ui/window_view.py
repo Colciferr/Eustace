@@ -3497,6 +3497,7 @@ function aheadCard(lists, ahead) {
     // the least height that can be seen is the whole column's, not each part's: a day of 2 is never taller than a day of 3
     // (a column too short for the 2px between its two parts has them touching: the second part is pulled up over the gap)
     const tall = Math.max(4, total * unit - 2), both = d.mine && d.others, gap = both && tall >= 8 ? 2 : 0, part = both ? Math.max(1, Math.min(tall - gap - 1, Math.round((tall - gap) * d.mine / total))) : tall;
+    for (const [count, color, height] of [[d.others, GREY, both ? tall - gap - part : tall], [d.mine, "var(--blue)", part]]) if (count) { const bar = el("i"); bar.style.height = height + "px"; bar.style.setProperty("--c", color); if (both && !gap && color !== GREY) bar.style.marginTop = "-2px"; col.appendChild(bar); }
     cols.appendChild(col);
     // a weekend with nothing due is dimmed; the first of a month says the month, so "31, 1" is not read as one month
     const name = el("div", (off && !total ? "off" : "") + (n ? "" : " now"), n ? date.toLocaleDateString(undefined, {weekday: "short"}).slice(0, 2) : "Today");
