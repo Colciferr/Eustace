@@ -643,7 +643,7 @@ PROJECT_USAGE = (
     "/project setup             have Eustace make this folder's record from its tracker workbook\n"
     "/project rename            rename records still called _project.md to PROJECT.md"
 )
-OLD_NAMES_KEY = "old_record_names"   # config.json: "keep" once the user has said no to renaming old records
+OLD_NAMES_KEY = agent.projects.OLD_NAMES_KEY
 
 
 def _choose_folder(title: str) -> str | None:
@@ -772,19 +772,7 @@ def _project_rename(here: str) -> None:
         core.config._update_config(**{OLD_NAMES_KEY: "keep"})
         core.term.console.print(f"  [dim]Left as they are. Each is renamed when Eustace next changes it; /project rename asks again.[/dim]")
         return
-    done, failed = [], []
-    for path in old:
-        target = os.path.join(os.path.dirname(path), new_name)
-        try:
-            if security.paths._has_link_component(path) or security.paths._is_protected_path(path) or security.paths._is_sensitive_canon(path):
-                raise OSError("the location is protected or passes through a link")
-            if os.path.exists(target):
-                raise OSError(f"the folder already has a {new_name}")
-            os.rename(path, target)
-            done.append(target)
-        except OSError as e:
-            failed.append(f"{path}: {e.strerror or e}")
-    security.paths.log_event("records_renamed", renamed=done, failed=failed)
+    done, failed = agent.projects.rename_records(old)
     if done:
         core.term.console.print(f"  [dim cyan]✓ Renamed {len(done)} record{'' if len(done) == 1 else 's'} to {new_name}.[/dim cyan]")
     for line in failed:
@@ -870,6 +858,7 @@ def _cmd_projects(state: dict, arg: str) -> None:
     except OSError:
         here = ""
     mine = agent.projects.project_of(here) if here else ""
+    renamed = agent.projects.rename_old_records()      # a record still called _project.md gets today's name as the list finds it
     found = agent.board.board(here=here)
     rows, day = found["rows"], found["day"]
     if mine and not any(r["here"] for r in rows):
@@ -911,10 +900,8 @@ def _cmd_projects(state: dict, arg: str) -> None:
         core.term.console.print(f"  [dim]No project: {_plural(found['no_project'], 'earlier chat')} (/resume lists them)[/dim]")
     for folder in found["unread"]:
         core.term.console.print(f"  [yellow]Could not look in {_shown(folder)}.[/yellow] [dim]It may be a drive that is not connected.[/dim]")
-    old = _old_records(here)
-    if old and core.config._read_config().get(OLD_NAMES_KEY) != "keep":
-        core.term.console.print(f"  [dim]{_plural(len(old), 'record')} still called {toolset.project.PF_OLD_NAME}. "
-                                f"/project rename renames {'it' if len(old) == 1 else 'them'} to {toolset.project.PF_NAME}, after showing you the list.[/dim]")
+    if renamed:
+        core.term.console.print(f"  [dim]{_plural(len(renamed), 'record')} called {toolset.project.PF_OLD_NAME} renamed to {toolset.project.PF_NAME}. Nothing in {'it' if len(renamed) == 1 else 'them'} changed.[/dim]")
     return None
 
 
