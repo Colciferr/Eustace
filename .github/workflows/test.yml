@@ -896,7 +896,7 @@ jobs:
           $env:EUSTACE_PYTHON_FEED = "http://127.0.0.1:9"
           $out = ($block | & $shell -NoLogo -NoProfile -Command - 2>&1 | ForEach-Object { "$_" }) -join "`n"
           $out
-          if ($out -match "No Python 3\.11 or newer|\[!!\]") { Write-Host "The unpacked Python was not found again."; exit 1 }
+          if ($out -match "No Python that Eustace can use|\[!!\]") { Write-Host "The unpacked Python was not found again."; exit 1 }
           if ($out -notmatch "is here\. Looking for a newer one") { exit 1 }
       - name: Uninstall from Windows' list of installed apps asks about the Python that was fetched, and removes it unless the answer is no
         # The last start above listed this install. Its Uninstall is run as Windows runs it, the two questions

@@ -36,7 +36,12 @@
       "$env:ProgramFiles\Python3*\python.exe" -ErrorAction SilentlyContinue | ForEach-Object { Python-At $_.FullName @() })
     foreach ($p in $found) { Add-Content $log "Python $($p.V) at $($p.P)" }
     $state.pythons = @($found)
-    $found | Where-Object { $_.V -ge [version]"3.11" } | Sort-Object V -Descending | Select-Object -First 1
+    # Not the Microsoft Store's Python: Windows gives it a registry of its own, so the PATH entry, the font and
+    # the Settings entry Eustace writes would land where nothing else looks. And the newest that Eustace's tests
+    # run on, not the newest there is: a Python newer than that may have no build of a library yet.
+    $mine = @($found | Where-Object { $_.V -ge [version]"3.11" -and $_.P -notmatch "\\WindowsApps\\" })
+    $state.newer = @($mine | Where-Object { $_.V -gt [version]"3.15" } | Sort-Object V | Select-Object -First 1)
+    $mine | Where-Object { $_.V -le [version]"3.15" } | Sort-Object V -Descending | Select-Object -First 1
   }
   function Fetch($url, $file) {
     $ProgressPreference = "SilentlyContinue"
@@ -53,7 +58,7 @@
     $mine = (Get-ItemProperty "HKCU:\Environment" -ErrorAction SilentlyContinue).Path
     if ("$machine$mine") { "$machine;$mine" } else { $env:PATH }
   }
-  $state = @{ blocked = $false; pythons = @() }
+  $state = @{ blocked = $false; pythons = @(); newer = @() }
   function Unpack-Python {
     # Python without an installer: python.org publishes each release as a plain archive on nuget.org. Locked-down
     # PCs often refuse the python.org installer ("Bad Image ... 0xc0e90002") yet let the signed python.exe run.
@@ -77,8 +82,9 @@
       # only what the Python Software Foundation signed is kept; whether this PC lets it run is tested next
       $signed = Get-AuthenticodeSignature "$work\x\tools\python.exe" -ErrorAction Stop
       Add-Content $log "Python $release from $feed, signature $($signed.Status), $($signed.SignerCertificate.Subject)"
-      if ("$($signed.Status)" -in "NotSigned", "HashMismatch" -or "$($signed.SignerCertificate.Subject)" -notmatch "O=Python Software Foundation") {
-        Say "[..] The download is not signed by the Python Software Foundation; not using it." "Gray"; return
+      # Valid is Windows' own word for: signed, unaltered, and by a signer this PC trusts. Anything else is refused.
+      if ("$($signed.Status)" -ne "Valid" -or "$($signed.SignerCertificate.Subject)" -notmatch "O=Python Software Foundation") {
+        Say "[..] Windows does not confirm the download as signed by the Python Software Foundation; not using it." "Gray"; return
       }
       Move-Item "$work\x\tools" $target -ErrorAction Stop
       if (Python-At "$target\python.exe" @()) { return $true }
@@ -184,8 +190,13 @@
   $python = Find-Python
   $stuck = $false
   if (-not $python) {
-    Say "[..] No Python 3.11 or newer on this PC. Getting Python for your account (a 17 MB download)..." "Yellow"
+    Say "[..] No Python that Eustace can use on this PC. Getting one for your account (a 17 MB download)..." "Yellow"
     if (Unpack-Python) { $python = Find-Python }
+  }
+  if (-not $python -and $state.newer) {
+    # better a Python newer than the tests know than no Eustace: if a library has no build for it, pip says so
+    $python = $state.newer[0]
+    Say "[..] Using Python $($python.V), which is newer than Eustace has been tested with." "Yellow"
   }
   if (-not $python -and -not $state.blocked -and (Get-Command winget -ErrorAction SilentlyContinue)) {
     # The installer is the second try. winget is given 10 minutes: an installer that waits for an administrator
