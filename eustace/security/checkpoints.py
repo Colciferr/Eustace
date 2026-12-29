@@ -23,7 +23,7 @@ _TURN = {"id": 0, "actions": 0, "tokens": 0}  # id: incremented at the start of 
 # "using" = documents read (paths), "changed" = (path, existed before) for every file a write tool was cleared to change.
 _ACTIVITY: dict = {"using": [], "changed": []}
 READING_TOOLS = {"read_file": ("path",), "fill_docx_template": ("template_path",), "write_pptx": ("template_path",),
-                 "edit_pptx": ("path",), "update_excel": ("path",), "insert_tracker_row": ("path",), "update_tracker_row": ("path",),
+                 "edit_pptx": ("path",), "edit_docx": ("path",), "update_excel": ("path",), "insert_tracker_row": ("path",), "update_tracker_row": ("path",),
                  "update_project": ("path",), "project_status": ("path",)}
 
 
@@ -163,7 +163,7 @@ def _change_label(manifest: dict) -> str:
     """How a turn is named to the user: when it happened and what they asked for."""
     when = ""
     try:
-        when = datetime.fromisoformat(manifest["created"]).astimezone().strftime("%b %d %H:%M")
+        when = datetime.fromisoformat(manifest["created"]).astimezone().strftime("%b %d %I:%M %p").replace(" 0", " ")
     except (KeyError, TypeError, ValueError):
         pass
     request = toolset.plan._clean_line(manifest.get("request") or "", 60)
@@ -199,7 +199,9 @@ def undo_changes(count: int, history: list[tuple[str, dict]] | None = None) -> s
 def _print_reverted(done: list[str], failed: list[str]) -> None:
     for line in done:
         verb, _, path = line.partition(" ")
-        shown = ("put back " if verb == "restored" else "removed ") + path
+        if getattr(ui.view.SCREEN, "cards", False):   # the window: the file by its name, as its Saved card named it
+            path = "Project notes" if os.path.basename(path) == "PROJECT.md" else os.path.basename(path)
+        shown = ("Put back " if verb == "restored" else "Removed ") + path
         core.term.console.print(f"  [green]✓ {escape(security.paths._visible_controls(shown))}[/green]")
     for line in failed:
         core.term.console.print(f"  [bold red]× {escape(security.paths._visible_controls(line))}[/bold red]")
@@ -222,7 +224,7 @@ def revert_turns(chosen: list[tuple[str, dict]]) -> tuple[list[str], list[str]] 
                     item["oldest"].get("sha256_before") != entry["sha256_after"]:
                 item["drifted"] = True  # changed between this request and the next one that touched it
             item["oldest"] = entry
-    lines, changed_since = [], 0
+    lines, changed_since, named = [], 0, []
     for item in plan.values():
         now = toolset.textio._read_bytes_or_none(item["path"]) if os.path.isfile(item["path"]) else None
         newest = item["newest"]
@@ -232,6 +234,9 @@ def revert_turns(chosen: list[tuple[str, dict]]) -> tuple[list[str], list[str]] 
         item["exists_now"] = now is not None
         action = ("put back" if item["oldest"]["existed"] else
                   "remove (Eustace created it)" if now is not None else "already gone")
+        base = os.path.basename(item["path"])
+        named.append(("Project notes" if base == toolset.project.PF_NAME else base,
+                      "put back" if item["oldest"]["existed"] else "removed (Eustace made it)" if now is not None else "already gone"))
         lines.append(f"{action:<28} {item['path']}" + ("   [edited since Eustace changed it; those edits will be lost]"
                                                        if item["drifted"] else ""))
     detail = "[dim]" + escape(security.paths._visible_controls("\n".join(lines))) + "[/dim]"
@@ -239,12 +244,16 @@ def revert_turns(chosen: list[tuple[str, dict]]) -> tuple[list[str], list[str]] 
         detail += f"\n[bold yellow]{changed_since} file(s) changed after Eustace wrote them.[/bold yellow]"
     title = (f"Undo changes from {_change_label(chosen[0][1])}" if len(chosen) == 1 else
              f"Go back to before {_change_label(chosen[-1][1])} and the {len(chosen) - 1} newer request(s)")
-    previous_tool = getattr(security.paths.APPROVAL_HANDLER, "current_tool", "")
-    security.paths.APPROVAL_HANDLER.current_tool = ""
+    handler = security.paths.APPROVAL_HANDLER
+    previous_tool, previous_context = getattr(handler, "current_tool", ""), getattr(handler, "context", None)
+    handler.current_tool = ""
+    # the full-screen views ask on their plain card, as for any other change: what goes back, by name, and Undo or not
+    handler.context = {"kind": "undo", "target": None, "command": None, "files": named, "lost": changed_since}
     try:
-        ok = security.paths.APPROVAL_HANDLER.request_approval(title, detail_text=detail, always_ask=True)
+        ok = handler.request_approval(title, detail_text=detail, always_ask=True)
     finally:
-        security.paths.APPROVAL_HANDLER.current_tool = previous_tool
+        handler.current_tool, handler.context = previous_tool, previous_context
+        handler.last_feedback = ""   # nothing typed at this question is for the model
     if not ok:
         return None
 
@@ -299,17 +308,31 @@ def changed_files_note(turn: int) -> str | None:
 _LAST_RESULT: list[str] = []   # the files the newest request changed, for /open and /show
 
 
+def _saved_card(turn_dir: str) -> list[dict] | None:
+    """Shows the files the request recorded in turn_dir changed as the view's Saved card, and makes them the
+    ones /open and /show mean. The files still there, or None when the view draws no cards (or none is left)."""
+    manifest = _load_manifest(turn_dir)
+    files = [e for e in (manifest or {}).get("files", []) if os.path.isfile(e["path"])]
+    if not files:
+        return None
+    shown = [{"n": n, "name": security.paths._visible_controls(os.path.basename(e["path"])), "new": not e["existed"],
+              "folder": security.paths._visible_controls(_friendly_folder(os.path.dirname(e["path"])))} for n, e in enumerate(files[:6], 1)]
+    turn = "/".join(os.path.normpath(turn_dir).split(os.sep)[-2:])   # names the request to the card's Undo button (/undo card)
+    if ui.view.SCREEN is None or not ui.view.SCREEN.show_card("saved", {"files": shown, "more": max(len(files) - 6, 0), "turn": turn}):
+        return None
+    _LAST_RESULT[:] = [e["path"] for e in files]
+    return files
+
+
 def _print_result_card(turn: int) -> None:
     """After a request that changed files (full-screen view): each file, where it is, and what can be done next."""
+    if _saved_card(_turn_dir(turn)):
+        return   # the view draws each file with its own Open, Show in folder and Undo buttons
     manifest = _load_manifest(_turn_dir(turn))
     files = [e for e in (manifest or {}).get("files", []) if os.path.isfile(e["path"])]
     if not files:
         return
     _LAST_RESULT[:] = [e["path"] for e in files]
-    shown = [{"n": n, "name": security.paths._visible_controls(os.path.basename(e["path"])), "new": not e["existed"],
-              "folder": security.paths._visible_controls(_friendly_folder(os.path.dirname(e["path"])))} for n, e in enumerate(files[:6], 1)]
-    if ui.view.SCREEN is not None and ui.view.SCREEN.show_card("saved", {"files": shown, "more": max(len(files) - 6, 0)}):
-        return   # the view draws each file with its own Open, Show in folder and Undo buttons
     body = Text()
     for n, entry in enumerate(files[:6], 1):
         name, folder = os.path.basename(entry["path"]), _friendly_folder(os.path.dirname(entry["path"]))

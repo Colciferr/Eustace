@@ -72,7 +72,9 @@ def _summarize_args(fn_name: str, fn_args: dict, plain: bool = False) -> str:
     """Builds a clean, user-friendly summary of what a tool call is doing. plain leaves out raw name=value
     arguments (the full-screen view shows those under Ctrl+O instead)."""
     label = toolset.registry.TOOL_FRIENDLY_LABELS.get(fn_name, fn_name)
-    if "path" in fn_args:
+    if fn_name == "search_files" and fn_args.get("query"):   # what is looked for says more than where ("." for the working folder)
+        detail = f"\"{fn_args['query']}\""
+    elif "path" in fn_args:
         detail = os.path.basename(str(fn_args["path"])) or str(fn_args["path"])
     elif "template_path" in fn_args:
         detail = f"{os.path.basename(str(fn_args['template_path']))} -> {os.path.basename(str(fn_args.get('output_path', '')))}"
