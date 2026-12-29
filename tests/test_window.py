@@ -456,6 +456,7 @@ class HomeTests(WindowCase):
             self.assertEqual(len(project["digest"]["actions"]), rows[0]["open"])
             self.assertEqual(project["chats"], [])
             self.assertEqual(len(home["folders"]), 1)                    # where projects are kept: "none found there" names it
+            self.assertEqual(home["old_names"], 0)                       # no record here is still called _project.md
             self.assertEqual(home["wait_days"], 14)        # the tile and the tab say "Waiting 14+ days" from this
             self.assertEqual((project["flag"], project["why"], project["here"]), (rows[0]["flag"], rows[0]["why"], False))
             self.assertEqual(self.get(view, "project/99"), (200, None))
