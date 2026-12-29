@@ -258,7 +258,7 @@ class TheLineAConversationLeavesTests(MemoryCase):
         self.assertNotIn("Eustace Log", record_text(self.alpha))
         self.turn([call("write_file", json.dumps({"path": "02_Docs/summary.txt", "content": "x"}), id="w1")], [text("done")], ask="now write it up", messages=messages)
         self.assertEqual(self.log(), [["2026-12-07", "where does this stand?", "02_Docs/summary.txt (new)", agent.sessions.AUTOSAVE_NAME]])
-        self.assertEqual(len(self.approval.calls), 1)       # the file's own; the line asks nobody
+        self.assertEqual(self.approval.calls, [])           # a document in the projects folder is not asked about (3.21.0), and the line asks nobody
         self.assertIn("Changed 2 files: summary.txt (new), PROJECT.md", output())
 
     def test_later_requests_of_the_conversation_add_to_its_line_and_another_conversation_gets_its_own(self):

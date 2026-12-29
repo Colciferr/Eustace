@@ -28,12 +28,12 @@ _OUTLOOK_WORDS = (r"e-?mail(s|ed|ing)?|inbox|outlook|calendars?|meetings?|appoin
                   r"mail|mailbox|msg")
 TOOL_GROUPS: dict[str, dict] = {
     "documents": {
-        "tools": ("write_docx", "fill_docx_template", "update_excel", "write_pptx", "edit_pptx"),
+        "tools": ("write_docx", "edit_docx", "fill_docx_template", "update_excel", "write_pptx", "edit_pptx"),
         "words": (r"docx?|xlsx?|pptx?|word|excel|spreadsheets?|workbooks?|worksheets?|powerpoint|slides?|decks?|"
                   r"briefings?|presentations?|memos?|memorand(um|a)|templates?|letters?|reports?",),
     },
     "outlook": {
-        "tools": ("list_inbox", "open_email", "create_draft_email", "emails_to_pdf", "print_email_to_pdf",
+        "tools": ("list_inbox", "open_email", "save_email", "create_draft_email", "emails_to_pdf", "print_email_to_pdf",
                   "list_calendars", "get_calendar"),
         "words": (_OUTLOOK_WORDS,),
     },
@@ -57,9 +57,22 @@ TOOL_GROUPS: dict[str, dict] = {
     # refuse bars drawn in characters and send the model here, so the tool has to be there to call.
     "charts": {
         "tools": ("chart",),
-        "words": (r"charts?|graphs?|plots?|pie|visuali[sz]\w+|trends?|break ?downs?|compar(e|es|ed|ing|isons?)|versus|vs|"
+        "words": (r"charts?|graphs?|plots?|pie|gantt|timelines?|visuali[sz]\w+|trends?|break ?downs?|compar(e|es|ed|ing|isons?)|versus|vs|"
                   r"costs?|spend(ing)?|totals?|percent(ages?)?|how (many|much)|stat(s|istics)|metrics|over time|"
-                  r"per (day|week|month|quarter|year)",),
+                  r"per (day|week|month|quarter|year)|"
+                  # What a project manager asks without naming a picture: money against a plan, a ranking, a spread,
+                  # something moving. A file's name is not a question about its numbers, so "budget.xlsx" is left to
+                  # the documents group (the chart tool comes once the file is read), and each word is held to the
+                  # sense that is about amounts ("draw up a list" and "the faster the better" are not).
+                  r"(budgets?|forecasts?|actuals?|variances?|averages?|roadmaps?|dashboards?|histograms?|distributions?)(?!\.\w)|"
+                  r"burn(s|ed|ing)?(?![- ]in)|burn(down|up)|draw ?downs?|drawn down|earned value|cash ?flow|money|headcount|"
+                  r"(by|per) (owner|vendor|contractor|subcontractor|crew|trade|area|phase|step|package)|by (month|week|quarter|year)|"
+                  r"rank(s|ed|ing)?|share of|side by side|cheapest|(most|least) expensive|top (\d+|three|five|ten)|"
+                  r"(has|have|had|with) the (most|fewest|least)|correlat\w+|relationship between|"
+                  r"(grow|shrink|slipp?|climb|ris|dropp?)ing|falling(?! object)|(slower|faster) than|getting (slower|faster|worse|better|longer)|"
+                  r"taking longer|(furthest|farthest|most) behind|stack(s|ed)? up|"
+                  r"ahead or behind|against (the |our )?(plan|baseline|target|estimate)|(used|spent|billed|charged) against|"
+                  r"draw(?! up)|picture of|how late|show (me |us )?the schedule",),
         "after": ("project_status", "scratchpad"),
         "after_reading": (".xlsx", ".xlsm", ".xls", ".csv", ".tsv"),
     },
@@ -87,13 +100,13 @@ def _group_names(value) -> list[str]:
 )
 def load_tools(group: str) -> str:
     """Load a group of tools that is not in your tool list yet. You can call them from your next reply on.
-    Groups: documents (create or change Word, Excel and PowerPoint files: write_docx, fill_docx_template,
-    update_excel, write_pptx, edit_pptx); outlook (the inbox, the calendar, draft emails, emails to PDF:
-    list_inbox, open_email, create_draft_email, emails_to_pdf, print_email_to_pdf, list_calendars, get_calendar);
+    Groups: documents (create or change Word, Excel and PowerPoint files: write_docx, edit_docx,
+    fill_docx_template, update_excel, write_pptx, edit_pptx); outlook (the inbox, the calendar, draft emails, emails to PDF:
+    list_inbox, open_email, save_email, create_draft_email, emails_to_pdf, print_email_to_pdf, list_calendars, get_calendar);
     outlook_rules (Outlook mail rules and color categories: manage_outlook_rules, manage_outlook_categories);
     projects (a project's record and tracker spreadsheets: project_status, update_project, insert_tracker_row,
     update_tracker_row); scratchpad (notes the user reads beside the conversation during long work); charts (draw
-    a bar, share, line or scatter chart for the user when numbers read better as a picture: chart). Load only
+    a bar, share, line, scatter or gantt chart for the user when numbers read better as a picture: chart). Load only
     what the request needs."""
     asked = _group_names(group)
     unknown = [g for g in asked if g not in TOOL_GROUPS]
