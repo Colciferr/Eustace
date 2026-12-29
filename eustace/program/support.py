@@ -17,7 +17,7 @@ from eustace import agent, core, install, security, ui
 # eustace --fix (install.doctor) puts this file's text into its report, after what its own check found.
 _SUPPORT_SHOWN = {"star", "tips", "event_log", "protect_key", "keep_days", "update_min_days", "update_check", "headless_auto",
                   "allow_network_instructions", "auto_compact_tokens", "compact_keep_tokens", "last_version", "skill_offers",
-                  "startup_animation"}
+                  "startup_animation", "projects_ask", "projects_on_network"}
 
 
 def _support_config() -> list[str]:

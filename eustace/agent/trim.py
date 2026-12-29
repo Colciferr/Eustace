@@ -24,7 +24,7 @@ REFETCHABLE_TOOLS = {"read_file", "search_files", "list_directory", "list_inbox"
 NEVER_CLEARED_TOOLS = {"load_skill"}   # a skill's instructions are followed for the rest of the conversation
 # Tools whose call carries text that is afterwards in a file the model can read. A drafted email is not one of
 # them: Eustace cannot read a draft back, so its text has to stay in the conversation to be revised.
-WRITES_A_FILE_TOOLS = {"write_file", "edit_file", "write_docx", "fill_docx_template", "update_excel", "insert_tracker_row",
+WRITES_A_FILE_TOOLS = {"write_file", "edit_file", "write_docx", "edit_docx", "fill_docx_template", "update_excel", "insert_tracker_row",
                        "update_tracker_row", "update_project", "write_pptx", "edit_pptx"}
 CLEARED_MARK = "cleared after request"
 
