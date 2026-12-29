@@ -1082,7 +1082,7 @@ jobs:
           $out
           "---- install.log"; Get-Content "$env:USERPROFILE\.eustace\install.log"
           if (-not (Select-String -Path "$env:USERPROFILE\.eustace\install.log" -Pattern "ConstrainedLanguage" -Quiet)) { Write-Host "The block ran in full language."; exit 1 }
-          if ($out -notmatch "Getting Python for your account") { Write-Host "A Python was found; the unpack was not tested."; exit 1 }
+          if ($out -notmatch "Getting one for your account") { Write-Host "A Python was found; the unpack was not tested."; exit 1 }
           if ($out -match "language mode|core types|Could not unpack") { Write-Host "Something was refused."; exit 1 }
           if ($out -notmatch [regex]::Escape("[ok] Python 3.14")) { Write-Host "The unpacked Python was not used."; exit 1 }
           if ($out -notmatch [regex]::Escape("[ok] $env:EUSTACE_WANT is installed. Starting it...")) { Write-Host "The block did not report the install."; exit 1 }
@@ -1115,7 +1115,7 @@ jobs:
           if ($run.ExitCode -ne 0) { Write-Host "The file ended with $($run.ExitCode)."; exit 1 }
           if (-not (Select-String -Path "$env:USERPROFILE\.eustace\install.log" -Pattern "ConstrainedLanguage" -Quiet)) { Write-Host "The block ran in full language."; exit 1 }
           if ($out -match "language mode|core types|is not recognized|\[!!\]") { Write-Host "Something was refused."; exit 1 }
-          if ($out -match "Getting Python for your account") { Write-Host "The unpacked Python was not found again."; exit 1 }
+          if ($out -match "Getting one for your account") { Write-Host "The unpacked Python was not found again."; exit 1 }
           if ($out -notmatch "is here\. Looking for a newer one") { Write-Host "The working install was not updated in place."; exit 1 }
           if ($out -notmatch [regex]::Escape("[ok] $env:EUSTACE_WANT is installed. Starting it...")) { Write-Host "The file did not report the install."; exit 1 }
           if ($out -notmatch "You can close this window\.") { Write-Host "The window did not wait at the end."; exit 1 }
