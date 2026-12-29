@@ -90,6 +90,13 @@ def pad_from_messages(messages: list[dict]) -> dict[str, str]:
         for tc in (m.get("tool_calls") or []) if m.get("role") == "assistant" else []:
             fn = (tc.get("function") if isinstance(tc, dict) else None) or {}
             wrote = answered.get(tc.get("id", ""), "").startswith({"scratchpad": PAD_UPDATED, "chart": toolset.charts.CHART_IN_PANEL}.get(fn.get("name"), "\0"))
+            if fn.get("name") == "chart" and toolset.charts.CHART_TAKEN_OUT in answered.get(tc.get("id", ""), ""):
+                try:   # a newer chart of the title went to the conversation, and the one in the panel was taken out
+                    title = toolset.plan._clean_line(str(json.loads(fn.get("arguments") or "{}").get("title", "")), MAX_PAD_NAME)
+                    for held in [key for key in pad if key.lower() == title.lower() and isinstance(pad[key], toolset.charts.ChartNote)]:
+                        del pad[held]
+                except (TypeError, ValueError, AttributeError):
+                    pass
             if not wrote:
                 continue
             try:
@@ -179,7 +186,7 @@ def _pad_panel(pad: dict[str, str], title: str) -> Panel:
 _PAD_DRAWN = re.compile(r"[\u2500-\u259f\u25a0-\u25af]|#{3,}|={3,}|\*{3,}|[-_~]{4,}")   # lines, blocks and squares, and what stands in for them
 PAD_DRAWN = ("Error: nothing was written. Notes are short lines of words, and this one is drawn: a table, or bars made of "
              "characters. The panel is 30 characters wide, so columns come out crooked and names get cut to codes nobody can "
-             "read. For amounts, call chart with the numbers: Eustace draws it, in the side panel when it fits there. For "
+             "read. For amounts, call chart with the numbers: Eustace draws it. For "
              "anything else write one fact to a line, such as 'Quote: $48,750, expires 14 Dec'.")
 
 
@@ -217,6 +224,9 @@ def scratchpad(section: str, content: str = "") -> str:
     elif pad_hidden() or (ui.view.SCREEN is not None and ui.view.SCREEN.side_shown()):
         # the side panel has the text, or the user folded it away
         core.term.console.print(f"  [dim green]✓ {'Notes changed' if name in before else 'Noted'}: {escape(name)}[/dim green]")
+    elif getattr(ui.view.SCREEN, "cards", False) and not isinstance(_PAD[name], toolset.charts.ChartNote):
+        # the window with no room for its side panel: the note as ordinary lines of the conversation, not a frame
+        core.term.console.print(Text.assemble((f"{'Notes changed' if name in before else 'Noted'}: {name}\n", "bold"), Text(str(_PAD[name]), style="dim")))
     else:
         core.term.console.print(_pad_panel({name: _PAD[name]}, "Eustace's notes"))
     return said

@@ -21,6 +21,9 @@ def _request_label(messages: list[dict]) -> str:
     return ""
 
 
+SUMMARY_MARK = "▸"   # starts the line that closes a request; the window folds the request's steps under it
+
+
 def _turn_summary(actions: int, seconds: float) -> str:
     """The line that closes a request in the full-screen view: how many things Eustace did, how many files it
     read or changed, and how long it ran. Each action is under Ctrl+O; the files are in the side panel."""
@@ -30,7 +33,7 @@ def _turn_summary(actions: int, seconds: float) -> str:
     parts = [f"{actions} action{'' if actions == 1 else 's'}"]
     if files:
         parts.append(f"{files} file{'' if files == 1 else 's'}")
-    return "▸ " + " · ".join(parts + [took])
+    return SUMMARY_MARK + " " + " · ".join(parts + [took])
 
 
 UNKNOWN_TOOL = "a tool Eustace does not have"
@@ -43,7 +46,7 @@ def _take_steering(messages: list[dict]) -> None:
     it) joins the conversation, so the next step is taken with it in mind. The model sees it as the user's, with
     a note saying when it came."""
     for text in ui.view.SCREEN.take_steering() if ui.view.SCREEN is not None else []:
-        ui.commands._show_user_message(text.strip(), f"{datetime.now():%H:%M} · while Eustace worked")
+        ui.commands._show_user_message(text.strip(), f"{datetime.now():%I:%M %p}".lstrip("0") + " · while Eustace worked")
         messages.append({"role": "user", "content": STEERING_NOTE + text.strip(), agent.cost.MARK: {"steer": True}})
 
 
@@ -55,6 +58,11 @@ def _unsend() -> None:
 
 
 FAILED_HEADING = "Eustace could not finish this request."
+
+
+def _sentence(text: str) -> str:
+    """With a capital first letter: the service's name is written to stand inside a sentence ("the AI service")."""
+    return text[:1].upper() + text[1:]
 
 
 def _explain_failure(e: Exception) -> str:
@@ -285,6 +293,7 @@ def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
                             result = f"Error: Tool execution failed: {fe}"
 
                     security.checkpoints._note_reading(fn_name, fn_args or {}, result)
+                    agent.connections.saw(fn_name, fn_args or {}, str(result))
                     brought = "" if arg_err else security.permissions._untrusted_label(fn_name, fn_args or {}, str(result),
                                                                   **security.permissions._OUTSIDE_TEXT)
                     security.permissions.note_untrusted(brought)
@@ -337,10 +346,11 @@ def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
             break
 
     except KeyboardInterrupt:
-        core.term.console.print("\n  [bold red]■ Stopped by user[/bold red]")
+        window = getattr(ui.view.SCREEN, "cards", False)   # the window says it to the person, in a sentence
+        core.term.console.print("\n  [bold red]■ " + ("You stopped Eustace." if window else "Stopped by user") + "[/bold red]")
         if partial_reply:
             core.term.console.print(agent.calls._render_markdown(partial_reply))
-            core.term.console.print("[dim](partial reply)[/dim]")
+            core.term.console.print("[dim]" + ("The reply ends where you stopped it." if window else "(partial reply)") + "[/dim]")
         # Keep what already happened: tool calls that ran changed real files, and the model must still know.
         agent.calls._close_open_tool_calls(messages, turn_start_len)
         note = "(Response interrupted by the user before completion.)"
@@ -349,16 +359,23 @@ def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
         err_line = service.client._format_api_error(e)
         service.keystatus.note_api_error(e)
         # What happened and what to do next, in plain words; the service's own account goes under Ctrl+O
-        core.term.console.print(f"\n  [bold red]■ {FAILED_HEADING}[/bold red]")
-        core.term.console.print(Padding(f"[yellow]{escape(_explain_failure(e))}[/yellow]", (0, 2)))
-        if ui.view.SCREEN is not None:
-            core.term.console.print("  [dim]The Up key brings your request back. Ctrl+O shows the technical details.[/dim]")
+        asked = request or next((agent.sessions._typed_request(m) for m in reversed(messages)
+                                 if m.get("role") == "user" and agent.sessions._typed_request(m).strip()), "")
+        said = _sentence(_explain_failure(e))
+        if ui.view.SCREEN is not None and ui.view.SCREEN.show_card("error", {"head": FAILED_HEADING, "text": said, "request": asked}):
+            # the window says it on a card with a Try again button; the service's own account is among the steps
             ui.view._detail(f"  [dim]{escape(err_line)}[/dim]")
         else:
-            core.term.console.print(f"  [dim]{escape(err_line)}[/dim]")
+            core.term.console.print(f"\n  [bold red]■ {FAILED_HEADING}[/bold red]")
+            core.term.console.print(Padding(f"[yellow]{escape(said)}[/yellow]", (0, 2)))
+            if ui.view.SCREEN is not None:
+                core.term.console.print("  [dim]The Up key brings your request back. Ctrl+O shows the technical details.[/dim]")
+                ui.view._detail(f"  [dim]{escape(err_line)}[/dim]")
+            else:
+                core.term.console.print(f"  [dim]{escape(err_line)}[/dim]")
         if partial_reply:
             core.term.console.print(agent.calls._render_markdown(partial_reply))
-            core.term.console.print("[dim](partial reply)[/dim]")
+            core.term.console.print("[dim]" + ("The reply ends where it failed." if getattr(ui.view.SCREEN, "cards", False) else "(partial reply)") + "[/dim]")
         # Roll the turn back so a request the API rejected cannot poison every later one, but carry a plain-text
         # record of the tool calls that did run.
         ran = agent.calls._ran_tool_calls(messages, turn_start_len)
@@ -385,6 +402,13 @@ def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
             _unsend()
         if security.checkpoints._TURN["actions"]:   # counted in the full-screen view only
             core.term.console.print(f"  [dim]{escape(_turn_summary(security.checkpoints._TURN['actions'], time.monotonic() - started))}[/dim]")
+        if finished:      # the facts of the project documents this request read, kept for Connections
+            try:
+                noted = agent.connections.pick_up(ui.status._show_status_line)
+            finally:
+                ui.status._clear_status_line()
+            if noted:
+                core.term.console.print(f"  [dim]Kept the facts of {noted} document{'' if noted == 1 else 's'} for Connections.[/dim]")
         agent.memory.log_turn(turn, messages)      # the line this conversation leaves in its project's record
         security.checkpoints._finalize_checkpoints(turn)
         changed = security.checkpoints.changed_files_note(turn)
