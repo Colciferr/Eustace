@@ -28,7 +28,7 @@ def _session_when(item: dict) -> str:
         return str(item.get("updated_at", ""))
     days = (datetime.now().date() - when.date()).days
     day = "Today" if days == 0 else "Yesterday" if days == 1 else when.strftime("%a") if 0 < days < 7 else when.strftime("%b %d")
-    return f"{day} {when:%H:%M}"
+    return f"{day} " + f"{when:%I:%M %p}".lstrip("0")   # the clock as the credits line says it (service.limits._clock)
 
 
 def _standing_rules_line() -> str:
