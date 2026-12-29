@@ -404,20 +404,38 @@ project: {name}
 
 
 class OldNameTests(BoardCase):
-    """A record still called _project.md is a project like any other; Home offers the rename until the user says no."""
+    """A record still called _project.md is a project like any other, and gets today's name as Home finds it."""
 
-    def test_home_reads_it_and_offers_the_rename_once(self):
+    def test_home_renames_it_without_a_question_and_changes_nothing_in_it(self):
         from eustace.ui import window_view as wv
-        make_project(self.kept, "Old One", "_project.md", text=BUSY)
+        from test_projects import events
+        old = os.path.join(make_project(self.kept, "Old One", "_project.md", text=BUSY), "_project.md")
         os.makedirs(os.path.join(self.kept, "_SLIDES"))
         put(os.path.join(self.kept, "_SLIDES", "Deck Tracker.xlsx"), "")      # a shared folder, with a workbook that looks like a tracker
         put(os.path.join(self.kept, "AGENT.md"), "notes")
         put(os.path.join(self.kept, "Master Tracker.xlsx"), "")
+        with open(old, encoding="utf-8") as f:
+            before = f.read()
         home = wv.home_data()
-        self.assertEqual([(r["name"], r["set_up"], r["old_name"]) for r in home["board"]["rows"]], [("Old One", True, True)])
-        self.assertEqual(home["old_names"], 1)
-        core.config._update_config(**{ui.commands.OLD_NAMES_KEY: "keep"})
-        self.assertEqual(wv.home_data()["old_names"], 0)
+        self.assertEqual([(r["name"], r["set_up"], r["old_name"], r["flag"]) for r in home["board"]["rows"]], [("Old One", True, False, "RED")])      # nothing else in the folder is a project
+        self.assertFalse(os.path.exists(old))
+        with open(os.path.join(os.path.dirname(old), "PROJECT.md"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), before)
+        self.assertEqual([len(e["renamed"]) for e in events("records_renamed")], [1])
+        wv.home_data()
+        self.assertEqual(len(events("records_renamed")), 1)      # once
+
+    def test_a_no_said_before_is_kept_and_a_folder_with_both_names_is_left(self):
+        from eustace.ui import window_view as wv
+        old = os.path.join(make_project(self.kept, "Old One", "_project.md", text=BUSY), "_project.md")
+        both = make_project(self.kept, "Both", "_project.md", text=BUSY)
+        put(os.path.join(both, "PROJECT.md"), BUSY.format(name="Both"))
+        core.config._update_config(**{agent.projects.OLD_NAMES_KEY: "keep"})
+        self.assertEqual([r["old_name"] for r in wv.home_data()["board"]["rows"]], [False, True])
+        self.assertTrue(os.path.isfile(old))
+        core.config._update_config(**{agent.projects.OLD_NAMES_KEY: ""})
+        self.assertEqual([r["old_name"] for r in wv.home_data()["board"]["rows"]], [False, False])
+        self.assertTrue(os.path.isfile(os.path.join(both, "_project.md")))      # its PROJECT.md is the record: the old file is not touched
 
 
 class CoveredTests(BoardCase):
@@ -606,7 +624,7 @@ class CommandTests(BoardCase):
         self.assertIn("# Project Status Open Look at Next date To file Chats", lines)
         self.assertIn("1 Alpha RED 5, 1 late A-01 Get the quote (J. Doe, 21 days late) today 1", lines)
         self.assertIn("2 Bravo AMBER 2, 1 late A-01 Get the quote (J. Doe, 6 days late) Sun 20 Dec", lines)
-        self.assertIn("1 record still called _project.md.", " ".join(lines))
+        self.assertIn("1 record called _project.md renamed to PROJECT.md. Nothing in it changed.", " ".join(lines))
 
     def test_a_long_board_fits_a_narrow_window(self):
         for n in range(30):
