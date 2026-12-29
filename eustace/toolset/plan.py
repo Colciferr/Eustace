@@ -17,6 +17,7 @@ MAX_PLAN_TEXT = 300
 TASK_STATUSES = ("pending", "in_progress", "done")
 TASK_MARKS = {"pending": ("·", "dim"), "in_progress": ("❯", "bold cyan"), "done": ("✓", "green")}
 _TASKS: list[dict] = []           # the current checklist: [{"text", "status"}]
+_TASKS_SET = {"turn": 0}          # the request (security.checkpoints._TURN["id"]) that last set the checklist
 _PLAN_GRANT = {"turn": None}      # the turn in which the user approved a plan without per-file prompts
 PLAN_GRANT_KINDS = {"write", "read_outside"}  # never shell, Outlook, the clipboard, or instruction files
 
@@ -62,8 +63,9 @@ PLAN_GUIDANCE = (
     "- When you summarize or pull facts from documents, say which file (and page, sheet, or slide when you know "
     "it) each point came from, so the user can check it.\n"
     "- What this PC cannot do. Say so when it comes up, with the way around it:\n"
-    "  - An email's text can't be read from Outlook. The user can copy the text for `read_clipboard`, or drag the "
-    "email into the working folder for `read_file`.\n"
+    "  - An email's text can't be read from Outlook directly. Save the email as a .msg file (the outlook tools "
+    "have one for that) and read it with `read_file`; failing that, the user can drag the email into the working "
+    "folder, or copy its text for `read_clipboard`.\n"
     "  - Emails are never sent. Drafts open in Outlook for the user to review and send.\n"
     "  - The web is reached only through `web_search`. Search for public information; never put names, numbers, "
     "or text from the user's files, emails, or calendar in a query, because the query leaves this PC. Name the "
@@ -106,6 +108,13 @@ def task_progress() -> str:
 
 def set_tasks(tasks: list[dict]) -> None:
     _TASKS[:] = [dict(t) for t in tasks]
+    _TASKS_SET["turn"] = security.checkpoints._TURN["id"]
+
+
+def finished_earlier() -> bool:
+    """Whether the checklist is one an earlier request finished: every step done, and not touched by the request
+    under way. The window's side panel leaves such a list out, so "Progress: done" is never read as this request's."""
+    return bool(_TASKS) and all(t.get("status") == "done" for t in _TASKS) and _TASKS_SET["turn"] != security.checkpoints._TURN["id"]
 
 
 def tasks_from_messages(messages: list[dict]) -> list[dict]:
@@ -266,6 +275,9 @@ def update_tasks(tasks: list[dict]) -> str:
         now = next((t["text"] for t in clean if t["status"] == "in_progress"), "")
         if now:
             core.term.console.print(f"  [cyan]❯[/cyan] [dim]{escape(now)}[/dim]")   # the side panel holds the whole list
+    elif getattr(ui.view.SCREEN, "cards", False):
+        # the window with no room for its side panel: the list as ordinary lines of the conversation, not a frame
+        core.term.console.print(Text.assemble((f"Progress: {done} of {len(clean)} done\n", "bold"), _render_tasks(clean)))
     else:
         core.term.console.print(Panel(_render_tasks(clean), title=f"[cyan]Progress {done}/{len(clean)}[/cyan]", title_align="left",
                             border_style="dim cyan", box=ui.status._panel_box(), padding=(0, 1)))
