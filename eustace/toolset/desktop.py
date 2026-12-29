@@ -58,6 +58,19 @@ def _clipboard_text_raw() -> str | None:
         _user32.CloseClipboard()
 
 
+def _clipboard_holds_other(text: str | None) -> bool:
+    """Whether the clipboard holds something that putting `text` (what _clipboard_text_raw gave) back would
+    lose: a picture, copied files, anything with no text to it, or a clipboard that could not be read."""
+    if text is None:
+        return True
+    if text:
+        return False
+    try:
+        return int(_user32.CountClipboardFormats()) > 0
+    except Exception:
+        return False
+
+
 @toolset.registry.tool("Reading clipboard")
 def read_clipboard(max_chars: int = 30000) -> str:
     """Read the text currently copied to the user's Windows clipboard. Use it when the user says they

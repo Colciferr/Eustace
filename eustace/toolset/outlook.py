@@ -38,6 +38,13 @@ def _dev_mode_gate(what: str) -> str | None:
     return None if ok else f"Operation aborted: User did NOT approve sending {what} to the public API in dev mode."
 
 
+def _plain(e: BaseException) -> str:
+    """What went wrong, in the words Outlook or Windows gave for it, and not as a tuple of numbers."""
+    info = getattr(e, "excepinfo", None)
+    said = info[2] if isinstance(info, (tuple, list)) and len(info) > 2 and info[2] else getattr(e, "strerror", None)
+    return str(said or e).strip() or type(e).__name__
+
+
 def _get_outlook_ns():
     """Returns (Outlook.Application, MAPI Namespace) or raises RuntimeError."""
     try:
@@ -45,7 +52,17 @@ def _get_outlook_ns():
         ns = app.GetNamespace("MAPI")
         return app, ns
     except Exception as e:
-        raise RuntimeError(f"Classic Outlook COM is unavailable ({e}). Ensure Classic Outlook is open.")
+        raise RuntimeError(f"Outlook could not be reached ({_plain(e)}). Open classic Outlook, then try again.")
+
+
+def _outlook_is_open() -> bool:
+    """Whether Classic Outlook's main window is open, asked of Windows and not of Outlook: asking Outlook would
+    start it."""
+    try:
+        import ctypes
+        return bool(ctypes.WinDLL("user32").FindWindowW("rctrl_renwnd32", None))
+    except Exception:
+        return False
 
 
 def _safe_prop(item, prop: str, default=""):
@@ -57,12 +74,13 @@ def _safe_prop(item, prop: str, default=""):
         return default
 
 
-def _recent_mail(folder, limit: int, unread_only: bool = False, subject_filter: str = "", scan: int = 400) -> tuple[list[dict], int]:
+def _recent_mail(folder, limit: int, unread_only: bool = False, subject_filter: str = "", scan: int = 400, by: str = "ReceivedTime") -> tuple[list[dict], int]:
     """(the newest emails of a mail folder that fit, how many were looked at): each with its subject, when it
     was received, whether it is unread, its categories, class and EntryID. Only what Outlook gives a program
-    without asking the user: never the sender or the body."""
+    without asking the user: never the sender or the body. `by` is the date they are ordered and dated by:
+    an email that was never sent has no time of receipt, so drafts go by "LastModificationTime"."""
     items = folder.Items
-    items.Sort("[ReceivedTime]", True)
+    items.Sort(f"[{by}]", True)
     subj_q = subject_filter.strip().lower()
     found, scanned = [], 0
     item = items.GetFirst()
@@ -71,7 +89,7 @@ def _recent_mail(folder, limit: int, unread_only: bool = False, subject_filter: 
         is_unread = bool(_safe_prop(item, "UnRead", False))
         subj = str(_safe_prop(item, "Subject", "(No Subject)")).strip()
         if not (unread_only and not is_unread) and not (subj_q and subj_q not in subj.lower()):
-            found.append({"subject": subj, "received": str(_safe_prop(item, "ReceivedTime", ""))[:19], "unread": is_unread,
+            found.append({"subject": subj, "received": str(_safe_prop(item, by, ""))[:19], "unread": is_unread,
                           "class": str(_safe_prop(item, "MessageClass", "IPM.Note")), "categories": str(_safe_prop(item, "Categories", "")).strip(),
                           "entry_id": str(_safe_prop(item, "EntryID", ""))})
         item = items.GetNext()
@@ -118,14 +136,17 @@ def list_inbox(
             )
 
         if not rows:
-            return f"No matching emails found in Outlook {where}."
+            if not scanned:
+                return f"Outlook {where} is empty."
+            return f"No matching emails among the {scanned} newest in Outlook {where}. Older emails were not looked at."
 
         header = (
             f"Outlook {where} ({len(rows)} shown, scanned {scanned} recent items):\n"
             "Note: DoW Outlook STIG blocks programmatic reading of email bodies/senders via COM. "
-            "To read an email's body, ask the user to drag the email from Outlook into the working folder and call "
-            "`read_file` on the .msg file it becomes (this also gives the sender and recipients). Or call "
-            "`open_email(entry_id)` so the user can Ctrl+A/Ctrl+C it and then call `read_clipboard()`.\n\n"
+            "To read an email's body, call `save_email(entry_id)` and then `read_file` on the .msg file it makes "
+            "(this also gives the sender and recipients). If that fails, the user can drag the email from Outlook "
+            "into the working folder, or call `open_email(entry_id)` so the user can Ctrl+A/Ctrl+C it and then call "
+            "`read_clipboard()`.\n\n"
         )
         return header + "\n".join(rows)
     except Exception as e:
@@ -325,6 +346,18 @@ def _calendar_window(days_ahead: int, days_back: int):
     return start_dt, end_dt
 
 
+def _when(start: str, end: str, all_day: bool) -> str:
+    """When an appointment is, said once: "2026-12-07 09:00 to 09:30", "2026-12-07 [ALL DAY]", and both days
+    in full only when it runs past midnight. An all-day event ends at the midnight after its last day."""
+    if all_day:
+        try:
+            last = (datetime.strptime(end[:10], "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
+        except ValueError:
+            last = start[:10]
+        return f"{start[:10]} [ALL DAY]" if last <= start[:10] else f"{start[:10]} to {last} [ALL DAY]"
+    return f"{start} to {end[11:] if end[:10] == start[:10] else end}"
+
+
 def _calendar_events(folder, start_dt, end_dt, limit: int) -> tuple[list[tuple[str, str]], int]:
     """(start, line) for each appointment of one calendar folder that overlaps the window, and how many subjects
     were withheld by the PHI guardrail. Raises if Outlook rejects the date filter."""
@@ -346,12 +379,15 @@ def _calendar_events(folder, start_dt, end_dt, limit: int) -> tuple[list[tuple[s
         # first entries would be reported under the requested date range.
         raise RuntimeError(f"the date filter was rejected ({e})")
 
-    events, withheld = [], 0
+    events, withheld, opens = [], 0, start_dt.strftime("%Y-%m-%d %H:%M")
     ev = filtered.GetFirst()
     while ev is not None and len(events) < limit:
         subj = str(_safe_prop(ev, "Subject", "(Untitled Event)")).strip()
         start_val = str(_safe_prop(ev, "Start", ""))[:16]
         end_val = str(_safe_prop(ev, "End", ""))[:16]
+        if start_val < end_val == opens:    # over at the minute the window opens (yesterday's all-day event ends at midnight); Outlook's filter takes it
+            ev = filtered.GetNext()
+            continue
         loc = str(_safe_prop(ev, "Location", "")).strip()
         all_day = bool(_safe_prop(ev, "AllDayEvent", False))
         busy_str = _BUSY_MAP.get(_safe_prop(ev, "BusyStatus", 2), "Busy")
@@ -361,8 +397,7 @@ def _calendar_events(folder, start_dt, end_dt, limit: int) -> tuple[list[tuple[s
             subj, loc, withheld = "[withheld: PHI marker in this entry]", "", withheld + 1
 
         loc_str = f" @ {loc}" if loc else ""
-        all_day_str = " [ALL DAY]" if all_day else ""
-        events.append((start_val, f"- {start_val} to {end_val}{all_day_str} ({busy_str}): **{subj}**{loc_str}"))
+        events.append((start_val, f"- {_when(start_val, end_val, all_day)} ({busy_str}): **{subj}**{loc_str}"))
         ev = filtered.GetNext()
     return events, withheld
 
@@ -496,7 +531,7 @@ def open_email(entry_id: str, open_reply_window: bool = False) -> str:
             core.term.console.print(f"[bold green]✓ Displayed email in Outlook: {escape(subj)}[/bold green]")
             return (
                 f"Success: Displayed '{subj}' on the user's screen in Outlook. "
-                "(Tip: If you need to read its body, ask the user to press Ctrl+A, Ctrl+C in the window and then call `read_clipboard`.)"
+                "(Tip: If you need to read its body, call `save_email` with this EntryID and then `read_file` on the .msg file it makes.)"
             )
     except Exception as e:
         return f"Error opening Outlook email '{entry_id}': {e}"
@@ -514,8 +549,8 @@ def create_draft_email(subject: str, body: str, to_hint: str = "") -> str:
     try:
         app, _ = _get_outlook_ns()
         preview_lines = [f"Subject: {subject}"]
-        if to_hint:
-            preview_lines.append(f"Intended Recipient(s) (add in Outlook To: line): {to_hint}")
+        if to_hint.strip():
+            preview_lines.append(f"To: {to_hint.strip()}")
         preview_lines.append("--- Draft Body ---")
         preview_lines.append(security.paths._head_lines(body, 40))
 
@@ -529,17 +564,25 @@ def create_draft_email(subject: str, body: str, to_hint: str = "") -> str:
         mail = app.CreateItem(0)  # olMailItem = 0
         mail.Subject = subject
         # Try setting To if STIG permits on new items; if blocked by Object Model Guard, prepend recipient hint to body
+        to = ""
         if to_hint.strip():
             try:
                 mail.To = to_hint.strip()
                 mail.Body = body
+                to = " The To line is filled in."
             except Exception:
                 mail.Body = f"[Suggested To: {to_hint.strip()}]\n\n{body}"
+                to = " Outlook did not let the To line be filled in, so the recipient is named at the top of the body: the user adds it."
         else:
             mail.Body = body
 
+        kept = " It is saved in the Drafts folder."
+        try:
+            mail.Save()      # so the draft is still there (and in /drafts) when its window is closed without a save
+        except Exception:
+            kept = " It is not in the Drafts folder until the user saves it."
         mail.Display()
         core.term.console.print(f"[bold green]✓ Outlook draft opened on screen: {escape(subject)}[/bold green]\n")
-        return f"Success: Draft email '{subject}' opened in Outlook for user review. (Never auto-sent)."
+        return f"Success: Draft email '{subject}' opened in Outlook for user review.{to}{kept} (Never auto-sent)."
     except Exception as e:
         return f"Error creating Outlook draft: {e}"

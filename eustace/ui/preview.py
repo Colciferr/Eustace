@@ -53,6 +53,9 @@ _TAB = Style(color=_C["strong"], bgcolor="#27414f", bold=True)
 _LINK = Style(color=_C["blue"])
 
 
+GONE_SECONDS = 3.0    # a watched file away for this long is said to be gone
+
+
 class PreviewError(Exception):
     """Why a file cannot be drawn, in words for the person looking at the pane."""
 
@@ -114,10 +117,12 @@ def forget() -> None:
 # ---------------------------------------------------------------------
 
 class Cell:
-    __slots__ = ("text", "right", "bold", "fill", "formula")
+    __slots__ = ("text", "right", "bold", "fill", "formula", "source")
 
-    def __init__(self, text: str, right: bool = False, bold: bool = False, fill: str | None = None, formula: bool = False):
+    def __init__(self, text: str, right: bool = False, bold: bool = False, fill: str | None = None, formula: bool = False,
+                 source: str | None = None):
         self.text, self.right, self.bold, self.fill, self.formula = text, right, bold, fill, formula
+        self.source = source      # the formula as typed, for a cell that holds one, whether or not its result is known
 
 
 class Sheet:
@@ -395,8 +400,9 @@ def _sheet_shot(data: bytes) -> Shot:
                         look = styles[cell._style] = (bool(cell.font.b), _fill_color(cell.fill, theme), cell.number_format)
                     except Exception:
                         look = styles[cell._style] = (False, None, "General")
-                value, formula = cell.value, False
+                value, formula, source = cell.value, False, None
                 if cell.data_type == "f" or (isinstance(value, str) and value.startswith("=")):
+                    source = str(getattr(value, "text", value))
                     known = worked.get((r, c))
                     known = known.value if known is not None else None
                     if known is not None:
@@ -406,7 +412,7 @@ def _sheet_shot(data: bytes) -> Shot:
                 if value is None and look[1] is None:
                     continue
                 text, right = _show(value, look[2])
-                sheet.cells[(r, c)] = Cell(text, right and not formula, look[0], look[1], formula)
+                sheet.cells[(r, c)] = Cell(text, right and not formula, look[0], look[1], formula, source)
             for r, dim in ws.row_dimensions.items():
                 if dim.hidden:
                     sheet.hidden_rows.add(r)
@@ -451,7 +457,7 @@ def _sheet_shot_large(openpyxl, data: bytes, shot: Shot) -> Shot:
                     if cell.value is not None:
                         formula = isinstance(cell.value, str) and cell.value.startswith("=")
                         text, right = _show(cell.value, getattr(cell, "number_format", "General") or "General")
-                        sheet.cells[(r, c)] = Cell(text, right, formula=formula)
+                        sheet.cells[(r, c)] = Cell(text, right, formula=formula, source=cell.value if formula else None)
             sheet.finish()
             shot.sheets.append(sheet)
     finally:
@@ -630,26 +636,77 @@ def _moved(before: list, after: list) -> dict[int, int | None]:
     return out
 
 
+def _cell_said(cell: Cell, loose: bool = False):
+    """What a cell is compared by: a formula by what was typed, since a save by anything but Excel drops its result
+    and the same formula would otherwise look changed; everything else by what it shows. loose: without the row
+    numbers in a formula, which move with the row when rows are put in above it."""
+    if cell.source is not None:
+        return ("=", re.sub(r"\d+", "#", cell.source) if loose else cell.source)
+    return cell.text
+
+
+def _sheet_changes(was: Sheet, now: Sheet) -> tuple[set, int]:
+    """(the cells of `now` that differ from `was`, how many rows of `was` are gone). The rows are lined up first, so
+    a row put in marks itself and not every row below it."""
+    def rows(sheet: Sheet) -> list[tuple]:
+        by_row: dict[int, list] = {}
+        for (r, c), cell in sheet.cells.items():
+            if cell.text or cell.source is not None:
+                by_row.setdefault(r, []).append((c, _cell_said(cell, loose=True)))
+        return [tuple(sorted(by_row.get(r, ()))) for r in range(1, sheet.max_row + 1)]
+
+    old, new = rows(was), rows(now)
+    differ, gone = set(), 0
+
+    def compare(old_row: int, new_row: int) -> None:
+        loose = old_row != new_row
+        for c in range(1, max(was.max_col, now.max_col) + 1):
+            a, b = was.cells.get((old_row, c)), now.cells.get((new_row, c))
+            said_a = _cell_said(a, loose) if a is not None and (a.text or a.source is not None) else None
+            said_b = _cell_said(b, loose) if b is not None and (b.text or b.source is not None) else None
+            if said_a != said_b and c <= now.max_col:
+                differ.add((new_row, c))
+
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes():
+        if tag == "equal":
+            if i1 == j1:      # in place: the row numbers inside its formulas count too
+                for k in range(i2 - i1):
+                    compare(i1 + k + 1, j1 + k + 1)
+            continue
+        paired = min(i2 - i1, j2 - j1)
+        for k in range(paired):
+            compare(i1 + k + 1, j1 + k + 1)
+        for j in range(j1 + paired, j2):      # rows put in: all of each
+            differ.update((j + 1, c) for c, _ in new[j])
+        gone += sum(1 for i in range(i1 + paired, i2) if old[i])
+    return differ, gone
+
+
 def changes(before: Shot | None, after: Shot) -> dict:
     """What differs between two readings of a file: {"cells": {sheet name: {(row, column)}}} for a workbook,
-    {"slides": {index}, "shapes": {index: {shape id: its changed lines, or None for all of it}}} for a deck, {"paragraphs": {index}} for a document. Empty
+    {"slides": {index}, "shapes": {index: {shape id: its changed lines, or None for all of it}}} for a deck, {"paragraphs": {index}} for a document;
+    and "removed": (how many, of what) when rows, slides or paragraphs are gone, which no mark can show. Empty
     when there is nothing to compare with."""
     if before is None or before.kind != after.kind:
         return {}
     if after.kind == "sheet":
         old = {sheet.name: sheet for sheet in before.sheets}
-        cells = {}
+        cells, gone = {}, 0
         for sheet in after.sheets:
             was = old.get(sheet.name)
             if was is None:
                 continue
-            differ = {at for at, cell in sheet.cells.items() if at not in was.cells or was.cells[at].text != cell.text}
-            differ |= {at for at, cell in was.cells.items() if at not in sheet.cells and cell.text and at[0] <= sheet.max_row and at[1] <= sheet.max_col}
+            differ, lost = _sheet_changes(was, sheet)
+            gone += lost
             if differ:
                 cells[sheet.name] = differ
-        return {"cells": cells} if cells else {}
+        out = {"cells": cells} if cells else {}
+        return {**out, "removed": (gone, "row")} if gone else out
     if after.kind == "slides":
-        moved = _moved([s.said() for s in before.slides], [s.said() for s in after.slides])
+        said_before, said_after = [s.said() for s in before.slides], [s.said() for s in after.slides]
+        moved = _moved(said_before, said_after)
+        gone = sum(i2 - i1 - min(i2 - i1, j2 - j1) for tag, i1, i2, j1, j2 in
+                   difflib.SequenceMatcher(None, said_before, said_after, autojunk=False).get_opcodes() if tag != "equal")
         slides, shapes = set(moved), {}
         for index, old_index in moved.items():
             was = before.slides[old_index] if old_index is not None else None
@@ -660,19 +717,33 @@ def changes(before: Shot | None, after: Shot) -> dict:
                 if old is None or old.kind != shape.kind:
                     marks[shape.id] = None                                             # all of it is new
                 elif old.said() != shape.said():
-                    marks[shape.id] = set(_moved(old.rows or old.lines, shape.rows or shape.lines))   # these of its lines or rows
-        return {"slides": slides, "shapes": shapes} if slides else {}
+                    was_lines, now_lines = (old.rows, shape.rows) if old.rows or shape.rows else (old.lines, shape.lines)
+                    marks[shape.id] = set(_moved([_hashable(x) for x in was_lines], [_hashable(x) for x in now_lines]))   # these of its lines or rows
+        out = {"slides": slides, "shapes": shapes} if slides else {}
+        return {**out, "removed": (gone, "slide")} if gone else out
     paragraphs = set(_moved(before.paragraphs, after.paragraphs))
-    return {"paragraphs": paragraphs} if paragraphs else {}
+    gone = sum(i2 - i1 - min(i2 - i1, j2 - j1) for tag, i1, i2, j1, j2 in
+               difflib.SequenceMatcher(None, before.paragraphs, after.paragraphs, autojunk=False).get_opcodes() if tag != "equal")
+    out = {"paragraphs": paragraphs} if paragraphs else {}
+    return {**out, "removed": (gone, "paragraph")} if gone else out
+
+
+def _hashable(entry):
+    return tuple(_hashable(x) for x in entry) if isinstance(entry, (list, tuple)) else entry
 
 
 def count_said(changed: dict) -> str:
-    """"3 cells changed", for the pane's first row ("" for nothing)."""
+    """"3 cells changed", "2 slides changed, 1 slide removed", for the pane's first row ("" for nothing)."""
+    said = []
     for key, one in (("cells", "cell"), ("slides", "slide"), ("paragraphs", "paragraph")):
         if key in changed:
             n = sum(len(v) for v in changed[key].values()) if key == "cells" else len(changed[key])
-            return f"{n:,} {one}{'s' if n != 1 else ''} changed"
-    return ""
+            said.append(f"{n:,} {one}{'s' if n != 1 else ''} changed")
+            break
+    if changed.get("removed"):
+        n, one = changed["removed"]
+        said.append(f"{n:,} {one}{'s' if n != 1 else ''} removed")
+    return ", ".join(said)
 
 
 # ---------------------------------------------------------------------
@@ -701,6 +772,7 @@ class Feed:
         self._key = None           # (path, stamp, before) of the reading that is shown
         self._busy = False
         self._before: tuple = (None, None)   # (where the earlier bytes are kept, their Shot)
+        self._missing = None       # since when the watched file has been away
 
     def poll(self) -> None:
         path = _WATCH["path"]
@@ -719,8 +791,21 @@ class Feed:
         try:
             stamp = _stamp(path)
             key = (os.path.normcase(path), stamp, before)
+            if stamp is not None:
+                self._missing = None
+            elif self.state is not None and self.state.get("shot") is not None and self._key and self._key[0] == key[0]:
+                # Shown a moment ago and now gone. A program that saves by writing a new file and swapping it in leaves
+                # a moment with no file, so what is shown stays at first; a file that stays away is said to be gone.
+                self._missing = self._missing or time.monotonic()
+                if time.monotonic() - self._missing >= GONE_SECONDS:
+                    self._key = key
+                    self.state = {"path": path, "shot": None, "error": "It is no longer there: it was moved, renamed or deleted.",
+                                  "changed": {}, "new": False, "read": time.time()}
+                    self.serial += 1
+                    told = True
+                return
             if stamp is None or key == self._key:
-                return   # not saved yet, or gone, or as it was: what is shown stays
+                return   # not saved yet, or as it was: what is shown stays
             state = {"path": path, "shot": None, "error": "", "changed": {}, "new": before == "", "read": time.time()}
             try:
                 state["shot"] = load(path)
@@ -736,7 +821,10 @@ class Feed:
                         self._before = (before, shot_of(read_bytes(before), kind_of(path), path))
                     except Exception:
                         self._before = (before, None)
-                state["changed"] = changes(self._before[1], state["shot"])
+                try:
+                    state["changed"] = changes(self._before[1], state["shot"])
+                except Exception:
+                    state["changed"] = {}      # the file is still shown as it now is, without marks
             if _WATCH["path"] != path:
                 return   # another file was asked for meanwhile
             self._key, self.state = key, state

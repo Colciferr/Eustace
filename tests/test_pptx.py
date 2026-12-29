@@ -470,5 +470,237 @@ class BlockedLibraryTests(unittest.TestCase):
         self.assertEqual(done.stdout.strip(), "[]", done.stderr)
 
 
+
+def _styled_deck(path="styled.pptx"):
+    """A deck as people make them: a status line with a bold word and a link, a centered numbered list, a table with
+    a styled header and a merged cell, a custom show and two sections."""
+    from pptx.dml.color import RGBColor
+    from pptx.enum.text import PP_ALIGN
+    from pptx.util import Pt
+    prs = Presentation()
+    for n in range(1, 5):
+        slide = prs.slides.add_slide(prs.slide_layouts[5])
+        slide.shapes.title.text = f"Slide {n}"
+        slide.notes_slide.notes_text_frame.text = f"notes of slide {n}"
+    box = prs.slides[0].shapes.add_textbox(Inches(1), Inches(2), Inches(6), Inches(2)).text_frame
+    first = box.paragraphs[0]
+    first.alignment = PP_ALIGN.CENTER
+    for text, bold in (("Overall status: ", False), ("AMBER", True), (" (see ", False)):
+        run = first.add_run()
+        run.text, run.font.bold = text, bold
+    link = first.add_run()
+    link.text = "RFI-212"
+    link.hyperlink.address = "https://example.com/rfi/212"
+    first.add_run().text = ")"
+    second = box.add_paragraph()
+    second.alignment = PP_ALIGN.RIGHT
+    run = second.add_run()
+    run.text, run.font.italic, run.font.size = "Next review: 8 Jan", True, Pt(14)
+    table = prs.slides[1].shapes.add_table(3, 3, Inches(1), Inches(2), Inches(6), Inches(2)).table
+    for c, head in enumerate(("Item", "Due", "RAG")):
+        cell = table.cell(0, c)
+        cell.text = head
+        para = cell.text_frame.paragraphs[0]
+        para.alignment = PP_ALIGN.CENTER
+        para.runs[0].font.bold, para.runs[0].font.size, para.runs[0].font.color.rgb = True, Pt(14), RGBColor(255, 255, 255)
+    table.cell(1, 0).text = "Survey"
+    table.cell(1, 0).merge(table.cell(2, 0))
+    main = prs.part._element
+    ids = [entry.get("id") for entry in prs.slides._sldIdLst]
+    rids = [entry.rId for entry in prs.slides._sldIdLst]
+    from lxml import etree
+    shows = etree.fromstring(
+        '<p:custShowLst xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        f'<p:custShow name="Short" id="0"><p:sldLst><p:sld r:id="{rids[0]}"/><p:sld r:id="{rids[2]}"/></p:sldLst></p:custShow></p:custShowLst>')
+    main.append(shows)
+    sections = etree.fromstring(
+        '<p:extLst xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:ext uri="{521415D9-36F7-43E2-AB2F-B90AF26B5E84}">'
+        '<p14:sectionLst xmlns:p14="http://schemas.microsoft.com/office/powerpoint/2010/main">'
+        f'<p14:section name="Front" id="{{11111111-1111-1111-1111-111111111111}}"><p14:sldIdLst><p14:sldId id="{ids[0]}"/><p14:sldId id="{ids[1]}"/></p14:sldIdLst></p14:section>'
+        f'<p14:section name="Back" id="{{22222222-2222-2222-2222-222222222222}}"><p14:sldIdLst><p14:sldId id="{ids[2]}"/><p14:sldId id="{ids[3]}"/></p14:sldIdLst></p14:section>'
+        '</p14:sectionLst></p:ext></p:extLst>')
+    main.append(sections)
+    prs.save(path)
+
+
+def _sections(path):
+    ns = "{http://schemas.microsoft.com/office/powerpoint/2010/main}"
+    prs = _open(path)
+    title = {str(entry.id): prs.slides[n].shapes.title.text for n, entry in enumerate(prs.slides._sldIdLst)}
+    return {section.get("name"): [title.get(entry.get("id"), "?") for entry in section.iter(ns + "sldId")]
+            for section in prs.part._element.iter(ns + "section")}
+
+
+def _runs(text_frame):
+    return [[(run.text, bool(run.font.bold)) for run in para.runs] for para in text_frame.paragraphs]
+
+
+class NothingIsLostTests(unittest.TestCase):
+    """An edit changes what it was asked to change: no other slide, and no formatting, goes with it."""
+
+    def test_a_slide_added_after_a_delete_does_not_replace_another_slide(self):
+        with sandbox(approval=RecordingApproval(default=True)) as (ws, _):
+            toolset.slides.write_pptx("six.pptx", [{"title": f"Slide {n}", "bullets": [f"body {n}"]} for n in range(1, 7)])
+            result = toolset.slides.edit_pptx("six.pptx", [{"op": "delete_slide", "slide": 2}, {"op": "add_slide", "title": "Added"}])
+            self.assertIn("Success", result)
+            path = os.path.join(ws, "six.pptx")
+            names = zipfile.ZipFile(path).namelist()
+            self.assertEqual(len(names), len(set(names)))
+            self.assertEqual([s.shapes.title.text for s in _open(path).slides], ["Slide 1", "Slide 3", "Slide 4", "Slide 5", "Slide 6", "Added"])
+
+    def test_a_deleted_slide_in_a_custom_show_leaves_the_file(self):
+        with sandbox(approval=RecordingApproval(default=True)) as (ws, _):
+            _styled_deck()
+            self.assertIn("Success", toolset.slides.edit_pptx("styled.pptx", [{"op": "delete_slide", "slide": 3}]))
+            path = os.path.join(ws, "styled.pptx")
+            with zipfile.ZipFile(path) as z:
+                everything = b"".join(z.read(n) for n in z.namelist())
+            self.assertNotIn(b"notes of slide 3", everything)
+            self.assertEqual(len(_open(path).part._element.xpath("//p:custShow/p:sldLst/p:sld")), 1)
+            # ... and a deck used as a template carries none of its old slides along
+            self.assertIn("Success", toolset.slides.write_pptx("new.pptx", [{"title": "Fresh"}], template_path="styled.pptx"))
+            with zipfile.ZipFile(os.path.join(ws, "new.pptx")) as z:
+                names = z.namelist()
+                everything = b"".join(z.read(n) for n in names)
+            self.assertEqual(len(names), len(set(names)))
+            self.assertNotIn(b"notes of slide 1", everything)
+            self.assertEqual(sum(n.startswith("ppt/slides/slide") for n in names), 1)
+
+    def test_sections_follow_deleted_added_and_moved_slides(self):
+        with sandbox(approval=RecordingApproval(default=True)) as (ws, _):
+            _styled_deck()
+            path = os.path.join(ws, "styled.pptx")
+            self.assertEqual(_sections(path), {"Front": ["Slide 1", "Slide 2"], "Back": ["Slide 3", "Slide 4"]})
+            toolset.slides.edit_pptx("styled.pptx", [{"op": "delete_slide", "slide": 2}, {"op": "add_slide", "title": "New", "at": 2},
+                                                     {"op": "move_slide", "slide": 4, "to": 1}])
+            self.assertEqual(_sections(path), {"Front": ["Slide 4", "Slide 1", "New"], "Back": ["Slide 3"]})
+
+    def test_replace_text_across_runs_keeps_every_run(self):
+        with sandbox(approval=RecordingApproval(default=True)) as (ws, _):
+            _styled_deck()
+            result = toolset.slides.edit_pptx("styled.pptx", [{"op": "replace_text", "find": "status: AMBER (see", "replace": "status: GREEN (ref"}])
+            self.assertIn("1 place changed, on slide 1", result)
+            frame = _open(os.path.join(ws, "styled.pptx")).slides[0].shapes[-1].text_frame
+            self.assertEqual("".join(r.text for r in frame.paragraphs[0].runs), "Overall status: GREEN (ref RFI-212)")
+            link = next(r for r in frame.paragraphs[0].runs if r.text == "RFI-212")
+            self.assertEqual(link.hyperlink.address, "https://example.com/rfi/212")
+
+    def test_replace_text_says_where_and_refuses_a_line_break(self):
+        with sandbox(approval=RecordingApproval(default=True)):
+            _styled_deck()
+            result = toolset.slides.edit_pptx("styled.pptx", [{"op": "replace_text", "find": "Slide", "replace": "Page"}])
+            self.assertIn("4 places changed, on slides 1, 2, 3, 4", result)
+            self.assertIn("line break", toolset.slides.edit_pptx("styled.pptx", [{"op": "replace_text", "find": "Page", "replace": "a\nb"}]))
+
+    def test_set_text_keeps_the_look_of_what_it_changes(self):
+        with sandbox(approval=RecordingApproval(default=True)) as (ws, _):
+            _styled_deck()
+            box = _open("styled.pptx").slides[0].shapes[-1].shape_id
+            self.assertIn("Success", toolset.slides.edit_pptx("styled.pptx", [
+                {"op": "set_text", "slide": 1, "shape": f"[{box}]", "text": "Overall status: GREEN (see RFI-212)\nNext review: 15 Jan\nA new line"}]))
+            frame = _open(os.path.join(ws, "styled.pptx")).slides[0].shapes[-1].text_frame
+            self.assertEqual(_runs(frame)[0], [("Overall status: ", False), ("GREEN", True), (" (see ", False), ("RFI-212", False), (")", False)])
+            self.assertEqual(frame.paragraphs[0].runs[3].hyperlink.address, "https://example.com/rfi/212")
+            from pptx.enum.text import PP_ALIGN
+            self.assertEqual([p.alignment for p in frame.paragraphs], [PP_ALIGN.CENTER, PP_ALIGN.RIGHT, PP_ALIGN.RIGHT])
+            self.assertEqual([(p.runs[0].text, p.runs[0].font.italic) for p in frame.paragraphs[1:]], [("Next review: 15 Jan", True), ("A new line", True)])
+
+    def test_a_table_header_keeps_its_formatting_and_a_covered_cell_is_refused(self):
+        with sandbox(approval=RecordingApproval(default=True)) as (ws, _):
+            _styled_deck()
+            table = next(s for s in _open("styled.pptx").slides[1].shapes if s.has_table).shape_id
+            self.assertIn("Success", toolset.slides.edit_pptx("styled.pptx", [{"op": "set_text", "slide": 2, "shape": table, "row": 1, "col": 2, "text": "Due date"}]))
+            cell = next(s for s in _open(os.path.join(ws, "styled.pptx")).slides[1].shapes if s.has_table).table.cell(0, 1)
+            run = cell.text_frame.paragraphs[0].runs[0]
+            self.assertEqual((run.text, run.font.bold, run.font.size.pt, str(run.font.color.rgb)), ("Due date", True, 14.0, "FFFFFF"))
+            refused = toolset.slides.edit_pptx("styled.pptx", [{"op": "set_text", "slide": 2, "shape": table, "row": 3, "col": 1, "text": "x"}])
+            self.assertIn("covered by a merged cell", refused)
+
+    def test_a_hidden_slide_is_marked(self):
+        with sandbox(approval=RecordingApproval(default=True)):
+            _styled_deck()
+            prs = _open("styled.pptx")
+            prs.slides[2]._element.set("show", "0")
+            prs.save("styled.pptx")
+            self.assertIn("--- Slide 3 (layout: Title Only, hidden) ---", toolset.files.read_file("styled.pptx"))
+
+    def test_a_deck_open_in_powerpoint_is_named_as_the_cause(self):
+        from unittest import mock
+        with sandbox(approval=RecordingApproval(default=True)):
+            _styled_deck()
+            with mock.patch.object(toolset.textio, "_swap_in", side_effect=PermissionError(13, "Permission denied")):
+                result = toolset.slides.edit_pptx("styled.pptx", [{"op": "set_notes", "slide": 1, "text": "x"}])
+            self.assertIn("open in PowerPoint", result)
+            self.assertNotIn("Errno", result)
+
+class CopySlidesAndTableRowsTests(unittest.TestCase):
+    def setUp(self):
+        self.approval = RecordingApproval(default=True)
+        ctx = sandbox(approval=self.approval)
+        ctx.__enter__()
+        self.addCleanup(ctx.__exit__, None, None, None)
+        _png("pic.png")
+        self.assertIn("Success", toolset.slides.write_pptx("d.pptx", [
+            {"title": "Status", "bullets": ["On track", "  Sub point"], "notes": "Say hello"},
+            {"title": "Costs", "table": [["Item", "Cost"], ["Survey", "1200"], ["Permit", "300"]]},
+            {"title": "Trend", "chart": {"type": "bar", "labels": ["Q1", "Q2"], "series": [{"name": "Orders", "values": [3, 5]}]}},
+            {"title": "Site", "image_path": "pic.png"}]))
+
+    def edit(self, *operations):
+        return toolset.slides.edit_pptx("d.pptx", list(operations))
+
+    def test_a_copy_has_everything_the_slide_has_and_stands_on_its_own(self):
+        said = self.edit({"op": "duplicate_slide", "slide": 1}, {"op": "duplicate_slide", "slide": 4}, {"op": "duplicate_slide", "slide": 6, "to": 1})
+        self.assertIn("slide 1 copied; the copy is slide 2.", said)
+        self.assertIn("slide 6 copied; the copy is slide 1.", said)
+        prs = _open("d.pptx")
+        self.assertEqual([s.shapes.title.text for s in prs.slides], ["Site", "Status", "Status", "Costs", "Trend", "Trend", "Site"])
+        self.assertEqual([s.notes_slide.notes_text_frame.text for s in (prs.slides[1], prs.slides[2])], ["Say hello", "Say hello"])
+        self.assertIsNot(prs.slides[1].notes_slide.part, prs.slides[2].notes_slide.part)
+        first, second = (next(sh for sh in prs.slides[n].shapes if sh.has_chart).chart for n in (4, 5))
+        self.assertIsNot(first.part, second.part)                                       # each chart has its own data
+        self.assertNotEqual(first.part.chart_workbook.xlsx_part.partname, second.part.chart_workbook.xlsx_part.partname)
+        pictures = [next(sh for sh in prs.slides[n].shapes if sh.shape_type == 13) for n in (0, 6)]
+        self.assertEqual(pictures[0].image.blob, pictures[1].image.blob)
+        with zipfile.ZipFile("d.pptx") as z:
+            names = z.namelist()
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual(len([n for n in names if n.startswith("ppt/media/")]), 1)      # the picture is stored once
+        # Changing the copy leaves the original alone.
+        self.assertIn("Success", self.edit({"op": "set_text", "slide": 3, "shape": 3, "text": "Late\n  Sub point"}, {"op": "set_notes", "slide": 3, "text": "New notes"}))
+        prs = _open("d.pptx")
+        self.assertEqual([s.placeholders[1].text_frame.text for s in (prs.slides[1], prs.slides[2])], ["On track\nSub point", "Late\nSub point"])
+        self.assertEqual(prs.slides[1].notes_slide.notes_text_frame.text, "Say hello")
+
+    def test_a_table_row_is_added_in_the_look_of_its_neighbor_and_removed(self):
+        prs = _open("d.pptx")
+        table = next(sh for sh in prs.slides[1].shapes if sh.has_table)
+        height, shape_id = table.height, table.shape_id
+        said = self.edit({"op": "add_row", "slide": 2, "shape": shape_id, "values": ["Trench", "4500"]},
+                         {"op": "add_row", "slide": 2, "shape": f"[{shape_id}]", "values": ["First"], "after": 1},
+                         {"op": "delete_row", "slide": 2, "shape": shape_id, "row": 4})
+        self.assertIn("add_row: added as row 4.", said)
+        self.assertIn("add_row: added as row 2.", said)
+        prs = _open("d.pptx")
+        table = next(sh for sh in prs.slides[1].shapes if sh.has_table)
+        self.assertEqual([[c.text for c in row.cells] for row in table.table.rows], [["Item", "Cost"], ["First", ""], ["Survey", "1200"], ["Trench", "4500"]])
+        self.assertGreater(table.height, height)
+        self.assertEqual(table.table.cell(3, 0).text_frame.paragraphs[0].runs[0].font.size, table.table.cell(2, 0).text_frame.paragraphs[0].runs[0].font.size)
+        self.assertIn("    Trench | 4500", self.approval.calls[-1][2])
+
+    def test_what_cannot_be_done_is_said(self):
+        prs = _open("d.pptx")
+        shape_id = next(sh for sh in prs.slides[1].shapes if sh.has_table).shape_id
+        for operation, problem in (({"op": "duplicate_slide", "slide": 9}, "'slide' must be a whole number from 1 to 4"),
+                                   ({"op": "add_row", "slide": 1, "shape": 3, "values": ["a"]}, "no table with id 3 on that slide"),
+                                   ({"op": "add_row", "slide": 2, "shape": shape_id, "values": ["a", "b", "c"]}, "'values' has 3 texts and the row it is modeled on has 2 cells"),
+                                   ({"op": "delete_row", "slide": 2, "shape": shape_id, "row": 7}, "'row' must be a whole number from 1 to 3")):
+            with self.subTest(operation=operation):
+                self.assertIn(problem, self.edit(operation))
+        rows = [{"op": "add_row", "slide": 2, "shape": shape_id, "values": [f"r{n}", "1"]} for n in range(14)]
+        self.assertIn("below the bottom edge of the slide", self.edit(*rows))
+
+
 if __name__ == "__main__":
     unittest.main()
