@@ -322,8 +322,8 @@ toolset.registry.OWN_SHAPES.add("update_excel.chart")   # read by toolset.files.
     formulas={"type": "array", "items": {"type": "string"},
               "description": "Only when the user asks for a formula: the coordinates in cell_updates whose values are Excel "
                              "formulas (each starts with '='). Text in every other cell stays text, also when it starts with '='."},
-    chart={**toolset.files._CHART_PARAM, "description": "Optional chart to add: its numbers are written under the sheet's rows and one of "
-                                          "Excel's own charts is placed beside them. " + toolset.files._CHART_PARAM["description"][9:]},
+    chart={**toolset.files._CHART_PARAM, "description": "Optional chart to add: one of Excel's own charts is placed on the sheet, clear of its rows, "
+                                          "and its numbers are written on a sheet of their own named Chart data. " + toolset.files._CHART_PARAM["description"][9:]},
 )
 def update_excel(
     path: str,
@@ -363,15 +363,22 @@ def update_excel(
             drawn, err = toolset.files._office_chart(chart, "chart")
             if err:
                 return err
+        chart_sheet, numbers_sheet, numbers_note = sheet_name or "Sheet", toolset.files.XL_CHART_DATA, ", which is new"
         if exists and (append_rows or drawn):
-            # Appending puts rows after the last row that holds anything, which on a tracker is the CUI footer.
             peek = openpyxl.load_workbook(target)
             last_sheet = peek[sheet_name] if sheet_name in peek.sheetnames else None if sheet_name else peek.active
             rows = toolset.tracker._xl_rows(last_sheet) if last_sheet is not None else {}
-            if rows and toolset.tracker._xl_is_banner(rows[max(rows)]):
+            # Appending puts rows after the last row that holds anything, which on a tracker is the CUI footer.
+            # A chart alone writes nothing on the sheet, so it is welcome beside such a table.
+            if append_rows and rows and toolset.tracker._xl_is_banner(rows[max(rows)]):
                 return (f"Error: the sheet ends with a banner row (row {max(rows)}: {toolset.tracker._xl_text(next(iter(rows[max(rows)].values())))}), and "
                         "appended rows would land below it. Use insert_tracker_row, which adds rows to the table above the "
-                        "banner" + (", and put the chart on a sheet of its own with sheet_name" if drawn else "") + ". No changes were made.")
+                        "banner. No changes were made.")
+            if drawn:   # what is approved names the sheets the chart and its numbers really go on
+                chart_sheet = last_sheet.title if last_sheet is not None else sheet_name
+                numbers_sheet, found = toolset.files._xl_chart_data_sheet(peek, create=False)
+                numbers_note = ", which is new" if found is None else ", under the numbers of the charts already there" if toolset.tracker._xl_rows(found) else ""
+            peek.close()
         preview = [f"Workbook: {target} ({'existing' if exists else 'new file'})"]
         if exists:
             preview.append(
@@ -399,7 +406,9 @@ def update_excel(
             if len(cell_items) > 25:
                 preview.append(f"  ... (+{len(cell_items) - 25} more cells)")
         if drawn:
-            preview.append(f"\nChart to add: {drawn['type']}, \"{drawn['title']}\", with its numbers under the sheet's rows:")
+            preview.append(f"\nChart to add: {drawn['type']}, \"{drawn['title']}\", on the sheet \"{chart_sheet}\", clear of its rows."
+                           + ("" if chart_sheet.lower() == numbers_sheet.lower() else " No cell of that sheet changes for it."))
+            preview.append(f"Its numbers go on the sheet \"{numbers_sheet}\"" + numbers_note + ":")
             rows = toolset.files._chart_table(drawn)
             plain = lambda c: "" if c is None else str(int(c)) if isinstance(c, float) and c.is_integer() else str(c)   # 9, not 9.0: as the sheet shows it
             preview += ["  | " + " | ".join(plain(c) for c in row) + " |" for row in rows[:15]]
@@ -461,8 +470,8 @@ def update_excel(
         return (
             f"Success: Workbook '{target}' (sheet '{ws.title}') updated "
             f"({rows_added} rows appended, {cells_changed} cells updated{'; chart added: ' + charted if charted else ''})."
-            + (" The chart's numbers are under the sheet's rows, so rows appended later go below them; sheet_name gives a chart a sheet of its own."
-               if charted and not charted.startswith("data in A1:") else "")
+            + (" The chart lies under the sheet's rows because the sheet is too wide to show it beside them, so rows appended later run behind it; "
+               "sheet_name gives a chart a sheet of its own." if charted.endswith("under the sheet's rows") else "")
             + (f" {as_text} value{'s' if as_text != 1 else ''} starting with '=' {'were' if as_text != 1 else 'was'} stored as text, "
                "not as a formula. If the user asked for formulas, set those cells with cell_updates and name them in formulas."
                if as_text else "")

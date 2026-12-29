@@ -55,7 +55,7 @@ class ExcelTextStaysTextTests(unittest.TestCase):
             chart = {"type": "bar", "title": "=cmd", "labels": ["=A1", "b"], "values": [1, 2]}
             self.assertIn("Success", toolset.office.update_excel("chart.xlsx", chart=chart))
             import openpyxl
-            cells = [c for row in openpyxl.load_workbook("chart.xlsx").active.iter_rows() for c in row if c.value is not None]
+            cells = [c for sheet in openpyxl.load_workbook("chart.xlsx") for row in sheet.iter_rows() for c in row if c.value is not None]   # the chart's numbers are on a sheet of their own
             self.assertTrue(cells)
             self.assertEqual([c.value for c in cells if c.data_type == "f"], [])
 

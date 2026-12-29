@@ -20,13 +20,14 @@ def spec(**fields):
 
 
 def sheet_chart(**fields):
-    """(the sheet, its one chart) after update_excel wrote the chart into a new workbook; inside a sandbox."""
+    """(the sheet of the chart's numbers, the one chart of the sheet asked for) after update_excel wrote the chart into
+    a new workbook; inside a sandbox. The numbers start in row 2 of their sheet, under a heading."""
     import openpyxl
     name = f"sheet{len(os.listdir('.'))}.xlsx"   # a new workbook each time
     said = toolset.office.update_excel(name, chart=fields)
     assert said.startswith("Success"), said
-    ws = openpyxl.load_workbook(name).active
-    return ws, ws._charts[0]
+    wb = openpyxl.load_workbook(name)
+    return wb[toolset.files.XL_CHART_DATA], wb.active._charts[0]
 
 
 def slide_charts(slides):
@@ -62,7 +63,7 @@ class NumberFormatTests(unittest.TestCase):
             for n, unit in enumerate(('<&>"', "hrs", '"\\"', "m²")):
                 chart = dict(type="bar", title="Units", labels=["a", "b"], values=[1.5, 2], unit=unit)
                 self.assertTrue(toolset.office.update_excel(f"u{n}.xlsx", chart=chart).startswith("Success"), unit)
-                self.assertEqual(openpyxl.load_workbook(f"u{n}.xlsx").active["B2"].value, 1.5)
+                self.assertEqual(openpyxl.load_workbook(f"u{n}.xlsx")[toolset.files.XL_CHART_DATA]["B3"].value, 1.5)
                 self.assertTrue(toolset.slides.write_pptx(f"u{n}.pptx", [{"title": "t", "chart": chart}]).startswith("Success"), unit)
                 drawing = next(s.chart for s in Presentation(f"u{n}.pptx").slides[0].shapes if s.has_chart)
                 code = drawing._chartSpace.xpath("//c:ser/c:val//c:formatCode")[0].text
@@ -136,6 +137,7 @@ class ExcelChartTests(unittest.TestCase):
     def test_a_new_chart_lands_under_a_taller_chart_already_on_the_sheet(self):
         import openpyxl
         from openpyxl.chart import BarChart, Reference
+        placed = lambda said: int("".join(ch for ch in said.split(" at ")[-1] if ch.isdigit()))   # the row of the chart
         with sandbox(approval=RecordingApproval(default=True)):
             wb = openpyxl.Workbook()
             for row in (["m", "v"], ["a", 1], ["b", 2]):
@@ -146,20 +148,19 @@ class ExcelChartTests(unittest.TestCase):
             wb.active.add_chart(tall, "A6")
             wb.save("has.xlsx")
             said = toolset.office.update_excel("has.xlsx", chart=QUOTE)
-            top = int(said.split("data in A")[1].split(":")[0])
-            self.assertGreater(top, 6 + 15 * 360000 // toolset.files._XL_ROW_EMU, said)     # its numbers are not under the chart
+            self.assertGreater(placed(said), 6 + 15 * 360000 // toolset.files._XL_ROW_EMU, said)     # the chart beside the rows would lie on the one there: it goes under it
             many = dict(type="gantt", title="Steps", labels=[f"Step {n}" for n in range(40)], start=["2027-01-04"] * 40, end=["2027-02-01"] * 40)
             toolset.office.update_excel("two.xlsx", chart=many)
             said = toolset.office.update_excel("two.xlsx", chart=QUOTE)
-            self.assertGreater(int(said.split("data in A")[1].split(":")[0]), 24 * 360000 // toolset.files._XL_ROW_EMU, said)
+            self.assertGreater(placed(said), 24 * 360000 // toolset.files._XL_ROW_EMU, said)
 
     def test_a_scatter_chart_draws_every_point_in_filled_circles(self):
         with sandbox(approval=RecordingApproval(default=True)):
             ws, drawing = sheet_chart(type="scatter", title="Runs", unit="$", series=[{"name": "A", "values": [[1, 2], [2, 3], [2, 5.5]]}, {"name": "B", "values": [[1, 1], [4, 4]]}])
-            self.assertEqual([[c.value for c in row] for row in ws.iter_rows(max_row=4)], [["A x", "A", "B x", "B"], [1, 2, 1, 1], [2, 3, 4, 4], [2, 5.5, None, None]])
+            self.assertEqual([[c.value for c in row] for row in ws.iter_rows(min_row=2, max_row=5)], [["A x", "A", "B x", "B"], [1, 2, 1, 1], [2, 3, 4, 4], [2, 5.5, None, None]])
             self.assertEqual([(one.xVal.numRef.f, one.yVal.numRef.f) for one in drawing.series],
-                             [("'Sheet'!$A$2:$A$4", "'Sheet'!$B$2:$B$4"), ("'Sheet'!$C$2:$C$3", "'Sheet'!$D$2:$D$3")])
-            self.assertEqual((ws["A2"].number_format, ws["B2"].number_format, ws["C2"].number_format), ("General", '"$"#,##0.0', "General"))   # the unit is the y's
+                             [("'Chart data'!$A$3:$A$5", "'Chart data'!$B$3:$B$5"), ("'Chart data'!$C$3:$C$4", "'Chart data'!$D$3:$D$4")])   # the sheet's name has a space, so it is quoted
+            self.assertEqual((ws["A3"].number_format, ws["B3"].number_format, ws["C3"].number_format), ("General", '"$"#,##0.0', "General"))   # the unit is the y's
             self.assertIsNone(drawing.style)
             for n, one in enumerate(drawing.series):
                 self.assertEqual((one.marker.symbol, one.marker.size, one.marker.spPr.solidFill.srgbClr), ("circle", 7, toolset.charts.CHART_COLORS[n].lstrip("#").upper()))
@@ -204,14 +205,6 @@ class ExcelChartTests(unittest.TestCase):
             self.assertIn("| Task 3 | 3.5 |", shown)
             self.assertNotIn("Task 14", shown)
             self.assertIn("... (+6 more rows)", shown)
-
-    def test_a_chart_under_a_sheets_rows_says_where_rows_appended_later_will_go(self):
-        with sandbox(approval=RecordingApproval(default=True)):
-            alone = toolset.office.update_excel("new.xlsx", chart=QUOTE)
-            self.assertNotIn("appended later", alone)
-            under = toolset.office.update_excel("rows.xlsx", append_rows=[["Item", "Cost"], ["a", 1]], chart=QUOTE)
-            self.assertIn("rows appended later go below them; sheet_name gives a chart a sheet of its own", under)
-
 
 class SlideChartTests(unittest.TestCase):
     def test_the_text_over_a_chart_has_the_room_its_bullets_need_and_long_text_goes_beside_it(self):
@@ -360,7 +353,7 @@ class NewKindExcelTests(unittest.TestCase):
             self.assertIsInstance(drawing, BarChart)
             self.assertEqual((drawing.type, drawing.grouping, drawing.legend.position), ("col", "clustered", "b"))
             self.assertEqual([one.spPr.solidFill.srgbClr for one in drawing.series], WINDOW[:4])
-            self.assertEqual([c.value for c in ws[1]], [None, "Actual", "Plan", "Stretch", "Floor"])
+            self.assertEqual([c.value for c in ws[2]], [None, "Actual", "Plan", "Stretch", "Floor"])
 
     def test_stacked_columns_pile_up_to_eight_parts(self):
         with sandbox(approval=RecordingApproval(default=True)):
@@ -375,16 +368,16 @@ class NewKindExcelTests(unittest.TestCase):
             ws, drawing = sheet_chart(**STATUS)
             self.assertEqual((drawing.type, drawing.grouping, drawing.overlap), ("bar", "percentStacked", 100))
             self.assertEqual((drawing.y_axis.scaling.min, drawing.y_axis.scaling.max, drawing.y_axis.numFmt.formatCode, drawing.y_axis.crosses), (0, 1, "0%", "max"))
-            self.assertEqual([c.value for c in ws[2]], ["North", 12, 6, 2])                 # what was sent, not percents
-            self.assertEqual(ws["B2"].number_format, '"$"#,##0')
-            self.assertEqual([c.value for c in ws[4]], ["Nothing yet", 0, 0, 0])            # a row that adds up to nothing is written and draws no bar
+            self.assertEqual([c.value for c in ws[3]], ["North", 12, 6, 2])                 # what was sent, not percents
+            self.assertEqual(ws["B3"].number_format, '"$"#,##0')
+            self.assertEqual([c.value for c in ws[5]], ["Nothing yet", 0, 0, 0])            # a row that adds up to nothing is written and draws no bar
             self.assertGreaterEqual(ws.column_dimensions["C"].width, len("In progress") + 2)   # a series' name is read whole
 
     def test_a_waterfall_is_stacked_columns_on_a_base_that_is_not_seen(self):
         with sandbox(approval=RecordingApproval(default=True)):
             ws, drawing = sheet_chart(**CROSSING)
             self.assertEqual((drawing.type, drawing.grouping, drawing.overlap), ("col", "stacked", 100))
-            self.assertEqual([[c.value or "" if c.row == 1 else c.value for c in row] for row in ws.iter_rows(max_row=7)], toolset.files._chart_table(spec(**CROSSING)))
+            self.assertEqual([[c.value or "" if c.row == 2 else c.value for c in row] for row in ws.iter_rows(min_row=2, max_row=8)], toolset.files._chart_table(spec(**CROSSING)))
             base, *seen = drawing.series
             self.assertTrue(base.spPr.noFill and base.spPr.ln.noFill)
             self.assertEqual([one.spPr.solidFill.srgbClr for one in seen], [WINDOW[2], WINDOW[1], WINDOW[0], WINDOW[2], WINDOW[1]])   # a rise, a cut, an amount; below zero as above
@@ -422,7 +415,7 @@ class NewKindExcelTests(unittest.TestCase):
             for n in (1, 2, 3):
                 self.assertIn(f'w="28575"><a:solidFill><a:srgbClr val="{WINDOW[n]}"', lines)
             self.assertIn('<legendPos val="b"', xml)
-            self.assertIn("'Sheet'!E1<", lines)                                                # the fourth series is drawn too
+            self.assertIn("'Chart data'!E2<", lines)                                                # the fourth series is drawn too
 
     def test_a_donut_is_a_ring_with_a_color_and_a_percent_for_each_part(self):
         from openpyxl.chart import DoughnutChart
@@ -431,7 +424,7 @@ class NewKindExcelTests(unittest.TestCase):
             self.assertIsInstance(drawing, DoughnutChart)
             parts = drawing.series[0].dPt
             self.assertEqual([part.spPr.solidFill.srgbClr for part in parts], WINDOW)       # eight parts, the last the smallest added up
-            self.assertEqual(ws["A9"].value, "Other (5)")
+            self.assertEqual(ws["A10"].value, "Other (5)")
             self.assertEqual((drawing.dataLabels.showPercent, drawing.dataLabels.showVal, drawing.legend.position), (True, False, "b"))
             self.assertGreaterEqual(drawing.holeSize, 40)
 
@@ -444,6 +437,222 @@ class NewKindExcelTests(unittest.TestCase):
             self.assertIn("|  | Base | Increase | Decrease | Total |", shown)
             self.assertIn("| Savings | 105000 |  | 45000 |  |", shown)
             self.assertIn("| Total |  |  |  | 105000 |", shown)
+
+
+TRACKER_HEAD = ["ID", "Task", "Owner", "Status", "Start", "ECD", "Percent", "Notes"]
+EVERY_KIND = (
+    QUOTE, dict(type="stacked", title="By phase", labels=MONTHS, series=PLANS[:3]), STATUS,
+    dict(type="pie", title="Where it goes", labels=["Cable", "Labor"], values=[3, 1]), TWELVE,
+    dict(type="column", title="Count", labels=MONTHS, values=[1, 2, 3, 4, 5, 6]), dict(type="column", title="Hours", labels=MONTHS, series=PLANS),
+    dict(type="stacked_column", title="Spend", labels=MONTHS, series=PLANS[:2]), WALK, CROSSING,
+    dict(type="line", title="Burn-down", labels=MONTHS, series=PLANS[:2]), dict(type="area", title="Spent", labels=MONTHS, values=[1, 2, 3, 4, 5, 6]),
+    dict(type="combo", title="Against plan", labels=MONTHS, series=PLANS), dict(type="spark", title="Weekly", values=[3, 5, 4, 8]),
+    dict(type="scatter", title="Runs", series=[{"name": "A", "values": [[1, 2], [2, 3], [2, 5]]}, {"name": "B", "values": [[1, 1], [4, 4]]}]),
+    dict(type="scatter", title="One x", series=[{"name": "A", "values": [[1, 2], [2, 3]]}, {"name": "B", "values": [[1, 1], [4, 4]]}]),
+    dict(type="gantt", title="Plan", labels=["Design", "Build"], start=["2027-01-13", "2027-02-01"], end=["2027-01-29", "2027-03-10"]),
+)
+
+
+def tracker(name, columns=8, rows=30):
+    """A workbook whose sheet "Tracker" has a header row and rows of tasks; inside a sandbox."""
+    import openpyxl
+    wb = openpyxl.Workbook()
+    wb.active.title = "Tracker"
+    wb.active.append((TRACKER_HEAD * 8)[:columns])
+    for n in range(rows):
+        wb.active.append([n + 1, f"Task {n + 1}"] + ["x"] * (columns - 2))
+    wb.save(name)
+
+
+def references(drawing):
+    """Every range a chart draws from, as the workbook keeps it."""
+    out = []
+    for part in getattr(drawing, "_charts", None) or [drawing]:
+        for one in part.series:
+            for held in (one.tx, one.cat, one.val, one.xVal, one.yVal):
+                out += [ref.f for ref in (getattr(held, "strRef", None), getattr(held, "numRef", None)) if ref is not None]
+    return out
+
+
+def cells(wb, ref):
+    """The values of the cells a chart's range names."""
+    sheet, _, area = ref.rpartition("!")
+    found = wb[sheet.strip("'")][area.replace("$", "")]
+    return [c.value for row in found for c in row] if isinstance(found, tuple) else [found.value]
+
+
+class ChartDataSheetTests(unittest.TestCase):
+    """A chart's numbers go on a sheet of their own. On the sheet asked for, a table of them under the rows was in the
+    way of every row added later, and of the sheet's filters and totals."""
+
+    def test_a_chart_on_a_tracker_writes_no_cell_there_and_sits_beside_its_rows(self):
+        import openpyxl
+        with sandbox(approval=RecordingApproval(default=True)):
+            tracker("t.xlsx")
+            said = toolset.office.update_excel("t.xlsx", chart=QUOTE)
+            self.assertIn('chart added: numbers on the sheet "Chart data" at A2:B6, chart on "Tracker" at J2)', said)
+            wb = openpyxl.load_workbook("t.xlsx")
+            self.assertEqual(wb.sheetnames, ["Tracker", "Chart data"])                     # the new sheet is the last, and the tracker still opens first
+            self.assertEqual(wb.active.title, "Tracker")
+            self.assertEqual((wb["Tracker"].max_row, wb["Tracker"].max_column), (31, 8))   # the tracker holds what it held
+            self.assertEqual([[c.value for c in row] for row in wb["Chart data"].iter_rows()],
+                             [["Quote by line item", None], [None, "Quote by line item"], ["Cable", 21400], ["Labor", 17250], ["Testing", 4600], ["Travel", 2300]])
+            self.assertTrue(wb["Chart data"]["A1"].font.bold)
+            self.assertEqual(wb["Chart data"]._charts, [])
+            toolset.office.update_excel("t.xlsx", append_rows=[[31, "A row added later"]])
+            wb = openpyxl.load_workbook("t.xlsx")
+            self.assertEqual(wb["Tracker"]["B32"].value, "A row added later")              # straight under the table, not under a chart's numbers
+            self.assertEqual(len(wb["Tracker"]._charts), 1)
+
+    def test_every_kind_draws_from_the_chart_data_sheet_and_from_cells_that_hold_its_numbers(self):
+        import openpyxl
+        with sandbox(approval=RecordingApproval(default=True)):
+            tracker("all.xlsx")
+            for fields in EVERY_KIND:
+                self.assertTrue(toolset.office.update_excel("all.xlsx", chart=fields).startswith("Success"), fields["title"])
+            wb = openpyxl.load_workbook("all.xlsx")
+            data, drawings = wb["Chart data"], wb["Tracker"]._charts
+            self.assertEqual(len(drawings), len(EVERY_KIND))
+            self.assertEqual((wb["Tracker"].max_row, wb["Tracker"].max_column), (31, 8))
+            headings = [c.row for c in data["A"] if c.font.bold]
+            self.assertEqual([data.cell(row=r, column=1).value for r in headings], [fields["title"] for fields in EVERY_KIND])   # each chart's numbers under its title
+            for r in headings[1:]:
+                self.assertFalse(any(c.value is not None for c in data[r - 1]), r)         # a blank row between two charts' numbers
+            for fields, drawing, top in zip(EVERY_KIND, drawings, headings):
+                table = toolset.files._chart_table(spec(**fields))
+                refs = references(drawing)
+                self.assertTrue(refs and all(ref.startswith("'Chart data'!") for ref in refs), (fields["title"], refs))
+                for ref in refs:
+                    rows = [int(n) for n in ref.split("!")[1].replace("$", " ").replace(":", " ").split() if n.isdigit()] or [int("".join(ch for ch in ref.split("!")[1] if ch.isdigit()))]
+                    self.assertTrue(top < min(rows) and max(rows) <= top + len(table), (fields["title"], ref, top))   # inside its own table
+                    self.assertTrue(any(v is not None for v in cells(wb, ref)), (fields["title"], ref))
+                if fields["type"] != "gantt":
+                    drawn = len(table[0]) // 2 if fields["title"] == "Runs" else 1 if fields["type"] in ("pie", "donut") else len(table[0]) - 1
+                    self.assertEqual(sum(len(part.series) for part in (getattr(drawing, "_charts", None) or [drawing])), drawn, fields["title"])
+            with zipfile.ZipFile("all.xlsx") as z:
+                xml = "".join(z.read(n).decode() for n in z.namelist() if n.startswith("xl/charts/chart"))
+            self.assertIn("<f>'Chart data'!$A$3:$A$6</f>", xml)                             # quoted in the file itself: the name has a space
+            self.assertNotIn("<f>Chart data!", xml)
+            self.assertNotIn("Tracker'!", xml)
+
+    def test_a_gantt_chart_keeps_real_dates_and_a_days_formula_that_names_its_own_rows(self):
+        import openpyxl
+        plan = EVERY_KIND[-1]
+        with sandbox(approval=RecordingApproval(default=True)):
+            tracker("g.xlsx")
+            toolset.office.update_excel("g.xlsx", chart=QUOTE)
+            said = toolset.office.update_excel("g.xlsx", chart=plan)
+            self.assertIn('numbers on the sheet "Chart data" at A9:D11', said)
+            wb = openpyxl.load_workbook("g.xlsx")
+            data = wb["Chart data"]
+            self.assertEqual([c.value for c in data[8]][:1] + [c.value for c in data[9]], ["Plan", "Step", "Start", "Days", "End"])
+            self.assertEqual([c.value for c in data[10]], ["Design", datetime.datetime(2027, 1, 13), "=D10-B10+1", datetime.datetime(2027, 1, 29)])
+            self.assertEqual([c.value for c in data[11]], ["Build", datetime.datetime(2027, 2, 1), "=D11-B11+1", datetime.datetime(2027, 3, 10)])
+            self.assertEqual(references(wb["Tracker"]._charts[1]), ["'Chart data'!B9", "'Chart data'!$A$10:$A$11", "'Chart data'!$B$10:$B$11",
+                                                                    "'Chart data'!C9", "'Chart data'!$A$10:$A$11", "'Chart data'!$C$10:$C$11"])
+            self.assertGreaterEqual(data.column_dimensions["B"].width, 13)
+
+    def test_a_chart_on_an_empty_sheet_is_at_its_top_left(self):
+        import openpyxl
+        with sandbox(approval=RecordingApproval(default=True)):
+            said = toolset.office.update_excel("new.xlsx", chart=QUOTE)
+            self.assertIn('numbers on the sheet "Chart data" at A2:B6, chart on "Sheet" at A1)', said)
+            tracker("t.xlsx")
+            said = toolset.office.update_excel("t.xlsx", sheet_name="Charts", chart=QUOTE)
+            self.assertIn('chart on "Charts" at A1)', said)
+            wb = openpyxl.load_workbook("t.xlsx")
+            self.assertEqual(wb.sheetnames, ["Tracker", "Charts", "Chart data"])
+            self.assertFalse(any(c.value is not None for row in wb["Charts"].iter_rows() for c in row))
+
+    def test_charts_stack_down_beside_the_rows_and_never_lie_on_a_cell_or_on_each_other(self):
+        import openpyxl
+        from openpyxl.chart import BarChart, LineChart, Reference
+        with sandbox(approval=RecordingApproval(default=True)):
+            tracker("two.xlsx")
+            wb = openpyxl.load_workbook("two.xlsx")
+            for kind, at in ((BarChart, "J2"), (LineChart, "A34")):                         # the user's own two charts
+                own = kind()
+                own.add_data(Reference(wb.active, min_col=1, min_row=1, max_row=31), titles_from_data=True)
+                wb.active.add_chart(own, at)
+            wb.save("two.xlsx")
+            for fields in (QUOTE, EVERY_KIND[-1], WALK):
+                toolset.office.update_excel("two.xlsx", chart=fields)
+            sheet = openpyxl.load_workbook("two.xlsx")["Tracker"]
+            boxes = toolset.files._xl_drawing_boxes(sheet)
+            self.assertEqual(len(boxes), 5)
+            for box in boxes[2:]:
+                self.assertTrue(box[1] > 8 or box[0] > 31, box)                             # right of the last column, or under the last row
+            for n, one in enumerate(boxes):
+                for other in boxes[n + 1:]:
+                    self.assertFalse(one[0] <= other[2] and other[0] <= one[2] and one[1] <= other[3] and other[1] <= one[3], (one, other))
+            self.assertEqual([box[1] for box in boxes[2:]], [10, 10, 10])                    # down the side of the table, in the order they were added
+
+    def test_a_sheet_too_wide_to_show_a_chart_beside_it_gets_the_chart_under_its_rows_and_says_so(self):
+        import openpyxl
+        with sandbox(approval=RecordingApproval(default=True)):
+            tracker("wide.xlsx", columns=40, rows=5)
+            said = toolset.office.update_excel("wide.xlsx", chart=QUOTE)
+            self.assertIn('chart on "Tracker" at A8, under the sheet\'s rows)', said)
+            self.assertIn("rows appended later run behind it; sheet_name gives a chart a sheet of its own", said)
+            self.assertEqual(openpyxl.load_workbook("wide.xlsx")["Tracker"].max_row, 6)
+            tracker("narrow.xlsx")
+            self.assertNotIn("appended later", toolset.office.update_excel("narrow.xlsx", chart=QUOTE))
+
+    def test_a_chart_data_sheet_of_the_users_own_is_left_alone(self):
+        import openpyxl
+        approval = RecordingApproval(default=True)
+        with sandbox(approval=approval):
+            wb = openpyxl.Workbook()
+            wb.active.append(["Task", "ECD"])
+            own = wb.create_sheet("chart data")                                             # Excel reads a sheet's name without regard to case
+            for row in (["Month", "Spend"], ["Jan", 5], ["Feb", 7]):
+                own.append(row)
+            wb.save("own.xlsx")
+            said = toolset.office.update_excel("own.xlsx", chart=QUOTE)
+            self.assertIn('numbers on the sheet "Chart data 2" at A2:B6, chart on "Sheet" at D2)', said)
+            self.assertIn('Its numbers go on the sheet "Chart data 2", which is new:', approval.calls[0][1])
+            said = toolset.office.update_excel("own.xlsx", chart=WALK)
+            self.assertIn('numbers on the sheet "Chart data 2" at A9:E13', said)             # its own sheet is used again
+            self.assertIn('Its numbers go on the sheet "Chart data 2", under the numbers of the charts already there:', approval.calls[1][1])
+            wb = openpyxl.load_workbook("own.xlsx")
+            self.assertEqual(wb.sheetnames, ["Sheet", "chart data", "Chart data 2"])
+            self.assertEqual([[c.value for c in row] for row in wb["chart data"].iter_rows()], [["Month", "Spend"], ["Jan", 5], ["Feb", 7]])
+
+    def test_the_same_title_twice_is_two_charts_each_with_its_own_numbers(self):
+        import openpyxl
+        with sandbox(approval=RecordingApproval(default=True)):
+            tracker("t.xlsx")
+            toolset.office.update_excel("t.xlsx", chart=QUOTE)
+            said = toolset.office.update_excel("t.xlsx", chart=dict(QUOTE, values=[1, 2, 3, 4]))
+            self.assertIn('numbers on the sheet "Chart data" at A9:B13, chart on "Tracker" at J20)', said)
+            wb = openpyxl.load_workbook("t.xlsx")
+            self.assertEqual([c.value for c in wb["Chart data"]["B"]][2:6] + [c.value for c in wb["Chart data"]["B"]][9:13], [21400, 17250, 4600, 2300, 1, 2, 3, 4])   # the first chart's numbers are not written over
+            self.assertEqual([references(c)[-1] for c in wb["Tracker"]._charts], ["'Chart data'!$B$3:$B$6", "'Chart data'!$B$10:$B$13"])
+
+    def test_a_chart_beside_a_table_that_ends_with_a_banner_is_welcome_and_rows_under_it_are_not(self):
+        import openpyxl
+        with sandbox(approval=RecordingApproval(default=True)):
+            wb = openpyxl.Workbook()
+            for row in (["CUI"], ["Task", "ECD"], ["Survey", "1 Dec"], [], ["CUI"]):
+                wb.active.append(row)
+            wb.save("banner.xlsx")
+            self.assertIn('chart on "Sheet" at D2)', toolset.office.update_excel("banner.xlsx", chart=QUOTE))
+            self.assertEqual(openpyxl.load_workbook("banner.xlsx").active.max_row, 5)        # the banner is still the last row
+            self.assertIn("ends with a banner row", toolset.office.update_excel("banner.xlsx", append_rows=[["x"]], chart=QUOTE))
+
+    def test_what_is_approved_names_the_sheet_of_the_chart_and_the_sheet_of_its_numbers(self):
+        approval = RecordingApproval(default=True)
+        with sandbox(approval=approval):
+            tracker("t.xlsx")
+            toolset.office.update_excel("t.xlsx", chart=QUOTE)
+            toolset.office.update_excel("fresh.xlsx", sheet_name="Costs", chart=QUOTE)
+            self.assertIn('Chart to add: bar, "Quote by line item", on the sheet "Tracker", clear of its rows. No cell of that sheet changes for it.', approval.calls[0][1])
+            self.assertIn('Its numbers go on the sheet "Chart data", which is new:\n  |  | Quote by line item |\n  | Cable | 21400 |', approval.calls[0][1])
+            self.assertIn('on the sheet "Costs"', approval.calls[1][1])
+            toolset.office.update_excel("same.xlsx", sheet_name="Chart data", chart=QUOTE)   # the sheet asked for is the sheet of the numbers
+            self.assertNotIn("No cell of that sheet changes", approval.calls[2][1])
+            self.assertNotIn("under the sheet's rows", approval.calls[0][1])
+            self.assertIn("written on a sheet of their own named Chart data", next(t["function"] for t in toolset.registry.TOOLS if t["function"]["name"] == "update_excel")["parameters"]["properties"]["chart"]["description"])
 
 
 class NewKindSlideTests(unittest.TestCase):
