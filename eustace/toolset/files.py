@@ -3,8 +3,10 @@
 import datetime
 import importlib
 import importlib.util
+import io
 import os
 import re
+import zipfile
 
 import eustace.toolset.registry  # noqa: F401  (the module before this one: see eustace/__init__.py)
 from eustace import security, toolset
@@ -360,8 +362,48 @@ def _need(module: str, feature: str):
 EXCEL_OVERVIEW_ROWS = 500   # rows per sheet when no sheet or range is named
 
 
-def _excel_row(row) -> str:
-    return " | ".join("" if cell is None else str(cell).strip() for cell in row)
+EXCEL_FORMULA_PASS_BYTES = 8 * 1024 * 1024   # up to this size a second pass finds the formulas that have no stored result
+
+
+def _excel_cell(cell, formula=None) -> str:
+    """One cell as the model reads it: a date as a date, a percentage as one, a formula with no stored result as its
+    own text, and a line break inside a cell as ' / ' so a row stays one line."""
+    value = cell.value
+    if value is None:
+        return formula if isinstance(formula, str) and formula.startswith("=") else ""
+    if hasattr(value, "strftime"):
+        if not hasattr(value, "hour"):
+            return value.strftime("%Y-%m-%d")
+        if not hasattr(value, "year"):
+            return value.strftime("%H:%M" if not value.second else "%H:%M:%S")
+        return value.strftime("%Y-%m-%d" if (value.hour, value.minute, value.second) == (0, 0, 0) else "%Y-%m-%d %H:%M")
+    if isinstance(value, float) and "%" in str(getattr(cell, "number_format", "") or ""):
+        return f"{round(value * 100, 6):g}%"
+    return " / ".join(part.strip() for part in str(value).strip().splitlines()) if isinstance(value, str) else str(value)
+
+
+def _excel_row(row, formulas=None) -> str:
+    cells = [_excel_cell(cell, getattr(formulas[i], "value", None) if formulas is not None and i < len(formulas) else None)
+             for i, cell in enumerate(row)]
+    while cells and not cells[-1]:
+        cells.pop()      # a stray formatted cell far to the right does not pad every row
+    return " | ".join(cells)
+
+
+def _excel_rows(ws, formula_ws, bounds: dict):
+    """(row number, the row as text) for every row of a sheet that holds something."""
+    first = bounds.get("min_row", 1)
+    plain = ws.iter_rows(**bounds)
+    computed = formula_ws.iter_rows(**bounds) if formula_ws is not None else None
+    for n, row in enumerate(plain, start=first):
+        formulas = next(computed, None) if computed is not None else None
+        text = _excel_row(row, formulas)
+        if text.replace("|", "").strip():
+            yield n, text
+
+
+_EXCEL_FORMULA_NOTE = ("[A cell shown as a formula (=...) has no stored result yet: Excel works it out the next time the workbook "
+                       "is opened and saved there.]")
 
 
 def _excel_sheet_name(wb, sheet: str) -> str:
@@ -374,47 +416,53 @@ def _excel_sheet_name(wb, sheet: str) -> str:
 
 
 def _read_excel(target: str, sheet: str = "", cells: str = "") -> str:
-    """Sheets and rows of an .xlsx file as Markdown-style tables. With no sheet and no range: every sheet, up to
-    EXCEL_OVERVIEW_ROWS rows each. With either: that sheet (default the first) in full or just the range, each row
-    led by its number (R12), so empty rows that are left out do not shift what the model counts."""
+    """Sheets and rows of an .xlsx file as Markdown-style tables, each row led by its number in the sheet (R12), so
+    empty rows that are left out do not shift what the model counts. With no sheet and no range: every sheet, up to
+    EXCEL_OVERVIEW_ROWS rows each. With either: that sheet (default the first) in full or just the range."""
     openpyxl = _need("openpyxl", "Excel support")
     wb = openpyxl.load_workbook(target, data_only=True, read_only=True)
+    # A workbook saved by anything but Excel holds its formulas without their results; a second look gives their text.
+    formulas = openpyxl.load_workbook(target, read_only=True) if os.path.getsize(target) <= EXCEL_FORMULA_PASS_BYTES else None
+
+    def title(name: str, extra: str = "") -> str:
+        state = getattr(wb[name], "sheet_state", "visible")
+        return f"### Sheet: {name}" + extra + (" (a hidden sheet)" if state != "visible" else "")
+
     try:
+        out = []
         if not sheet and not cells:
-            out = []
             for sheet_name in wb.sheetnames:
-                ws = wb[sheet_name]
-                out.append(f"### Sheet: {sheet_name}")
+                out.append(title(sheet_name))
                 rows_added = 0
-                for row in ws.iter_rows(values_only=True):
-                    if any(cell is not None for cell in row):
-                        out.append(_excel_row(row))
-                        rows_added += 1
-                        if rows_added >= EXCEL_OVERVIEW_ROWS:
-                            out.append(f"... [Sheet cut off at {EXCEL_OVERVIEW_ROWS} rows. To read further, call read_file "
-                                       f"with sheet=\"{sheet_name}\" and a range such as \"A{EXCEL_OVERVIEW_ROWS + 1}:Z{EXCEL_OVERVIEW_ROWS * 2}\".]")
-                            break
+                for n, text in _excel_rows(wb[sheet_name], formulas[sheet_name] if formulas else None, {}):
+                    out.append(f"R{n}: {text}")
+                    rows_added += 1
+                    if rows_added >= EXCEL_OVERVIEW_ROWS:
+                        out.append(f"... [Sheet cut off at {EXCEL_OVERVIEW_ROWS} rows. To read further, call read_file "
+                                   f"with sheet=\"{sheet_name}\" and a range such as \"A{n + 1}:{openpyxl.utils.get_column_letter(max(wb[sheet_name].max_column or 26, 26))}{n + EXCEL_OVERVIEW_ROWS}\".]")
+                        break
                 out.append("")
-            return "\n".join(out)
-        match = _excel_sheet_name(wb, sheet)
-        ws = wb[match]
-        bounds = {}
-        if cells.strip():
-            try:
-                min_col, min_row, max_col, max_row = openpyxl.utils.cell.range_boundaries(cells.strip().upper())
-            except Exception:
-                raise ValueError(f"'{cells}' is not a cell range. Write it like A1:F200.") from None
-            bounds = {k: v for k, v in (("min_col", min_col), ("min_row", min_row), ("max_col", max_col), ("max_row", max_row)) if v}
-        first = bounds.get("min_row", 1)
-        out = [f"### Sheet: {match}" + (f" (range {cells.strip().upper()})" if cells.strip() else "")]
-        for n, row in enumerate(ws.iter_rows(values_only=True, **bounds), start=first):
-            if any(cell is not None for cell in row):
-                out.append(f"R{n}: {_excel_row(row)}")
-        if len(out) == 1:
-            out.append("(no values there)")
+        else:
+            match = _excel_sheet_name(wb, sheet)
+            bounds = {}
+            if cells.strip():
+                try:
+                    min_col, min_row, max_col, max_row = openpyxl.utils.cell.range_boundaries(cells.strip().upper())
+                except Exception:
+                    raise ValueError(f"'{cells}' is not a cell range. Write it like A1:F200.") from None
+                bounds = {k: v for k, v in (("min_col", min_col), ("min_row", min_row), ("max_col", max_col), ("max_row", max_row)) if v}
+            first_column = openpyxl.utils.get_column_letter(bounds.get("min_col", 1))
+            out.append(title(match, f" (range {cells.strip().upper()}" + (f"; the first value of each row is column {first_column})" if first_column != "A" else ")") if cells.strip() else ""))
+            out += [f"R{n}: {text}" for n, text in _excel_rows(wb[match], formulas[match] if formulas else None, bounds)]
+            if len(out) == 1:
+                out.append("(no values there)")
+        if formulas is not None and any(re.search(r"(^R\d+: | \| )=", line) for line in out):
+            out.append(_EXCEL_FORMULA_NOTE)
         return "\n".join(out)
     finally:
         wb.close()
+        if formulas is not None:
+            formulas.close()
 
 
 def _parse_pages(spec: str, total: int) -> list[int]:
@@ -471,21 +519,353 @@ def _read_pdf(target: str, pages: str = "", budget: int = 0) -> str | tuple[str,
     return "\n".join(out), done, wanted[len(done):], total
 
 
+# ---- Word: a document is read in the order it is written, with what a reader of the page would see ----
+
+_W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+_W14 = "{http://schemas.microsoft.com/office/word/2010/wordml}"
+_R_ID = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+_MC_FALLBACK = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback"
+_WORD_MAIN = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
+# What Word calls the main part of a template or a macro-enabled document. The text inside is the same as a .docx.
+_WORD_OTHER_MAINS = ("application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml",
+                     "application/vnd.ms-word.document.macroEnabled.main+xml",
+                     "application/vnd.ms-word.template.macroEnabledTemplate.main+xml")
+_WORD_MACRO_RELS = ("/vbaProject", "/keyMapCustomizations", "/wordVbaData")
+WORD_EXTENSIONS = (".docx", ".docm", ".dotx", ".dotm")
+_OLE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+_OLD_OFFICE = {".doc": ("an old-format Word document (.doc)", "Word", ".docx"), ".dot": ("an old-format Word template (.dot)", "Word", ".docx"),
+               ".xls": ("an old-format Excel workbook (.xls)", "Excel", ".xlsx"), ".xlt": ("an old-format Excel template (.xlt)", "Excel", ".xlsx"),
+               ".ppt": ("an old-format PowerPoint file (.ppt)", "PowerPoint", ".pptx"), ".pps": ("an old-format PowerPoint show (.pps)", "PowerPoint", ".pptx"),
+               ".xlsb": ("a binary Excel workbook (.xlsb)", "Excel", ".xlsx"), ".ods": ("an OpenDocument sheet (.ods)", "Excel", ".xlsx"),
+               ".odt": ("an OpenDocument text file (.odt)", "Word", ".docx"), ".odp": ("an OpenDocument presentation (.odp)", "PowerPoint", ".pptx"),
+               ".pub": ("a Publisher file (.pub)", "Publisher", ".pdf"), ".vsdx": ("a Visio drawing (.vsdx)", "Visio", ".pdf"),
+               ".one": ("a OneNote section (.one)", "OneNote", ".pdf")}
+
+
+def _open_docx(source):
+    """Opens a Word file as a document: .docx, and also a template (.dotx) or a macro-enabled file (.docm, .dotm),
+    which hold the same text. What comes back saves as a plain .docx: the macros of a .docm or .dotm are left out.
+    source is a path or the file's bytes."""
+    Document = _need("docx", "Word support").Document
+    if isinstance(source, str):
+        with open(source, "rb") as f:
+            source = f.read()
+    if source[:8] == _OLE_MAGIC:
+        raise ValueError("this is an old-format or password-protected Word file, which cannot be read. Open it in Word and save it as .docx without a password")
+    try:
+        with zipfile.ZipFile(io.BytesIO(source)) as z:
+            types = z.read("[Content_Types].xml").decode("utf-8", "replace")
+            other = next((t for t in _WORD_OTHER_MAINS if t in types), None)
+            if other is not None:
+                out = io.BytesIO()
+                with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as made:
+                    for item in z.infolist():
+                        data = z.read(item.filename)
+                        made.writestr(item, types.replace(other, _WORD_MAIN).encode("utf-8") if item.filename == "[Content_Types].xml" else data)
+                source = out.getvalue()
+    except (zipfile.BadZipFile, KeyError):
+        raise ValueError("this is not a Word document (.docx): the file is damaged or of another kind") from None
+    doc = Document(io.BytesIO(source))
+    for rid, rel in list(doc.part.rels.items()):
+        if rel.reltype.endswith(_WORD_MACRO_RELS):
+            doc.part.rels.pop(rid)
+    return doc
+
+
+def _docx_val(node, name: str = "val"):
+    return None if node is None else node.get(_W + name)
+
+
+def _docx_on(node) -> bool:
+    """Whether an on/off mark (w:b, w14:checked) is on."""
+    return node is not None and (node.get(_W + "val") or node.get(_W14 + "val") or "1") not in ("0", "false", "off")
+
+
+def _docx_control(sdt) -> tuple[str, str]:
+    """(the name a content control goes by, what kind it is: text, dropdown, date, checkbox, picture or other)."""
+    pr = sdt.find(_W + "sdtPr")
+    if pr is None:
+        return "", "text"
+    name = _docx_val(pr.find(_W + "alias")) or _docx_val(pr.find(_W + "tag")) or ""
+    kinds = (("dropDownList", "dropdown"), ("comboBox", "dropdown"), ("date", "date"), ("picture", "picture"), ("docPartObj", "other"),
+             ("docPartList", "other"), ("citation", "other"), ("bibliography", "other"), ("group", "other"))
+    kind = next((k for tag, k in kinds if pr.find(_W + tag) is not None), "checkbox" if pr.find(_W14 + "checkbox") is not None else "text")
+    if not name.strip() and kind != "other" and sdt.getparent() is not None and sdt.getparent().tag == _W + "p":
+        # A control in a line of a form is seldom given a name. It goes by the label beside it, as it does for a
+        # person filling the form: the words since the control before it, or for a checkbox the words after it.
+        def words(nodes) -> str:
+            found = []
+            for node in nodes:
+                if node.tag == _W + "sdt":
+                    break
+                found.append("".join(t.text or "" for t in node.iter(_W + "t")))
+            return found
+
+        before = " ".join("".join(reversed(words(sdt.itersiblings(preceding=True)))).split()).strip(" :\t")
+        after = " ".join("".join(words(sdt.itersiblings())).split()).strip(" :\t")
+        name = next((label for label in ((before, after) if kind == "checkbox" else (before,)) if 0 < len(label) <= 40), "")
+    return name.strip(), kind
+
+
+def _docx_form_field(begin):
+    """An old-style form field, from the mark it begins with: (its name, 'text', None), (name, 'checkbox', whether it
+    is checked) or (name, 'dropdown', (the choice shown, every choice))."""
+    data = begin.find(_W + "ffData")
+    name = (_docx_val(data.find(_W + "name")) or "").strip()
+    box, picks = data.find(_W + "checkBox"), data.find(_W + "ddList")
+    if box is not None:
+        mark = box.find(_W + "checked") if box.find(_W + "checked") is not None else box.find(_W + "default")
+        return name, "checkbox", mark is not None and _docx_on(mark)
+    if picks is not None:
+        choices = [_docx_val(entry) or "" for entry in picks.findall(_W + "listEntry")]
+        at = int(_docx_val(picks.find(_W + "result")) or _docx_val(picks.find(_W + "default")) or 0)
+        return name, "dropdown", (choices[at] if at < len(choices) else "", choices)
+    return name, "text", None
+
+
+class _DocxReader:
+    """Turns the XML of a Word document into the text read_file returns."""
+
+    def __init__(self, doc):
+        self.doc = doc
+        self.styles = {}
+        for style in doc.styles.element.findall(_W + "style"):
+            name = _docx_val(style.find(_W + "name")) or ""
+            num = style.find(f"{_W}pPr/{_W}numPr")
+            self.styles[style.get(_W + "styleId")] = (name, num)
+        self.formats = self._list_formats()
+        self.counts: dict = {}      # (list, level) -> the number the next item of a numbered list gets
+        self.tables = 0
+        self.inserted = self.deleted = 0
+        self.open_field = self.skip = False     # inside an old-style form field: its text is being collected, or passed over
+
+    def _list_formats(self) -> dict:
+        """{list id: {level: 'bullet', 'decimal', 'lowerLetter', ...}} from the document's numbering part."""
+        try:
+            numbering = self.doc.part.numbering_part.element
+        except Exception:
+            return {}
+        abstract = {a.get(_W + "abstractNumId"): {lvl.get(_W + "ilvl"): _docx_val(lvl.find(_W + "numFmt")) or "decimal" for lvl in a.findall(_W + "lvl")}
+                    for a in numbering.findall(_W + "abstractNum")}
+        return {num.get(_W + "numId"): abstract.get(_docx_val(num.find(_W + "abstractNumId")), {}) for num in numbering.findall(_W + "num")}
+
+    def inline(self, node, part, boxes: list) -> str:
+        out = []
+        for child in node:
+            tag = child.tag
+            if not isinstance(tag, str):
+                continue
+            if tag == _W + "r":
+                for item in child:
+                    if item.tag == _W + "t":
+                        out.append("" if self.skip else item.text or "")
+                    elif item.tag == _W + "tab":
+                        out.append("\t")
+                    elif item.tag in (_W + "br", _W + "cr"):
+                        out.append(" ")
+                    elif item.tag == _W + "noBreakHyphen":
+                        out.append("-")
+                    elif item.tag in (_W + "footnoteReference", _W + "endnoteReference"):
+                        out.append(f"[{'end' if 'endnote' in item.tag else 'foot'}note {_docx_val(item, 'id')}]")
+                    elif item.tag == _W + "commentReference":
+                        out.append(f"[comment {_docx_val(item, 'id')}]")
+                    elif item.tag == _W + "fldChar" and item.find(_W + "ffData") is not None:
+                        name, kind, held = _docx_form_field(item)
+                        if kind == "checkbox":
+                            out.append(f'[field "{name}": {"checked" if held else "not checked"}]' if name else ("[x] " if held else "[ ] "))
+                        elif kind == "dropdown" and name:
+                            out.append(f'[field "{name}": {held[0] or "empty"}; choices: {" / ".join(held[1][:20])}]')
+                            self.skip = True             # the field's own text repeats the choice
+                        elif name:
+                            out.append(f'[field "{name}": ')
+                            self.open_field = True
+                    elif item.tag == _W + "fldChar" and item.get(_W + "fldCharType") == "end" and (self.open_field or self.skip):
+                        if self.open_field:
+                            shown = "".join(out[self._last_field(out) + 1:]).strip()
+                            del out[self._last_field(out) + 1:]
+                            out.append((shown or "empty") + "]")
+                        self.open_field = self.skip = False
+                    elif self.skip:
+                        continue
+                    elif item.tag.endswith("}drawing") or item.tag.endswith("}pict") or item.tag.endswith("}AlternateContent"):
+                        for described in item.iter("{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}docPr"):
+                            if described.get("descr") and next(described.iterancestors(_MC_FALLBACK), None) is None:
+                                out.append(f"[picture: {' '.join(described.get('descr').split())}]")
+                        boxes += [box for box in item.iter(_W + "txbxContent") if next(box.iterancestors(_MC_FALLBACK), None) is None]
+            elif tag == _W + "hyperlink":
+                text, rel = self.inline(child, part, boxes), part.rels.get(child.get(_R_ID)) if child.get(_R_ID) else None
+                url = rel.target_ref if rel is not None and rel.is_external else ""
+                out.append(f"{text} ({url})" if url and url.removeprefix("mailto:") not in text else text)
+            elif tag in (_W + "ins", _W + "moveTo"):
+                self.inserted += 1
+                out.append(self.inline(child, part, boxes))
+            elif tag in (_W + "del", _W + "moveFrom"):
+                self.deleted += 1
+            elif tag == _W + "sdt":
+                content = child.find(_W + "sdtContent")
+                out.append(self.control(child, self.inline(content, part, boxes) if content is not None else ""))
+            elif tag in (_W + "fldSimple", _W + "smartTag", _W + "customXml"):
+                out.append(self.inline(child, part, boxes))
+            elif tag.endswith("}oMath") or tag.endswith("}oMathPara"):
+                out.append("[equation: " + "".join(child.itertext()).strip() + "]")
+        return "".join(out)
+
+    @staticmethod
+    def _last_field(out: list) -> int:
+        return max(i for i, piece in enumerate(out) if piece.startswith('[field "') and piece.endswith(": "))
+
+    def control(self, sdt, text: str) -> str:
+        """A content control as the text shows it: by the name fill_docx_template fills it by."""
+        name, kind = _docx_control(sdt)
+        pr = sdt.find(_W + "sdtPr")
+        if not name or kind in ("other", "picture"):
+            return text
+        text = " ".join(text.split())
+        if kind == "checkbox":
+            return f'[field "{name}": {"checked" if _docx_on(pr.find(f"{_W14}checkbox/{_W14}checked")) else "not checked"}]'
+        if pr.find(_W + "showingPlcHdr") is not None:
+            text = "empty"
+        if kind == "dropdown":
+            choices = [item.get(_W + "displayText") or item.get(_W + "value") or "" for item in pr.iter(_W + "listItem")]
+            text += "; choices: " + " / ".join(c for c in choices[:20] if c)
+        return f'[field "{name}": {text}]'
+
+    def lead(self, paragraph) -> str:
+        """What stands in front of a paragraph's text: '# ' for a heading, '- ' or '1. ' for a list item."""
+        ppr = paragraph.find(_W + "pPr")
+        name, num = self.styles.get(_docx_val(ppr.find(_W + "pStyle")) if ppr is not None else None, ("", None))
+        heading = re.fullmatch(r"(?i)heading (\d)", name)
+        if heading:
+            return "#" * int(heading.group(1)) + " "
+        if ppr is not None and ppr.find(_W + "numPr") is not None:
+            num = ppr.find(_W + "numPr")
+        list_id = _docx_val(num.find(_W + "numId")) if num is not None else None
+        if not list_id or list_id == "0":
+            return ""
+        level = int(_docx_val(num.find(_W + "ilvl")) or 0)
+        if self.formats.get(list_id, {}).get(str(level), "bullet") in ("bullet", "none"):
+            return "  " * level + "- "
+        for key in [k for k in self.counts if k[0] == list_id and k[1] > level]:
+            del self.counts[key]         # a deeper level starts over under each item
+        self.counts[(list_id, level)] = self.counts.get((list_id, level), 0) + 1
+        return "  " * level + f"{self.counts[(list_id, level)]}. "
+
+    def blocks(self, parent, part, out: list, depth: int = 0) -> None:
+        for child in parent:
+            if child.tag == _W + "p":
+                boxes: list = []
+                text = self.inline(child, part, boxes).strip()
+                if text:
+                    out.append("  " * depth + self.lead(child) + text)
+                for box in boxes:
+                    inside: list = []
+                    self.blocks(box, part, inside, depth)
+                    if inside:
+                        out.append("  " * depth + "[Text box] " + inside[0].strip())
+                        out.extend(inside[1:])
+            elif child.tag == _W + "tbl":
+                self.tables += 1
+                out.append(f"\n[Table {self.tables}]")
+                for row in child.iterchildren(_W + "tr"):
+                    cells = []
+                    for cell in row.iter(_W + "tc"):
+                        if next(cell.iterancestors(_W + "tr")) is not row:
+                            continue                     # a cell of a table inside this one: read with the cell it is in
+                        merge = cell.find(f"{_W}tcPr/{_W}vMerge")
+                        inside = []
+                        if merge is None or _docx_val(merge) == "restart":      # a cell merged with the one above says it once
+                            self.cell(cell, part, inside)
+                        cells.append(" / ".join(line.strip() for line in inside if line.strip()))
+                    out.append(" | ".join(cells))
+                out.append("")
+            elif child.tag == _W + "sdt":
+                content = child.find(_W + "sdtContent")
+                if content is None:
+                    continue
+                name, kind = _docx_control(child)
+                if name and kind not in ("other", "picture") and content.find(_W + "tbl") is None:
+                    inside = []
+                    self.blocks(content, part, inside, 0)
+                    out.append("  " * depth + self.control(child, " / ".join(line.strip() for line in inside)))
+                else:
+                    self.blocks(content, part, out, depth)
+            elif child.tag in (_W + "ins", _W + "moveTo", _W + "customXml", _W + "smartTag"):
+                self.blocks(child, part, out, depth)
+
+    def cell(self, cell, part, out: list) -> None:
+        """A table cell's text; a table inside it is read flat, its cells apart by ' ; '."""
+        for child in cell:
+            if child.tag == _W + "tbl":
+                flat = []
+                for inner in child.iterchildren(_W + "tr"):
+                    for held in inner.iterchildren(_W + "tc"):
+                        lines: list = []
+                        self.cell(held, part, lines)
+                        flat += [" ".join(line.split()) for line in lines if line.strip()]
+                out.append("; ".join(flat))
+            elif child.tag == _W + "sdt" and child.find(_W + "sdtContent") is not None and child.find(f"{_W}sdtContent/{_W}tc") is None:
+                self.blocks([child], part, out)
+            elif child.tag == _W + "p":
+                self.blocks([child], part, out)
+
+    def story(self, label: str, root, part, out: list) -> None:
+        inside: list = []
+        self.blocks(root, part, inside)
+        text = " / ".join(line.strip() for line in inside if line.strip())
+        if text:
+            out.append(f"[{label}] {text}")
+
+    def read(self) -> str:
+        from lxml import etree
+        doc, out, seen = self.doc, [], set()
+        for n, section in enumerate(doc.sections):
+            for label, held in (("Header", section.header), ("Header, first page", section.first_page_header), ("Header, even pages", section.even_page_header)):
+                if not held.is_linked_to_previous and id(held.part) not in seen:
+                    seen.add(id(held.part))
+                    self.story(label, held._element, held.part, out)
+        self.blocks(doc.element.body, doc.part, out)
+        for section in doc.sections:
+            for label, held in (("Footer", section.footer), ("Footer, first page", section.first_page_footer), ("Footer, even pages", section.even_page_footer)):
+                if not held.is_linked_to_previous and id(held.part) not in seen:
+                    seen.add(id(held.part))
+                    self.story(label, held._element, held.part, out)
+        for rel in doc.part.rels.values():
+            for end, tag, label in (("/footnotes", "footnote", "Footnote"), ("/endnotes", "endnote", "Endnote"), ("/comments", "comment", "Comment")):
+                if rel.is_external or not rel.reltype.endswith(end):
+                    continue
+                part = rel.target_part
+                root = part.element if hasattr(part, "element") else etree.fromstring(part.blob)
+                for note in root.findall(_W + tag):
+                    if _docx_val(note, "type") in ("separator", "continuationSeparator", "continuationNotice"):
+                        continue
+                    who = f" by {_docx_val(note, 'author')}" if _docx_val(note, "author") else ""
+                    self.story(f"{label} {_docx_val(note, 'id')}{who}", note, part, out)
+        if self.inserted or self.deleted:
+            out.append(f"[Tracked changes that nobody has accepted yet: {self.inserted} insertion{'' if self.inserted == 1 else 's'} (shown above as part of "
+                       f"the text) and {self.deleted} deletion{'' if self.deleted == 1 else 's'} (not shown).]")
+        return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip("\n")
+
+
 def _read_docx(target: str) -> str:
-    """Extracts paragraphs and tables from a .docx Word document."""
-    doc = _need("docx", "Word support").Document(target)
-    out = []
-    for p in doc.paragraphs:
-        if p.text.strip():
-            out.append(p.text)
-    for t_idx, table in enumerate(doc.tables, start=1):
-        out.append(f"\n[Table {t_idx}]")
-        for row in table.rows:
-            out.append(" | ".join(cell.text.strip() for cell in row.cells))
-    return "\n".join(out)
+    """The text of a Word document in the order it is written: headings, lists, tables where they stand, headers
+    and footers, footnotes, comments, text boxes and the fields of a form."""
+    return _DocxReader(_open_docx(target)).read()
 
 
-_DOC_READERS = {".xlsx": _read_excel, ".xlsm": _read_excel, ".pdf": _read_pdf, ".docx": _read_docx,
+def _old_office_error(target: str, ext: str) -> str | None:
+    """What to say about a file of a kind that cannot be read as text, or None."""
+    kind = _OLD_OFFICE.get(ext)
+    if kind is None:
+        with open(target, "rb") as f:
+            if f.read(8) != _OLE_MAGIC:
+                return None
+        return ("Error: this file is in an old or password-protected Office format that cannot be read. Open it in its program and "
+                "save it in the current format without a password.")
+    what, program, wanted = kind
+    return f"Error: this is {what}, which cannot be read. Open it in {program} and save it as {wanted}, then read that file."
+
+
+_DOC_READERS = {".xlsx": _read_excel, ".xlsm": _read_excel, ".pdf": _read_pdf, **{ext: _read_docx for ext in WORD_EXTENSIONS},
                 ".pptx": lambda target: toolset.slides._read_pptx(target),  # defined with the PowerPoint tools below
                 ".msg": lambda target: toolset.emailpdf._read_email_file(target)}  # defined with the email tools below
 
@@ -554,7 +934,7 @@ def _slice_lines(text: str, start_line: int, end_line: int, max_chars: int, agai
 )
 def read_file(path: str, start_line: int = 0, end_line: int = 0, pages: str = "", sheet: str = "", range: str = "",
               whole: bool = False, max_chars: int = 0) -> str:
-    """Read a file on the user's local PC: plaintext, code, CSV, Excel (.xlsx/.xlsm), PDF, Word (.docx), PowerPoint
+    """Read a file on the user's local PC: plaintext, code, CSV, Excel (.xlsx/.xlsm), PDF, Word (.docx, .dotx, .docm), PowerPoint
     (.pptx), and saved Outlook emails (.msg). One call returns about the first 10,000 characters of a long file
     and says how to read on. A read that names lines shows line numbers; they are not part of the file."""
     try:
@@ -614,6 +994,9 @@ def read_file(path: str, start_line: int = 0, end_line: int = 0, pages: str = ""
             elif ext in _DOC_READERS:
                 content = _DOC_READERS[ext](target)
             else:
+                unreadable = _old_office_error(target, ext)
+                if unreadable:
+                    return unreadable
                 if os.path.getsize(target) > MAX_READ_FILE_BYTES:
                     return (f"Error: '{path}' is larger than {MAX_READ_FILE_BYTES // (1024 * 1024)} MB, too large to read. "
                             "Use search_files to find the part you need.")

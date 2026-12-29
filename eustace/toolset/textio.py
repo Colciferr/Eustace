@@ -53,8 +53,11 @@ def _read_bytes_or_none(path: str) -> bytes | None:
 
 
 def _swap_in(data: bytes, target: str) -> None:
-    """Writes a whole file beside the target, then swaps it in, so a failed write cannot leave half a document."""
+    """Writes a whole file beside the target, then swaps it in, so a failed write cannot leave half a document.
+    A file Eustace makes gets the mark that opens it in Protected View. A file that was already there keeps the
+    state it had: the user's own tracker, changed after they approved the change, opens as it did before."""
     os.makedirs(os.path.dirname(target), exist_ok=True)
+    marked = not os.path.exists(target) or security.paths._has_mark_of_the_web(target)
     tmp = f"{target}.{os.getpid()}.tmp"
     try:
         with open(tmp, "wb") as f:
@@ -66,7 +69,8 @@ def _swap_in(data: bytes, target: str) -> None:
         except OSError:
             pass
         raise
-    security.paths._mark_of_the_web(target)
+    if marked:
+        security.paths._mark_of_the_web(target)
 
 
 def _open_text_lenient(path: str):
@@ -75,6 +79,18 @@ def _open_text_lenient(path: str):
         head = f.read(2)
     enc = "utf-16" if head in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
     return open(path, "r", encoding=enc, errors="replace")
+
+
+_FORMULA_CELL = re.compile(r'(?:^|[,;\t])\s*"?\s*[=+@]', re.MULTILINE)
+
+
+def _formula_cells(target: str, text: str) -> str:
+    """Why a save of this table file is asked about in the projects folder too, or "": a cell of a .csv or .tsv
+    that starts with =, + or @ is a formula to Excel when the file is opened there, as one set through
+    update_excel is."""
+    if os.path.basename(target).rstrip(" .").lower().endswith((".csv", ".tsv")) and _FORMULA_CELL.search(text):
+        return "it has cells that start with =, + or @, which Excel reads as formulas when the file opens"
+    return ""
 
 
 @toolset.registry.tool(
@@ -106,7 +122,7 @@ def write_file(path: str, content: str) -> str:
             detail += "\n  [bold yellow]The existing file is not UTF-8 text; all of it will be replaced.[/bold yellow]"
         diff_str = security.paths.build_unified_diff(old_text.replace("\r\n", "\n"), body, target)
 
-        err = security.paths._approve_and_recheck(target, action, detail, diff_str)
+        err = security.paths._approve_and_recheck(target, action, detail, diff_str, careful=_formula_cells(target, body))
         if err:
             return err
         if (_read_bytes_or_none(target) if os.path.isfile(target) else None) != before:
@@ -215,7 +231,7 @@ def edit_file(path: str, old_text: str = "", new_text: str = "", edits: list[dic
         diff_str = security.paths.build_unified_diff(original_norm, updated.replace("\r\n", "\n"), target)
         title = f"Edit file: {target}" + (f" ({len(pairs)} edits)" if len(pairs) > 1 else "")
 
-        err = security.paths._approve_and_recheck(target, title, diff=diff_str)
+        err = security.paths._approve_and_recheck(target, title, diff=diff_str, careful=_formula_cells(target, updated))
         if err:
             return err
         # The approved diff must describe the bytes actually on disk; re-read and compare before writing.
