@@ -217,6 +217,9 @@ def scratchpad(section: str, content: str = "") -> str:
     elif pad_hidden() or (ui.view.SCREEN is not None and ui.view.SCREEN.side_shown()):
         # the side panel has the text, or the user folded it away
         core.term.console.print(f"  [dim green]✓ {'Notes changed' if name in before else 'Noted'}: {escape(name)}[/dim green]")
+    elif getattr(ui.view.SCREEN, "cards", False) and not isinstance(_PAD[name], toolset.charts.ChartNote):
+        # the window with no room for its side panel: the note as ordinary lines of the conversation, not a frame
+        core.term.console.print(Text.assemble((f"{'Notes changed' if name in before else 'Noted'}: {name}\n", "bold"), Text(str(_PAD[name]), style="dim")))
     else:
         core.term.console.print(_pad_panel({name: _PAD[name]}, "Eustace's notes"))
     return said

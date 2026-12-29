@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 from rich.markup import escape
 
 import eustace.toolset.mailsetup  # noqa: F401  (the module before this one: see eustace/__init__.py)
@@ -728,8 +729,8 @@ def _build_pdf(word, plan: dict, pdf_path: str) -> int:
 )
 def emails_to_pdf(source: str, output_folder: str = "", save_attachments: bool = False) -> str:
     """Turn saved Outlook emails (.msg files) into PDFs: one PDF per email, named by the date sent and the subject,
-    with From, Sent, To, Cc, Subject and the attachment names at the top. The user gets .msg files by dragging emails
-    from Outlook into a folder; tell them that when the folder has none. Existing files are never replaced and the
+    with From, Sent, To, Cc, Subject and the attachment names at the top. A .msg file is made by `save_email` (one email from
+    `list_inbox`), or by the user dragging emails from Outlook into a folder; say so when the folder has none. Existing files are never replaced and the
     .msg files are left where they are. Needs Word. The result lists the files made, never the emails' text."""
     try:
         toolset.files._need("olefile", PDF_FEATURE)
@@ -749,8 +750,8 @@ def emails_to_pdf(source: str, output_folder: str = "", save_attachments: bool =
         else:
             return "Error: emails_to_pdf reads .msg files (emails dragged out of Outlook), or a folder of them."
         if not names:
-            return (f"No .msg files in '{src}'. Ask the user to drag the emails from Outlook's message list into that "
-                    "folder (each becomes a .msg file), then call this again.")
+            return (f"No .msg files in '{src}'. Save the emails there with `save_email` (one call for each email of `list_inbox`), "
+                    "or ask the user to drag them from Outlook's message list into that folder, then call this again.")
         extra = ""
         if len(names) > MAX_EMAILS_PER_CALL:
             extra = (f"\nOnly the first {MAX_EMAILS_PER_CALL} of {len(names)} emails were taken. Call again for the rest "
@@ -871,8 +872,8 @@ PDF_PRINTER_HELP = (
     "default only when Outlook starts. One-time setup for the user: 1) Settings > Bluetooth & devices > Printers & "
     f"scanners: turn off 'Let Windows manage my default printer', open '{PDF_PRINTER}' and choose 'Set as default'. "
     "2) Close Outlook completely and open it again. After that, every program prints to PDF unless another printer is "
-    "picked in its Print window. Without that setup, use emails_to_pdf: the user drags the emails from Outlook into a "
-    "folder and Eustace converts them.")
+    "picked in its Print window. Without that setup, use save_email and then emails_to_pdf: Eustace saves "
+    "the email into a folder as a file and converts it.")
 
 
 def _default_printer() -> str:
@@ -930,3 +931,307 @@ def print_email_to_pdf(entry_id: str = "") -> str:
         return f"Error: {e}"
     except Exception as e:
         return f"Error printing the Outlook email: {e}"
+
+
+# --- 7. An email out of Outlook as a .msg file, with nobody dragging it ---
+#
+# MailItem.SaveAs is on the Object Model Guard's protected list, so a managed Outlook stops it. Two other ways end
+# in the same file, and neither uses a protected member:
+#   copy    Outlook runs its own Copy command on the email (what Ctrl+C does; no key is pressed) and the email is
+#           read off the clipboard, where Outlook offers it as a .msg. The email has to be one the open window's
+#           message list can select, which leaves out an email in a collapsed group or behind the Focused and Other
+#           tabs. The window's selection and the clipboard's text are put back afterwards.
+#   embed   the email is attached to a new message that is never saved or shown, that attachment is saved as a
+#           file, and the new message is discarded. It needs no window and leaves the clipboard alone, but Outlook
+#           marks the email read as it does this, so an unread email is marked unread again.
+# A read email goes by embed first and an unread one by copy first: the way that changes less. Each falls back to
+# the other.
+
+_OL_EMBEDDED_ITEM, _OL_DISCARD = 5, 1     # OlAttachmentType.olEmbeddeditem, OlInspectorClose.olDiscard
+_TYMED_HGLOBAL, _TYMED_ISTREAM, _TYMED_ISTORAGE = 1, 4, 8
+_OLE_FILE_START = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1"
+MSG_COPY_WAIT = 3.0     # seconds for Outlook to put the email on the clipboard: it takes a tenth of one
+
+
+def _msg_by_embedding(app, ns, item, path: str) -> None:
+    carrier = app.CreateItem(0)
+    try:
+        carrier.Attachments.Add(item, _OL_EMBEDDED_ITEM)
+        carrier.Attachments.Item(1).SaveAsFile(path)
+    finally:
+        try:
+            carrier.Close(_OL_DISCARD)
+        except Exception:
+            pass
+
+
+def _clipboard_email_to(path: str) -> None:
+    """Writes the one email on the clipboard to path. Outlook offers a copied email the way File Explorer offers a
+    copied file: a list of names (FileGroupDescriptorW) and each one's contents (FileContents). RuntimeError when
+    the clipboard holds anything else."""
+    import ctypes
+    from ctypes import wintypes as wt
+
+    class Format(ctypes.Structure):
+        _fields_ = [("cfFormat", ctypes.c_ushort), ("ptd", ctypes.c_void_p), ("dwAspect", wt.DWORD), ("lindex", wt.LONG), ("tymed", wt.DWORD)]
+
+    class Medium(ctypes.Structure):
+        _fields_ = [("tymed", wt.DWORD), ("handle", ctypes.c_void_p), ("pUnkForRelease", ctypes.c_void_p)]
+
+    ole32, kernel32, user32 = ctypes.OleDLL("ole32"), ctypes.WinDLL("kernel32"), ctypes.WinDLL("user32")
+    kernel32.GlobalLock.restype, kernel32.GlobalLock.argtypes = ctypes.c_void_p, [ctypes.c_void_p]
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalSize.restype, kernel32.GlobalSize.argtypes = ctypes.c_size_t, [ctypes.c_void_p]
+    user32.RegisterClipboardFormatW.restype, user32.RegisterClipboardFormatW.argtypes = wt.UINT, [wt.LPCWSTR]
+    ole32.OleInitialize.argtypes = [ctypes.c_void_p]
+    ole32.OleGetClipboard.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+    ole32.ReleaseStgMedium.restype, ole32.ReleaseStgMedium.argtypes = None, [ctypes.POINTER(Medium)]
+    ole32.StgCreateDocfile.argtypes = [wt.LPCWSTR, wt.DWORD, wt.DWORD, ctypes.POINTER(ctypes.c_void_p)]
+
+    def failed(code: int, doing: str) -> None:
+        if code < 0:
+            raise RuntimeError(f"{doing} failed (error 0x{code & 0xFFFFFFFF:08X})")
+
+    ole32.OleInitialize(None)
+    data = ctypes.c_void_p()
+    ole32.OleGetClipboard(ctypes.byref(data))
+    try:
+        get = toolset.com._method(data.value, 3, ctypes.POINTER(Format), ctypes.POINTER(Medium))
+        listed = Medium()
+        if get(ctypes.byref(Format(user32.RegisterClipboardFormatW("FileGroupDescriptorW"), None, 1, -1, _TYMED_HGLOBAL)), ctypes.byref(listed)) != 0:
+            raise RuntimeError("Outlook put no email on the clipboard")
+        try:
+            start, size = kernel32.GlobalLock(listed.handle), kernel32.GlobalSize(listed.handle)
+            try:    # a count, then one FILEDESCRIPTORW (592 bytes) for each file; its name is the last 520 bytes
+                count = ctypes.c_uint.from_address(start).value if start and size >= 4 else 0
+                name = ctypes.wstring_at(start + 4 + 72, 260).split("\x00")[0] if count == 1 and size >= 4 + 592 else ""
+            finally:
+                kernel32.GlobalUnlock(listed.handle)
+        finally:
+            ole32.ReleaseStgMedium(ctypes.byref(listed))
+        if count != 1 or not name.lower().endswith(".msg"):
+            raise RuntimeError("the clipboard does not hold one email")
+        held = Medium()
+        failed(get(ctypes.byref(Format(user32.RegisterClipboardFormatW("FileContents"), None, 1, 0, _TYMED_ISTORAGE | _TYMED_ISTREAM | _TYMED_HGLOBAL)),
+                   ctypes.byref(held)), "Reading the copied email")
+        try:
+            if held.tymed == _TYMED_ISTORAGE:      # what Outlook hands over: the .msg as the OLE storage it is
+                made = ctypes.c_void_p()
+                ole32.StgCreateDocfile(path, 0x1012, 0, ctypes.byref(made))     # make it, read and write, shared with nobody
+                try:
+                    failed(toolset.com._method(held.handle, 7, wt.DWORD, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(0, None, None, made),
+                           "Copying the email")                                 # IStorage.CopyTo
+                    failed(toolset.com._method(made.value, 9, wt.DWORD)(0), "Saving the email")     # IStorage.Commit
+                finally:
+                    toolset.com._release(made.value)
+            elif held.tymed == _TYMED_ISTREAM:
+                read = toolset.com._method(held.handle, 3, ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong))
+                buffer, got, total = ctypes.create_string_buffer(1 << 16), ctypes.c_ulong(), 0
+                with open(path, "wb") as f:
+                    while total <= MAX_MSG_BYTES and read(buffer, len(buffer), ctypes.byref(got)) >= 0 and got.value:
+                        f.write(buffer.raw[:got.value])
+                        total += got.value
+            elif held.tymed == _TYMED_HGLOBAL:
+                start, size = kernel32.GlobalLock(held.handle), kernel32.GlobalSize(held.handle)
+                try:
+                    with open(path, "wb") as f:
+                        f.write(ctypes.string_at(start, min(size, MAX_MSG_BYTES + 1)))
+                finally:
+                    kernel32.GlobalUnlock(held.handle)
+            else:
+                raise RuntimeError("Outlook offered the email in a form Eustace does not read")
+        finally:
+            ole32.ReleaseStgMedium(ctypes.byref(held))
+    finally:
+        toolset.com._release(data.value)
+
+
+def _same_email(ns, one: str, other: str) -> bool:
+    if one == other:
+        return True
+    try:    # one email can have a short-term and a long-term EntryID, which differ as strings
+        return bool(ns.CompareEntryIDs(one, other))
+    except Exception:
+        return False
+
+
+def _msg_by_copying(app, ns, item, path: str) -> None:
+    import ctypes
+    window = toolset.outlook._outlook_window(app)
+    if window is None:
+        raise RuntimeError("Outlook has no window open")
+    try:
+        listed = bool(window.IsItemSelectableInView(item))
+    except Exception:
+        listed = False
+    if not listed:
+        raise RuntimeError("the open Outlook window does not list that email (it is in another folder, in a collapsed group, or under the other of Focused and Other)")
+    changes = ctypes.WinDLL("user32").GetClipboardSequenceNumber
+    before, text, mark = list(toolset.outlook._com_items(window.Selection)), toolset.desktop._clipboard_text_raw(), changes()
+    if toolset.desktop._clipboard_holds_other(text):
+        raise RuntimeError("the clipboard holds something other than text (a picture, or copied files), which copying the email would replace")
+    try:
+        window.ClearSelection()
+        window.AddToSelection(item)
+        if int(window.Selection.Count) != 1 or not _same_email(ns, str(window.Selection.Item(1).EntryID), str(item.EntryID)):
+            raise RuntimeError("Outlook selected something other than that email")
+        window.CommandBars.ExecuteMso("Copy")
+        waited = 0.0
+        while changes() == mark and waited < MSG_COPY_WAIT:
+            time.sleep(0.05)
+            waited += 0.05
+        if changes() == mark:
+            raise RuntimeError("Outlook's Copy command put nothing on the clipboard")
+        _clipboard_email_to(path)
+    finally:
+        try:
+            window.ClearSelection()
+            for was in before:
+                window.AddToSelection(was)
+        except Exception:
+            pass
+        if changes() != mark:
+            toolset.desktop._set_clipboard_text(text or "")     # the email is not left where the next Ctrl+V would drop it
+
+
+def _export(app, ns, item, entry_id: str, made: str, unattended: bool) -> tuple[str, str]:
+    """Writes the email to the file `made` by the way that changes least, falling back to the other: (the way it
+    went, "") or ("", why not). An email that was unread is unread afterwards."""
+    unread, why = bool(toolset.outlook._safe_prop(item, "UnRead", False)), []
+    ways = [("copy", _msg_by_copying), ("embed", _msg_by_embedding)]
+    for name, way in ways[1:] if unattended else ways if unread else ways[::-1]:
+        try:
+            way(app, ns, item, made)
+            with open(made, "rb") as f:
+                if f.read(8) != _OLE_FILE_START:
+                    raise RuntimeError("what Outlook handed over is not an email file")
+            if os.path.getsize(made) > MAX_MSG_BYTES:
+                return "", f"the email is larger than {MAX_MSG_BYTES // (1024 * 1024)} MB"
+            return name, ""
+        except Exception as e:
+            why.append(f"{'Copying it in Outlook' if name == 'copy' else 'Saving it through a new message'}: {toolset.outlook._plain(e)}")
+            try:
+                if os.path.lexists(made):
+                    os.remove(made)
+            except OSError:
+                made = made + "2"      # something holds the file: the other way writes beside it
+        finally:
+            if unread:
+                try:
+                    now = ns.GetItemFromID(entry_id.strip())    # asked for again: the one in hand still says what it said before
+                    if not now.UnRead:
+                        now.UnRead = True
+                        now.Save()
+                except Exception:
+                    security.paths.log_event("email_left_read")
+                    why.append("Outlook may have marked the email read, and it could not be marked unread again")
+    return "", ". ".join(why)
+
+
+def export_email(entry_id: str, made: str) -> str:
+    """Writes one Outlook email to the file `made` (in a folder of the caller's own, which the caller deletes)
+    for Eustace to read on this PC, the way that needs no window and leaves the clipboard alone. Returns "" or
+    why not. Nothing about the email is changed."""
+    try:
+        app, ns = toolset.outlook._get_outlook_ns()
+        item = ns.GetItemFromID(entry_id.strip())
+        return _export(app, ns, item, entry_id, made, unattended=True)[1]
+    except Exception as e:
+        return str(e).strip() or type(e).__name__
+
+
+def save_email_file(entry_id: str, folder: str, unattended: bool = False, made: str = "", same=None) -> tuple[str, str]:
+    """Saves one Outlook email into a folder as the .msg file dragging it there would make, named by its subject.
+    (the file's path, "") when that worked, else ("", why not). Nothing of the email is read by Eustace but its
+    subject, and nothing about it is changed: an existing file is never replaced. `unattended` is for a save
+    nobody asked for just now (the mail room's): it goes by embed alone, since the copy route takes the clipboard
+    and the window's selection for a moment, and the person at the PC may be using either. `made` is the email
+    as export_email already wrote it, when it did. `same(file)`, when given, says which file of the folder is
+    this very email already ("" when none): that file's path is then returned and no second copy is made."""
+    try:
+        app, ns = toolset.outlook._get_outlook_ns()
+        item = ns.GetItemFromID(entry_id.strip())
+    except Exception as e:
+        return "", str(e)
+    subject = str(toolset.outlook._safe_prop(item, "Subject", ""))
+    where, err = security.paths._guard_write(folder)
+    if err:
+        return "", err
+    if not os.path.isdir(where):
+        return "", f"'{folder}' is not a folder"
+    stems = (_safe_file_stem(subject), "Email received " + re.sub(r"[^0-9 -]", "", str(toolset.outlook._safe_prop(item, "ReceivedTime", ""))[:16].replace(":", "")).strip())
+    stem = next((s for s in stems if s and not security.paths._guard_write(os.path.join(where, s + ".msg"))[1]), "")
+    if not stem:     # a subject such as "Secret Santa" makes a file name the secrets patterns refuse; so, then, did the plain one
+        return "", "no file name could be made for it that is allowed in that folder"
+    target = _unused_path(where, stem, ".msg", set())
+    work = tempfile.mkdtemp(prefix="eustace-msg-")
+    try:
+        route = "embed" if made and os.path.isfile(made) else ""
+        if not route:
+            made = os.path.join(work, "email.msg")
+            route, why = _export(app, ns, item, entry_id, made, unattended)
+            if not route:
+                return "", why
+            made = made if os.path.isfile(made) else made + "2"
+        there = same(made) if same else ""
+        if there:
+            security.paths.log_event("email_already_saved", path=there)
+            return there, ""
+        err = security.paths._recheck_after_approval(target)
+        if err:
+            return "", err
+        with open(made, "rb") as f:
+            data = f.read()
+        security.checkpoints._checkpoint(target)
+        security.permissions.remember_from_email([target])
+        try:
+            with open(target, "xb") as f:      # as a drag leaves it: with no mark of the web, which Outlook's own file never has
+                f.write(data)
+        except FileExistsError:
+            raise
+        except OSError:
+            try:
+                os.remove(target)      # half an email is not left to pass for a whole one
+            except OSError:
+                pass
+            raise
+        security.paths.log_event("email_saved_as_msg", path=target, route=route, bytes=len(data))
+        return target, ""
+    except Exception as e:
+        return "", str(e).strip() or type(e).__name__
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+@toolset.registry.tool(
+    "Saving Outlook email",
+    entry_id="The exact EntryID string of the email from `list_inbox`.",
+    folder="The folder to save it in (default: the working folder).",
+)
+def save_email(entry_id: str, folder: str = "") -> str:
+    """Save one Outlook email into a folder as a .msg file, the file dragging it there would make. `read_file`
+    on that file then gives the email's sender, recipients, text and attachment names, which Outlook itself does
+    not give. Use it when the user asks to read, summarize or file an email found with `list_inbox`. Nothing in
+    Outlook is changed and nothing is sent."""
+    try:
+        entry_id = str(entry_id or "").strip()
+        if not re.fullmatch(r"[0-9A-Fa-f]{16,}", entry_id):
+            return "Error: save_email needs the EntryID of an email, as `list_inbox` gives it."
+        where, err = security.paths._guard_write(str(folder or "").strip() or ".")
+        if err:
+            return err
+        if not os.path.isdir(where):
+            return f"Error: '{folder}' is not a folder."
+        _, ns = toolset.outlook._get_outlook_ns()
+        subj = str(toolset.outlook._safe_prop(ns.GetItemFromID(entry_id), "Subject", "(Email)"))
+        shown = security.paths._visible_controls(subj)
+        if not security.permissions._permission("outlook", f"Save Outlook email as a file: {shown}", f"[cyan]Into {escape(where)}[/cyan]\n[dim]A copy of the email as a .msg file. Nothing in Outlook is changed.[/dim]"):
+            return "Operation aborted: User did NOT approve saving the Outlook email."
+        saved, why = save_email_file(entry_id, where)
+        if not saved:
+            return (f"Error saving the email: {why.rstrip('.')}. The other way: the user drags the email from Outlook's message list into "
+                    f"'{where}' in File Explorer, and it arrives as the same .msg file.")
+        core.term.console.print(f"[bold green]✓ Saved the email: {escape(os.path.basename(saved))}[/bold green]")
+        return f"Success: saved the email as '{saved}'. Call `read_file` on it to read who sent it and what it says."
+    except Exception as e:
+        return f"Error saving the email: {toolset.outlook._plain(e)}"

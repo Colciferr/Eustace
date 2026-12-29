@@ -520,7 +520,7 @@ class EmailsToPdfTests(MailCase):
         approval = RecordingApproval(default=True)
         with sandbox(approval=approval) as (ws, _):
             os.makedirs(os.path.join(ws, "empty"))
-            self.assertIn("drag the emails from Outlook", toolset.emailpdf.emails_to_pdf("empty"))
+            self.assertIn("drag them from Outlook", toolset.emailpdf.emails_to_pdf("empty"))
             self.assertIn("does not exist", toolset.emailpdf.emails_to_pdf("nowhere"))
             with open(os.path.join(ws, "a.txt"), "w") as f:
                 f.write("x")

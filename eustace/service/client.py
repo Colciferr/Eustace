@@ -287,6 +287,12 @@ class ServiceClient:
             raise APIConnectionError(f"could not reach the service ({type(e).__name__}: {e})") from e
 
 
+def with_key(client, api_key: str):
+    """A client like this one that signs its requests with another key (core.key.replace_api_key)."""
+    return ServiceClient(base_url=client.base_url, api_key=api_key, connect_timeout=client.connect_timeout,
+                         read_timeout=client.read_timeout, max_retries=client.max_retries, on_response=client._on_response)
+
+
 def _init_client() -> None:
     pass  # (its names live in other modules now)
     base_url = core.key.ensure_api_url()   # before the key, so the key prompt can name the service

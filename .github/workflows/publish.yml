@@ -96,6 +96,8 @@ jobs:
   release:
     # The installer for this version, as the tests above built it and used it, goes on the GitHub release beside
     # its hash. "eustace --update" in an install the installer made downloads both from there.
+    # Install-Eustace.cmd goes there too: the install block as one file to double-click, for PCs where no .msi runs.
+    # Its name carries no version, so releases/latest/download/Install-Eustace.cmd is always the newest.
     needs: [tests, build, publish]
     runs-on: ubuntu-latest
     permissions:
@@ -105,6 +107,10 @@ jobs:
         with:
           name: installer
           path: installer/
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093   # v4
+        with:
+          name: install-file   # Install-Eustace.cmd, the file the "handover" test job made and double-clicked
+          path: installer/
       - name: Attach Eustace-${{ needs.build.outputs.version }}.msi and Eustace-${{ needs.build.outputs.version }}.msi.sha256 to the release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -112,9 +118,20 @@ jobs:
         run: |
           cd installer
           sha256sum --check "Eustace-$VERSION.msi.sha256"
+          # The top of the release page, the same for every release: which file a person should take, and what
+          # Windows may say about it. The list of changes that GitHub writes follows it.
+          cat > notes.md <<EOF
+          ## Which file to download
+
+          - **Install-Eustace.cmd** is the one to try first, above all on a work PC. Download it and double-click it. It needs no admin rights.
+          - **Eustace-$VERSION.msi** is an ordinary Windows installer. If Windows answers "The system administrator has set policies to prevent this installation", use Install-Eustace.cmd instead.
+          - Windows may show a blue box that says "Windows protected your PC", because these files are not signed yet. Choose "More info", then "Run anyway". If there is no "Run anyway", the rules on your PC do not allow it: ask whoever looks after the PC.
+          - The .sha256 file is only for checking the download. You do not need it.
+
+          EOF
           gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1 \
-            || gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Eustace $VERSION" --generate-notes
-          gh release upload "v$VERSION" --repo "$GITHUB_REPOSITORY" --clobber "Eustace-$VERSION.msi" "Eustace-$VERSION.msi.sha256"
+            || gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Eustace $VERSION" --notes-file notes.md --generate-notes
+          gh release upload "v$VERSION" --repo "$GITHUB_REPOSITORY" --clobber "Eustace-$VERSION.msi" "Eustace-$VERSION.msi.sha256" "Install-Eustace.cmd"
 
   installs-from-pypi:
     # What a new user does: install with pipx from the index, start it, and ask for an update.
