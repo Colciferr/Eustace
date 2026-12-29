@@ -534,7 +534,7 @@ class ExcelTests(Base):
                 wb.active.append(row)
             wb.save("tracker.xlsx")
             said = toolset.office.update_excel("tracker.xlsx", chart=QUOTE)
-            self.assertIn("ends with a banner row", said)
+            self.assertIn("ends with a footer row", said)
             self.assertIn("put the chart on a sheet of its own with sheet_name", said)
             self.assertTrue(toolset.office.update_excel("tracker.xlsx", sheet_name="Charts", chart=QUOTE).startswith("Success"))
 
