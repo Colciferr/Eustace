@@ -596,7 +596,7 @@ jobs:
           $entry = Get-ItemProperty $apps -ErrorAction SilentlyContinue
           "Listed: $($entry.DisplayName) $($entry.DisplayVersion): $($entry.UninstallString)"
           if ($entry.DisplayName -ne "Eustace" -or "Eustace v$($entry.DisplayVersion)" -ne $env:EUSTACE_WANT) { Write-Host "Eustace is not listed among the installed apps."; exit 1 }
-          if ($entry.UninstallString -ine "`"$python`" -P -m eustace --uninstall") { Write-Host "Its Uninstall does not go through this Python."; exit 1 }
+          if ($entry.UninstallString -ine "`"$python`" -P -m eustace --uninstall --window") { Write-Host "Its Uninstall does not go through this Python."; exit 1 }
           if (-not (Test-Path "$([Environment]::GetFolderPath('Desktop'))\Eustace.lnk")) { Write-Host "The start made no shortcut; its removal would not be tested."; exit 1 }
           $run = Start-Process "$env:SystemRoot\System32\cmd.exe" -ArgumentList "/d /s /c `"$($entry.UninstallString) --yes`"" -NoNewWindow -Wait -PassThru
           if ($run.ExitCode -ne 0) { exit 1 }
