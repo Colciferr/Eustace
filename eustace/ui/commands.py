@@ -24,8 +24,8 @@ class _UserMessage:
     the panel's shade behind it. It is the only marked thing in the conversation, so the eye
     finds the user's messages when scrolling back, and everything between two of them is Eustace."""
 
-    def __init__(self, text: str):
-        self.text = text
+    def __init__(self, text: str, when: str = ""):
+        self.text, self.when = text, when   # when: the time it was sent, for a view that sets it itself (the window)
 
     def __rich_console__(self, rich_console, options):
         shade = Style(bgcolor=ui.theme.THEME["panel"])
@@ -204,7 +204,7 @@ def _read_user_input(messages: list[dict], prefill: str = "") -> str:
     if ui.view.SCREEN is not None:
         text = ui.view.SCREEN.read_input(prefill)
         if not ui.view.SCREEN.take_unshown():   # a button's command was not typed, so it is not shown as typed
-            _show_user_message(text, f"{datetime.now():%H:%M}")
+            _show_user_message(text, f"{datetime.now():%I:%M %p}".lstrip("0"))
         return text
     badge = ("[bold red]ADMIN[/bold red] " if security.permissions.ELEVATED else "") + ("[bold yellow]AUTO[/bold yellow] " if security.permissions.PERMISSION_MODE == "auto" else "")
     core.term.console.print(f"\n{badge}[bold cyan]>[/bold cyan] ", end="")
@@ -216,10 +216,13 @@ def _show_user_message(text: str, when: str = "") -> None:
     if ui.view.SCREEN is None:
         core.term.console.print("[bold cyan]>[/bold cyan] " + escape(security.paths._sanitize_for_display(text)).replace("\n", "\n  "))
         return
-    core.term.console.print()
-    core.term.console.print(Rule(Text(f" {when} ", style=ui.theme.THEME["dim"]) if when else "", align="right", style=ui.theme.THEME["line"]))
     typed, dropped = ui.widgets.split_dropped(text)   # files dragged in are shown by name, under what was typed
     shown = "\n".join([typed] + [f"File: {ui.widgets.dropped_label(path)}" for path in dropped])
+    if getattr(ui.view.SCREEN, "cards", False):   # the window sets the time on the message itself
+        core.term.console.print(_UserMessage(security.paths._sanitize_for_display(shown), when))
+        return
+    core.term.console.print()
+    core.term.console.print(Rule(Text(f" {when} ", style=ui.theme.THEME["dim"]) if when else "", align="right", style=ui.theme.THEME["line"]))
     core.term.console.print(_UserMessage(security.paths._sanitize_for_display(shown)))
 
 
@@ -1146,6 +1149,7 @@ def _cmd_drafts(state: dict, arg: str) -> None:
 CONNECTIONS_USAGE = (
     "/connections           what the facts in your projects' documents add up to: clashes, tight dates, a tracker left behind\n"
     "/connections read      have this project's new documents read for their facts (one request each; the count is shown first)\n"
+    "/connections read all  the same for every project\n"
     "/connections 3         connection 3 in full\n"
     "/connections 3 task    have Eustace add its proposed task to the tracker"
 )
@@ -1159,27 +1163,43 @@ def _cmd_connections(state: dict, arg: str) -> str | None:
     hands its proposed task to the model."""
     words = arg.lower().split()
     folder = _here_project()
-    if words == ["read"]:
-        if not folder:
-            core.term.console.print("  [dim yellow]This folder is in no project. /project and a number works in one; /connections read then reads its documents.[/dim yellow]")
+    if words in (["read"], ["read", "all"]):
+        if words == ["read"] and not folder:
+            core.term.console.print("  [dim yellow]This folder is in no project. /connections read all reads the new documents of every project; /project and a number works in one.[/dim yellow]")
             return None
-        tracker = agent.projects._facts(folder)
-        count = len(agent.connections.unread(folder, tracker["tracker"])) if isinstance(tracker, dict) else 0
+        if words == ["read"]:
+            tracker = agent.projects._facts(folder)
+            if not isinstance(tracker, dict):
+                core.term.console.print(f"  [yellow]{_shown(tracker.removeprefix('Error: '))}[/yellow]")
+                return None
+            todo = [(folder, len(agent.connections.unread(folder, tracker["tracker"])))]
+        else:
+            todo = [(project["folder"], count) for project, count in agent.connections.waiting()]
+        todo = [(where, count) for where, count in todo if count]
+        count = sum(n for _, n in todo)
         if not count:
-            core.term.console.print("  [dim]Nothing new to read here: every document's facts are on record.[/dim]" if isinstance(tracker, dict)
-                                    else f"  [yellow]{_shown(tracker.removeprefix('Error: '))}[/yellow]")
+            core.term.console.print("  [dim]Nothing new to read" + (" here" if words == ["read"] else "") + ": every document's facts are on record.[/dim]")
             return None
         some = min(count, agent.connections.MAX_READ)
-        core.term.console.print(f"  [dim]Reading {_plural(some, 'document')} of {_shown(agent.projects.project_name(folder))}, one request each"
+        of = _shown(agent.projects.project_name(todo[0][0])) if len(todo) == 1 else _plural(len(todo), "project")
+        core.term.console.print(f"  [dim]Reading {_plural(some, 'document')} of {of}, one request each"
                                 + (f" ({count - some} more are left for the next time)" if count > some else "") + ". ESC stops; what is read stays read.[/dim]")
-        step = lambda n, total, doc: ui.status._show_status_line(f"Reading {n} of {total}: {os.path.basename(doc)}... (press ESC or Ctrl+C to stop)")
+        done, failed, left = 0, [], some
         try:
-            done, failed, _ = agent.connections.read_new(folder, step)
+            for nth, (where, _) in enumerate(todo):
+                if left <= 0:
+                    break
+                step = lambda n, total, doc, before=done: ui.status._show_status_line(f"Reading {before + n} of {some}: {os.path.basename(doc)}... (press ESC or Ctrl+C to stop)")
+                got, bad, _ = agent.connections.read_new(where, step, most=left, fresh=nth == 0)
+                done, failed, left = done + got, failed + bad, left - got - sum(bool(doc) for doc, _ in bad)
+                if agent.connections.STOPPED[0]:
+                    break
         except Exception as e:
-            done, failed = 0, [("", service.client._format_api_error(e))]
+            failed.append(("", service.client._format_api_error(e)))
+            agent.connections.FAILED.append(failed[-1])
         finally:
             ui.status._clear_status_line()
-        core.term.console.print(f"  [green]✓[/green] {_plural(done, 'document')} read. [dim]Their facts are kept in {toolset.project.PF_FACTS}, beside the record.[/dim]")
+        core.term.console.print(f"  [green]✓[/green] {_plural(done, 'document')} read. [dim]Their facts are kept in {toolset.project.PF_FACTS}, beside each record.[/dim]")
         for doc, why in failed[:6]:
             core.term.console.print(f"  [yellow]Not read{': ' + _shown(doc) if doc else ''}[/yellow] [dim]({_shown(why)})[/dim]")
         words = []
@@ -1197,7 +1217,7 @@ def _cmd_connections(state: dict, arg: str) -> str | None:
         for project, count in agent.connections.waiting():
             if not folder or agent.projects._same(project["folder"], folder):
                 core.term.console.print(f"  [dim]{_plural(count, 'document')} of {_shown(project['name'])} not read yet"
-                                        + (": /connections read reads them, one request each.[/dim]" if folder else f": /project {project['number']}, then /connections read.[/dim]"))
+                                        + (": /connections read reads them, one request each.[/dim]" if folder else ": /connections read all reads them, one request each.[/dim]"))
         return None
     by_key = len(words) == 2 and words[0] == "task" and re.fullmatch(r"[0-9a-f]{8}", words[1])
     if by_key or (words[0].isdigit() and words[1:] in ([], ["task"])):
@@ -1600,10 +1620,27 @@ def _replay_conversation(messages: list[dict]) -> None:
         earlier = len(asked) - REPLAY_REQUESTS
         core.term.console.print(f"  [dim]{earlier} earlier request{'' if earlier == 1 else 's'} in this conversation "
                       f"{'is' if earlier == 1 else 'are'} not shown. Eustace still has {'it' if earlier == 1 else 'them'}.[/dim]")
+    cards = getattr(ui.view.SCREEN, "cards", False)   # the window closes each request the way it was closed when held
+    steps, record = 0, None
+
+    def close() -> None:
+        """The line a request's steps fold under and the card of the files it saved, as when it was held."""
+        if steps:
+            core.term.console.print(f"  [dim]{agent.loop.SUMMARY_MARK} {steps} action{'' if steps == 1 else 's'}[/dim]")
+        if record:
+            security.checkpoints._saved_card(record)
+
+    if cards:
+        security.checkpoints._LAST_RESULT.clear()   # /open and /show mean this conversation's newest files
     for m in messages[first:]:
         role, text = m.get("role"), _message_text(m)
         if role == "user":
             typed = agent.sessions._typed_request(m)
+            mark = m.get(agent.cost.MARK) if isinstance(m.get(agent.cost.MARK), dict) else {}
+            if typed and cards and not mark.get("steer"):
+                close()
+                key = mark.get("turn") if isinstance(mark.get("turn"), str) else ""
+                steps, record = 0, os.path.join(security.checkpoints._checkpoints_base(), *key.split("/")) if _TURN_KEY.fullmatch(key) else None
             if typed:
                 _show_user_message(typed)
             elif text.startswith(agent.sessions.COMPACTED_MARK):
@@ -1621,10 +1658,13 @@ def _replay_conversation(messages: list[dict]) -> None:
                 if name in agent.calls.SELF_DESCRIBING_TOOLS:
                     continue
                 args = args if isinstance(args, dict) else {}
+                steps += 1
                 if ui.view.SCREEN is None:
                     core.term.console.print(f"  [yellow]●[/yellow] {agent.calls._summarize_args(name, args)}")
                 else:
                     ui.view._detail(f"  [yellow]●[/yellow] {agent.calls._summarize_args(name, args, plain=True)}")
+    if cards:
+        close()
 
 
 def _open_conversation(state: dict, messages: list[dict]) -> None:
@@ -1821,7 +1861,7 @@ def _cmd_animation(state: dict, arg: str) -> None:
     word = arg.strip().lower()
     if word in ("off", "on"):
         core.config._update_config(startup_animation=word == "on")
-        core.term.console.print("  [dim]The cat washes a paw at the first start of each day, and the name types out at later ones.[/dim]" if word == "on" else
+        core.term.console.print("  [dim]The cat washes a paw each time Eustace starts.[/dim]" if word == "on" else
                       "  [dim]Eustace now opens without the animation. /animation on brings it back.[/dim]")
     elif word:
         core.term.console.print("[dim yellow]Usage: /animation, /animation off, or /animation on[/dim yellow]")
@@ -1926,7 +1966,8 @@ def _rewind(state: dict, points: list[dict]) -> None:
     core.term.console.print(f"  [dim cyan]✓ Took back {'your last request' if n == 1 else f'your last {n} requests'}: Eustace no "
                   f"longer remembers {'it' if n == 1 else 'them'}. "
                   + ("What you typed is back in the box to change or send again. " if _can_pick() else "")
-                  + "The conversation as it was is saved: /resume lists it.[/dim cyan]")
+                  + ("The conversation as it was is under Earlier conversations." if getattr(ui.view.SCREEN, "cards", False)
+                     else "The conversation as it was is saved: /resume lists it.") + "[/dim cyan]")
 
 
 def _cmd_undo(state: dict, arg: str) -> None:
@@ -1939,6 +1980,12 @@ def _cmd_undo(state: dict, arg: str) -> None:
     a = arg.strip()
     listed = a.lower() == "list"
     a = "" if listed else a
+    if a.lower().startswith("card "):
+        # the Undo button of a Saved card: that card's own request, straight to the one confirmation (the files
+        # it puts back). A request the conversation no longer has gets the list instead.
+        folder = os.path.normcase(os.path.join(security.checkpoints._checkpoints_base(), *a[5:].strip().split("/"))) if _TURN_KEY.fullmatch(a[5:].strip()) else ""
+        at = next((n for n, p in enumerate(_undo_points(state.get("messages") or [])[:9], 1) if p["turn_dir"] and os.path.normcase(p["turn_dir"]) == folder), 0)
+        a, listed = (str(at), False) if at else ("", True)
     if a and not a.isdigit():
         core.term.console.print("[dim yellow]Usage: /undo \\[number], or /undo list[/dim yellow]")
         return
