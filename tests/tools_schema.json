@@ -943,7 +943,7 @@
     "type": "function",
     "function": {
       "name": "emails_to_pdf",
-      "description": "Turn saved Outlook emails (.msg files) into PDFs: one PDF per email, named by the date sent and the subject, with From, Sent, To, Cc, Subject and the attachment names at the top. The user gets .msg files by dragging emails from Outlook into a folder; tell them that when the folder has none. Existing files are never replaced and the .msg files are left where they are. Needs Word. The result lists the files made, never the emails' text.",
+      "description": "Turn saved Outlook emails (.msg files) into PDFs: one PDF per email, named by the date sent and the subject, with From, Sent, To, Cc, Subject and the attachment names at the top. A .msg file is made by `save_email` (one email from `list_inbox`), or by the user dragging emails from Outlook into a folder; say so when the folder has none. Existing files are never replaced and the .msg files are left where they are. Needs Word. The result lists the files made, never the emails' text.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -980,6 +980,29 @@
           }
         },
         "required": []
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "save_email",
+      "description": "Save one Outlook email into a folder as a .msg file, the file dragging it there would make. `read_file` on that file then gives the email's sender, recipients, text and attachment names, which Outlook itself does not give. Use it when the user asks to read, summarize or file an email found with `list_inbox`. Nothing in Outlook is changed and nothing is sent.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "entry_id": {
+            "type": "string",
+            "description": "The exact EntryID string of the email from `list_inbox`."
+          },
+          "folder": {
+            "type": "string",
+            "description": "The folder to save it in (default: the working folder)."
+          }
+        },
+        "required": [
+          "entry_id"
+        ]
       }
     }
   },
@@ -1273,7 +1296,7 @@
     "type": "function",
     "function": {
       "name": "load_tools",
-      "description": "Load a group of tools that is not in your tool list yet. You can call them from your next reply on. Groups: documents (create or change Word, Excel and PowerPoint files: write_docx, fill_docx_template, update_excel, write_pptx, edit_pptx); outlook (the inbox, the calendar, draft emails, emails to PDF: list_inbox, open_email, create_draft_email, emails_to_pdf, print_email_to_pdf, list_calendars, get_calendar); outlook_rules (Outlook mail rules and color categories: manage_outlook_rules, manage_outlook_categories); projects (a project's record and tracker spreadsheets: project_status, update_project, insert_tracker_row, update_tracker_row); scratchpad (notes the user reads beside the conversation during long work); charts (draw a bar, share, line or scatter chart for the user when numbers read better as a picture: chart). Load only what the request needs.",
+      "description": "Load a group of tools that is not in your tool list yet. You can call them from your next reply on. Groups: documents (create or change Word, Excel and PowerPoint files: write_docx, fill_docx_template, update_excel, write_pptx, edit_pptx); outlook (the inbox, the calendar, draft emails, emails to PDF: list_inbox, open_email, save_email, create_draft_email, emails_to_pdf, print_email_to_pdf, list_calendars, get_calendar); outlook_rules (Outlook mail rules and color categories: manage_outlook_rules, manage_outlook_categories); projects (a project's record and tracker spreadsheets: project_status, update_project, insert_tracker_row, update_tracker_row); scratchpad (notes the user reads beside the conversation during long work); charts (draw a bar, share, line or scatter chart for the user when numbers read better as a picture: chart). Load only what the request needs.",
       "parameters": {
         "type": "object",
         "properties": {

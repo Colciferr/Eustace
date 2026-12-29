@@ -143,9 +143,10 @@ def list_inbox(
         header = (
             f"Outlook {where} ({len(rows)} shown, scanned {scanned} recent items):\n"
             "Note: DoW Outlook STIG blocks programmatic reading of email bodies/senders via COM. "
-            "To read an email's body, ask the user to drag the email from Outlook into the working folder and call "
-            "`read_file` on the .msg file it becomes (this also gives the sender and recipients). Or call "
-            "`open_email(entry_id)` so the user can Ctrl+A/Ctrl+C it and then call `read_clipboard()`.\n\n"
+            "To read an email's body, call `save_email(entry_id)` and then `read_file` on the .msg file it makes "
+            "(this also gives the sender and recipients). If that fails, the user can drag the email from Outlook "
+            "into the working folder, or call `open_email(entry_id)` so the user can Ctrl+A/Ctrl+C it and then call "
+            "`read_clipboard()`.\n\n"
         )
         return header + "\n".join(rows)
     except Exception as e:
@@ -530,7 +531,7 @@ def open_email(entry_id: str, open_reply_window: bool = False) -> str:
             core.term.console.print(f"[bold green]✓ Displayed email in Outlook: {escape(subj)}[/bold green]")
             return (
                 f"Success: Displayed '{subj}' on the user's screen in Outlook. "
-                "(Tip: If you need to read its body, ask the user to press Ctrl+A, Ctrl+C in the window and then call `read_clipboard`.)"
+                "(Tip: If you need to read its body, call `save_email` with this EntryID and then `read_file` on the .msg file it makes.)"
             )
     except Exception as e:
         return f"Error opening Outlook email '{entry_id}': {e}"

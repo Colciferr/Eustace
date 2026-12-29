@@ -729,8 +729,8 @@ def _build_pdf(word, plan: dict, pdf_path: str) -> int:
 )
 def emails_to_pdf(source: str, output_folder: str = "", save_attachments: bool = False) -> str:
     """Turn saved Outlook emails (.msg files) into PDFs: one PDF per email, named by the date sent and the subject,
-    with From, Sent, To, Cc, Subject and the attachment names at the top. The user gets .msg files by dragging emails
-    from Outlook into a folder; tell them that when the folder has none. Existing files are never replaced and the
+    with From, Sent, To, Cc, Subject and the attachment names at the top. A .msg file is made by `save_email` (one email from
+    `list_inbox`), or by the user dragging emails from Outlook into a folder; say so when the folder has none. Existing files are never replaced and the
     .msg files are left where they are. Needs Word. The result lists the files made, never the emails' text."""
     try:
         toolset.files._need("olefile", PDF_FEATURE)
@@ -750,8 +750,8 @@ def emails_to_pdf(source: str, output_folder: str = "", save_attachments: bool =
         else:
             return "Error: emails_to_pdf reads .msg files (emails dragged out of Outlook), or a folder of them."
         if not names:
-            return (f"No .msg files in '{src}'. Ask the user to drag the emails from Outlook's message list into that "
-                    "folder (each becomes a .msg file), then call this again.")
+            return (f"No .msg files in '{src}'. Save the emails there with `save_email` (one call for each email of `list_inbox`), "
+                    "or ask the user to drag them from Outlook's message list into that folder, then call this again.")
         extra = ""
         if len(names) > MAX_EMAILS_PER_CALL:
             extra = (f"\nOnly the first {MAX_EMAILS_PER_CALL} of {len(names)} emails were taken. Call again for the rest "
@@ -872,8 +872,8 @@ PDF_PRINTER_HELP = (
     "default only when Outlook starts. One-time setup for the user: 1) Settings > Bluetooth & devices > Printers & "
     f"scanners: turn off 'Let Windows manage my default printer', open '{PDF_PRINTER}' and choose 'Set as default'. "
     "2) Close Outlook completely and open it again. After that, every program prints to PDF unless another printer is "
-    "picked in its Print window. Without that setup, use emails_to_pdf: the user drags the emails from Outlook into a "
-    "folder and Eustace converts them.")
+    "picked in its Print window. Without that setup, use save_email and then emails_to_pdf: Eustace saves "
+    "the email into a folder as a file and converts it.")
 
 
 def _default_printer() -> str:
@@ -1201,3 +1201,37 @@ def save_email_file(entry_id: str, folder: str, unattended: bool = False, made: 
         return "", str(e).strip() or type(e).__name__
     finally:
         shutil.rmtree(work, ignore_errors=True)
+
+
+@toolset.registry.tool(
+    "Saving Outlook email",
+    entry_id="The exact EntryID string of the email from `list_inbox`.",
+    folder="The folder to save it in (default: the working folder).",
+)
+def save_email(entry_id: str, folder: str = "") -> str:
+    """Save one Outlook email into a folder as a .msg file, the file dragging it there would make. `read_file`
+    on that file then gives the email's sender, recipients, text and attachment names, which Outlook itself does
+    not give. Use it when the user asks to read, summarize or file an email found with `list_inbox`. Nothing in
+    Outlook is changed and nothing is sent."""
+    try:
+        entry_id = str(entry_id or "").strip()
+        if not re.fullmatch(r"[0-9A-Fa-f]{16,}", entry_id):
+            return "Error: save_email needs the EntryID of an email, as `list_inbox` gives it."
+        where, err = security.paths._guard_write(str(folder or "").strip() or ".")
+        if err:
+            return err
+        if not os.path.isdir(where):
+            return f"Error: '{folder}' is not a folder."
+        _, ns = toolset.outlook._get_outlook_ns()
+        subj = str(toolset.outlook._safe_prop(ns.GetItemFromID(entry_id), "Subject", "(Email)"))
+        shown = security.paths._visible_controls(subj)
+        if not security.permissions._permission("outlook", f"Save Outlook email as a file: {shown}", f"[cyan]Into {escape(where)}[/cyan]\n[dim]A copy of the email as a .msg file. Nothing in Outlook is changed.[/dim]"):
+            return "Operation aborted: User did NOT approve saving the Outlook email."
+        saved, why = save_email_file(entry_id, where)
+        if not saved:
+            return (f"Error saving the email: {why.rstrip('.')}. The other way: the user drags the email from Outlook's message list into "
+                    f"'{where}' in File Explorer, and it arrives as the same .msg file.")
+        core.term.console.print(f"[bold green]✓ Saved the email: {escape(os.path.basename(saved))}[/bold green]")
+        return f"Success: saved the email as '{saved}'. Call `read_file` on it to read who sent it and what it says."
+    except Exception as e:
+        return f"Error saving the email: {toolset.outlook._plain(e)}"

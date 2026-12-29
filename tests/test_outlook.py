@@ -1,11 +1,12 @@
 """Outlook reads and drafts: what a calendar line says, which appointments belong to a day, how drafts are
 ordered and kept, and what Eustace says when Outlook cannot be reached."""
+import os
 import unittest
 from datetime import datetime
 from unittest import mock
 
 from _harness import RecordingApproval, sandbox
-from eustace import agent, toolset
+from eustace import agent, security, toolset
 
 
 class Event:
@@ -191,6 +192,60 @@ class DraftTests(unittest.TestCase):
         result, asked = self._draft(Draft(), to="")
         self.assertNotIn("To", asked.replace("Status", ""))
         self.assertNotIn("To line", result)
+
+
+class SaveEmailToolTests(unittest.TestCase):
+    """save_email: the model's way to get an email as a file, behind a yes."""
+    ID = "00" + "AB" * 20
+
+    def _run(self, approval, saved=None, why="", folder=""):
+        calls = []
+
+        def save(entry_id, where):
+            calls.append((entry_id, where))
+            return (saved or "", why)
+        item = type("Item", (), {"Subject": "Quote PRC-2026-0417 \x1b[2J"})()
+        ns = type("NS", (), {"GetItemFromID": lambda self, entry_id: item})()
+        with mock.patch.object(toolset.outlook, "_get_outlook_ns", lambda: (None, ns)), mock.patch.object(toolset.emailpdf, "save_email_file", save):
+            return toolset.emailpdf.save_email(f" {self.ID} ", folder), calls
+
+    def test_it_asks_with_the_subject_and_the_folder_then_saves(self):
+        approval = RecordingApproval(default=True)
+        with sandbox(approval=approval) as (ws, _):
+            result, calls = self._run(approval, saved="Quote.msg")
+            self.assertEqual(calls, [(self.ID, calls[0][1])])
+            self.assertTrue(os.path.samefile(calls[0][1], ws))
+        title, detail, _ = approval.calls[0]
+        self.assertIn("Save Outlook email as a file: Quote PRC-2026-0417", title)
+        self.assertNotIn("\x1b", title)
+        self.assertIn("Nothing in Outlook is changed", detail)
+        self.assertIn("Success: saved the email as 'Quote.msg'. Call `read_file`", result)
+
+    def test_a_no_saves_nothing(self):
+        approval = RecordingApproval(default=False)
+        with sandbox(approval=approval):
+            result, calls = self._run(approval, saved="Quote.msg")
+        self.assertEqual((calls, result), ([], "Operation aborted: User did NOT approve saving the Outlook email."))
+
+    def test_a_failed_save_names_the_other_way(self):
+        approval = RecordingApproval(default=True)
+        with sandbox(approval=approval):
+            result, _ = self._run(approval, why="Outlook has no window open.")
+        self.assertIn("Error saving the email: Outlook has no window open. The other way: the user drags the email", result)
+
+    def test_bad_input_is_refused_before_anything_is_asked(self):
+        approval = RecordingApproval(default=True)
+        with sandbox(approval=approval) as (ws, _):
+            self.assertIn("needs the EntryID", toolset.emailpdf.save_email("the one about the quote"))
+            self.assertIn("is not a folder", self._run(approval, folder="nowhere")[0])
+            self.assertTrue(self._run(approval, folder=os.path.join("..", "..", "elsewhere"))[0].startswith(("Error", "Security", "Operation aborted")))
+        self.assertEqual(approval.calls, [])
+
+    def test_the_model_is_offered_it_with_the_outlook_tools_and_told_of_it(self):
+        self.assertIn("save_email", agent.groups.TOOL_GROUPS["outlook"]["tools"])
+        self.assertIn("save_email", agent.groups.load_tools.__doc__)
+        self.assertEqual(security.permissions.UNTRUSTED_TOOLS["save_email"], "email subject lines")
+        self.assertIn("Save the email as a .msg file (the outlook tools have one for that)", toolset.plan.PLAN_GUIDANCE)
 
 
 class ClipboardTests(unittest.TestCase):

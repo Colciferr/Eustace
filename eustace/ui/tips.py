@@ -31,8 +31,8 @@ class Feature(typing.NamedTuple):
 
 _MAIL_WORDS = r"e-?mails?|inbox|outlook|msg"
 FEATURES = (
-    Feature("read_email", "Email and calendar", "read an email you drag in from Outlook",
-            "Summarize the email I just dragged in", _MAIL_WORDS, ("read_file:.msg", "emails_to_pdf")),
+    Feature("read_email", "Email and calendar", "read an email saved from Outlook",
+            "Summarize the newest email about the quote", _MAIL_WORDS, ("read_file:.msg", "emails_to_pdf", "save_email")),
     Feature("email_pdf", "Email and calendar", "save emails as PDFs",
             "Turn the emails in this folder into PDFs", _MAIL_WORDS, ("emails_to_pdf", "print_email_to_pdf")),
     Feature("draft_email", "Email and calendar", "draft an email for you to send from Outlook",

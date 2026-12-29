@@ -279,7 +279,7 @@ def shell_deny_match(command: str) -> str | None:
 # that asks again.
 UNTRUSTED_TOOLS = {"web_search": "a web search result", "read_clipboard": "text from the clipboard",
                    "list_inbox": "email subject lines", "get_calendar": "calendar entries from other people",
-                   "emails_to_pdf": "email subject lines"}   # its PDFs are named after the subjects
+                   "emails_to_pdf": "email subject lines", "save_email": "email subject lines"}   # their files are named after the subjects
 _UNTRUSTED: dict = {"sources": []}   # what this conversation contains, in the order it arrived
 _NOT_READ = ("Error", "Security", "Operation aborted", "(Clipboard is empty", "Nothing was")
 # read_file and read_clipboard hand back the text itself, so its first word is the author's: a file or a copied
