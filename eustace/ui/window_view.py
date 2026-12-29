@@ -281,35 +281,16 @@ def settings_data() -> dict:
 
 
 # ---- the cat's animation when Eustace starts ---------------------------------------------------------
-# It is short (ui.logo.SECONDS), a click or a key ends it, and it is the whole of it only at the first start of a
-# day: later starts that day only type the name out. config.json "startup_animation": false (/animation off)
-# stops both, and so does Windows when its own animations are off (the page asks for prefers-reduced-motion).
-HELLO_MARK = "hello-day"        # in the settings folder: the day of the last start that showed the cat
-
-
+# It is short (ui.logo.SECONDS), a click or a key ends it, and every start plays it. config.json
+# "startup_animation": false (/animation off) stops it, and so does Windows when its own animations are off (the
+# page asks for prefers-reduced-motion).
 def _animation_wanted() -> bool:
     return core.config._read_config().get("startup_animation", True) is not False
 
 
 def startup_animation() -> str:
-    """What the window plays as it opens: "full" for the cat and then the name, "name" for the name alone, ""
-    for nothing. Asking counts as a start: the first "full" of a day writes that day down."""
-    if not _animation_wanted():
-        return ""
-    path, today = os.path.join(core.env.EUSTACE_HOME, HELLO_MARK), time.strftime("%Y-%m-%d")
-    try:
-        with open(path, encoding="utf-8") as f:
-            if f.read(20).strip() == today:
-                return "name"
-    except (OSError, ValueError):
-        pass
-    try:
-        os.makedirs(core.env.EUSTACE_HOME, exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(today)
-    except OSError:
-        pass
-    return "full"
+    """What the window plays as it opens: "full" for the cat and then the name, "" for nothing."""
+    return "full" if _animation_wanted() else ""
 
 
 def _bow_frames() -> list:
@@ -1338,6 +1319,8 @@ class _WindowView(ui.view.View):
         if mode != "input":
             self._then.clear()   # the command had a question to ask: the ones after it are left for the person to ask for again
         with self._lock:
+            if mode == "input" and self.queued:   # sent after read_input looked at the queue: with no one to take
+                return self._next_queued()        # it later, it would wait there while Eustace waits for a message
             self._answered.clear()
             self._result, self._abort = None, False
             self._asked += 1
@@ -1374,12 +1357,16 @@ class _WindowView(ui.view.View):
                 return text
             if self.queued and not self.closed:
                 self._end_hush(replay=False)
-                self._turn_from = self._count
-                text = self.queued.popleft()
-                self.started = self.started or not text.lstrip().startswith("/")
-                self.hub.set(queued=list(self.queued))
-                return text
+                return self._next_queued()
         return self._ask("input", prefill=prefill)
+
+    def _next_queued(self) -> str:
+        """The oldest message that waited its turn, as the next one read. Called with the view's lock held."""
+        self._turn_from = self._count
+        text = self.queued.popleft()
+        self.started = self.started or not text.lstrip().startswith("/")
+        self.hub.set(queued=list(self.queued))
+        return text
 
     def ask_menu(self, question: str, options: list[tuple[str, str]], allow_view: bool = False,
                  index: int | None = None, notes: dict[str, str] | None = None) -> str | None:
@@ -2240,10 +2227,9 @@ function working(on) {
   if (!on && bowTimer) { clearInterval(bowTimer); bowTimer = bowAt = 0; drawBow(); }
 }
 function redraw() { if (!greeting) drawMark(); drawBow(); }   // the page's zoom or its colors changed
-// A start's animation. "full": the cat washes a paw and winks in the middle of the window, shrinks into the head
-// on its way to the corner, and the name types out beside it. "name": only the name types out. Each step draws
-// the whole of its frame, so a frame the PC was too busy for is passed over. A click or a key ends it at once.
-function hello(kind) {
+// A start's animation: the cat washes a paw and winks in the middle of the window, shrinks into the head on its
+// way to the corner, and the name types out beside it. Each step draws the whole of its frame, so a frame the PC was too busy for is passed over. A click or a key ends it at once.
+function hello() {
   if (greeting) return;
   const over = $("hello"), c = over.firstElementChild, steps = [];
   const show = (rows, px, a, fly) => {   // a: how far the picture is from the window's middle (0) to the corner (1)
@@ -2252,10 +2238,8 @@ function hello(kind) {
     c.style.left = x + (to.left - x) * a + "px"; c.style.top = y + (to.top - y) * a + "px";
   };
   const corner = letters => { if (over.className) uncovered = performance.now(); over.className = ""; drawMark(letters); };
-  if (kind === "full") {
-    for (const [pose, frames] of LOGO.cat) for (let i = 0; i < frames; i++) steps.push(() => show(LOGO.poses[pose], whole(4), 0));
-    LOGO.shrink.slice(0, -1).forEach(([size, times], i) => steps.push(() => show(size === 64 ? LOGO.poses.sit : LOGO.icons[size], whole(times), (i + 1) / LOGO.shrink.length, true)));
-  }
+  for (const [pose, frames] of LOGO.cat) for (let i = 0; i < frames; i++) steps.push(() => show(LOGO.poses[pose], whole(4), 0));
+  LOGO.shrink.slice(0, -1).forEach(([size, times], i) => steps.push(() => show(size === 64 ? LOGO.poses.sit : LOGO.icons[size], whole(times), (i + 1) / LOGO.shrink.length, true)));
   for (const letters of [0].concat(LOGO.typed)) steps.push(() => corner(letters));
   const end = e => {
     // while the cat covers the page, the key or the click that ends it does nothing else: a question may be waiting unseen
@@ -2519,7 +2503,7 @@ function apply(event) {
     drawItem(event.item);
   } else if (event.t === "clear") { S.items = []; S.preview = ""; drawAll(); }
   else if (event.t === "drop") { S.items = S.items.filter(i => i.kind !== event.kind); for (const n of document.querySelectorAll(".item." + event.kind)) n.remove(); }
-  else if (event.t === "hello") hello("full");   // /animation: asked for, so it plays whatever Windows says of animations
+  else if (event.t === "hello") hello();   // /animation: asked for, so it plays whatever Windows says of animations
   else if (event.t === "did") { toast(event.said); if (screen !== "talk") loadHome(); }
   else if (event.t === "box") { const box = $("box"); box.value = event.text + (box.value ? "\n" + box.value : ""); grow(); box.focus(); }
   else if (event.t === "set") {
@@ -2673,7 +2657,7 @@ $("details").addEventListener("click", () => { $("details").setAttribute("aria-p
 // The colors follow Windows: light or dark, as its own setting says, with no switch of Eustace's to keep in step.
 matchMedia("(prefers-color-scheme: light)").addEventListener("change", redraw);
 redraw();
-{ const kind = document.documentElement.dataset.hello; if ((kind === "full" || kind === "name") && !still.matches) hello(kind); }
+if (document.documentElement.dataset.hello === "full" && !still.matches) hello();
 
 // ---- home: today, the projects, one project. Everything from a record is put in as text, never as HTML ----
 let homeAt = null;   // null: the lists; a number: that project's page
@@ -2841,7 +2825,7 @@ function drawSettings(d) {
     setRow("Projects folder", d.folders.length ? d.folders.join(", ") : "Not chosen yet", stayButton(d.folders.length ? "Add a folder" : "Choose folder", "/project folder choose")),
     setRow("Tips", "One line under a reply when a feature fits what you asked", switchOf(d.tips, "/tips", "Tips")),
     setRow("Update notice", "Says when a new release is available", switchOf(d.update_check, "/update", "Update notice")),
-    setRow("Startup animation", "The cat, at the first start of each day", switchOf(d.animation, "/animation", "Startup animation")),
+    setRow("Startup animation", "The cat, each time Eustace starts", switchOf(d.animation, "/animation", "Startup animation")),
     d.update ? setRow("Eustace " + d.update + " is available", "Updating closes Eustace and installs it", stayButton("Update", "/update")) : setRow("Updates", "", stayButton("Check for updates", "/update"))]));
   root.appendChild(col);
   root.appendChild(el("div", "sub", "Eustace " + d.version));

@@ -1733,7 +1733,7 @@ def _cmd_animation(state: dict, arg: str) -> None:
     word = arg.strip().lower()
     if word in ("off", "on"):
         core.config._update_config(startup_animation=word == "on")
-        core.term.console.print("  [dim]The cat washes a paw at the first start of each day, and the name types out at later ones.[/dim]" if word == "on" else
+        core.term.console.print("  [dim]The cat washes a paw each time Eustace starts.[/dim]" if word == "on" else
                       "  [dim]Eustace now opens without the animation. /animation on brings it back.[/dim]")
     elif word:
         core.term.console.print("[dim yellow]Usage: /animation, /animation off, or /animation on[/dim yellow]")
