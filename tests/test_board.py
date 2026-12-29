@@ -403,6 +403,23 @@ project: {name}
 """
 
 
+class OldNameTests(BoardCase):
+    """A record still called _project.md is a project like any other; Home offers the rename until the user says no."""
+
+    def test_home_reads_it_and_offers_the_rename_once(self):
+        from eustace.ui import window_view as wv
+        make_project(self.kept, "Old One", "_project.md", text=BUSY)
+        os.makedirs(os.path.join(self.kept, "_SLIDES"))
+        put(os.path.join(self.kept, "_SLIDES", "Deck Tracker.xlsx"), "")      # a shared folder, with a workbook that looks like a tracker
+        put(os.path.join(self.kept, "AGENT.md"), "notes")
+        put(os.path.join(self.kept, "Master Tracker.xlsx"), "")
+        home = wv.home_data()
+        self.assertEqual([(r["name"], r["set_up"], r["old_name"]) for r in home["board"]["rows"]], [("Old One", True, True)])
+        self.assertEqual(home["old_names"], 1)
+        core.config._update_config(**{ui.commands.OLD_NAMES_KEY: "keep"})
+        self.assertEqual(wv.home_data()["old_names"], 0)
+
+
 class CoveredTests(BoardCase):
     """An action and the schedule step for the same work, named in different words, are one thing to do."""
 
