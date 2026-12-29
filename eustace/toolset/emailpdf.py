@@ -1213,7 +1213,9 @@ def save_email(entry_id: str, folder: str = "") -> str:
     """Save one Outlook email as a .msg file, the file dragging it into a folder would make. This is the way to
     read an email: `read_file` on that file gives its sender, recipients, text and attachment names, which Outlook
     itself does not give. In a project the file goes to the project's email folder and stays there as the
-    project's record of the email; an email the project already holds is not saved twice. Use it whenever the
+    project's record of the email; an email the project already holds is not saved twice. The user is asked first, except when the email plainly
+    belongs to the project it goes to (its subject names the project or one of its reference numbers, or its
+    conversation is already filed there). Use it whenever the
     user asks to read, summarize, answer or file an email found with `list_inbox`. Nothing in Outlook is changed
     and nothing is sent."""
     try:
@@ -1226,7 +1228,7 @@ def save_email(entry_id: str, folder: str = "") -> str:
             return err
         if not os.path.isdir(where):
             return f"Error: '{folder}' is not a folder."
-        held, make = [], ""
+        held, make, home = [], "", None      # home: the project whose email folder the email goes to
         if not str(folder or "").strip():      # in a project, the email is the project's record: it goes where the project keeps its email
             home = agent.projects.project_of(where)
             project = next((p for p in agent.projects.find_projects()[0] if home and agent.projects._same(p["folder"], home)), None)
@@ -1234,11 +1236,19 @@ def save_email(entry_id: str, folder: str = "") -> str:
                 held = agent.filing.known([project])[0]["mail"]
                 place, err = security.paths._guard_write(agent.filing.email_folder(project["folder"], [h[3] for h in held]))
                 if not err and (os.path.isdir(place) or not os.path.lexists(place)):
-                    where, make = place, "" if os.path.isdir(place) else place
+                    where, make, home = place, "" if os.path.isdir(place) else place, project
         _, ns = toolset.outlook._get_outlook_ns()
         subj = str(toolset.outlook._safe_prop(ns.GetItemFromID(entry_id), "Subject", "(Email)"))
         shown = security.paths._visible_controls(subj)
-        if not security.permissions._permission("outlook", f"Save Outlook email as a file: {shown}", f"[cyan]Into {escape(where)}[/cyan]\n[dim]A copy of the email as a .msg file. Nothing in Outlook is changed.[/dim]"):
+        plain = False      # whether the email plainly belongs to the project it goes to, the way the mail room files with nobody asked
+        if home:
+            try:
+                facts, went = agent.projects._facts(home["folder"]), agent.filing.room()["settled"].get(agent.filing.topic(subj))
+                plain = (isinstance(facts, dict) and agent.filing.sure(subj, agent.filing.keys_of(home["name"], facts["tables"]))) \
+                    or home["folder"] in ([went] if isinstance(went, str) else went or [])
+            except Exception:
+                plain = False
+        if not plain and not security.permissions._permission("outlook", f"Save Outlook email as a file: {shown}", f"[cyan]Into {escape(where)}[/cyan]\n[dim]A copy of the email as a .msg file. Nothing in Outlook is changed.[/dim]"):
             return "Operation aborted: User did NOT approve saving the Outlook email."
         if make:
             os.makedirs(make, exist_ok=True)
@@ -1252,7 +1262,7 @@ def save_email(entry_id: str, folder: str = "") -> str:
         if not saved:
             return (f"Error saving the email: {why.rstrip('.')}. The other way: the user drags the email from Outlook's message list into "
                     f"'{where}' in File Explorer, and it arrives as the same .msg file.")
-        core.term.console.print(f"[bold green]✓ Saved the email: {escape(os.path.basename(saved))}[/bold green]")
+        core.term.console.print(f"[bold green]✓ Saved the email{' in ' + escape(home['name']) if home else ''}: {escape(os.path.basename(saved))}[/bold green]")
         return f"Success: saved the email as '{saved}'. Call `read_file` on it to read who sent it and what it says."
     except Exception as e:
         return f"Error saving the email: {toolset.outlook._plain(e)}"

@@ -534,7 +534,7 @@ class SaveEmailInAProjectTests(MailCommandTests):
     ID = "00" + "CD" * 10
 
     def tool(self, folder="", yes=True):
-        item = type("Item", (), {"Subject": "Quote PRC-2026-0417 revised"})()
+        item = type("Item", (), {"Subject": self.SUBJECT})()
         ns = type("NS", (), {"GetItemFromID": lambda self, entry_id: item})()
         asked = []
 
@@ -543,6 +543,36 @@ class SaveEmailInAProjectTests(MailCommandTests):
             return yes
         with mock.patch.object(toolset.outlook, "_get_outlook_ns", lambda: (None, ns)), mock.patch.object(security.permissions, "_permission", permission):
             return toolset.emailpdf.save_email(self.ID, folder), asked
+
+    SUBJECT = "Greer about Thursday"      # says too little to be the project's for certain
+
+    def test_an_email_that_is_plainly_the_projects_is_saved_there_with_nobody_asked(self):
+        os.chdir(self.cabling)
+        self.SUBJECT = "Quote PRC-2026-0417 revised"
+        result, asked = self.tool(yes=False)
+        self.assertEqual((asked, len(self.where)), ([], 1))
+        self.assertIn("Success: saved the email", result)
+
+    def test_a_conversation_already_filed_in_the_project_is_not_asked_about_either(self):
+        os.chdir(self.cabling)
+        kept = agent.filing.room()
+        kept["settled"][agent.filing.topic(self.SUBJECT)] = next(p["folder"] for p in agent.projects.find_projects()[0] if p["name"] == "Cabling Upgrade")
+        agent.filing._keep_room(kept)
+        self.SUBJECT = "RE: " + self.SUBJECT      # a reply in that conversation
+        self.assertEqual(self.tool(yes=False)[1], [])
+
+    def test_it_asks_when_the_email_names_another_project_or_a_folder_is_named_or_there_is_no_project(self):
+        os.chdir(self.wireless)
+        self.SUBJECT = "Quote PRC-2026-0417 revised"      # the cabling project's quote, saved from inside the wireless project
+        self.assertEqual(len(self.tool(yes=False)[1]), 1)
+        os.chdir(self.cabling)
+        os.makedirs("Drawings")
+        self.assertEqual(len(self.tool(folder="Drawings", yes=False)[1]), 1)
+        elsewhere = os.path.join(self.kept, "..", "loose2")
+        os.makedirs(elsewhere)
+        os.chdir(elsewhere)
+        self.assertEqual(len(self.tool(yes=False)[1]), 1)
+        self.assertEqual(self.where, [])
 
     def test_in_a_project_it_goes_to_the_email_folder_which_is_made_only_after_a_yes(self):
         os.chdir(self.cabling)
