@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import winreg
 
 import eustace.install.uninstall  # noqa: F401  (the module before this one: see eustace/__init__.py)
@@ -255,6 +256,34 @@ def _exe_candidates() -> list[str]:
     return found
 
 
+_STARTS_EUSTACE_RE = re.compile(r"""["'](.+?)["'] -P -m eustace""")
+
+
+def _another_installs(text: str) -> bool:
+    """Whether these lines (eustace.cmd, fix.cmd, the function in a profile) start another copy of Eustace that
+    is still on this PC: they name a Python that is there and is not this one. Two copies can share one settings
+    folder (an older one from pip beside a new one), and what belongs to the other copy is not this one's to
+    take away. Lines that name this Python, or one that is gone, are this copy's to remove."""
+    return any(_another_python(found.group(1).replace("%%", "%").replace("''", "'"))
+               for found in _STARTS_EUSTACE_RE.finditer(text))
+
+
+def _another_python(python) -> bool:
+    """Whether this is the Python of another copy of Eustace that is still on this PC: a file that is there, in
+    another folder than this Python's. The folder is compared, not the file: the installer's removal runs under
+    pythonw.exe, and what python.exe beside it starts is this same copy."""
+    return (isinstance(python, str) and os.path.isfile(python)
+            and not install.font._same_path(os.path.dirname(python), os.path.dirname(sys.executable)))
+
+
+def _file_is_another_installs(path: str) -> bool:
+    try:
+        with open(path, "rb") as f:
+            return _another_installs(_decode_console(f.read()))
+    except OSError:
+        return False
+
+
 def _shim_dir() -> str:
     return os.path.join(install.update._UPDATE_HOME, "bin")
 
@@ -315,6 +344,8 @@ def _remove_shim(later: list | None = None) -> bool:
     goes back to a .cmd file after each line of it, and complains when the file it is running has gone."""
     was = False
     shim = os.path.join(_shim_dir(), "eustace.cmd")
+    if _file_is_another_installs(shim):
+        return False   # another copy's way in, with its folder on the PATH: left as it is
     try:
         if later is not None and os.path.isfile(shim):
             later.append(shim)
@@ -478,14 +509,28 @@ def _write_start_block(path: str) -> None:
     _save_profile(path, text + _start_block(), encoding)
 
 
-def _remove_start_block(path: str) -> bool:
-    """Takes our lines out of a profile. A profile that then holds nothing is deleted. True if they were there."""
+def _start_blocks(text: str) -> list[str]:
+    """The lines of every block of ours in the text."""
+    lines, inside, out = text.splitlines(keepends=True), False, []
+    for line in lines:
+        if line.lstrip().startswith(_START_BLOCK_BEGIN):
+            inside = True
+        if inside:
+            out.append(line)
+        if line.lstrip().startswith(_START_BLOCK_END):
+            inside = False
+    return out
+
+
+def _remove_start_block(path: str, ours_only: bool = False) -> bool:
+    """Takes our lines out of a profile. A profile that then holds nothing is deleted. True if they were there.
+    ours_only (the uninstall): lines that start another copy of Eustace still on this PC are left."""
     try:
         text, encoding = _read_profile(path)
     except (OSError, UnicodeError):
         return False
     rest = _without_start_block(text)
-    if rest == text:
+    if rest == text or (ours_only and _another_installs("".join(_start_blocks(text)))):
         return False
     if rest.strip():
         _save_profile(path, rest, encoding)
@@ -707,16 +752,37 @@ def _start_went_bad(record: dict) -> bool:
     return False
 
 
+_BACKGROUND_CHECK = {"thread": None}   # the check a start from the icon left running, for a test to wait for
+
+
+def _check_quietly() -> None:
+    """The check with nobody asked and nothing said: what it found is in the start log, where --fix shows it."""
+    try:
+        _fix_start(ask=None)
+    except Exception as e:  # never a reason not to start
+        install.font._LOG.warning("the start command check failed: %s: %s", type(e).__name__, e)
+        _write_start_record({"python": sys.executable, "version": core.base.VERSION, "kind": "none", "profiles": []})
+
+
 def _check_start_command() -> None:
     """At every start of an install, however it was started: makes sure the short command the user types next
-    time does not rest on eustace.exe, and says what it is before the screen is taken over. The whole check runs
-    once per install, and again when the way that was set up has stopped working (_start_went_bad)."""
+    time does not rest on eustace.exe. The whole check runs once per install, again when the way that was set
+    up has stopped working (_start_went_bad), and again after an update when no way could be set up before.
+
+    Someone who started Eustace from its icon (--window) typed nothing and is waiting for a window: for them
+    the check runs in the background, says nothing and waits for nothing. Someone who typed a command is told
+    what was set up before the screen is taken over."""
     if not _on_windows() or not _is_installed():
         return
     record = _read_start_record()
-    if install.font._same_path(record.get("python"), sys.executable):
-        if not _start_went_bad(record):
-            return
+    again = install.font._same_path(record.get("python"), sys.executable)
+    if again and not _start_went_bad(record) and not (record.get("kind") == "none" and record.get("version") != core.base.VERSION):
+        return
+    if "--window" in sys.argv[1:]:
+        _BACKGROUND_CHECK["thread"] = threading.Thread(target=_check_quietly, name="eustace-start-check", daemon=True)
+        _BACKGROUND_CHECK["thread"].start()
+        return
+    if again:
         print('Checking that typing "eustace" still starts Eustace on this PC, and setting it up again if not (it can '
               "take a little while)...")
     else:
@@ -729,10 +795,14 @@ def _check_start_command() -> None:
         return
     if result["works"] and not result["changed"]:
         return  # the short command already works; nothing to tell
-    # when it now works, only what was set up; when it does not, everything that was found
-    print("\n".join(n for n in result["notes"] if not (result["works"] and n.startswith("[..]"))))
-    if result["works"] and "--window" in sys.argv[1:]:
-        return  # started by a shortcut or by the installer's last page: nobody typed anything, and the window is what they wait for
+    if result["works"]:
+        print("\n".join(n for n in result["notes"] if not n.startswith("[..]")))   # only what was set up
+    else:
+        # Eustace is installed and is about to start: this is not a failed install, and must not read as one.
+        # What each PowerShell answered is in the log, for whoever helps; the person needs the way that works.
+        print('[..] The typed word "eustace" could not be set up on this PC. Eustace itself is installed and works.\n'
+              "     Start it from the Eustace icon on your Desktop or in the Start menu.\n"
+              f"     What was tried is in {os.path.join(install.update._UPDATE_HOME, _START_LOG)}")
     try:
         input("\nPress Enter to start Eustace.")
     except EOFError:
@@ -748,13 +818,16 @@ def _remove_start_command(later: list | None = None) -> list[str]:
     candidates.update(profile for _, _, profile in _start_shells() if profile)
     for profile in sorted(candidates):
         try:
-            if _remove_start_block(profile):
+            if _remove_start_block(profile, ours_only=True):
                 removed.append(f'[ok] Removed the "eustace" function from {profile}')
         except OSError as e:
             removed.append(f'[!!] Could not remove the "eustace" function from {profile} ({e}); delete the lines '
                            f"between {_START_BLOCK_BEGIN} and {_START_BLOCK_END} yourself.")
     if _remove_shim(later):
         removed.append(f"[ok] Removed {os.path.join(_shim_dir(), 'eustace.cmd')} and its PATH entry")
+    other = record.get("python")
+    if _another_python(other):
+        return removed   # the record and the command folder are another copy's, which started last
     shutil.rmtree(_shell_shim_dir(), ignore_errors=True)
     try:
         os.remove(os.path.join(install.update._UPDATE_HOME, _START_RECORD))

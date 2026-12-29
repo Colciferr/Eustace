@@ -12,7 +12,6 @@ import re
 import runpy
 import struct
 import tempfile
-import time
 import unittest
 import zlib
 from unittest import mock
@@ -198,31 +197,18 @@ class AnimationTests(unittest.TestCase):
 
 
 class StartTests(unittest.TestCase):
-    def test_the_first_start_of_a_day_plays_all_of_it_and_later_ones_only_the_name(self):
+    def test_every_start_plays_all_of_it_and_keeps_no_note_of_the_day(self):
         with sandbox() as (_, home):
-            self.assertEqual(REAL_ANIMATION(), "full")
-            self.assertEqual(REAL_ANIMATION(), "name")
-            with open(os.path.join(home, wv.HELLO_MARK), encoding="utf-8") as f:
-                self.assertEqual(f.read(), time.strftime("%Y-%m-%d"))
-            with open(os.path.join(home, wv.HELLO_MARK), "w", encoding="utf-8") as f:
-                f.write("2026-01-01")
-            self.assertEqual(REAL_ANIMATION(), "full")
-            self.assertEqual(REAL_ANIMATION(), "name")
-            with open(os.path.join(home, wv.HELLO_MARK), "wb") as f:
-                f.write(b"\xff\xfe not a day")
-            self.assertEqual(REAL_ANIMATION(), "full")
+            self.assertEqual([REAL_ANIMATION() for _ in range(3)], ["full"] * 3)
+            self.assertEqual(os.listdir(home), [])
 
-    def test_the_setting_turns_it_off_and_a_settings_folder_that_cannot_be_written_only_repeats_it(self):
-        with sandbox() as (_, home):
+    def test_the_setting_turns_it_off(self):
+        with sandbox():
             core.config._update_config(startup_animation=False)
             self.assertEqual(REAL_ANIMATION(), "")
-            self.assertFalse(os.path.exists(os.path.join(home, wv.HELLO_MARK)))
             self.assertFalse(wv.settings_data()["animation"])
             core.config._update_config(startup_animation=True)
             self.assertTrue(wv.settings_data()["animation"])
-            with mock.patch.object(core.env, "EUSTACE_HOME", os.path.join(home, "config.json", "under a file")):
-                self.assertEqual(REAL_ANIMATION(), "full")
-                self.assertEqual(REAL_ANIMATION(), "full")
 
     def test_the_command_switches_the_setting_and_says_where_the_animation_plays(self):
         command = ui.tips.COMMANDS["/animation"][1]
@@ -300,7 +286,8 @@ class PageTests(unittest.TestCase):
         self.assertNotIn("innerHTML", cat)
         self.assertIn('matchMedia("(prefers-reduced-motion: reduce)")', cat)
         self.assertIn('if (on && !bowTimer && !still.matches)', cat)                                  # the bow tie stands still too
-        self.assertIn('if ((kind === "full" || kind === "name") && !still.matches) hello(kind);', script)
+        self.assertIn('if (document.documentElement.dataset.hello === "full" && !still.matches) hello();', script)
+        self.assertIn("function hello() {", cat)                                                      # one animation, no shorter kind
         self.assertIn('addEventListener("keydown", end, true); addEventListener("pointerdown", end, true);', cat)
         # the key or click that ends it does nothing else while the cat covers the page, and a question that waited
         # under it gets the moment's grace a new question gets
@@ -322,25 +309,24 @@ class ServedPageTests(test_window.WindowCase):
 
         with sandbox() as (_, home), mock.patch.object(wv, "startup_animation", REAL_ANIMATION):
             view, page = self.start(work)
-            self.assertFalse(os.path.exists(os.path.join(home, wv.HELLO_MARK)), "a window that no page asked for showed nothing")
             self.assertIn('<html lang="en" data-hello="full">', self.get(view))
             self.assertIn('<html lang="en" data-hello="">', self.get(view))
-            self.assertTrue(os.path.exists(os.path.join(home, wv.HELLO_MARK)))
             self.assertTrue(view.greet())                      # /animation
             page.until(lambda s: {"t": "hello"} in page.events)
             page.post("send", {"text": "/exit"})
             self.ended()
 
-    def test_a_later_start_that_day_is_given_only_the_name_and_none_when_it_is_off(self):
+    def test_a_later_start_is_given_all_of_it_again_and_none_when_it_is_off(self):
         def work(view):
             view.read_input()
 
-        with sandbox(), mock.patch.object(wv, "startup_animation", REAL_ANIMATION):
-            self.assertEqual(REAL_ANIMATION(), "full")
-            view, page = self.start(work)
-            self.assertIn('<html lang="en" data-hello="name">', self.get(view))
-            page.post("send", {"text": "/exit"})
-            self.ended()
+        for _ in range(2):
+            with sandbox(), mock.patch.object(wv, "startup_animation", REAL_ANIMATION):
+                self.urls.clear()
+                view, page = self.start(work)
+                self.assertIn('<html lang="en" data-hello="full">', self.get(view))
+                page.post("send", {"text": "/exit"})
+                self.ended()
         with sandbox(), mock.patch.object(wv, "startup_animation", REAL_ANIMATION):
             core.config._update_config(startup_animation=False)
             self.urls.clear()
