@@ -226,6 +226,7 @@ def _main():
     install.startcmd._check_start_command()  # before the screen is taken over: it may have something to say, once
     if not core.env.DEV_MODE:
         install.shortcut._ensure_shortcuts()  # the first start puts Eustace on the desktop and in the Start menu
+        install.uninstall._ensure_listed()    # and in Windows' list of installed apps, where Uninstall removes it
     ui.title._adopt_window_title()  # the tab reads "Eustace" with a star until Eustace exits
     install.font._ensure_star_font()  # before the window's font is chosen, so the first start already shows the star
     ui.star._adopt_star_font()  # before anything is printed, so the banner is drawn once, in the font it will keep

@@ -621,7 +621,10 @@ class ShortcutTests(unittest.TestCase):
                 fix = os.path.join(folder, "start", "Fix Eustace.lnk")
                 self.assertEqual(sorted(links), sorted([desk, start, fix]))   # the check goes beside the Start menu's Eustace
                 self.assertEqual(links[fix]["arguments"], "-P -m eustace --fix --window")
-                self.assertEqual(links[desk], {"program": os.sys.executable, "arguments": "-P -m eustace --window", "folder": home})
+                # it starts in a folder of its own inside Documents, made now; not in all of Documents
+                work_in = os.path.join(home, "Eustace")
+                self.assertTrue(os.path.isdir(work_in))
+                self.assertEqual(links[desk], {"program": os.sys.executable, "arguments": "-P -m eustace --window", "folder": work_in})
                 self.assertIn("on your desktop and in the Start menu", install.shortcut.NOTICE["text"])
                 install.shortcut.NOTICE["text"] = ""
                 os.remove(desk)
@@ -630,9 +633,19 @@ class ShortcutTests(unittest.TestCase):
                 self.assertFalse(os.path.exists(desk))
                 self.assertEqual(install.shortcut.NOTICE["text"], "")
                 links[start]["program"] = os.path.join(home, "an older python.exe")
+                links[start]["folder"] = home                          # made by a version that started in all of Documents
                 install.shortcut._ensure_shortcuts()                   # one that is still there follows the install
                 self.assertEqual(links[start]["program"], os.sys.executable)
+                self.assertEqual(links[start]["folder"], home)         # and keeps the folder the person has been working in
             self.run_in(patches, work)
+
+    def test_without_a_documents_folder_or_a_way_to_make_the_folder_the_start_falls_back(self):
+        with sandbox() as (_, home):
+            with mock.patch.object(install.startcmd, "_documents_dir", lambda: ""):
+                self.assertEqual(install.shortcut._start_folder(), os.path.expanduser("~"))
+            with mock.patch.object(install.startcmd, "_documents_dir", lambda: home), \
+                    mock.patch.object(os, "makedirs", side_effect=PermissionError("read-only")):
+                self.assertEqual(install.shortcut._start_folder(), home)
 
     def test_a_folder_of_source_code_makes_none(self):
         with sandbox() as (_, home):
