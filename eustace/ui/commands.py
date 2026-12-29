@@ -26,8 +26,8 @@ class _UserMessage:
     the panel's shade behind it. It is the only marked thing in the conversation, so the eye
     finds the user's messages when scrolling back, and everything between two of them is Eustace."""
 
-    def __init__(self, text: str):
-        self.text = text
+    def __init__(self, text: str, when: str = ""):
+        self.text, self.when = text, when   # when: the time it was sent, for a view that sets it itself (the window)
 
     def __rich_console__(self, rich_console, options):
         shade = Style(bgcolor=ui.theme.THEME["panel"])
@@ -333,7 +333,7 @@ def _read_user_input(messages: list[dict], prefill: str = "") -> str:
     if ui.view.SCREEN is not None:
         text = ui.view.SCREEN.read_input(prefill)
         if not ui.view.SCREEN.take_unshown():   # a button's command was not typed, so it is not shown as typed
-            _show_user_message(text, f"{datetime.now():%H:%M}")
+            _show_user_message(text, f"{datetime.now():%I:%M %p}".lstrip("0"))
         return text
     badge = ("[bold red]ADMIN[/bold red] " if security.permissions.ELEVATED else "") + ("[bold yellow]AUTO[/bold yellow] " if security.permissions.PERMISSION_MODE == "auto" else "")
     core.term.console.print(f"\n{badge}[bold cyan]>[/bold cyan] ", end="")
@@ -345,10 +345,13 @@ def _show_user_message(text: str, when: str = "") -> None:
     if ui.view.SCREEN is None:
         core.term.console.print("[bold cyan]>[/bold cyan] " + escape(security.paths._sanitize_for_display(text)).replace("\n", "\n  "))
         return
-    core.term.console.print()
-    core.term.console.print(Rule(Text(f" {when} ", style=ui.theme.THEME["dim"]) if when else "", align="right", style=ui.theme.THEME["line"]))
     typed, dropped = ui.widgets.split_dropped(text)   # files dragged in are shown by name, under what was typed
     shown = "\n".join([typed] + [f"File: {ui.widgets.dropped_label(path)}" for path in dropped])
+    if getattr(ui.view.SCREEN, "cards", False):   # the window sets the time on the message itself
+        core.term.console.print(_UserMessage(security.paths._sanitize_for_display(shown), when))
+        return
+    core.term.console.print()
+    core.term.console.print(Rule(Text(f" {when} ", style=ui.theme.THEME["dim"]) if when else "", align="right", style=ui.theme.THEME["line"]))
     core.term.console.print(_UserMessage(security.paths._sanitize_for_display(shown)))
 
 
@@ -1746,10 +1749,27 @@ def _replay_conversation(messages: list[dict]) -> None:
         earlier = len(asked) - REPLAY_REQUESTS
         core.term.console.print(f"  [dim]{earlier} earlier request{'' if earlier == 1 else 's'} in this conversation "
                       f"{'is' if earlier == 1 else 'are'} not shown. Eustace still has {'it' if earlier == 1 else 'them'}.[/dim]")
+    cards = getattr(ui.view.SCREEN, "cards", False)   # the window closes each request the way it was closed when held
+    steps, record = 0, None
+
+    def close() -> None:
+        """The line a request's steps fold under and the card of the files it saved, as when it was held."""
+        if steps:
+            core.term.console.print(f"  [dim]{agent.loop.SUMMARY_MARK} {steps} action{'' if steps == 1 else 's'}[/dim]")
+        if record:
+            security.checkpoints._saved_card(record)
+
+    if cards:
+        security.checkpoints._LAST_RESULT.clear()   # /open and /show mean this conversation's newest files
     for m in messages[first:]:
         role, text = m.get("role"), _message_text(m)
         if role == "user":
             typed = agent.sessions._typed_request(m)
+            mark = m.get(agent.cost.MARK) if isinstance(m.get(agent.cost.MARK), dict) else {}
+            if typed and cards and not mark.get("steer"):
+                close()
+                key = mark.get("turn") if isinstance(mark.get("turn"), str) else ""
+                steps, record = 0, os.path.join(security.checkpoints._checkpoints_base(), *key.split("/")) if _TURN_KEY.fullmatch(key) else None
             if typed:
                 _show_user_message(typed)
             elif text.startswith(agent.sessions.COMPACTED_MARK):
@@ -1767,10 +1787,13 @@ def _replay_conversation(messages: list[dict]) -> None:
                 if name in agent.calls.SELF_DESCRIBING_TOOLS:
                     continue
                 args = args if isinstance(args, dict) else {}
+                steps += 1
                 if ui.view.SCREEN is None:
                     core.term.console.print(f"  [yellow]●[/yellow] {agent.calls._summarize_args(name, args)}")
                 else:
                     ui.view._detail(f"  [yellow]●[/yellow] {agent.calls._summarize_args(name, args, plain=True)}")
+    if cards:
+        close()
 
 
 def _open_conversation(state: dict, messages: list[dict]) -> None:
@@ -1967,7 +1990,7 @@ def _cmd_animation(state: dict, arg: str) -> None:
     word = arg.strip().lower()
     if word in ("off", "on"):
         core.config._update_config(startup_animation=word == "on")
-        core.term.console.print("  [dim]The cat washes a paw at the first start of each day, and the name types out at later ones.[/dim]" if word == "on" else
+        core.term.console.print("  [dim]The cat washes a paw each time Eustace starts.[/dim]" if word == "on" else
                       "  [dim]Eustace now opens without the animation. /animation on brings it back.[/dim]")
     elif word:
         core.term.console.print("[dim yellow]Usage: /animation, /animation off, or /animation on[/dim yellow]")
@@ -2072,7 +2095,8 @@ def _rewind(state: dict, points: list[dict]) -> None:
     core.term.console.print(f"  [dim cyan]✓ Took back {'your last request' if n == 1 else f'your last {n} requests'}: Eustace no "
                   f"longer remembers {'it' if n == 1 else 'them'}. "
                   + ("What you typed is back in the box to change or send again. " if _can_pick() else "")
-                  + "The conversation as it was is saved: /resume lists it.[/dim cyan]")
+                  + ("The conversation as it was is under Earlier conversations." if getattr(ui.view.SCREEN, "cards", False)
+                     else "The conversation as it was is saved: /resume lists it.") + "[/dim cyan]")
 
 
 def _cmd_undo(state: dict, arg: str) -> None:
@@ -2085,6 +2109,12 @@ def _cmd_undo(state: dict, arg: str) -> None:
     a = arg.strip()
     listed = a.lower() == "list"
     a = "" if listed else a
+    if a.lower().startswith("card "):
+        # the Undo button of a Saved card: that card's own request, straight to the one confirmation (the files
+        # it puts back). A request the conversation no longer has gets the list instead.
+        folder = os.path.normcase(os.path.join(security.checkpoints._checkpoints_base(), *a[5:].strip().split("/"))) if _TURN_KEY.fullmatch(a[5:].strip()) else ""
+        at = next((n for n, p in enumerate(_undo_points(state.get("messages") or [])[:9], 1) if p["turn_dir"] and os.path.normcase(p["turn_dir"]) == folder), 0)
+        a, listed = (str(at), False) if at else ("", True)
     if a and not a.isdigit():
         core.term.console.print("[dim yellow]Usage: /undo \\[number], or /undo list[/dim yellow]")
         return

@@ -152,6 +152,7 @@ class UpdateTests(unittest.TestCase):
 class UninstallTests(unittest.TestCase):
     def test_uninstall_is_windows_own_and_asks_first(self):
         with _install({"product": PRODUCT}) as i, mock.patch("builtins.input", lambda prompt="": "n"), \
+                mock.patch.object(install.startcmd, "_is_installed", lambda: True), \
                 mock.patch.object(install.uninstall, "_remove_outside_the_program") as outside, contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(install.uninstall._uninstall(["--uninstall"]), 0)
             self.assertEqual(i.popen.call_count, 0)
@@ -173,7 +174,7 @@ class UninstallTests(unittest.TestCase):
                     mock.patch.object(install.startcmd, "_on_windows", lambda: True), \
                     mock.patch.object(install.startcmd, "_remove_start_command", lambda later: later.append(shim) or []), \
                     mock.patch.object(install.doctor, "_remove_rescue", lambda: done.append("rescue")), \
-                    mock.patch.object(install.shortcut, "_remove_shortcuts", lambda: done.append("shortcuts") or []), \
+                    mock.patch.object(install.shortcut, "_remove_shortcuts", lambda ours_only=False: done.append("shortcuts") or []), \
                     contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(install.uninstall._installer_removal(), 0)
             self.assertEqual(done, ["font", "rescue", "shortcuts"])
