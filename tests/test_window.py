@@ -987,9 +987,19 @@ class MailScreenTests(WholeSittingTests):
             self.assertEqual(saved, [])                                                         # asked about, not filed
             self.assertEqual(len([a for a in asked if isinstance(a, threading.Thread)]), 2)      # Home itself asks Outlook nothing
             self.assertEqual([a for a in asked if isinstance(a, str)], [])                      # neither sender nor body was touched
+            def done(before):
+                """Waits until one more button's command has ended (each ends with a note for its screen) and the box
+                is open again. A command sent while another still runs is refused with "Eustace is working", so the
+                next one is sent only after this."""
+                page.until(lambda s: s["mode"] == "input" and sum(1 for e in page.events if e["t"] == "did") > before, "the end of the command")
+            notes = lambda: sum(1 for e in page.events if e["t"] == "did")
+            before = notes()
             page.post("do", {"text": "/mail auto", "stay": True})                               # the page's clock: not due again so soon
+            done(before)
+            before = notes()
             page.post("do", {"text": "/mail yes " + "00" + "AB" * 20 + " 1", "stay": True})                            # what the row's button types
-            page.until(lambda s: s["mode"] == "input" and saved)
+            done(before)
+            self.assertNotIn("Eustace is working", [e.get("said") for e in page.events if e["t"] == "did"])
             self.assertEqual(saved, [("00" + "AB" * 20, "Alpha Office Fit-Out", False, True)])
             self.assertEqual(len([a for a in asked if isinstance(a, threading.Thread)]), 2)
             page.until(lambda s: self.get(view, "home")[1]["mail"] == [])
