@@ -2230,6 +2230,15 @@ font-size:13px;color:var(--text);white-space:normal;box-shadow:0 6px 24px rgba(0
 .skillrow{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr);gap:12px;align-items:center;cursor:text}
 .skillrow input{font:inherit;color:var(--strong);background:var(--ground);border:1px solid var(--line);border-radius:8px;padding:5px 10px;width:100%}
 .skillrow .more{white-space:normal}
+.stack{display:flex;flex-direction:column;gap:16px;min-width:0}
+.card.mail h4{margin:10px 0 2px;font-size:14px;font-weight:600;color:var(--strong);display:flex;gap:8px;align-items:baseline}
+.card.mail h2+h4{margin-top:0}
+.card.mail h4 small{color:var(--dim);font-weight:400;font-size:13px}
+.filedrow{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 10px;align-items:center}
+.filedrow>button{font-size:13px;padding:1px 10px;white-space:nowrap}
+.filedrow .acts{grid-column:1 / -1;display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.filedrow .acts button{font-size:13px;padding:2px 10px}
+.filedrow select{font:inherit;font-size:13px;color:inherit;background:var(--ground);border:1px solid var(--line);border-radius:8px;padding:3px 6px;min-width:0;max-width:100%;flex:1 1 160px}
 .askrow{display:block}
 .askrow .acts{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-top:6px}
 .askrow .what{white-space:normal;overflow-wrap:anywhere}
@@ -3699,13 +3708,14 @@ function drawHome(data) {
   root.appendChild(planCard(b.rows, data.ahead.plans, t.day));
   const also = [], numberOf = name => (b.rows.find(r => r.name === name && r.number) || {}).number;
   const alsoRow = (name, text, cls) => { const n = numberOf(name), row = el(n ? "button" : "div", "row" + cls, text); if (n) row.dataset.project = n; return row; };   // a line about a project opens it
-  if (data.mail && data.mail.length) also.push(group("Emails that might belong to a project", data.mail.length, data.mail.map(askRow), null, 3));
   for (const [name, n] of t.unfiled) also.push(alsoRow(name, n + (n === 1 ? " file" : " files") + " to file in " + name, ""));
   for (const [name, why] of t.problems) also.push(alsoRow(name, name + ": " + why, " late"));
   if (b.no_project) also.push(el("div", "row", b.no_project + (b.no_project === 1 ? " conversation is" : " conversations are") + " not in a project"));
   const any = dueDay || DUE_TABS.some(([name]) => lists[name].length);   // with nothing in any list, "Start here" has already said so; a day past the week can still be listed
-  const under = el("div", also.length && any ? "cols due" : ""); if (any) under.appendChild(dueCard(lists, data.ahead));
-  if (also.length) { const card = el("div", "card"); card.appendChild(el("h2", "", "Also")); for (const row of also) card.appendChild(row); under.appendChild(card); }
+  const under = el("div"); if (any) under.appendChild(dueCard(lists, data.ahead));
+  const side = el("div", "stack"), mail = mailCard(data, b.rows); if (mail) side.appendChild(mail);
+  if (also.length) { const card = el("div", "card"); card.appendChild(el("h2", "", "Also")); for (const row of also) card.appendChild(row); side.appendChild(card); }
+  if (side.firstChild) { if (any) under.className = "cols due"; under.appendChild(side); }
   root.appendChild(under);
   if (had) {   // a pressed tile hands the focus to the tab of the list it opened; a tile that was only stood on keeps it
     const find = kind => root.querySelector(kind + '[data-due="' + had[0] + '"]'), to = had[1] && had[0] !== dueTab ? find(".tile") : find("#due .tabs button") || find(".tile");
@@ -3713,6 +3723,47 @@ function drawHome(data) {
   }
   // a pressed day keeps the keyboard on its column; the way back hands it to the tab of the list that is shown again
   if (hadDay != null) { const to = (hadDay && root.querySelector('.col14[data-day="' + hadDay + '"]')) || root.querySelector("#due .tabs button.on") || root.querySelector("#due .tabs button"); if (to) to.focus({preventScroll: true}); }
+}
+// Email on Home: what Eustace filed today, each with a way to say it went to the wrong project, and the emails it
+// asks about. The card is there only when it has one of the two: "nothing was filed" is not news.
+let wrongOpen = "";   // the filed email whose "Wrong project" choices are showing
+function mailCard(data, rows) {
+  const asks = data.mail || [], today = (data.mail_filed || []).filter(f => String(f.at).slice(0, 10) === TODAY), st = data.mail_status || {};
+  if (!asks.length && !today.length) return null;
+  const card = el("div", "card mail"), h = el("h2", "", "Email");
+  if (st.at) h.appendChild(el("span", "", st.said ? "Outlook could not be read at " + when(st.at).replace(/^Today /, "") : "Checked " + when(st.at)));
+  card.appendChild(h);
+  if (asks.length) {
+    card.appendChild(el("h4", "", asks.length === 1 ? "1 email might belong to a project" : asks.length + " emails might belong to a project"));
+    const cut = asks.length > 3 && !openGroups.has("Asks");
+    for (const m of cut ? asks.slice(0, 3) : asks) card.appendChild(askRow(m));
+    if (asks.length > 3) { const all = el("button", "showall", cut ? "Show all " + asks.length : "Show fewer"); all.dataset.all = "Asks"; card.appendChild(all); }
+  }
+  if (today.length) {
+    card.appendChild(el("h4", "", "Filed today")).appendChild(el("small", "", String(Math.max(today.length, st.today || 0))));
+    const cut = today.length > 4 && !openGroups.has("Filed"), others = rows.filter(p => p.set_up && !p.error && p.number);
+    for (const f of cut ? today.slice(0, 4) : today) {
+      const r = el("div", "row filedrow"), text = el("div"), what = el("div", "what", f.subject || "(no subject)"); what.title = f.subject || "";
+      text.appendChild(what); text.appendChild(el("div", "more", (f.project || "A project that is gone") + "  \u00b7  " + when(f.at).replace(/^Today /, "") + (f.there ? "" : "  \u00b7  its copy is no longer there")));
+      r.appendChild(text);
+      const id = String(f.id || "").toLowerCase();
+      if (id && f.there) {
+        const open = wrongOpen === id, b = el("button", "", "Wrong project"); b.dataset.wrong = id; b.setAttribute("aria-expanded", String(open)); r.appendChild(b);
+        if (open) {
+          // where it should have gone, or nowhere: Eustace's copy is moved or removed, and the email itself stays in Outlook
+          const fix = el("div", "acts"), pick = el("select"), move = el("button", "main", "Move"), out = el("button", "", "Not a project email");
+          pick.setAttribute("aria-label", "The project this email belongs to"); pick.appendChild(new Option("Move to\u2026", ""));
+          for (const p of others) if (p.name !== f.project) pick.appendChild(new Option(p.name, String(p.number)));
+          move.disabled = true; move.dataset.stay = "1"; move.dataset.wrongmove = id;
+          out.dataset.command = "/mail wrong " + id; out.dataset.stay = "1"; out.title = "Removes the copy Eustace saved in the project. The email stays in Outlook.";
+          if (pick.options.length > 1) { fix.appendChild(pick); fix.appendChild(move); } fix.appendChild(out); r.appendChild(fix);
+        }
+      }
+      card.appendChild(r);
+    }
+    if (today.length > 4) { const all = el("button", "showall", cut ? "Show all " + today.length : "Show fewer"); all.dataset.all = "Filed"; card.appendChild(all); }
+  }
+  return card;
 }
 // An email Eustace did not file by itself because its subject line says too little: one click says where it goes.
 function askRow(m) {
@@ -4068,9 +4119,15 @@ $("keybox").addEventListener("close", () => {
   if (!save || !key) return;
   post("key", {key}); toast("Trying the new key…");
 });
+$("homein").addEventListener("change", e => {   // a project chosen for a wrongly filed email: "Move" then has somewhere to move it
+  const row = e.target.closest(".filedrow"); if (!row || !e.target.matches("select")) return;
+  const move = row.querySelector("[data-wrongmove]"); move.disabled = !e.target.value;
+  if (e.target.value) move.dataset.command = "/mail wrong " + move.dataset.wrongmove + " " + Number(e.target.value); else delete move.dataset.command;
+});
 $("homein").addEventListener("click", e => {
   if (e.target.id === "newkey") { if (S.mode !== "input") return toast("Eustace is working. Try again when it is done."); $("keyin").value = ""; $("keybox").showModal(); $("keyin").focus(); return; }
   const hint = e.target.closest(".hint > button"); if (hint) { e.stopPropagation(); hint.parentNode.classList.toggle("on"); return; }
+  const wrong = e.target.closest("[data-wrong]"); if (wrong) { wrongOpen = wrongOpen === wrong.dataset.wrong ? "" : wrong.dataset.wrong; return loadHome(); }
   const all = e.target.closest("[data-all]"); if (all) { if (!openGroups.delete(all.dataset.all)) openGroups.add(all.dataset.all); return loadHome(); }
   const toList = () => setTimeout(() => { const card = $("due"); if (card) card.scrollIntoView({block: "nearest", behavior: still.matches ? "auto" : "smooth"}); }, 150);
   const col = e.target.closest("[data-day]");
