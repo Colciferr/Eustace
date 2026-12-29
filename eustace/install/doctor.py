@@ -45,6 +45,8 @@ import json, sys
 folder, modules = sys.argv[1], sys.argv[2:]
 sys.argv = sys.argv[:1]   # what is left is read as Eustace's own command line
 sys.path.insert(0, folder)
+import eustace.core.base
+eustace.core.base.PLAIN_START_ERRORS = False   # the error itself, not the words a person is shown
 import cli
 from urllib.parse import urlsplit
 from eustace import core, program
@@ -134,7 +136,10 @@ def _ensure_rescue() -> bool:
 
 
 def _remove_rescue() -> bool:
-    """For --uninstall. True when the file was there."""
+    """For --uninstall. True when the file was there and was this install's to remove: one that starts another
+    copy of Eustace still on this PC stays."""
+    if install.startcmd._file_is_another_installs(_rescue_path()):
+        return False
     try:
         os.remove(_rescue_path())
         return True
@@ -155,10 +160,67 @@ def _why_in_plain_words(error: str) -> str:
         return ("This PC's security rules refuse to load it. Nothing done from this account changes that; the "
                 "report says which part, for whoever looks after Eustace.")
     if re.search(r"No module named|ModuleNotFoundError|cannot import name", error):
-        return "A part of the install is missing.  eustace --update latest  puts it back."
+        return "A part of the install is missing. " + _install_again_words()
     if re.search(r"PermissionError|Access is denied|WinError 5\b", error):
         return "Windows would not let a file be read. Close every Eustace window and run the check again."
     return ""
+
+
+def _install_again_words() -> str:
+    """What puts back an install that the check could not mend. Installing over it keeps the settings folder."""
+    if install.update._installer_record():
+        return f"Run the Eustace installer again to put it back; your settings are kept. It is at {install.update.INSTALLER_PAGE}"
+    return ("Install Eustace again with the file or the lines you were first sent to put it back; "
+            "your settings are kept.")
+
+
+def _is_missing(error: str) -> bool:
+    """True when what would not load is not there at all (and so can be fetched), as opposed to refused or broken."""
+    return bool(re.search(r"No module named|ModuleNotFoundError", error))
+
+
+def _put_back() -> str:
+    """Has pip install whatever this install's own record says Eustace needs and this Python does not have.
+    Eustace itself is not touched, and neither is a library that is there. "" when pip finished, else why not.
+    Never for an install the installer made: that folder holds exactly what was built into it."""
+    try:
+        from importlib import metadata
+        needs = [need for need in metadata.requires(install.update._DIST_NAME) or [] if "extra ==" not in need]
+    except Exception as e:
+        return f"what Eustace needs could not be read from the install ({type(e).__name__}: {e})"
+    if not needs:
+        return "the install does not say what Eustace needs"
+    pip = ([sys.executable, "-P", "-m", "pip", "install", "--disable-pip-version-check"]
+           + (["--user"] if install.update._in_user_site() else []) + needs)
+    try:
+        done = subprocess.run(pip, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=900,
+                              cwd=install.update._quiet_cwd(), creationflags=install.startcmd._NO_WINDOW,
+                              env=dict(os.environ, PIP_DEFAULT_TIMEOUT=os.environ.get("PIP_DEFAULT_TIMEOUT", "180"),
+                                       PIP_RETRIES=os.environ.get("PIP_RETRIES", "10")))
+    except (OSError, subprocess.SubprocessError) as e:
+        return " ".join(f"{type(e).__name__}: {e}".split())[:300]
+    said = [line.strip() for line in (done.stdout or b"").decode("utf-8", "replace").splitlines() if line.strip()]
+    install.font._LOG.info("put back missing libraries: exit=%s %s", done.returncode, " | ".join(said[-3:])[:600])
+    return "" if done.returncode == 0 else (said[-1][:300] if said else f"pip ended with exit code {done.returncode}")
+
+
+def _cannot_start(error: BaseException, wait: bool) -> int:
+    """A start of an install that could not load all of Eustace: says so in plain words and names the check,
+    which runs without the missing part. wait (the shortcut's --window) keeps the window open to be read.
+    Returns the exit code."""
+    python = sys.executable
+    print(f"Eustace cannot start: a part of it is missing or this PC would not load it.\n"
+          f"  ({type(error).__name__}: {error})\n\n"
+          "To have it checked and repaired:\n"
+          '  - open "Fix Eustace" in the Start menu, or\n'
+          f"  - type this in PowerShell:  {_rescue_words()}\n"
+          f'    (the same thing in full:  & "{python}" -P -m eustace --fix )', file=sys.stderr)
+    if wait:
+        try:
+            input("\nPress Enter to close this window.")
+        except (EOFError, KeyboardInterrupt):
+            pass
+    return 1
 
 
 def _whole_program() -> dict:
@@ -257,6 +319,21 @@ def _examine(ask=None, say=print) -> tuple[list[tuple[str, str, str]], str]:
 
     say("Starting a second copy to see that all of Eustace loads...")
     whole = _whole_program()
+    # A library that is not there (an update that stopped partway, a cleanup that took too much) is fetched
+    # again, once, and the look is repeated. An install the installer made is left as built.
+    absent = sorted(module for module, why in whole.get("parts", {}).items() if _is_missing(why)
+                    and not (module == "win32com.client" and install.startcmd._on_windows()))
+    if installed and not install.update._installer_record() and (_is_missing(whole["error"]) or absent):
+        say("A part of Eustace is missing. Fetching it again (this can take a few minutes)...")
+        why_not = _put_back()
+        if why_not:
+            note("The program", "..", f"A missing part could not be fetched again: {why_not}")
+        else:
+            before, whole = whole, _whole_program()
+            mended = not whole["error"] and not any(_is_missing(whole["parts"].get(module, "")) for module in absent)
+            if mended:
+                gone = before["error"].splitlines()[-1][:200] if before["error"] else ", ".join(absent) + " was missing"
+                note("The program", "ok", f"A part of Eustace was missing and has been put back ({gone}).")
     if whole["error"]:
         last = whole["error"].splitlines()[-1]
         note("The program", "!!", f"Eustace does not start: {last[:400]}" + (f"\n{advice}" if (advice := _why_in_plain_words(whole["error"])) else ""))

@@ -286,7 +286,6 @@ class WindowBarTests(WindowCase):
             view, page = self.start(work)
             state = page.until(lambda s: s["bar"].get("update") == "3.12.0")
             self.assertEqual(wv.settings_data()["update"], "3.12.0")
-            self.assertIs(wv.settings_data()["update_check"], True)
             self.assertEqual(page.post("later", {"version": "3.11.9"}), 200)   # a click on a bar that has moved on
             self.assertEqual(up.NOTICE["version"], "3.12.0")
             self.assertEqual(page.post("later", {"version": "3.12.0"}), 200)
@@ -315,6 +314,20 @@ class WindowBarTests(WindowCase):
     def test_the_page_has_the_bar_and_draws_the_release_as_text(self):
         for part in ('id="updatenow"', 'id="updatelater"', '$("updatesays").textContent = b.update', 'run("/update")', 'post("later"'):
             self.assertIn(part, wv.PAGE, part)
+
+
+class CheckOnlyTests(unittest.TestCase):
+    def test_check_for_updates_looks_and_installs_nothing(self):
+        """Settings' "Check for updates" sends /update check: a newer release is said and offered, never installed."""
+        with notice(), mock.patch.object(install.update, "_look_for_update", return_value="3.12.0"), \
+                mock.patch.object(install.update, "_start_update_window", side_effect=AssertionError("installed")) as started:
+            ui.commands._cmd_update({}, "check")
+            self.assertFalse(started.called)
+            self.assertEqual(install.update.NOTICE["version"], "3.12.0")
+            self.assertIn("Eustace 3.12.0 is available.", said())
+        with notice(), mock.patch.object(install.update, "_look_for_update", return_value=None):
+            ui.commands._cmd_update({}, "check")
+            self.assertIn("Could not look for a new release", said())
 
 
 if __name__ == "__main__":

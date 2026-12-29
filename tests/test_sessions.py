@@ -460,6 +460,23 @@ class ReplayTests(_Conversations):
         self.assertLess(shown.index("They say hello."), shown.index("> /memo"))
         self.assertLess(shown.index("Memo written."), shown.index("Picked up"))
 
+    def test_a_chart_that_was_in_the_conversation_is_drawn_again(self):
+        big = dict(type="bar", title="Spend by office", labels=[f"Office number {n}" for n in range(14)], values=list(range(14)))
+        small = dict(type="bar", title="In the panel", labels=["A", "B"], values=[1, 2])
+        calls = [{"id": "c1", "type": "function", "function": {"name": "chart", "arguments": json.dumps(big)}},
+                 {"id": "c2", "type": "function", "function": {"name": "chart", "arguments": json.dumps(small)}}]
+        held = [MSGS[0], {"role": "user", "content": "chart the spend"}, {"role": "assistant", "content": "", "tool_calls": calls},
+                {"role": "tool", "tool_call_id": "c1", "content": toolset.charts.CHART_SHOWN + ". It is the user's to read there."},
+                {"role": "tool", "tool_call_id": "c2", "content": toolset.charts.CHART_IN_PANEL + ", under In the panel."},
+                {"role": "assistant", "content": "Drawn."}]
+        with sandbox():
+            ui.commands._replay_conversation(held)
+            shown = output()
+        self.assertIn("  Spend by office\n", shown)
+        self.assertIn("Office number 13", shown)
+        self.assertNotIn("  In the panel\n", shown)                     # the side panel's chart comes back with the notes, not here
+        self.assertLess(shown.index("Spend by office\n"), shown.index("Drawn."))
+
     def test_a_summarized_conversation_says_so_instead_of_showing_the_summary(self):
         held = [MSGS[0], {"role": "user", "content": agent.sessions.COMPACTED_MARK + " Summary of our conversation so far:\n\nSECRET SUMMARY"},
                 {"role": "assistant", "content": agent.sessions.COMPACTED_REPLY},

@@ -5,6 +5,7 @@ to the server as the page's script does."""
 import html
 import http.client
 import importlib
+import inspect
 import json
 import os
 import re
@@ -19,7 +20,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from _harness import ScriptedClient, RecordingApproval, sandbox, text, call
-from eustace import core, program, security, service, ui
+from eustace import agent, core, program, security, service, ui
 
 wv = importlib.import_module("eustace.ui.window_view")
 
@@ -155,7 +156,9 @@ class ConversationTests(WindowCase):
         self.assertEqual([i["kind"] for i in state["items"]], ["plain", "starter", "starter"])
         self.assertEqual(state["items"][2]["fill"], "Draft a reply to ")
         self.assertIn('<span class="c6 bold">Eustace</span> is here', state["items"][0]["parts"][0]["h"])
-        self.assertIn(["/help", ui.tips.COMMANDS["/help"][0]], state["commands"])
+        self.assertIn("/remember", [name for name, _ in state["commands"]])      # the list under "/": what has no button, in plain words
+        self.assertNotIn("/status", [name for name, _ in state["commands"]])
+        self.assertTrue(all(name in ui.tips.COMMANDS and "[" not in what for name, what in state["commands"]))
         self.assertEqual(page.post("send", {"text": "Where does it stand?"}), 200)
         state = page.until(lambda s: s["mode"] == "input" and s["ask"]["id"] == 2)
         self.assertEqual(got, ["Where does it stand?"])
@@ -267,8 +270,9 @@ class ConversationTests(WindowCase):
         # five tabs, More, and one status word with its dot: at 1024 wide the row used to run 115 pixels past
         # the window, and the key's state and the credits were cut off
         top = wv.PAGE.split('<div id="top">')[1].split('<div id="strip">')[0]
-        self.assertEqual(re.findall(r'<button id="tab-(\w+)"', top), ["home", "talk", "mail", "map", "people", "log", "set", "help"])
-        self.assertEqual(re.findall(r'role="menuitem">(\w+)<', top), ["History", "Settings", "Help"])     # these three are under More
+        self.assertEqual(re.findall(r'<button id="tab-(\w+)"', top), ["home", "talk", "map", "people", "mail", "log", "set", "help"])
+        self.assertEqual(re.findall(r'role="menuitem">(\w+)<', top), ["Drafts", "History", "Settings"])     # these three are under More
+        self.assertIn('<button id="tab-help">Help</button>', top)         # Help is a tab of its own: nobody looks for it under More
         self.assertNotIn("Skills", top)
         fit = wv.PAGE.split("function fitBar()")[1].split("\n}\n")[0]
         self.assertLess(fit.index('$("stateproject").classList.add("off")'), fit.index('$("word").classList.add("off")'))
@@ -276,12 +280,14 @@ class ConversationTests(WindowCase):
         with sandbox(client=ScriptedClient(), approval=RecordingApproval()):
             view, page = self.start(lambda view: view.read_input())
             page.until(lambda s: s["mode"] == "input")
-            self.assertEqual(page.state["bar"]["word"], ["Ready", "ok"])
+            # a key nobody has checked yet is not "Ready": the green word is for a key the service accepted
+            self.assertEqual(page.state["bar"]["word"], ["Key not checked", "warn"])
             saved = service.keystatus.API_STATUS["state"]
             try:
-                service.keystatus.API_STATUS["state"] = "locked"
-                view.invalidate()
-                page.until(lambda s: s["bar"]["word"] == ["Key problem", "bad"], "the key's trouble in one word")
+                for state, word in (("checking", ["Checking key", "busy"]), ("ok", ["Ready", "ok"]), ("locked", ["Key problem", "bad"])):
+                    service.keystatus.API_STATUS["state"] = state
+                    view.invalidate()
+                    page.until(lambda s: s["bar"]["word"] == word, f"the key's state in one word: {state}")
             finally:
                 service.keystatus.API_STATUS["state"] = saved
             page.post("send", {"text": "/exit"})
@@ -442,16 +448,118 @@ class HomeTests(WindowCase):
             late = home["today"]["overdue"]
             self.assertTrue(late and all(item["number"] == 1 for item in late))
             self.assertTrue(home["greeting"])
+            ahead = home["ahead"]                                        # the charts: the next days, and each project's schedule
+            self.assertEqual((ahead["days"][0]["date"], len(ahead["days"])), ("2026-12-07", wv.agent.board.AHEAD_DAYS))
+            self.assertTrue(all(plan["number"] == 1 and plan["steps"] for plan in ahead["plans"]))
             status, project = self.get(view, "project/1")
             self.assertEqual((status, project["name"], project["folder"], project["set_up"]), (200, rows[0]["name"], folder, True))
             self.assertEqual(len(project["digest"]["actions"]), rows[0]["open"])
             self.assertEqual(project["chats"], [])
+            self.assertEqual(len(home["folders"]), 1)                    # where projects are kept: "none found there" names it
+            self.assertEqual(home["wait_days"], 14)        # the tile and the tab say "Waiting 14+ days" from this
+            self.assertEqual((project["flag"], project["why"], project["here"]), (rows[0]["flag"], rows[0]["why"], False))
             self.assertEqual(self.get(view, "project/99"), (200, None))
             for what in ("project/", "project/x", "project/2/..", "project/-1", "project/" + "1" * 30, "project/%D9%A2", "home/x"):
                 self.assertEqual(self.get(view, what)[0], 404, what)
             self.assertEqual(client.requests if hasattr(client, "requests") else [], [])
             page.post("send", {"text": "/exit"})
             self.ended()
+
+    def test_the_home_charts_say_their_states_without_color_alone_and_keep_every_late_step(self):
+        page = wv.PAGE
+        home = page.split("function merged(items)")[1].split("function drawProject(p)")[0]
+        # one row for an action and the step of the same name due the same day; never for two actions, or for another day (as agent.board.ahead counts)
+        self.assertIn('String(item.task || item.what).trim().toLowerCase() + "\\n" + String(item.date || "")', home)
+        self.assertIn("if (first && first.kind !== item.kind) {", home)
+        # a late step that is not finished is drawn however long ago it was to end, and steps at the same time get up to six rows, then one bar for the rest
+        self.assertIn("till: !s.done && s.late ? Math.max(s.to, now - 1) : s.to", home)
+        self.assertIn("steps.filter(s => s.till >= first && s.from <= last)", home)
+        self.assertIn("const LANES = 6;", home)
+        self.assertIn('" at the same time\\n"', home)
+        for said in ('"Every step is done"', '"Next step starts "', '"No step in these months"', '"This project\'s folder cannot be reached now"',
+                     'key(GREY, "Others")', 't.setAttribute("aria-pressed", String(name === shown))', '.title = p.name'):      # what is overdue has a column of its own on Home's chart now
+            self.assertIn(said, home)
+        self.assertNotIn('"Waiting on others")); h.appendChild(keys)', home)      # the key of the column chart is not named as the tab that means long waits
+        # "To come" is a hollow bar, in the key too; the button of a row stays in the name column, off the bars
+        self.assertIn(".bar.planned{background:var(--panel);border:1.5px solid var(--blue);box-sizing:border-box}", page)
+        self.assertIn(".key i.hollow{background:none;border:1.5px solid var(--c);box-sizing:border-box}", page)
+        self.assertIn('["var(--blue)", "To come", true]', home)
+        self.assertIn(".planrow .go{justify-self:end;", page)      # a column of its own beside the bars (Home's own fix), not over the name
+        self.assertIn(".planrow .go{display:none}", page)
+        # the marks against the panel are 3 to 1 or more in both themes, worked out from the page's own colors
+        import re
+        dark, light = page.split(":root{", 1)[1].split("}", 1)[0], page.split("@media (prefers-color-scheme:light)", 1)[1].split("}", 1)[0]
+
+        def colors(rule):
+            return {name: tuple(int(value[i:i + 2], 16) for i in (0, 2, 4)) for name, value in re.findall(r"--([a-z-]+):#([0-9a-f]{6})", rule)}
+
+        def mix(a, b, share):
+            return tuple(a[i] * share + b[i] * (1 - share) for i in range(3))
+
+        def light_of(c):
+            return sum(w * (v / 255 / 12.92 if v / 255 <= 0.04045 else ((v / 255 + 0.055) / 1.055) ** 2.4) for w, v in zip((0.2126, 0.7152, 0.0722), c))
+
+        def contrast(a, b):
+            hi, lo = sorted((light_of(a), light_of(b)), reverse=True)
+            return (hi + 0.05) / (lo + 0.05)
+        self.assertIn('const GREY = "color-mix(in srgb,var(--dim) 50%,var(--quiet))";', home)
+        self.assertIn("color-mix(in srgb,var(--red) 80%,var(--panel)) 0 3px", page)
+        self.assertIn(".days14 div.off{opacity:.85}", page)
+        for theme in (colors(dark), {**colors(dark), **colors(light)}):
+            panel = theme["panel"]
+            marks = {"done": mix(theme["dim"], theme["quiet"], .5), "under way": theme["blue"], "to come (outline)": theme["blue"], "late": theme["red"],
+                     "overrun stripe": mix(theme["red"], panel, .8), "weekend day name": mix(theme["dim"], panel, .85)}
+            for name, color in marks.items():
+                self.assertGreaterEqual(contrast(color, panel), 3, name)
+
+    def test_a_saved_rule_is_said_in_words(self):
+        home = os.path.expanduser("~")
+        said = lambda rule: (lambda r: (r["valid"], r["kind"], r["what"], r["target"], r["under"]))(wv.rule_data(1, rule))
+        self.assertEqual(said(f"read({home}/Reference/**)"), (True, "folder", "Read files", "Reference", True))
+        self.assertEqual(said(f"update_tracker_row({home}/Work/Projects/**)"),
+                         (True, "folder", "Update rows of trackers", "~" + os.sep + os.path.join("Work", "Projects"), True))
+        self.assertEqual(said("write_file(./notes.txt)"), (True, "file", "Save files", os.path.join(".", "notes.txt"), False))   # shown the way this PC writes a path
+        self.assertEqual(said("run_powershell(git status)"), (True, "command", "This command", "git status", False))
+        self.assertEqual(said("run_powershell(python *)"), (True, "command", "Commands that start with", "python", True))
+        self.assertEqual(said("some_new_tool(C:/x/**)"), (True, "other", "", "some_new_tool(C:/x/**)", False))   # no words for it: the rule itself
+        self.assertEqual(said("always yes"), (False, "", "", "", False))
+        self.assertEqual(wv.rule_data(3, "read(C:/a\x1b[2J/**)")["rule"], security.paths._visible_controls("read(C:/a\x1b[2J/**)"))
+        with open(os.path.join(os.path.dirname(__file__), "tools_schema.json"), encoding="utf-8") as f:
+            writers = {t["function"]["name"] for t in json.load(f)}
+        self.assertLessEqual(set(wv.RULE_WORDS) - {"read"}, writers)      # every tool it has words for is a tool
+
+    def test_what_is_asked_about_follows_the_mode(self):
+        perms = security.permissions
+        asked = lambda: {row["what"]: (row["asks"], row["rules"]) for row in wv.asks_data()}
+        with sandbox(), mock.patch.object(perms, "PERMISSION_MODE", "default"), mock.patch.object(perms, "ELEVATED", False):
+            now = asked()
+            self.assertEqual(now["Read files in the folder it is working in"], (False, False))
+            self.assertEqual(now["Save or change files"], (True, False))          # no rule is saved, so none is named
+            self.assertEqual(now["Run any other command"], (True, False))
+            self.assertEqual(sum(asks for asks, _ in now.values()), len(now) - 1)
+            core.config._update_config(allow=["write_file(C:/a/**)", "run_powershell(git status)"])
+            now = asked()
+            self.assertEqual((now["Save or change files"], now["Read files in other folders"]), ((True, True), (True, False)))
+            self.assertEqual((now["Run any other command"], now["Run commands that only look things up"]), ((True, True), (True, True)))
+            with mock.patch.object(perms, "ELEVATED", True):                       # as Administrator no rule is in force
+                self.assertFalse(any(rules for _, rules in asked().values()))
+        with mock.patch.object(perms, "PERMISSION_MODE", "auto"), mock.patch.object(perms, "ELEVATED", False):
+            now = asked()
+            self.assertEqual([what for what, (asks, _) in now.items() if not asks],
+                             ["Read files in the folder it is working in", "Read files in other folders", "Save or change files", "Run commands that only look things up"])
+            self.assertEqual(now["Read email and the calendar, write draft emails"], (True, False))
+        with mock.patch.object(perms, "PERMISSION_MODE", "auto"), mock.patch.object(perms, "ELEVATED", True):
+            self.assertEqual(sum(asks for asks, _ in asked().values()), len(wv.ASKED_ABOUT) - 1)    # as Administrator nothing is automatic
+        # auto mode's own exceptions are said, and text from outside takes the commands back
+        note = lambda: {row["what"]: (row["asks"], row["note"]) for row in wv.asks_data()}
+        with sandbox(), mock.patch.object(perms, "PERMISSION_MODE", "auto"), mock.patch.object(perms, "ELEVATED", False):
+            self.assertEqual(note()["Save or change files"], (False, "Except files that hold Eustace\u2019s instructions"))
+            self.assertEqual(note()["Run commands that only look things up"][0], False)
+            with mock.patch.dict(perms._UNTRUSTED, {"sources": ["an email"]}):
+                self.assertEqual(note()["Run commands that only look things up"], (True, "Not now: this conversation holds text someone else wrote"))
+                self.assertEqual(perms.decide("shell", "run_powershell", command="Get-ChildItem")[0], "ask")
+        for _, kind in wv.ASKED_ABOUT:                                     # each kind it names is one the permissions know
+            self.assertTrue(not kind or kind in perms.AUTO_KINDS | perms.NEVER_AUTOMATIC_KINDS, kind)
 
     def test_settings_are_read_here_and_changed_only_by_typed_commands(self):
         with sandbox(client=ScriptedClient(), approval=RecordingApproval()):
@@ -461,7 +569,8 @@ class HomeTests(WindowCase):
             self.assertEqual(page.state["start"], "talk")                # no projects: Eustace opens on the conversation
             status, got = self.get(view, "settings")
             self.assertEqual((status, got["version"], got["model"]), (200, core.base.VERSION, core.models.MODEL))
-            self.assertEqual(got["rules"], [{"n": 1, "rule": "shell(git status)", "valid": True}, {"n": 2, "rule": "not a rule <b>", "valid": False}])
+            self.assertEqual([(r["n"], r["rule"], r["valid"], r["kind"]) for r in got["rules"]],
+                             [(1, "shell(git status)", True, "other"), (2, "not a rule <b>", False, "")])
             self.assertEqual((got["auto"], got["view"]), (False, "textual"))    # the tests name the view in the terminal (tests/_harness.py)
             self.assertEqual(self.get(view, "settings/x")[0], 404)
             self.assertEqual(page.post("settings", {"model": "x"}), 400)       # nothing is changed by an address
@@ -469,8 +578,11 @@ class HomeTests(WindowCase):
             self.ended()
             self.assertIn([core.models.MODEL, got["models"][[m[0] for m in got["models"]].index(core.models.MODEL)][1]], got["models"])
         script = wv.PAGE.split("function drawSettings")[1].split("// ---- help:")[0]
-        for command in ('"/auto"', '"/permissions remove " + rule.n', '"/key"', '"/update"', '"/animation"', '"/tips"', '"/project folder choose"'):
+        for command in ('"/auto " + (on ? "on" : "off")', '"/permissions remove " + rule.n', '"/key"', '"/update"', '"/update check"', '"/animation"', '"/project folder choose"'):
             self.assertIn(command, script)
+        for gone in ('"/tips"', "Update notice", "d.tips", "d.update_check"):
+            self.assertNotIn(gone, script)                               # two rows nobody needed, cut 2026-12-28 (the typed commands stay)
+        self.assertIn('"You have Eustace " + d.version', script)         # the Updates row says which release this is
         self.assertNotIn("innerHTML", script)
         for gone in ("/cost", "What this session used", "Where Eustace opens", "d.config", "themeSwitch", "Commands and keys"):
             self.assertNotIn(gone, script)                               # Cole's cuts, 2026-12-27
@@ -480,6 +592,87 @@ class HomeTests(WindowCase):
         self.assertIn('b.dataset.command = command + (on ? " off" : " on"); b.dataset.stay = "1";', wv.PAGE)
         self.assertIn('run("/model " + e.target.value, true)', wv.PAGE)
         self.assertNotIn("show(", script)
+
+    def test_the_model_box_holds_what_the_service_lists_and_always_the_model_in_use(self):
+        known = [m for m, _ in core.backend.AVAILABLE_MODELS]
+        with sandbox(client=ScriptedClient(), approval=RecordingApproval()), mock.patch.dict(service.keystatus.LISTED, {"models": []}):
+            ids = lambda: [m[0] for m in wv.settings_data()["models"]]
+            self.assertEqual(ids(), known + ([core.models.MODEL] if core.models.MODEL not in known else []))   # nothing listed yet
+            service.keystatus.LISTED["models"] = sorted(["zeta-large", known[1], "atlas-small"])
+            with mock.patch.object(core.models, "MODEL", "atlas-small"):
+                self.assertEqual(ids(), [known[1], "atlas-small", "zeta-large"])     # the names Eustace knows first, then the rest
+            with mock.patch.object(core.models, "MODEL", "gone-model"):
+                self.assertEqual(ids()[-1], "gone-model")                             # in use and no longer listed: still in the box
+        self.assertIn('LISTED["models"] = sorted(set(found))', inspect.getsource(service.keystatus._live_models))
+
+    def test_the_email_filing_row_is_there_once_the_mail_room_has_its_switch(self):
+        with sandbox(client=ScriptedClient(), approval=RecordingApproval()):
+            if not hasattr(wv.agent.filing, "status"):
+                self.assertIsNone(wv.settings_data()["mail"])            # no switch in this Eustace: no row
+            said = {"on": True, "at": "2026-12-29 14:05:33", "said": "Outlook is not open\x1b[2J", "today": 3, "asks": 2}
+            with mock.patch.object(wv.agent.filing, "status", lambda: said, create=True):
+                self.assertEqual(wv.settings_data()["mail"], {"on": True, "at": "2026-12-29 14:05", "said": wv.security.paths._visible_controls(said["said"]), "today": 3})
+                self.assertNotIn("\x1b", wv.settings_data()["mail"]["said"])
+            with mock.patch.object(wv.agent.filing, "status", lambda: 1 / 0, create=True):
+                self.assertIsNone(wv.settings_data()["mail"])            # a status that cannot be read costs the row, not the screen
+        script = wv.PAGE.split("function drawSettings")[1].split("// ---- help:")[0]
+        self.assertIn('...(d.mail ? [setRow("File project email", mailLine(d.mail), switchOf(d.mail.on, "/mail", "File project email"))] : [])', script)
+
+    def test_a_new_key_goes_in_a_message_of_its_own_and_is_tried_before_it_is_kept(self):
+        with sandbox(client=ScriptedClient(), approval=RecordingApproval()):
+            tried = []
+            def replace(key):
+                tried.append(key)
+                return True, "The new key works and is saved."
+            with mock.patch.object(core.key, "replace_api_key", replace):
+                view, page = self.start(lambda view: view.read_input())
+                page.until(lambda s: s["mode"] == "input")
+                for bad in ({}, {"key": 5}, {"key": "  "}, {"key": "k" * (wv.KEY_LIMIT + 1)}):
+                    self.assertEqual(page.post("key", bad), 400)
+                self.assertEqual(page.post("key", {"key": "sk-new"}), 200)
+                deadline = time.time() + 5
+                while not tried and time.time() < deadline:
+                    time.sleep(0.02)
+                self.assertEqual(tried, ["sk-new"])
+                self.assertNotIn("sk-new", json.dumps(page.state))               # never part of what the page is sent back
+                self.assertNotIn("sk-new", view.plain_text())
+                page.post("send", {"text": "/exit"})
+                self.ended()
+        box = wv.PAGE.split('<dialog id="keybox"')[1].split("</dialog>")[0]
+        self.assertIn('type="password"', box)
+        self.assertIn('autocomplete="off"', box)
+        self.assertIn('post("key", {key})', wv.PAGE)
+        self.assertNotIn('run("/key ', wv.PAGE)                                   # a command is remembered as sent: a key is not one
+
+    def test_a_key_replaces_the_one_in_use_only_when_the_service_accepts_it(self):
+        with sandbox(client=ScriptedClient(), approval=RecordingApproval()) as (ws, home):
+            before = core.key.client
+            fresh = object()
+            saved = []
+            with mock.patch.object(service.client, "with_key", lambda client, key: fresh), \
+                 mock.patch.object(core.key, "_merge_env_line", lambda path, name, value: saved.append((name, value))), \
+                 mock.patch.object(core.key, "_wrap_key", lambda key: "wrapped:" + key):
+                for bad in ("", "two words", "tab\there", "k" * 513):
+                    self.assertFalse(core.key.replace_api_key(bad)[0], bad)
+                for state in ("locked", "unreachable", "unknown"):
+                    with mock.patch.object(service.keystatus, "check_api_key", lambda client=None, state=state: (state, "")):
+                        done, said = core.key.replace_api_key("sk-new")
+                    self.assertFalse(done)
+                    self.assertIn("The key you had is still in use", said)
+                    self.assertIs(core.key.client, before)
+                self.assertEqual(saved, [])
+                seen = []
+                with mock.patch.object(service.keystatus, "check_api_key", lambda client=None: seen.append(client) or ("ok", "")):
+                    done, said = core.key.replace_api_key("  sk-new\n")
+                try:
+                    self.assertEqual((done, said), (True, "The new key works and is saved."))
+                    self.assertIs(seen[0], fresh)                                  # the new key was the one tried
+                    self.assertIs(core.key.client, fresh)
+                    self.assertEqual(saved, [(core.backend.API_KEY_ENV, "wrapped:sk-new")])
+                    self.assertEqual(service.keystatus.API_STATUS["state"], "ok")
+                    self.assertNotIn("sk-new", said)
+                finally:
+                    core.key.client = before
 
     def test_eustace_opens_on_home_when_there_are_projects(self):
         from test_projects import keep_in, make_project
@@ -591,8 +784,11 @@ class ConnectionsScreenTests(WholeSittingTests):
         found = [item(n, linked=n in (7, 9)) for n in range(12)]
         with sandbox(client=ScriptedClient()), mock.patch.object(wv.agent.connections, "items", lambda: found), \
                 mock.patch.object(wv.agent.connections, "MAP_ITEMS", 5), mock.patch.object(wv.agent.connections, "waiting", lambda: []), \
-                mock.patch.object(wv.toolset.project, "_pf_today", lambda: __import__("datetime").date(2026, 12, 4)):
+                mock.patch.object(wv.toolset.project, "_pf_today", lambda: __import__("datetime").date(2026, 12, 4)), \
+                mock.patch.object(wv.agent.projects, "find_projects", lambda: ([{"name": "P", "record": "/p/PROJECT.md"}, {"name": "New \x1b[31mone", "record": ""}], [])):
             got = wv.connections_data()
+        self.assertEqual(len(got["not_set_up"]), 1)                                      # a folder with no record yet is named, and nothing hidden in its name
+        self.assertNotIn("\x1b", got["not_set_up"][0])
         docs = [it["doc"] for it in got["items"]]
         self.assertEqual((len(docs), got["left_out"]), (5, 7))
         self.assertTrue({"007.txt", "009.txt"} <= set(docs))
@@ -623,6 +819,14 @@ class ConnectionsScreenTests(WholeSittingTests):
             self.assertIn(command, script)
         self.assertIn('if (S.mode === "input") run(command.dataset.command, command.dataset.stay === "1")', script)
         self.assertIn("function label(it) { return it.text; }", script)              # a box is a fact, in its own words
+        # with more facts than can be read at once the map opens on the connected ones, laid out by themselves; the button lays out all of them
+        self.assertIn("if (!M.chose) M.linked = d.items.length > CROWDED && M.of.some(of => of.length);", script)
+        self.assertIn("ids = M.linked && tied.length ? tied : all", script)
+        self.assertIn('M.linked = !M.linked; M.chose = true;', script)
+        self.assertIn('if (M.slot[M.item] < 0) {', script)                              # a fact that is not on that map is shown on the map of all
+        self.assertIn('it.kind + " \\u00b7 " + (it.record ? "the tracker" : it.title)', script)   # a connection's facts each say where they came from
+        self.assertIn(">Connected only</button>", wv.PAGE)
+        self.assertIn("no record yet, so nothing from", script)
         self.assertNotIn("it.facts", script)
         self.assertIn('clash: ["Conflict", "var(--red)"]', script)                    # one plain word, not CLASH
         self.assertEqual(script.count("fetch("), 1)                                    # one address is read, none is written
@@ -630,8 +834,14 @@ class ConnectionsScreenTests(WholeSittingTests):
         self.assertNotIn("post(", script)
 
 
-class InboxScreenTests(WholeSittingTests):
-    """The Inbox screen: the emails the typed command /inbox listed, and what its buttons type."""
+def read_text(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+class MailScreenTests(WholeSittingTests):
+    """The Drafts screen, and the emails Home asks about: there is no inbox screen, since project email is filed
+    with nobody asked and the rest is not Eustace's to list."""
 
     test_start_screen_request_reply_and_exit = test_an_approval_is_a_card_and_its_answer_writes_the_file = None
     get = HomeTests.get
@@ -642,7 +852,7 @@ class InboxScreenTests(WholeSittingTests):
 
         class Item:
             def __init__(self, n, received, subject, unread):
-                self.Subject, self.ReceivedTime, self.UnRead, self.EntryID = subject, received, unread, f"{n:02d}" + "AB" * 20
+                self.Subject, self.ReceivedTime, self.LastModificationTime, self.UnRead, self.EntryID = subject, received, received, unread, f"{n:02d}" + "AB" * 20
                 self.MessageClass, self.Categories = "IPM.Note", ""
 
             def __getattr__(self, name):      # the sender and the body are what a managed Outlook stops and asks about
@@ -666,7 +876,7 @@ class InboxScreenTests(WholeSittingTests):
 
         def folder(ns, wanted):
             asked.append(threading.current_thread())
-            return types.SimpleNamespace(Items=Items([Item(n, *m) for n, m in enumerate(self.DRAFTS if wanted == "Drafts" else self.MAIL)]))
+            return types.SimpleNamespace(Items=Items([Item(n, *m) for n, m in enumerate(self.DRAFTS if wanted == "Drafts" else [] if wanted == "Sent Items" else self.MAIL)]))
 
         def item(entry_id):
             if not entry_id.startswith("00"):
@@ -686,15 +896,15 @@ class InboxScreenTests(WholeSittingTests):
                 self.addCleanup(patch.stop)
             view, page = self.sitting()
             page.until(lambda s: s["mode"] == "input")
-            got = self.get(view, "inbox")[1]
+            got = self.get(view, "drafts")[1]
             self.assertEqual((got["drafts"], got["drafts_at"], asked), ([], "", []))
             page.post("send", {"text": "/drafts 1"})
             page.until(lambda s: s["mode"] == "input" and "There is no draft 1 in the list" in page.html())
             page.post("send", {"text": "/drafts"})
             page.until(lambda s: s["mode"] == "input" and "2 waiting in Outlook" in page.html())
-            got = self.get(view, "inbox")[1]
+            got = self.get(view, "drafts")[1]
             self.assertRegex(got["drafts_at"], r"^\d\d:\d\d$")
-            self.assertEqual(got["read_at"], "")                                               # the inbox itself was not read
+            self.assertEqual(sorted(got), ["drafts", "drafts_at"])
             self.assertEqual(got["drafts"][0], {"n": 1, "when": "2026-12-07 10:00", "subject": "RE: Outage window <script>x</script>"})
             self.assertEqual(got["drafts"][1]["when"], "")                                     # Outlook's date for "never": not shown
             self.assertNotIn("\x1b", got["drafts"][1]["subject"])
@@ -712,17 +922,23 @@ class InboxScreenTests(WholeSittingTests):
             self.assertEqual([a for a in asked if isinstance(a, str)], [])                      # neither sender nor body was touched
             page.post("send", {"text": "/exit"})
             self.ended()
-        self.assertIn('run("/inbox", true, "/drafts", true)', wv.PAGE)                               # one button reads the inbox and the drafts
+        self.assertIn('run("/drafts", true, null, true)', wv.PAGE)
         self.assertIn('run("/drafts " + Number(draft.dataset.draft), true)', wv.PAGE)
         with open(ui.commands.__file__, encoding="utf-8") as f:
             self.assertNotIn(".Send(", f.read())
 
-    def test_the_screen_shows_what_the_typed_command_listed_and_asks_outlook_nothing_itself(self):
+    def test_home_asks_about_an_email_it_was_not_sure_of_and_a_click_files_it(self):
         import test_connections as tc
         from test_projects import keep_in, make_project
-        asked, client = [], ScriptedClient([text("Proposed.")])
-        with sandbox(client=client, approval=RecordingApproval()) as (ws, _), mock.patch.object(wv.toolset.project, "_pf_today", lambda: tc.TODAY), \
-                mock.patch.dict(ui.commands._INBOX_READ, {"at": ""}), mock.patch.object(ui.commands, "_INBOX", []):
+        asked, saved = [], []
+        self.MAIL = [("2026-12-07 09:14:00", "Greer and the <b>alpha</b> fit-out\x1b[2J", True), ("2026-12-07 08:02:00", "Lunch?", False)]
+
+        def save(entry_id, folder, unattended=False):
+            saved.append((entry_id, os.path.basename(os.path.dirname(folder)), unattended, "_worker" in threading.current_thread().name))      # into the project's Emails folder
+            return os.path.join(folder, "email.msg"), ""
+        with sandbox(client=ScriptedClient(), approval=RecordingApproval()) as (ws, _), mock.patch.object(wv.toolset.project, "_pf_today", lambda: tc.TODAY), \
+                mock.patch.object(wv.toolset.outlook, "_outlook_is_open", lambda: True), mock.patch.object(wv.toolset.emailpdf, "save_email_file", save), \
+                mock.patch.dict(ui.commands._MAIL, {"at": None}), mock.patch.object(wv.agent.filing, "FIRST_DAYS", 100000):
             for patch in self.outlook(asked):
                 patch.start()
                 self.addCleanup(patch.stop)
@@ -730,47 +946,37 @@ class InboxScreenTests(WholeSittingTests):
             kept = os.path.join(ws, "Projects")
             os.makedirs(kept)
             keep_in(kept)
-            alpha = make_project(kept, "Alpha", text=tc.RECORD)
-            make_project(kept, "Beta")
-            os.makedirs(os.path.join(kept, "No record yet"))
+            make_project(kept, "Alpha Office Fit-Out", text=tc.RECORD)
             view, page = self.sitting()
-            page.until(lambda s: s["mode"] == "input")
-            status, got = self.get(view, "inbox")
-            self.assertEqual((status, got["read_at"], got["emails"], got["most"]), (200, "", [], 30))
-            self.assertEqual(got["projects"], [{"number": 1, "name": "Alpha"}, {"number": 2, "name": "Beta"}])     # only projects with a record
-            self.assertEqual(asked, [])                                                         # opening the screen asks Outlook nothing
-            page.post("send", {"text": "/inbox"})
-            page.until(lambda s: s["mode"] == "input" and "2 newest" in page.html())
-            self.assertEqual(["_worker" in a.name for a in asked if isinstance(a, threading.Thread)], [True])   # Outlook is asked on the session's thread, not by the server
-            status, got = self.get(view, "inbox")
-            self.assertRegex(got["read_at"], r"^\d\d:\d\d$")
-            first, second = got["emails"]
-            self.assertEqual((first["n"], first["received"], first["subject"], first["unread"], first["project"], first["usable"]),
-                             (1, "2026-12-07 09:14", "FW: Quote PRC-2026-0417 expires <b>soon</b>", True, 1, True))
-            self.assertEqual((second["n"], second["project"], second["unread"]), (2, 0, False))
-            self.assertNotIn("\x1b", second["subject"])
-            self.assertEqual(len([a for a in asked if isinstance(a, threading.Thread)]), 1)      # showing the list again asks nothing
+            page.until(lambda s: s["mode"] == "input")      # the first prompt checked the mail by itself, on the session's thread
+            self.assertEqual(["_worker" in a.name for a in asked if isinstance(a, threading.Thread)], [True, True])      # the Inbox, and Sent Items
+            status, got = self.get(view, "home")
+            self.assertEqual(got["mail"], [{"n": 1, "id": "00" + "AB" * 20, "received": "2026-12-07 09:14", "subject": "Greer and the <b>alpha</b> fit-out\\x1b[2J", "why": "'alpha', Greer", "projects": [{"number": 1, "name": "Alpha Office Fit-Out"}]}])
+            self.assertEqual(saved, [])                                                         # asked about, not filed
+            self.assertEqual(len([a for a in asked if isinstance(a, threading.Thread)]), 2)      # Home itself asks Outlook nothing
             self.assertEqual([a for a in asked if isinstance(a, str)], [])                      # neither sender nor body was touched
-            for what in ("inbox/1", "inbox/x"):
+            page.post("do", {"text": "/mail auto", "stay": True})                               # the page's clock: not due again so soon
+            page.post("do", {"text": "/mail yes " + "00" + "AB" * 20 + " 1", "stay": True})                            # what the row's button types
+            page.until(lambda s: s["mode"] == "input" and saved)
+            self.assertEqual(saved, [("00" + "AB" * 20, "Alpha Office Fit-Out", False, True)])
+            self.assertEqual(len([a for a in asked if isinstance(a, threading.Thread)]), 2)
+            page.until(lambda s: self.get(view, "home")[1]["mail"] == [])
+            self.assertNotIn("Lunch", read_text(wv.agent.filing._room_path()))
+            for what in ("inbox", "inbox/1"):
                 self.assertEqual(self.get(view, what)[0], 404, what)
-            self.assertEqual(page.post("inbox", {"read": True}), 400)
-            self.assertEqual(client.requests, [])
-            page.post("send", {"text": "/inbox 2 task 1"})                                      # what a button types: email, what to do, project
-            page.until(lambda s: s["mode"] == "input" and "Proposed." in page.html())
-            request = client.requests[-1]["messages"][-1]["content"]
-            self.assertIn(f"Propose a task for the project in `{alpha}`", request)
-            self.assertIn("EntryID 01" + "AB" * 20, request)
-            self.assertNotIn("Lunch", request)                                                  # the subject reaches the model only as tool output
             page.post("send", {"text": "/exit"})
             self.ended()
 
-    def test_the_page_types_commands_made_of_numbers_only(self):
-        script = wv.PAGE.split("function mailRow")[1].split("let screen =")[0]
+    def test_the_page_types_commands_made_of_numbers_and_the_emails_own_id_only(self):
+        script = wv.PAGE.split("function askRow")[1].split("function cells")[0]
         self.assertNotIn("innerHTML", script)
-        self.assertIn('run("/inbox", true, "/drafts", true)', wv.PAGE)
-        self.assertIn('run("/inbox " + Number(mail.dataset.mail) + " " + mail.dataset.verb + " " + Number(to))', wv.PAGE)
-        self.assertIn('[["Propose a task", "task", true], ["Save as PDF", "pdf", true], ["Save to project folder", "save", false]]', script)
-        self.assertIn("b.disabled = !pick.value", script)
+        self.assertIn('b.dataset.command = "/mail yes " + m.id + " " + p.number', script)      # the id: a number is a place in a list, and places move
+        self.assertIn('no.dataset.command = "/mail no " + m.id', script)
+        with mock.patch.object(wv.agent.filing, "asks", return_value=[{"entry_id": "1 2; /exit", "received": "", "subject": "", "why": "", "projects": []}]):
+            self.assertEqual(wv.home_data()["mail"][0]["id"], "1")                             # an id that is not one is never typed
+        self.assertIn('post("do", {text: "/mail auto", stay: true})', script)
+        self.assertIn('S.mode !== "input" || $("box").value', script)                          # never while Eustace works or something is typed
+        self.assertNotIn("Inbox", wv.PAGE.split("<body")[1].split("<script")[0])
 
 
 class ActivityScreenTests(WholeSittingTests):
@@ -910,7 +1116,7 @@ class ButtonTests(WholeSittingTests):
                 self.assertEqual(page.post("do", {"text": "/auto on", "stay": True}), 200)
                 page.until(lambda s: any(e.get("t") == "did" for e in page.events), "the note for the screen")
                 said = next(e for e in page.events if e.get("t") == "did")["said"]
-                self.assertTrue(said.startswith("Auto mode on."), said)
+                self.assertEqual(said, "Auto mode is on until Eustace closes.")
                 self.assertLessEqual(len(said), wv.DID_CHARS + 3)
                 page.until(lambda s: s["mode"] == "input")
                 self.assertEqual(security.permissions.PERMISSION_MODE, "auto")
@@ -1005,6 +1211,94 @@ class CardTests(WholeSittingTests):
         self.assertNotIn("innerHTML", draw)
         self.assertNotIn(".focus()", draw)                                           # nothing is highlighted: Enter alone approves nothing
         self.assertIn(">= GRACE) post(\"answer\"", draw)                             # nor does a click meant for what was there before
+
+    def test_undo_keeps_the_closing_line_and_saved_card_of_the_requests_before(self):
+        client = ScriptedClient([call("write_file", json.dumps({"path": "one.txt", "content": "1"}), id="a")], [text("First.")],
+                                [call("write_file", json.dumps({"path": "two.txt", "content": "2"}), id="b")], [text("Second.")])
+        with sandbox(client=client, approval=RecordingApproval(default=True)) as (ws, _):
+            view, page = self.sitting()
+            page.until(lambda s: s["mode"] == "input")
+            page.post("send", {"text": "make one"})
+            page.until(lambda s: s["mode"] == "input" and "First." in page.html())
+            page.post("send", {"text": "make two"})
+            page.until(lambda s: s["mode"] == "input" and "Second." in page.html())
+            page.post("send", {"text": "/undo"})
+            asked = page.until(lambda s: s["mode"] == "menu")["ask"]                 # which request to go back to before
+            page.post("answer", {"id": asked["id"], "key": asked["options"][0][0]})
+            state = page.until(lambda s: s["mode"] == "input" and "Took back" in page.html())
+            self.assertFalse(os.path.exists(os.path.join(ws, "two.txt")))
+            kinds = [i["kind"] for i in state["items"]]
+            summary = next(i for i in state["items"] if i["kind"] == "summary")
+            self.assertEqual(summary["data"]["text"], "1 action")                    # the first request is closed as it was
+            self.assertTrue(all(i["fold"] == summary["n"] for i in state["items"] if i["kind"] in ("tool", "detail")))
+            saved = [i for i in state["items"] if i["kind"] == "saved"]
+            self.assertEqual([f["name"] for f in saved[0]["data"]["files"]], ["one.txt"])
+            self.assertLess(kinds.index("summary"), kinds.index("saved"))
+            self.assertEqual(security.checkpoints._LAST_RESULT, [os.path.join(ws, "one.txt")])   # what its Open button opens
+            said = view.plain_text()
+            self.assertIn("Removed two.txt", said)
+            self.assertNotIn(ws, said.split("Second.")[-1])                          # a name, not a path
+            self.assertIn("under Earlier conversations", said)
+            self.assertNotIn("/resume", said)
+            page.post("send", {"text": "/exit"})
+            self.ended()
+
+    def test_a_saved_cards_undo_goes_straight_to_its_own_request(self):
+        client = ScriptedClient([call("write_file", json.dumps({"path": "one.txt", "content": "1"}), id="a")], [text("First.")],
+                                [call("write_file", json.dumps({"path": "two.txt", "content": "2"}), id="b")], [text("Second.")])
+        with sandbox(client=client, approval=RecordingApproval(default=True)) as (ws, _):
+            view, page = self.sitting()
+            page.until(lambda s: s["mode"] == "input")
+            page.post("send", {"text": "make one"})
+            page.until(lambda s: s["mode"] == "input" and "First." in page.html())
+            page.post("send", {"text": "make two"})
+            state = page.until(lambda s: s["mode"] == "input" and "Second." in page.html())
+            card = [i for i in state["items"] if i["kind"] == "saved"][-1]
+            self.assertRegex(card["data"]["turn"], r"^auto_\d{8}_\d{6}/turn_\d{5}$")
+            page.post("send", {"text": "/undo card " + card["data"]["turn"]})     # what its Undo button sends: no list first
+            page.until(lambda s: s["mode"] == "input" and "Took back your last request" in page.html())
+            self.assertFalse(os.path.exists(os.path.join(ws, "two.txt")))
+            self.assertTrue(os.path.exists(os.path.join(ws, "one.txt")))
+            self.assertEqual(len(security.paths.APPROVAL_HANDLER.calls), 3)          # the two saves, and the one question before files go back
+            page.post("send", {"text": "/undo card auto_20000101_000000/turn_00001"})   # a request this conversation does not have: the list
+            asked = page.until(lambda s: s["mode"] == "menu")["ask"]
+            self.assertIn("Take this back?", asked["question"])
+            page.post("answer", {"id": asked["id"], "key": None})
+            page.until(lambda s: s["mode"] == "input")
+            self.assertTrue(os.path.exists(os.path.join(ws, "one.txt")))
+            page.post("send", {"text": "/exit"})
+            self.ended()
+        draw = wv.PAGE.split('item.kind === "saved"')[1].split('item.kind === "error"')[0]
+        self.assertIn('"/undo card " + item.data.turn', draw)
+        self.assertIn('if (f.name === "PROJECT.md") continue;', draw)                # Eustace's own record is one line, not a file to open
+        self.assertIn('"Project notes updated"', draw)
+
+    def test_a_failure_is_a_card_that_offers_the_request_again(self):
+        class Refused(Exception):
+            pass
+        client = ScriptedClient(Refused("no"))
+        with sandbox(client=client, approval=RecordingApproval()):
+            view, page = self.sitting()
+            page.until(lambda s: s["mode"] == "input")
+            page.post("send", {"text": "do the thing"})
+            state = page.until(lambda s: s["mode"] == "input" and any(i["kind"] == "error" for i in s["items"]))
+            failed = [i for i in state["items"] if i["kind"] == "error"][0]
+            self.assertEqual(failed["data"]["head"], agent.loop.FAILED_HEADING)
+            self.assertEqual(failed["data"]["request"], "do the thing")
+            self.assertTrue(failed["data"]["text"])
+            self.assertNotIn("Up key", view.plain_text())
+            self.assertNotIn("Ctrl+O", view.plain_text())
+            page.post("send", {"text": "/exit"})
+            self.ended()
+        self.assertIn('if (failed && S.mode === "input") send(failed.data.request)', wv.PAGE)
+
+    def test_dont_ask_again_ends_with_the_session_and_a_rule_for_good_is_its_own_step(self):
+        draw = wv.PAGE.split("function approvalCard")[1].split("\n}\n")[0]
+        self.assertIn('answer(box && box.checked ? "all" : "yes")', draw)            # the tick beside Save can only mean: until Eustace closes
+        self.assertIn('always.addEventListener("click", () => answer(key))', draw)   # a rule for good: behind a link, by a button of its own
+        self.assertNotIn("<select", draw)
+        self.assertNotIn('el("select")', draw)
+        self.assertIn('if (/^\\/help\\s*$/i.test(text)) { hideSuggest(); return show("help"); }', wv.PAGE)   # typed /help is the Help screen
 
     def test_only_the_cells_that_differ_are_named_with_their_column(self):
         cells = security.paths._changed_cells
@@ -1131,6 +1425,78 @@ class QuestionTests(WindowCase):
         go.set()
         page.until(lambda s: s["mode"] == "input" and not s["queued"])
         self.assertEqual(page.box, ["after the command"])                                       # put back in the box, not sent
+        page.post("send", {"text": "/exit"})
+        self.ended()
+
+    def test_take_back_puts_what_waits_into_the_box(self):
+        go = threading.Event()
+
+        def work(view):
+            view.read_input()
+            go.wait(5)
+            view.read_input()
+
+        view, page = self.start(work)
+        page.until(lambda s: s["mode"] == "input")
+        page.post("send", {"text": "first"})
+        page.until(lambda s: s["mode"] == "busy")
+        page.post("send", {"text": "a second thought"})
+        page.until(lambda s: s["queued"] == ["a second thought"])
+        page.post("unqueue", {})
+        page.until(lambda s: not s["queued"])
+        self.assertEqual(page.box, ["a second thought"])                                        # not thrown away
+        go.set()
+        page.until(lambda s: s["mode"] == "input")
+        page.post("send", {"text": "/exit"})
+        self.ended()
+
+    def test_the_page_says_how_things_stand_while_eustace_works_or_asks(self):
+        page = wv.PAGE
+        bar = page.split("function drawBar()")[1].split("function fitBar()")[0]
+        self.assertIn('S.mode === "busy" && asked && !S.ended', bar)                             # "Working" needs no status text: the hub sends an unchanged bar only once
+        self.assertIn('asking ? "Needs you"', bar)
+        self.assertIn('"bar" in event.set || "status" in event.set', page)
+        state = page.split("function drawState()")[1].split("\nfunction apply")[0]
+        self.assertIn('document.title = waiting ? "Eustace is asking" : "Eustace"', state)       # a question is said on every screen and in the taskbar
+        self.assertIn('document.body.classList.toggle("busy", busy || waiting)', state)
+        self.assertIn('$("keyesc").hidden = !(mode === "busy" || menu || line)', state)          # Esc is named only while it does something
+        self.assertIn("Sending when Eustace is done: ", state)                                   # what waits behind a typed command does not go at the next step
+        self.assertIn('back.id = "unqueue"', state)
+
+    def test_a_tall_card_keeps_its_buttons_in_reach(self):
+        page = wv.PAGE
+        self.assertIn("#card.on{display:block;max-height:calc(100vh - 250px);overflow-y:auto}", page)
+        self.assertIn("#card.approval #choices{position:sticky;", page)
+        self.assertIn('!$("card").contains(document.activeElement)', page)                       # Tab reaches the checkbox, the list and the links under the buttons
+
+    def test_a_message_that_was_not_taken_is_not_lost(self):
+        page = wv.PAGE
+        send = page.split("function send(text, stay)")[1].split("\n}\n")[0]
+        self.assertIn("if (r && r.ok) return;", send)
+        self.assertIn("box.value = text", send)
+        self.assertIn(f"const SENT_LIMIT = {wv.SENT_LIMIT};", page)
+        keys = page.split('$("box").addEventListener("keydown"')[1].split('$("go")')[0]
+        self.assertIn("box.value === sent[sentAt]", keys)                                        # Up never replaces something typed, and passes a message of several lines
+        self.assertNotIn('!box.value.includes("\\n")', keys)
+
+    def test_what_is_sent_just_as_eustace_turns_to_wait_is_read_and_not_left_waiting(self):
+        got = []
+
+        def work(view):
+            ended = view._end_hush
+
+            def arrives(replay):   # between read_input's look at the queue and the question: the page still shows "busy"
+                view._end_hush = ended
+                view._from_page("send", {"text": "just in time"})
+                ended(replay)
+            view._end_hush = arrives
+            got.append(view.read_input())
+            got.append(view.read_input())
+
+        view, page = self.start(work)
+        page.until(lambda s: s["mode"] == "input" and not s["queued"])
+        self.assertEqual(got, ["just in time"])
+        self.assertTrue(view.started)
         page.post("send", {"text": "/exit"})
         self.ended()
 
@@ -1325,10 +1691,15 @@ class ChoosingTheViewTests(unittest.TestCase):
 
 class FindingEdgeTests(unittest.TestCase):
     def test_edge_is_started_with_one_page_and_nothing_else(self):
-        with mock.patch.object(wv, "find_edge", lambda: r"C:\Edge\msedge.exe"), mock.patch.object(wv.subprocess, "Popen") as started:
+        with mock.patch.object(wv, "find_edge", lambda: r"C:\Edge\msedge.exe"), mock.patch.object(wv.subprocess, "Popen") as started, \
+                mock.patch.object(wv, "screen_size", lambda: None):
             wv.open_window("http://127.0.0.1:5/key/")
         (argv,), kwargs = started.call_args
         self.assertEqual(argv, [r"C:\Edge\msedge.exe", "--app=http://127.0.0.1:5/key/", f"--window-size={wv.WINDOW_SIZE}"])
+        with mock.patch.object(wv, "find_edge", lambda: r"C:\Edge\msedge.exe"), mock.patch.object(wv.subprocess, "Popen") as started, \
+                mock.patch.object(wv, "screen_size", lambda: (1280, 720)):
+            wv.open_window("http://127.0.0.1:5/key/")
+        self.assertEqual(started.call_args[0][0], [r"C:\Edge\msedge.exe", "--app=http://127.0.0.1:5/key/", "--start-maximized"])   # a small screen
         self.assertNotIn("shell", kwargs)
         with mock.patch.object(wv, "find_edge", lambda: r"C:\Edge\msedge.exe"), mock.patch.object(wv.subprocess, "Popen", side_effect=OSError("blocked")):
             with self.assertRaises(ui.view.NoWindow):
