@@ -967,6 +967,19 @@ class MailScreenTests(WholeSittingTests):
             page.post("send", {"text": "/exit"})
             self.ended()
 
+    def test_home_says_what_was_filed_today_and_takes_a_wrong_one_back_by_the_emails_id(self):
+        script = wv.PAGE.split("function mailCard")[1].split("function askRow")[0]
+        self.assertNotIn("innerHTML", script)
+        self.assertIn('const id = String(f.id || "").toLowerCase();', script)      # /mail wrong reads an id in lower case
+        self.assertIn('out.dataset.command = "/mail wrong " + id', script)
+        self.assertIn('"/mail wrong " + move.dataset.wrongmove + " " + Number(e.target.value)', wv.PAGE)      # a project's number, as a number
+        self.assertIn("if (!asks.length && !today.length) return null;", script)      # no card for "nothing was filed"
+
+    def test_each_day_of_the_chart_has_its_bars(self):
+        # the columns are drawn by this loop; a merge once dropped it and left the numbers standing over nothing
+        script = wv.PAGE.split("function aheadCard")[1].split("function lanes")[0]
+        self.assertIn('[d.mine, "var(--blue)", part]]) if (count) { const bar = el("i"); bar.style.height = height + "px";', script)
+
     def test_the_page_types_commands_made_of_numbers_and_the_emails_own_id_only(self):
         script = wv.PAGE.split("function askRow")[1].split("function cells")[0]
         self.assertNotIn("innerHTML", script)
