@@ -53,8 +53,11 @@ def _read_bytes_or_none(path: str) -> bytes | None:
 
 
 def _swap_in(data: bytes, target: str) -> None:
-    """Writes a whole file beside the target, then swaps it in, so a failed write cannot leave half a document."""
+    """Writes a whole file beside the target, then swaps it in, so a failed write cannot leave half a document.
+    A file Eustace makes gets the mark that opens it in Protected View. A file that was already there keeps the
+    state it had: the user's own tracker, changed after they approved the change, opens as it did before."""
     os.makedirs(os.path.dirname(target), exist_ok=True)
+    marked = not os.path.exists(target) or security.paths._has_mark_of_the_web(target)
     tmp = f"{target}.{os.getpid()}.tmp"
     try:
         with open(tmp, "wb") as f:
@@ -66,7 +69,8 @@ def _swap_in(data: bytes, target: str) -> None:
         except OSError:
             pass
         raise
-    security.paths._mark_of_the_web(target)
+    if marked:
+        security.paths._mark_of_the_web(target)
 
 
 def _open_text_lenient(path: str):
