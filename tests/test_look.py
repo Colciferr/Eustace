@@ -198,7 +198,7 @@ class SpeakerTests(SessionCase):
             shown, screen = fullscreen(program.main._session, script)
         quiet = rows(screen, False)
         turn = quiet[quiet.index("What do you need done?"):]
-        self.assertRegex(turn, r"\n─{20,} +\d\d:\d\d ?\n ▌ what is on today *\n\n  Two meetings\.")
+        self.assertRegex(turn, r"\n─{20,} +\d\d?:\d\d [AP]M ?\n ▌ what is on today *\n\n  Two meetings\.")
         self.assertNotRegex(turn, r"(?m)^\s*You\s*$")
         self.assertNotRegex(turn, r"(?m)^\s*Eustace\s*$")
         self.assertNotIn(core.models.short_model_label(core.models.MODEL), quiet)        # the model's name is a detail
