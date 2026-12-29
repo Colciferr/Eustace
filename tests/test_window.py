@@ -553,6 +553,19 @@ class HomeTests(WindowCase):
                 self.assertEqual(ids()[-1], "gone-model")                             # in use and no longer listed: still in the box
         self.assertIn('LISTED["models"] = sorted(set(found))', inspect.getsource(service.keystatus._live_models))
 
+    def test_the_email_filing_row_is_there_once_the_mail_room_has_its_switch(self):
+        with sandbox(client=ScriptedClient(), approval=RecordingApproval()):
+            if not hasattr(wv.agent.filing, "status"):
+                self.assertIsNone(wv.settings_data()["mail"])            # no switch in this Eustace: no row
+            said = {"on": True, "at": "2026-12-29 14:05:33", "said": "Outlook is not open\x1b[2J", "today": 3, "asks": 2}
+            with mock.patch.object(wv.agent.filing, "status", lambda: said, create=True):
+                self.assertEqual(wv.settings_data()["mail"], {"on": True, "at": "2026-12-29 14:05", "said": wv.security.paths._visible_controls(said["said"]), "today": 3})
+                self.assertNotIn("\x1b", wv.settings_data()["mail"]["said"])
+            with mock.patch.object(wv.agent.filing, "status", lambda: 1 / 0, create=True):
+                self.assertIsNone(wv.settings_data()["mail"])            # a status that cannot be read costs the row, not the screen
+        script = wv.PAGE.split("function drawSettings")[1].split("// ---- help:")[0]
+        self.assertIn('...(d.mail ? [setRow("File project email", mailLine(d.mail), switchOf(d.mail.on, "/mail", "File project email"))] : [])', script)
+
     def test_a_new_key_goes_in_a_message_of_its_own_and_is_tried_before_it_is_kept(self):
         with sandbox(client=ScriptedClient(), approval=RecordingApproval()):
             tried = []

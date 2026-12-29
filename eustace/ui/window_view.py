@@ -320,6 +320,21 @@ def asks_data() -> list[dict]:
     return rows
 
 
+def _mail_filing() -> dict | None:
+    """How the filing of project email stands, for its row in Settings: whether Eustace files by itself, when
+    Outlook was last checked ("" when never), why that check failed, and how many were filed today. None where
+    this Eustace has no such switch (agent.filing.status and /mail on|off came with the mail room's own work)."""
+    status = getattr(agent.filing, "status", None)
+    if not callable(status):
+        return None
+    try:
+        s = status()
+        return {"on": s.get("on") is True, "at": str(s.get("at") or "")[:16], "said": security.paths._visible_controls(str(s.get("said") or ""))[:200],
+                "today": int(s.get("today") or 0)}
+    except Exception:
+        return None
+
+
 def settings_data() -> dict:
     """What the Settings screen shows: all of it is read, none of it is changed here. Each change is a typed
     command the page sends (/model, /auto, /permissions remove N), so it runs by that command's own rules."""
@@ -353,7 +368,7 @@ def settings_data() -> dict:
             "asks": asks_data(),
             "config": core.env.CONFIG_PATH, "view": ui.view._view_asked() or "window",
             "update": install.update.NOTICE["version"],
-            "animation": _animation_wanted()}
+            "animation": _animation_wanted(), "mail": _mail_filing()}
 
 
 # ---- the cat's animation when Eustace starts ---------------------------------------------------------
@@ -3053,6 +3068,12 @@ function setRow(label, value, control) {
   if (control) r.appendChild(control);
   return r;
 }
+// the filing of project email in one line: what the switch does, then how the last look at Outlook went
+function mailLine(m) {
+  if (!m.on) return "Off: Eustace files an email only when you ask";
+  const checked = m.said ? "The last check of Outlook failed: " + m.said : m.at ? "Outlook last checked " + when(m.at).replace(/^Today/, "today") : "Outlook not checked yet";
+  return "Saves email about your projects in their folders. " + checked + (m.today ? ". " + m.today + " filed today" : "");
+}
 function switchOf(on, command, label) {   // a switch runs the setting's own command and stays on this screen
   const b = el("button", "switch"); b.setAttribute("role", "switch"); b.setAttribute("aria-checked", String(!!on)); b.setAttribute("aria-label", label);
   b.dataset.command = command + (on ? " off" : " on"); b.dataset.stay = "1";
@@ -3134,6 +3155,7 @@ function drawSettings(d) {
     ...(d.folders.length ? d.folders.map((folder, n) => { const b = stayButton("Remove", "/project folder remove " + (n + 1)); b.dataset.remove = "1"; b.title = "Eustace stops looking for projects here. Nothing in the folder changes."; b.setAttribute("aria-label", "Remove projects folder " + folder); return setRow(n ? "" : "Projects folder", folder, b); })
       : [setRow("Projects folder", "Not chosen yet", stayButton("Choose folder", "/project folder choose"))]),
     ...(d.folders.length ? [setRow("Projects in another folder too?", "", stayButton("Add a folder", "/project folder choose"))] : []),
+    ...(d.mail ? [setRow("File project email", mailLine(d.mail), switchOf(d.mail.on, "/mail", "File project email"))] : []),
     setRow("Startup animation", "The cat, at the first start of each day", switchOf(d.animation, "/animation", "Startup animation")),
     d.update ? setRow("Eustace " + d.update + " is available", "Updating closes Eustace and installs it", stayButton("Update", "/update")) : setRow("Updates", "You have Eustace " + d.version, stayButton("Check for updates", "/update check"))]));
   root.appendChild(col);
