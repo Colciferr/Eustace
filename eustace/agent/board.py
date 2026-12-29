@@ -290,6 +290,14 @@ def meetings_today() -> list[str] | None:
         return None
 
 
+def _item(p: dict, what, who, mine, when, days, kind, code="", task="", also=(), late=0) -> dict:
+    """One thing that is due, as Today's lists and the chart of the coming days name it. "code" and "task" are the
+    two halves of "what": an action's number or a step's, and what is to be done. "also": the schedule steps an
+    action stands for."""
+    return {"project": p["name"], "number": p["number"], "folder": p["folder"], "what": what, "code": code, "task": task or what,
+            "who": who, "mine": mine, "date": when, "days": days, "kind": kind, "also": list(also), "late": late}
+
+
 def today(day: date | None = None, meetings: bool = True) -> dict:
     """What needs the user today, across all their projects. Lists of items, each naming its project (name,
     number, folder), what it is, whose move it is and its day: "overdue" (most days first), "due_today",
@@ -318,10 +326,8 @@ def today(day: date | None = None, meetings: bool = True) -> dict:
         for i, j in covered.items():
             also.setdefault(j, []).append(f"Step {d['steps'][i]['n']}")
 
-        def item(what, who, mine, when, days, kind, code="", task="", also=(), late=0):
-            # "code" and "task" are the two halves of "what": an action's number or a step's, and what is to be done
-            return {"project": p["name"], "number": p["number"], "folder": p["folder"], "what": what, "code": code, "task": task or what,
-                    "who": who, "mine": mine, "date": when, "days": days, "kind": kind, "also": list(also), "late": late}
+        def item(*said):
+            return _item(p, *said)
 
         for j, a in enumerate(d["actions"]):
             what, due, steps = f"{a['id']} {a['task']}".strip(), _day(a["due"]), also.get(j, ())
@@ -357,35 +363,52 @@ def today(day: date | None = None, meetings: bool = True) -> dict:
 
 def ahead(day: date | None = None, days: int = AHEAD_DAYS) -> dict:
     """What a chart of the coming days is drawn from: {"days": one entry for each of the next `days` days, today
-    first, with how many things are due that day that are the user's ("mine") and someone else's ("others"),
+    first, with how many things are due that day that are the user's ("mine") and someone else's ("others") and
+    the things themselves ("items", made as Today's lists make theirs and the user's first, so the day's list can be
+    shown: Today's lists stop at a week and the chart runs on),
     "plans": one entry per project that has a schedule, with its board number, name and steps (number, name,
     owner, first and last day, whether it is done, how many days late, state)}. An action and the schedule step
     of the same name that fall due on the same day count once, as on Today's lists (see _covers); a task that comes
-    round again on another day, or two actions with the same words, count each time. A project whose folder cannot
+    round again on another day, or two actions with the same words, count each time. "items" holds exactly what was
+    counted, one for one, so a day's rows are as many as its column says: a step an action stands for is not an item,
+    its number is in the action's "also". A project whose folder cannot
     be reached now adds nothing to the days (what is due there is not known), but its last-seen schedule is in
     "plans", with "as_of", the day it is from, and number 0: "folder" tells such plans apart."""
     day = day or toolset.project._pf_today()
-    counts = {day + timedelta(days=n): {"mine": 0, "others": 0} for n in range(days)}
+    counts = {day + timedelta(days=n): {"mine": 0, "others": 0, "items": []} for n in range(days)}
     plans = []
     for p in digests(day)[0]:
         d = p["digest"]
         if d is None or d.get("error"):
             continue
         covered = _covers(d)         # the steps an action stands for: counted once, as the action
-        acted = set()                    # (the words, the day) of each action counted: a step of that name due that day is the same work
-        for a in [] if p["as_of"] else d["actions"]:
+        also = {}
+        for i, j in covered.items():
+            also.setdefault(j, []).append(f"Step {d['steps'][i]['n']}")
+        acted = {}                       # (the words, the day) of each action counted, and its item: a step of that name due that day is the same work
+        for j, a in enumerate([] if p["as_of"] else d["actions"]):
             when = _day(a["due"])
             if when in counts:
-                acted.add((a["task"].strip().lower(), when))
                 counts[when]["mine" if a["mine"] else "others"] += 1
+                counts[when]["items"].append(_item(p, f"{a['id']} {a['task']}".strip(), a["who"], a["mine"], when, (when - day).days, "action", a["id"], a["task"], also.get(j, ())))
+                acted.setdefault((a["task"].strip().lower(), when), counts[when]["items"][-1])
         for i, s in enumerate([] if p["as_of"] else d["steps"]):
             when = _day(s["end"])
-            if not s["done"] and i not in covered and when in counts and (s["name"].strip().lower(), when) not in acted:
-                counts[when]["mine" if s.get("mine") else "others"] += 1
+            if s["done"] or i in covered or when not in counts:
+                continue
+            same = acted.get((s["name"].strip().lower(), when))
+            if same:                     # not counted again: the action's row names the step beside its own number
+                if f"Step {s['n']}" not in same["also"]:
+                    same["also"].append(f"Step {s['n']}")
+                continue
+            counts[when]["mine" if s.get("mine") else "others"] += 1
+            counts[when]["items"].append(_item(p, f"Step {s['n']}, {s['name']}", s["owner"], s.get("mine", False), when, (when - day).days, "step", f"Step {s['n']}", s["name"]))
         steps = [{"n": s["n"], "name": s["name"], "owner": s["owner"], "start": s["start"] or s["end"], "end": s["end"] or s["start"],
                   "done": bool(s["done"]), "late": s["late"], "state": s["state"]} for s in d["steps"] if s["start"] or s["end"]]
         if steps:
             plans.append({"number": p["number"], "name": p["name"], "folder": p["folder"], "as_of": _day(p["as_of"]), "steps": steps})
+    for n in counts.values():
+        n["items"].sort(key=lambda i: not i["mine"])       # the user's own first, as on Today's lists
     return {"day": day, "days": [{"date": when, **n} for when, n in counts.items()], "plans": plans}
 
 

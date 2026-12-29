@@ -2101,12 +2101,18 @@ background:color-mix(in srgb,var(--c,var(--quiet)) 22%,transparent);border:1px s
 .key i.hollow{background:none;border:1.5px solid var(--c);box-sizing:border-box}
 .cols14{display:grid;grid-template-columns:repeat(var(--n,14),minmax(0,1fr));align-items:end;height:112px;border-bottom:1px solid var(--line)}
 .col14{display:flex;flex-direction:column;align-items:center;justify-content:flex-end;gap:2px;height:100%;min-width:0;cursor:default}
+button.col14{border:0;border-radius:0;padding:0;background:none;font:inherit;cursor:pointer}
+button.col14:hover{background:color-mix(in srgb,var(--raised) 55%,transparent)}
+button.col14:hover i{filter:brightness(1.15)}
+button.col14:focus-visible{outline-offset:-2px}
+.col14.on{background:color-mix(in srgb,var(--raised) 80%,transparent);box-shadow:inset 0 -3px 0 var(--strong)}
 .col14 em{font-style:normal;font-size:12px;color:var(--text);line-height:1.2;font-variant-numeric:tabular-nums}
 .col14 i{display:block;width:min(24px,62%);background:var(--c)}
 .col14 i:first-of-type{border-radius:4px 4px 0 0}
 .days14{display:grid;grid-template-columns:repeat(var(--n,14),minmax(0,1fr));margin-top:4px;font-size:12px;color:var(--dim);text-align:center;line-height:1.3;font-variant-numeric:tabular-nums}
 .days14 div.off{opacity:.85}
-.days14 div.now{color:var(--strong);font-weight:600}
+.days14 div.now,.days14 div.on{color:var(--strong);font-weight:600}
+.days14 div.on{text-decoration:underline;text-underline-offset:3px}
 .col14.late{border-right:1px dashed var(--line);cursor:pointer}
 .col14 i.cut{background:linear-gradient(var(--c) 0 8px,transparent 8px 11px,var(--c) 11px)}
 .days14 div.late{color:var(--red);font-weight:600}
@@ -2156,6 +2162,8 @@ background:color-mix(in srgb,var(--c,var(--quiet)) 22%,transparent);border:1px s
 .tabs button{border-color:transparent;border-radius:999px;padding:2px 12px;color:var(--dim)}
 .tabs button small{margin-left:6px;color:var(--dim)}
 .tabs button.on{background:var(--raised);border-color:var(--line);color:var(--strong);font-weight:600}
+.oneday{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:0 0 8px;color:var(--strong);font-weight:600}
+.oneday button{padding:2px 12px;border-radius:999px;color:var(--text);font-weight:400}
 .card .row{padding-left:0;padding-right:0;border-top-color:color-mix(in srgb,var(--line) 70%,transparent)}
 .card button.row:hover{background:color-mix(in srgb,var(--raised) 60%,transparent)}
 .card .showall{padding-left:0}
@@ -3424,6 +3432,7 @@ function owner(item) {   // whose move it is, in one form: "Yours" or "Waiting o
 // ---- Home is a dashboard: the one thing to start with, the counts, what the next two weeks hold, and every
 // project's schedule on one time line. The lists it is made from are under it.
 let dueTab = "";   // the list shown under the charts: "" is the first that has anything
+let dueDay = "";   // the one day whose things that list shows instead, after its column in the chart was pressed: "" is no one day
 const DAY = 86400000, dayNo = text => Math.round(Date.parse(String(text).slice(0, 10) + "T00:00:00Z") / DAY), dayText = n => new Date(n * DAY).toISOString().slice(0, 10);
 function tag(kind, text) { return el("span", "tag " + kind, text); }
 function key(color, text, hollow) { const k = el("span", "key"); const i = el("i", hollow ? "hollow" : ""); i.style.setProperty("--c", color); k.appendChild(i); k.appendChild(document.createTextNode(text)); return k; }
@@ -3476,7 +3485,7 @@ const DUE_TABS = [["overdue", "Overdue", "var(--red)", "Overdue"], ["due_today",
 const GREY = "color-mix(in srgb,var(--dim) 50%,var(--quiet))";   // a mark that is not the user's or is finished: 3 to 1 against the panel in both themes, which --quiet alone is not in light
 function shownDue(lists) { return lists[dueTab] && lists[dueTab].length ? dueTab : (DUE_TABS.find(([name]) => lists[name].length) || [""])[0]; }
 function aheadCard(lists, ahead) {
-  const card = el("div", "card"), tiles = el("div", "tiles"), shown = shownDue(lists);
+  const card = el("div", "card"), tiles = el("div", "tiles"), shown = dueDay ? "" : shownDue(lists);   // while one day's things are listed, no list's tile is lit
   for (const [name, title, color, label] of DUE_TABS) {
     // a tile opens its list under the charts; one that counts nothing has no list to open
     const n = lists[name].length, t = el("button", "tile" + (n ? "" : " none") + (n && name === shown ? " on" : ""));
@@ -3493,24 +3502,30 @@ function aheadCard(lists, ahead) {
   const late = lists.overdue.length, lateMine = lists.overdue.filter(i => i.mine).length, split = (mine, others) => [mine ? mine + " yours" : "", others ? others + " others" : ""].filter(Boolean).join(", ");
   const tallest = Math.max(1, ...ahead.days.map(d => d.mine + d.others)), most = Math.max(tallest, Math.min(late, tallest * 2)), unit = Math.min(22, 84 / most);
   const cols = el("div", "cols14"), names = el("div", "days14"); cols.style.setProperty("--n", ahead.days.length + (late ? 1 : 0)); names.style.setProperty("--n", ahead.days.length + (late ? 1 : 0));
-  cols.setAttribute("role", "img");
-  const spoken = [];
-  if (late) {
-    const col = el("div", "col14 late"); col.dataset.due = "overdue"; col.dataset.tip = "Overdue now\n" + split(lateMine, late - lateMine);
+  // a column with something in it is a button that lists its things under the charts, so the chart is a group of buttons, not one picture; an empty column is not a stop for the keyboard
+  cols.setAttribute("role", "group");
+  const spoken = [], them = n => n === 1 ? "it" : "them";
+  if (late) {   // Late opens the Overdue list, whose tile and tab are lit then: the column is not lit too
+    const col = el("button", "col14 late"); col.dataset.due = "overdue"; col.dataset.tip = "Overdue now\n" + split(lateMine, late - lateMine) + "\nClick to list " + them(late) + " below";
+    col.setAttribute("aria-label", "Late: " + late + " (" + split(lateMine, late - lateMine) + "). Show " + them(late) + " in the list.");
     col.appendChild(el("em", "", String(late))); const bar = el("i", late > most ? "cut" : ""); bar.style.height = Math.max(4, Math.min(late, most) * unit - 2) + "px"; bar.style.setProperty("--c", "var(--red)"); col.appendChild(bar); cols.appendChild(col);
     const name = el("div", "late", "Late"); name.appendChild(el("small", "", "\u00a0")); names.appendChild(name);
   }
   ahead.days.forEach((d, n) => {
-    const date = new Date(d.date + "T12:00:00"), total = d.mine + d.others, col = el("div", "col14"), off = [0, 6].includes(date.getDay());
+    const date = new Date(d.date + "T12:00:00"), total = d.mine + d.others, on = total && d.date === dueDay, col = el(total ? "button" : "div", "col14" + (on ? " on" : "")), off = [0, 6].includes(date.getDay());
     const full = date.toLocaleDateString(undefined, {weekday: "long", month: "long", day: "numeric"});
-    col.dataset.tip = (n ? full : "Today, " + full) + "\n" + (total ? split(d.mine, d.others) : "Nothing due");
-    if (total) { col.appendChild(el("em", "", String(total))); spoken.push((n ? full : "Today") + ": " + split(d.mine, d.others)); }
+    col.dataset.tip = (n ? full : "Today, " + full) + "\n" + (total ? split(d.mine, d.others) + "\n" + (on ? "Click to go back to the lists" : "Click to list " + them(total) + " below") : "Nothing due");
+    if (total) {
+      col.dataset.day = d.date; col.setAttribute("aria-pressed", String(!!on)); col.setAttribute("aria-label", (n ? full : "Today, " + full) + ": " + total + " (" + split(d.mine, d.others) + "). Show " + them(total) + " in the list.");
+      col.appendChild(el("em", "", String(total))); spoken.push((n ? full : "Today") + ": " + split(d.mine, d.others));
+    }
     // the least height that can be seen is the whole column's, not each part's: a day of 2 is never taller than a day of 3
     // (a column too short for the 2px between its two parts has them touching: the second part is pulled up over the gap)
     const tall = Math.max(4, total * unit - 2), both = d.mine && d.others, gap = both && tall >= 8 ? 2 : 0, part = both ? Math.max(1, Math.min(tall - gap - 1, Math.round((tall - gap) * d.mine / total))) : tall;
+    for (const [count, color, height] of [[d.others, GREY, both ? tall - gap - part : tall], [d.mine, "var(--blue)", part]]) if (count) { const bar = el("i"); bar.style.height = height + "px"; bar.style.setProperty("--c", color); if (both && !gap && color !== GREY) bar.style.marginTop = "-2px"; col.appendChild(bar); }
     cols.appendChild(col);
     // a weekend with nothing due is dimmed; the first of a month says the month, so "31, 1" is not read as one month
-    const name = el("div", (off && !total ? "off" : "") + (n ? "" : " now"), n ? date.toLocaleDateString(undefined, {weekday: "short"}).slice(0, 2) : "Today");
+    const name = el("div", (off && !total ? "off" : "") + (n ? "" : " now") + (on ? " on" : ""), n ? date.toLocaleDateString(undefined, {weekday: "short"}).slice(0, 2) : "Today");
     name.appendChild(el("small", "", n && date.getDate() === 1 ? date.toLocaleDateString(undefined, {month: "short"}) + " 1" : String(date.getDate()))); names.appendChild(name);
   });
   cols.setAttribute("aria-label", (late ? "Overdue now: " + split(lateMine, late - lateMine) + ". " : "") + "Things due on each of the next " + ahead.days.length + " days. " + (spoken.join("; ") || "Nothing is due."));
@@ -3636,25 +3651,31 @@ function planCard(board, plans, today) {
   if (rows.length > most + 1) { const all = el("button", "showall", cut ? "Show all " + rows.length + " projects" : "Show fewer"); all.dataset.all = "Projects"; card.appendChild(all); }
   return card;
 }
-function dueCard(lists) {
+function dueCard(lists, ahead) {
   const card = el("div", "card"); card.id = "due"; card.appendChild(el("h2", "", "What is due"));
-  const shown = shownDue(lists);
+  const one = dueDay && ahead.days.find(d => d.date === dueDay), shown = one ? "" : shownDue(lists);
   const tabs = el("div", "tabs");
   for (const [name, label] of DUE_TABS) {
     if (!lists[name].length) continue;
     const b = el("button", name === shown ? "on" : "", label); b.dataset.due = name; b.setAttribute("aria-pressed", String(name === shown));
     b.appendChild(el("small", "", String(lists[name].length))); tabs.appendChild(b);
   }
-  if (!shown) { card.appendChild(el("div", "empty", "Nothing is overdue, due this week, or waiting on someone else.")); return card; }
-  card.appendChild(tabs);
-  const items = lists[shown], cut = items.length > 5 && !openGroups.has(shown);
-  for (const item of cut ? items.slice(0, 5) : items) card.appendChild(itemRow(item, shown));
-  if (items.length > 5) { const all = el("button", "showall", cut ? "Show all " + items.length : "Show fewer"); all.dataset.all = shown; card.appendChild(all); }
+  if (!shown && !one) { card.appendChild(el("div", "empty", "Nothing is overdue, due this week, or waiting on someone else.")); return card; }
+  if (tabs.firstChild) card.appendChild(tabs);
+  if (one) {   // a column of the chart was pressed: that day's things alone, with the way back to the lists said beside it. No tab is lit, and any tab is a way back too
+    const line = el("div", "oneday"); line.setAttribute("role", "status"); line.appendChild(el("span", "", "Showing what is due " + (dueDay === TODAY ? "today" : "on " + day(dueDay))));
+    const back = el("button", "", "Back to the lists"); back.dataset.day = ""; line.appendChild(back); card.appendChild(line);
+  }
+  // a day's things come already paired (agent.board.ahead), one for each the column counts; merged only puts each one's numbers together, as it does for the lists
+  const items = one ? merged(one.items || []) : lists[shown], kind = one ? (dueDay === TODAY ? "due_today" : "week") : shown, name = one ? "day " + dueDay : shown, cut = items.length > 5 && !openGroups.has(name);
+  for (const item of cut ? items.slice(0, 5) : items) card.appendChild(itemRow(item, kind));
+  if (items.length > 5) { const all = el("button", "showall", cut ? "Show all " + items.length : "Show fewer"); all.dataset.all = name; card.appendChild(all); }
   return card;
 }
 function drawHome(data) {
   // drawing again throws away the button that was pressed: remember which list's tile or tab had the focus, and give it back below
   const root = $("homein"), had = root.contains(document.activeElement) && document.activeElement.dataset.due ? [document.activeElement.dataset.due, document.activeElement.classList.contains("tile")] : null;
+  const hadDay = root.contains(document.activeElement) && document.activeElement.dataset.day != null ? document.activeElement.dataset.day : null;   // the same for a day's column of the chart, and for the way back from one day
   root.textContent = "";
   if (data.error) { root.appendChild(el("div", "empty", "Home could not be read: " + data.error)); return; }
   const t = data.today, b = data.board;
@@ -3673,6 +3694,7 @@ function drawHome(data) {
       "Choose your projects folder", "/project folder choose", true));
     return;
   }
+  if (dueDay && !data.ahead.days.some(d => d.date === dueDay && d.mine + d.others)) dueDay = "";   // the day has gone by, or nothing is due on it any more
   const dash = el("div", "dash"); dash.appendChild(firstCard(lists, t, b.rows)); dash.appendChild(aheadCard(lists, data.ahead)); root.appendChild(dash);
   root.appendChild(planCard(b.rows, data.ahead.plans, t.day));
   const also = [], numberOf = name => (b.rows.find(r => r.name === name && r.number) || {}).number;
@@ -3681,14 +3703,16 @@ function drawHome(data) {
   for (const [name, n] of t.unfiled) also.push(alsoRow(name, n + (n === 1 ? " file" : " files") + " to file in " + name, ""));
   for (const [name, why] of t.problems) also.push(alsoRow(name, name + ": " + why, " late"));
   if (b.no_project) also.push(el("div", "row", b.no_project + (b.no_project === 1 ? " conversation is" : " conversations are") + " not in a project"));
-  const any = DUE_TABS.some(([name]) => lists[name].length);   // with nothing in any list, "Start here" has already said so
-  const under = el("div", also.length && any ? "cols due" : ""); if (any) under.appendChild(dueCard(lists));
+  const any = dueDay || DUE_TABS.some(([name]) => lists[name].length);   // with nothing in any list, "Start here" has already said so; a day past the week can still be listed
+  const under = el("div", also.length && any ? "cols due" : ""); if (any) under.appendChild(dueCard(lists, data.ahead));
   if (also.length) { const card = el("div", "card"); card.appendChild(el("h2", "", "Also")); for (const row of also) card.appendChild(row); under.appendChild(card); }
   root.appendChild(under);
   if (had) {   // a pressed tile hands the focus to the tab of the list it opened; a tile that was only stood on keeps it
     const find = kind => root.querySelector(kind + '[data-due="' + had[0] + '"]'), to = had[1] && had[0] !== dueTab ? find(".tile") : find("#due .tabs button") || find(".tile");
     if (to) to.focus({preventScroll: true});
   }
+  // a pressed day keeps the keyboard on its column; the way back hands it to the tab of the list that is shown again
+  if (hadDay != null) { const to = (hadDay && root.querySelector('.col14[data-day="' + hadDay + '"]')) || root.querySelector("#due .tabs button.on") || root.querySelector("#due .tabs button"); if (to) to.focus({preventScroll: true}); }
 }
 // An email Eustace did not file by itself because its subject line says too little: one click says where it goes.
 function askRow(m) {
@@ -4048,8 +4072,11 @@ $("homein").addEventListener("click", e => {
   if (e.target.id === "newkey") { if (S.mode !== "input") return toast("Eustace is working. Try again when it is done."); $("keyin").value = ""; $("keybox").showModal(); $("keyin").focus(); return; }
   const hint = e.target.closest(".hint > button"); if (hint) { e.stopPropagation(); hint.parentNode.classList.toggle("on"); return; }
   const all = e.target.closest("[data-all]"); if (all) { if (!openGroups.delete(all.dataset.all)) openGroups.add(all.dataset.all); return loadHome(); }
+  const toList = () => setTimeout(() => { const card = $("due"); if (card) card.scrollIntoView({block: "nearest", behavior: still.matches ? "auto" : "smooth"}); }, 150);
+  const col = e.target.closest("[data-day]");
+  if (col) { const of = col.dataset.day; dueDay = of === dueDay ? "" : of; loadHome(); if (dueDay) toList(); return; }   // a day's column of the chart shows that day's things alone; pressed again, or "Back to the lists", shows the lists again
   const due = e.target.closest("[data-due]");
-  if (due) { dueTab = due.dataset.due; const tile = due.classList.contains("tile") || due.classList.contains("col14"); loadHome(); if (tile) setTimeout(() => { const card = $("due"); if (card) card.scrollIntoView({block: "nearest", behavior: still.matches ? "auto" : "smooth"}); }, 150); return; }
+  if (due) { dueTab = due.dataset.due; dueDay = ""; const tile = due.classList.contains("tile") || due.classList.contains("col14"); loadHome(); if (tile) toList(); return; }
   const example = e.target.closest("[data-example]");
   if (example && example.dataset.open && S.mode === "input") run(example.dataset.open);   // a row of a project's page: the conversation goes to that project first
   if (example) { show("talk"); const box = $("box"); box.value = example.dataset.example; grow(); box.focus(); box.setSelectionRange(box.value.length, box.value.length); return; }

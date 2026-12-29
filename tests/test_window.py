@@ -451,6 +451,9 @@ class HomeTests(WindowCase):
             ahead = home["ahead"]                                        # the charts: the next days, and each project's schedule
             self.assertEqual((ahead["days"][0]["date"], len(ahead["days"])), ("2026-12-07", wv.agent.board.AHEAD_DAYS))
             self.assertTrue(all(plan["number"] == 1 and plan["steps"] for plan in ahead["plans"]))
+            # each day carries the things its column counts, so pressing the column can list them: as many rows as the number on it
+            self.assertTrue(all(len(d["items"]) == d["mine"] + d["others"] for d in ahead["days"]))
+            self.assertTrue(all(item["number"] == 1 and item["date"] == d["date"] for d in ahead["days"] for item in d["items"]))
             status, project = self.get(view, "project/1")
             self.assertEqual((status, project["name"], project["folder"], project["set_up"]), (200, rows[0]["name"], folder, True))
             self.assertEqual(len(project["digest"]["actions"]), rows[0]["open"])
@@ -464,6 +467,35 @@ class HomeTests(WindowCase):
             self.assertEqual(client.requests if hasattr(client, "requests") else [], [])
             page.post("send", {"text": "/exit"})
             self.ended()
+
+    def test_a_column_of_the_due_chart_is_a_button_that_lists_its_things(self):
+        page = wv.PAGE
+        home = page.split("function merged(items)")[1].split("function drawProject(p)")[0]
+        # a day with something due is a real button (Enter and Space press it); an empty day is not a stop for the keyboard; the chart is a group, so its buttons are read
+        self.assertIn('col = el(total ? "button" : "div", "col14" + (on ? " on" : ""))', home)
+        self.assertIn('cols.setAttribute("role", "group");', home)
+        self.assertNotIn('cols.setAttribute("role", "img")', home)
+        self.assertIn('col.dataset.day = d.date; col.setAttribute("aria-pressed", String(!!on));', home)
+        self.assertIn('"Click to list " + them(total) + " below"', home)
+        # Late is a button too, and opens the Overdue list as its tile does: it is still Home's own column, with its own count and its capped bar
+        self.assertIn('const col = el("button", "col14 late"); col.dataset.due = "overdue";', home)
+        self.assertIn('const bar = el("i", late > most ? "cut" : "");', home)
+        self.assertNotIn("ahead.overdue", home)
+        # each day's bar is drawn: the user's part and the others' part
+        self.assertIn('for (const [count, color, height] of [[d.others, GREY, both ? tall - gap - part : tall], [d.mine, "var(--blue)", part]]) if (count) {', home)
+        # the pressed day's things alone, with a line that says so and the way back; no tile or tab is lit then, and any of them is a way back
+        self.assertIn('"Showing what is due " + (dueDay === TODAY ? "today" : "on " + day(dueDay))', home)
+        self.assertIn('el("button", "", "Back to the lists"); back.dataset.day = "";', home)
+        self.assertIn('shown = dueDay ? "" : shownDue(lists)', home)
+        self.assertIn("const items = one ? merged(one.items || []) : lists[shown]", home)
+        self.assertIn('if (dueDay && !data.ahead.days.some(d => d.date === dueDay && d.mine + d.others)) dueDay = "";', home)      # the day went by, or nothing is due on it any more
+        self.assertIn('if (col) { const of = col.dataset.day; dueDay = of === dueDay ? "" : of; loadHome();', page)
+        self.assertIn('if (due) { dueTab = due.dataset.due; dueDay = "";', page)
+        # the keyboard stays on the pressed column when Home is drawn again
+        self.assertIn("root.querySelector('.col14[data-day=\"' + hadDay + '\"]')", home)
+        # pressed is not said by color alone: a line under the column and under its day, and the day in bold
+        self.assertIn(".col14.on{background:color-mix(in srgb,var(--raised) 80%,transparent);box-shadow:inset 0 -3px 0 var(--strong)}", page)
+        self.assertIn(".days14 div.on{text-decoration:underline;text-underline-offset:3px}", page)
 
     def test_the_home_charts_say_their_states_without_color_alone_and_keep_every_late_step(self):
         page = wv.PAGE
