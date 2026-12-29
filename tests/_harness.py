@@ -133,6 +133,28 @@ def _no_index():
     raise OSError("the tests do not ask the package index")
 
 
+class TempFolder(tempfile.TemporaryDirectory):
+    """A temporary folder whose removal waits a moment on Windows. There, a file that was just written or deleted
+    can be held for an instant by another program (a virus scanner reading a new .cmd), and the folder then
+    cannot be removed: WinError 145, "The directory is not empty". Removal is tried again for five seconds. When
+    a second try was needed, what was in the folder and which threads were running go to stderr, so a writer of
+    Eustace's own, if that is what it was, is named in the test log. After five seconds the error stands."""
+
+    def cleanup(self):
+        until = time.monotonic() + 5
+        while True:
+            try:
+                return super().cleanup()
+            except OSError as e:
+                held = []
+                for folder, _, files in os.walk(self.name):
+                    held += [os.path.relpath(os.path.join(folder, name), self.name) for name in files]
+                print(f"\nTempFolder: {e}; in it: {held}; threads: {[t.name for t in threading.enumerate()]}", file=sys.__stderr__)
+                if time.monotonic() > until:
+                    raise
+                time.sleep(0.1)
+
+
 def _finish_update_looks():
     """Waits for every background look for a newer release that a test's start left running. The look writes
     update-check.json into whatever Eustace's folder is when it ends, which would otherwise be a later test's
@@ -156,7 +178,7 @@ def sandbox(client=None, approval=None):
              "_install_star_font", "_read_console_font", "_set_console_font", "BUILTIN_SKILLS_DIRS",
              "_ensure_star_font", "_console_lacks_star_font", "_check_start_command", "_read_console_title",
              "_set_console_title", "_event_log_wanted", "POLICY", "_on_network_drive", "BUSY_WAITS_SECONDS",
-             "DEV_BUSY_WAITS_SECONDS", "_index_releases")
+             "DEV_BUSY_WAITS_SECONDS", "_index_releases", "_settings_places")
     saved = {n: getattr(owner(n), n) for n in names}
     cwd = os.getcwd()
     core.term.console = core.term.Console(file=io.StringIO(), width=120)  # keep test logs readable; inspect via core.term.console.file
@@ -177,6 +199,7 @@ def sandbox(client=None, approval=None):
     security.paths._event_log_wanted = lambda: False  # the PC's own Application log is not the tests' to write to
     core.policy.POLICY = {"hosts": [], **{field: False for field in core.policy._POLICY_SWITCHES.values()}}  # no policy, whatever this PC has
     security.paths._on_network_drive = lambda path: False  # temp folders on a CI runner can sit on a mapped drive
+    security.permissions._settings_places = lambda: []  # the temp folder the tests work in is under AppData on Windows (test_projects_free has the real one)
     security.permissions._UNTRUSTED["sources"] = []
     security.paths._AUDIT_STATE.update(warned=False, event_log=None)
     security.permissions.ELEVATED = False  # CI runners are often elevated; tests opt in to the elevated behavior explicitly

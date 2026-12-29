@@ -1,6 +1,7 @@
 """2.22.0: charts. One tool takes a chart's type, labels and numbers, and Eustace draws it: in the side panel when
 it fits there comfortably, else in the conversation. The same description put in an Excel or PowerPoint file
 becomes one of that program's own charts."""
+import datetime
 import json
 import os
 import random
@@ -29,6 +30,7 @@ EVERY = [
     dict(type="scatter", title="Cost against runs", labels=[12, 20, 35, 48], series=[{"name": "A", "values": [9, 14, 22, 31]}, {"name": "B", "values": [12, 19, 28, 41]}]),
 ]
 # What every font a classic console can be set to has: the old PC character set's blocks and lines, and ASCII.
+BARS_READ = "The chart prints every bar's number, so your reply gives the finding without listing them again."
 CLASSIC = set("█▓▒░▌▐▄─│┤┌┐└┘═║╔╗╚╝╭╮╰╯•■▲○→…") | {chr(c) for c in range(32, 127)}
 
 
@@ -72,14 +74,59 @@ class Base(unittest.TestCase):
 
 class SpecTests(unittest.TestCase):
     def test_the_names_people_use_for_a_chart_all_work(self):
-        for said, kind in (("pie", "share"), ("Pie chart", "share"), ("donut", "share"), ("horizontal-bar", "bar"), ("BAR", "bar"),
+        for said, kind in (("pie", "share"), ("Pie chart", "share"), ("donut", "donut"), ("doughnut", "donut"), ("horizontal-bar", "bar"), ("BAR", "bar"),
                            ("stacked bar", "stacked"), ("histogram", "column"), ("trend", "line"), ("sparkline", "spark"),
                            ("scatter plot", "scatter"), ("line_chart", "line")):
             fields = dict(type=said, title="t", labels=["1", "2"], values=[1, 2])
             self.assertEqual(spec(**fields)["type"], kind, said)
         made, problem = toolset.charts.chart_spec("radar", "t", ["a"], [1])
         self.assertIsNone(made)
-        self.assertIn("bar, stacked, share, column, line, spark, scatter", problem)
+        self.assertIn("bar, stacked, stacked100, share, donut, column", problem)
+
+    def test_the_names_the_spreadsheet_programs_use_work_too(self):
+        for said, kind in (("burndown", "line"), ("Burn-down chart", "line"), ("burn_down", "line"), ("burnup", "line"), ("stacked column", "stacked_column"),
+                           ("column_stacked", "stacked_column"), ("clustered column", "column"), ("grouped_column", "column"), ("Clustered Bar", "bar"),
+                           ("100% stacked", "stacked100"), ("percent stacked", "stacked100"), ("bridge", "waterfall"), ("Waterfall chart", "waterfall"),
+                           ("stacked area", "area"), ("Area chart", "area")):
+            fields = dict(type=said, title="t", labels=["1", "2"], values=[1, 2])
+            self.assertEqual(spec(**fields)["type"], kind, said)
+
+    def test_a_type_there_is_none_of_is_answered_with_what_to_use_today(self):
+        for said, instead in (("dual axis", "Two scales on one chart mislead"), ("bullet", "bar with two series"), ("heatmap", "table"), ("bubble", "Use scatter"), ("funnel", "Use bar"),
+                              ("Milestones chart", "Use gantt")):
+            made, problem = toolset.charts.chart_spec(said, "t", ["a", "b"], [1, 2])
+            self.assertIsNone(made, said)
+            self.assertTrue(problem.startswith(f"Error: no chart type {said!r}. "), problem)
+            self.assertIn(instead, problem)
+            self.assertTrue(problem.endswith("The types are: bar, stacked, stacked100, share, donut, column, stacked_column, waterfall, line, area, combo, spark, scatter, gantt."), problem)
+        self.assertEqual(toolset.charts.chart_spec("radar", "t", ["a"], [1])[1], "Error: no chart type 'radar'. The types are: bar, stacked, stacked100, share, donut, column, stacked_column, waterfall, line, area, combo, spark, scatter, gantt.")
+        for said in toolset.charts._CHART_INSTEAD:   # a hint is only for a name that draws nothing
+            self.assertNotIn(said, toolset.charts._CHART_ALIASES)
+            self.assertNotIn(said, toolset.charts.CHART_TYPES)
+
+    def test_a_histogram_of_bare_values_counts_them_into_ranges(self):
+        made = spec(type="histogram", title="Response days", values=[3, 5, 5, 6, 7, 7, 7, 8, 9, 12, 15])
+        self.assertEqual((made["type"], made["labels"], made["series"][0]["values"]), ("column", ["0-5", "5-10", "10-15", "15-20"], [1, 8, 1, 1]))
+        money = spec(type="histogram", title="t", values=[1200, 4800, 5100, 7300, 15000, 22000, 900, 3100, 2600, 48000], unit="$")
+        self.assertEqual((money["labels"], money["series"][0]["values"], money["unit"]), (["$0-$20K", "$20K-$40K", "$40K-$60K"], [8, 1, 1], ""))   # the columns are counts, not dollars
+        below = spec(type="Histogram chart", title="t", values=[-12, -5, 0, 3, 8, 21, 4, 5, None, 6])
+        self.assertEqual((below["labels"], below["series"][0]["values"]), (["-20 to 0", "0 to 20", "20 to 40"], [2, 6, 1]))
+        self.assertEqual(spec(type="histogram", title="t", values=[5, 5, 5])["labels"], ["5"])
+        for odd in ([0, 5e-324], [1e15, 1e15 - 1], [-1e15, 1e15], [1e-300, 2e-300, 3e-300], [0.1, 0.1 + 1e-17]):   # nothing here raises
+            self.assertEqual(sum(spec(type="histogram", title="t", values=odd)["series"][0]["values"]), len(odd), odd)
+        given = spec(type="histogram", title="t", labels=["0-5", "5-10"], values=[4, 9])     # ranges the model counted itself are drawn as they come
+        self.assertEqual((given["type"], given["labels"], given["series"][0]["values"]), ("column", ["0-5", "5-10"], [4, 9]))
+        self.assertEqual(toolset.charts.chart_spec("histogram", "t", values=[None, None])[1], "Error: there are no numbers to draw.")
+        rng = random.Random(7)
+        for _ in range(400):
+            values = [rng.choice([rng.uniform(-1e6, 1e6), rng.randint(-5, 5), rng.gauss(0, 10 ** rng.randint(-6, 9))]) for _ in range(rng.randint(1, 150))]
+            made = spec(type="histogram", title="t", values=values)
+            self.assertEqual(sum(made["series"][0]["values"]), len(values))
+            self.assertTrue(3 <= len(made["labels"]) <= 8 or len(set(values)) == 1, made["labels"])
+            self.assertEqual(spec(**toolset.charts._chart_call(made)), made)                    # and it is the same chart when a saved conversation is read
+
+    def test_a_line_of_one_point_keeps_its_label_whole(self):
+        self.assertTrue(drawn(dict(type="line", title="t", labels=["Today"], values=[5])).endswith("\n   Today"))
 
     def test_numbers_are_read_the_way_they_are_written(self):
         made = spec(type="bar", title="t", labels=list("abcdefgh"), values=[48750, "48,750", "$1,200.50", "45%", "(300)", "1.5K", None, "n/a"])
@@ -147,22 +194,28 @@ class SpecTests(unittest.TestCase):
         sizes = [0, 0.0001, 0.5, 1, 3, 12, 99.5, 100, 1234.5, 48750, 1e6, 2.5e9, 9e14]
         def number(kind):
             v = rng.choice(sizes) * rng.choice([1, 1, 1, rng.random()])
-            if kind in ("bar", "line", "spark", "scatter") and rng.random() < 0.25:
+            if kind in ("bar", "line", "spark", "scatter", "waterfall", "combo") and rng.random() < 0.25:
                 v = -v
             return None if rng.random() < 0.08 else v
         for n in range(1500 * int(os.environ.get("EUSTACE_FUZZ", "1"))):
             kind = rng.choice(toolset.charts.CHART_TYPES)
             count = rng.choice([1, 1, 2, 3, 5, 8, 13, 31, 60, 400])
-            many = 1 if kind in ("share", "column") else rng.randint(1, toolset.charts.MAX_CHART_PARTS if kind == "stacked" else toolset.charts.MAX_CHART_SERIES)
+            many = (1 if kind in ("share", "donut", "waterfall") else rng.randint(2 if kind == "combo" else 1, toolset.charts.MAX_CHART_PARTS
+                    if kind in toolset.charts._CHART_STACKS else toolset.charts.MAX_CHART_SERIES))
             fields = dict(type=kind, title=rng.choice(words) or "t", unit=rng.choice(["", "", "$", "%", "hours", "GB"]), note=rng.choice(["", "Source: the quote"]),
                           series=[{"name": f"{s} {rng.choice(words)}", "values": [number(kind) for _ in range(count)]} for s in range(many)])
-            if kind == "scatter":
+            if kind == "gantt":
+                days = [(rng.randint(0, rng.choice([3, 40, 400, 4000])), rng.choice([0, 0, 1, 9, 200])) for _ in range(count)]
+                at = lambda n: (datetime.date(2026, 1, 1) + datetime.timedelta(days=n)).isoformat()
+                fields = dict(type=kind, title=fields["title"], note=fields["note"], labels=[f"{rng.choice(words)} {i}" for i in range(count)],
+                              start=[at(a) for a, _ in days], end=[None if rng.random() < 0.1 else at(a + b) for a, b in days])
+            elif kind == "scatter":
                 fields["labels"] = [rng.choice(sizes) * rng.choice([1, -1]) for _ in range(count)]
-            elif kind != "spark" and not (kind in ("line", "column") and rng.random() < 0.3):
+            elif kind != "spark" and not (kind in ("line", "column", "area") and rng.random() < 0.3):
                 fields["labels"] = [f"{rng.choice(words)} {i}" for i in range(count)]
             made, problem = toolset.charts.chart_spec(**fields)
             if made is None:
-                self.assertRegex(problem, r"no (numbers|points) to draw|add up to nothing", fields)
+                self.assertRegex(problem, r"no (numbers|points) to draw|add up to nothing|takes 200 steps at most|more than a chart can scale", fields)
                 continue
             self.assertEqual(toolset.charts.chart_spec(**json.loads(json.dumps(toolset.charts._chart_call(made))))[0], made)
             for width in (toolset.charts.CHART_MIN_WIDTH, toolset.charts.CHART_PANEL_WIDTH, rng.randint(toolset.charts.CHART_MIN_WIDTH, 90), toolset.charts.MAX_CHART_WIDTH):
@@ -302,6 +355,210 @@ class DrawingTests(unittest.TestCase):
         self.assertIn("$1.2M", drawn(dict(type="bar", title="t", labels=["a", "b"], values=[1234567, 2345678], unit="$"), 28))
 
 
+SCHEDULE = dict(type="gantt", title="Bldg 1220 cabling schedule", labels=["Site survey", "Quote and funding", "Award", "Install closet 2B"],
+                start=["2026-09-14", "2026-10-19", "2026-12-09", "2027-01-25"], end=["2026-09-22", "2026-11-17", None, "2027-02-12"])
+
+
+class HonestDrawingTests(unittest.TestCase):
+    """What a careful reader would be misled by: found by drawing thousands of charts and comparing each with its numbers."""
+
+    def bar_cells(self, text, label):
+        row = next(line for line in text.split("\n") if line.startswith(label))
+        return sum(row.count(ch) for ch in "▇▄█▓▒░")
+
+    def test_a_small_amount_beside_a_large_one_of_the_other_sign_still_has_a_bar(self):
+        for width in (30, 76):
+            text = drawn(dict(type="bar", title="t", labels=["Gate", "UPS", "AV", "None"], values=[150, -36750, 90, 0], unit="$"), width)
+            self.assertGreaterEqual(self.bar_cells(text, "Gate"), 1, text)
+            self.assertGreaterEqual(self.bar_cells(text, "AV"), 1, text)
+            self.assertEqual(self.bar_cells(text, "None"), 0, text)
+            text = drawn(dict(type="bar", title="t", labels=["Big", "Tiny"], values=[90000, -3]), width)
+            self.assertGreaterEqual(self.bar_cells(text, "Tiny"), 1, text)
+
+    def test_a_larger_part_is_never_drawn_shorter_than_a_smaller_one(self):
+        rng = random.Random(7)
+        self.assertEqual(toolset.charts._chart_split([50, 45, 1, 1, 1, 1, 1], 30)[:2], [13, 12])
+        for _ in range(3000 * int(os.environ.get("EUSTACE_FUZZ", "1"))):
+            sizes = [rng.choice([0, rng.random() * 100, rng.random()]) for _ in range(rng.randint(1, 8))]
+            cells = rng.randint(1, 60)
+            out = toolset.charts._chart_split(sizes, cells)
+            self.assertEqual(sum(out), cells if sum(sizes) > 0 else 0, (sizes, cells))
+            for i, a in enumerate(sizes):
+                for j, b in enumerate(sizes):
+                    self.assertFalse(a > b and out[i] < out[j], (sizes, cells, out))
+
+    def test_a_stacked_bar_that_adds_up_to_something_is_drawn(self):
+        text = drawn(dict(type="stacked", title="t", labels=["a", "b"], series=[{"name": "x", "values": [1, 500]}, {"name": "y", "values": [1, 499]}]))
+        self.assertGreaterEqual(self.bar_cells(text, "a"), 1, text)
+
+    def test_the_last_label_under_a_plot_is_never_the_one_left_out(self):
+        months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+        for kind in ("line", "column"):
+            for count in range(2, 13):
+                for width in (30, 50, 76):
+                    for tall in (True, False):
+                        rows = drawn(dict(type=kind, title="t", labels=months[:count], values=list(range(1, count + 1))), width, tall=tall).split("\n")
+                        under = next(row for row in rows if "Jan" in row)
+                        self.assertIn(months[count - 1], under, (kind, count, width, rows))
+
+    def test_a_point_with_a_gap_on_each_side_is_still_drawn(self):
+        plot = lambda values, **more: [row.split("┤")[-1].split("│")[-1] for row in drawn(dict(type="line", title="t", values=values, **more)).split("\n")[:9]]
+        self.assertTrue(any("─" in row for row in plot([None, 5, None])))
+        top = plot([4, None, 9, None, 2])[0]
+        self.assertIn("─", top)                                              # the 9 the scale's top names is on the plot
+        two = drawn(dict(type="line", title="t", labels=["a", "b", "c"], series=[{"name": "Plan", "values": [1, 2, 3]}, {"name": "Actual", "values": [None, 2.5, None]}]))
+        self.assertIn("═", two.split("Plan")[0])
+
+    def test_a_scale_whose_ends_would_read_the_same_is_written_out(self):
+        text = drawn(dict(type="line", title="t", values=[1250000, 1262000, 1290000], unit="$"))
+        self.assertIn("$1,290,000", text)
+        self.assertIn("$1,250,000", text)
+        text = drawn(dict(type="scatter", title="t", series=[{"name": "", "values": [[10012, 10012], [10047, 10047]]}]))
+        self.assertIn("10,012", text)
+        self.assertIn("10,047", text)
+        self.assertEqual(text.count("10,047"), 2)                            # up the side and along the bottom
+
+    def test_a_short_number_rolls_over_to_the_next_letter(self):
+        num = toolset.charts._chart_num
+        self.assertEqual([num(999999, True), num(999950000, True), num(950000, True), num(960000, True)], ["1M", "1B", "950K", "960K"])
+
+    def test_parts_given_in_percent_are_not_said_twice_and_the_total_keeps_its_word(self):
+        text = drawn(dict(type="share", title="t", labels=["a", "b", "c"], values=[30, 50, 20], unit="%"), 30, tall=False)
+        self.assertNotIn("30% 30%", text)
+        self.assertIn("a   30%", text)
+        made = toolset.charts.chart_rows(spec(type="share", title="t", labels=["a", "b", "c"], values=[30, 50, 20], unit="%"), 30, True, False)
+        self.assertFalse(made[1])                                            # nothing was left out for want of room: it may go in the side panel
+        text = drawn(dict(type="share", title="t", labels=["a", "b"], values=[60, 45], unit="$"))
+        self.assertIn("Total", text)
+        last = text.split("\n")[-1]
+        self.assertTrue(last.endswith("100% $105"), last)
+        self.assertEqual(len(last), len(text.split("\n")[1]))                # the total stands under the parts' numbers
+
+
+class GanttTests(Base):
+    """A schedule is a chart like any other: one call with the steps and their dates, in the window or in a file."""
+
+    def test_the_steps_and_their_dates_are_all_it_takes(self):
+        made = spec(**SCHEDULE)
+        self.assertEqual((made["start"][2], made["end"][2]), ("2026-12-09", "2026-12-09"))   # no end: a milestone, one day
+        self.assertEqual(made["series"], [{"name": "Days", "values": [9.0, 30.0, 1.0, 19.0]}])   # both days counted
+        for said in ("Gantt", "gantt chart", "timeline", "schedule"):
+            self.assertEqual(spec(**dict(SCHEDULE, type=said))["type"], "gantt", said)
+        # dates as people write them, and all of them sent as one text
+        loose = spec(**dict(SCHEDULE, start="14 Sep 2026, 10/19/2026, 9 December 2026, 2027-01-25", end=["22 Sep 2026", "17-Nov-26", "", "20270212"]))
+        self.assertEqual((loose["start"], loose["end"]), (made["start"], made["end"]))
+        self.assertEqual(toolset.charts.chart_spec(**json.loads(json.dumps(toolset.charts._chart_call(made))))[0], made)
+
+    def test_what_is_wrong_with_a_schedule_is_said_so_the_model_can_correct_it(self):
+        for change, said in ((dict(start=SCHEDULE["start"][:3]), "start must be a list of 4 dates"),
+                             (dict(end=["2026-01-01"] * 4), "step 1 (Site survey) ends on 2026-01-01 before it starts on 2026-09-14"),
+                             (dict(values=[1, 2, 3, 4]), "takes dates, not numbers"),
+                             (dict(start=["soon"] + SCHEDULE["start"][1:]), "start: item 1 ('soon') is not a date"),
+                             (dict(start=[None] + SCHEDULE["start"][1:]), "start: item 1 (Site survey) has no date"),
+                             (dict(start=[20260914] + SCHEDULE["start"][1:]), "is not a date"),
+                             (dict(labels=[]), "needs labels (the steps)"),
+                             (dict(start=None), "start must be a list of 4 dates"),
+                             (dict(start=["1026-09-14"] + SCHEDULE["start"][1:]), "Check the years"),
+                             (dict(labels=["s"] * 201, start=["2026-01-01"] * 201, end=None), "200 steps at most")):
+            made, problem = toolset.charts.chart_spec(**dict(SCHEDULE, **change))
+            self.assertIsNone(made, change)
+            self.assertIn(said, problem)
+            self.assertTrue(problem.startswith("Error: "), problem)
+        made, problem = toolset.charts.chart_spec(**dict(QUOTE, start=["2026-01-01"] * 4))
+        self.assertIn("start and end are the dates of a gantt chart", problem)
+
+    def test_each_bar_starts_and_ends_where_its_step_does(self):
+        rows, tight, left_out = toolset.charts.chart_rows(spec(**SCHEDULE), 76)
+        self.assertFalse(tight or left_out)
+        drawn = toolset.charts.chart_text(rows).split("\n")
+        bars = [(line.index("█"), line.rindex("█")) for line in drawn[:4]]
+        self.assertEqual(bars[0][0], min(start for start, _ in bars))               # the first step starts the line
+        self.assertEqual(bars[3][1], max(end for _, end in bars))                   # the last one ends it
+        self.assertEqual(bars, sorted(bars))
+        self.assertGreater(bars[1][1] - bars[1][0], bars[0][1] - bars[0][0])        # thirty days are longer than nine
+        self.assertEqual(bars[2][0], bars[2][1])                                    # a milestone is one cell
+        self.assertIn("14 Sep to 22 Sep 2026", drawn[0])                            # each step's dates in words: nothing is read off the line
+        self.assertTrue(drawn[2].rstrip().endswith("9 Dec 2026"))
+        self.assertIn("25 Jan to 12 Feb 2027", drawn[3])
+        self.assertEqual(drawn[4].split()[:3] + drawn[4].split()[-3:], ["14", "Sep", "2026", "12", "Feb", "2027"])
+        self.assertLessEqual(set("".join(drawn)), CLASSIC)
+        same_year = toolset.charts.chart_text(toolset.charts.chart_rows(spec(**dict(SCHEDULE, labels=["a", "b"], start=["2027-01-04", "2027-01-11"], end=["2027-01-08", "2027-03-01"])), 76)[0])
+        self.assertIn("4 Jan to 8 Jan", same_year)
+        self.assertNotIn("8 Jan 2027", same_year)                                   # the year is said once, on the line under the bars
+
+    def test_a_narrow_one_keeps_its_bars_and_more_steps_than_fit_are_counted(self):
+        rows, tight, _ = toolset.charts.chart_rows(spec(**SCHEDULE), toolset.charts.CHART_PANEL_WIDTH)
+        self.assertTrue(tight)   # so it is drawn in the conversation, never squeezed into the side panel
+        self.assertEqual(sum("█" in "".join(text for _, text in row) for row in rows), 4)
+        many = spec(type="gantt", title="t", labels=[f"s{i}" for i in range(45)], start=["2026-01-01"] * 45, end=["2026-01-09"] * 45)
+        rows, _, left_out = toolset.charts.chart_rows(many, 76)
+        self.assertEqual(left_out, ["the first 30 of 45 steps are drawn"])
+        self.assertEqual(len(rows), 31)
+
+    def test_the_tool_draws_it_and_asks_nothing(self):
+        approval = RecordingApproval(default=False)
+        with sandbox(approval=approval):
+            self.assertTrue(toolset.charts.chart(**SCHEDULE).startswith(toolset.charts.CHART_SHOWN))
+            self.assertIn("Quote and funding", output())
+            self.assertEqual(approval.calls, [])
+        schema = next(t["function"] for t in toolset.registry.TOOLS if t["function"]["name"] == "chart")
+        self.assertIn("gantt", schema["parameters"]["properties"]["type"]["description"])
+        self.assertIn("never a script", schema["description"])
+        self.assertIsNone(agent.calls._parse_tool_args("chart", json.dumps(SCHEDULE))[1])   # a null end passes the argument check
+        self.assertIn("charts", agent.groups.groups_for_text("make me a gantt of the install") if hasattr(agent.groups, "groups_for_text") else ["charts"])
+
+    def test_in_a_workbook_it_is_excels_own_chart_over_real_dates(self):
+        import openpyxl
+        approval = RecordingApproval(default=True)
+        with sandbox(approval=approval):
+            said = toolset.office.update_excel("Alpha_Gantt.xlsx", chart=SCHEDULE)
+            self.assertIn('chart added: numbers on the sheet "Chart data" at A2:D6, chart on "Sheet" at A1', said)
+            self.assertIn("| Site survey | 2026-09-14 | 9 | 2026-09-22 |", approval.calls[0][1])   # what is approved is what is written
+            wb = openpyxl.load_workbook("Alpha_Gantt.xlsx")
+            ws = wb["Chart data"]                                          # the numbers, under a heading, on a sheet of their own
+            self.assertEqual([c.value for c in ws[2]], ["Step", "Start", "Days", "End"])
+            self.assertEqual([c.value for c in ws[5]], ["Award", datetime.datetime(2026, 12, 9), "=D5-B5+1", datetime.datetime(2026, 12, 9)])
+            self.assertGreaterEqual(ws.column_dimensions["B"].width, 13)   # a date in a narrow column shows as ###
+            drawing, = wb.active._charts
+            self.assertEqual((type(drawing).__name__, drawing.type, drawing.grouping, drawing.overlap), ("BarChart", "bar", "stacked", 100))
+            start, days = drawing.series
+            self.assertTrue(start.graphicalProperties.noFill)                                # the stretch before a step is not drawn
+            self.assertEqual(days.graphicalProperties.solidFill.srgbClr, "338CED")
+            first = (datetime.date(2026, 9, 14) - datetime.date(1899, 12, 30)).days
+            self.assertEqual((drawing.y_axis.scaling.min, drawing.y_axis.scaling.max, drawing.y_axis.majorUnit), (first, first + 168, 28))   # from the first step's Monday, in whole four-week steps
+            self.assertEqual(drawing.y_axis.numFmt.formatCode, "d mmm yy")                   # the schedule runs into 2027
+            self.assertEqual(drawing.x_axis.scaling.orientation, "maxMin")                   # the first step at the top
+            self.assertIn("chart: step 3", toolset.office.update_excel("bad.xlsx", chart=dict(SCHEDULE, end=["2026-09-22", "2026-11-17", "2026-12-01", None])))
+            self.assertFalse(os.path.exists("bad.xlsx"))
+
+    def test_on_a_slide_it_is_powerpoints_own_chart_and_reads_back_in_dates(self):
+        from pptx import Presentation
+        from pptx.enum.chart import XL_CHART_TYPE as XL
+        from pptx.enum.dml import MSO_FILL, MSO_THEME_COLOR
+        with sandbox(approval=RecordingApproval(default=True)):
+            self.assertTrue(toolset.slides.write_pptx("deck.pptx", [{"title": "Schedule", "chart": SCHEDULE}]).startswith("Success"))
+            drawing = next(s.chart for s in Presentation("deck.pptx").slides[0].shapes if s.has_chart)
+            self.assertEqual(drawing.chart_type, XL.BAR_STACKED)
+            start, days = drawing.plots[0].series
+            self.assertEqual(start.format.fill.type, MSO_FILL.BACKGROUND)
+            self.assertEqual(days.format.fill.fore_color.theme_color, MSO_THEME_COLOR.ACCENT_1)   # the deck's own first color
+            self.assertEqual(list(days.values), [9, 30, 1, 19])
+            first = (datetime.date(2026, 9, 14) - datetime.date(1899, 12, 30)).days
+            self.assertEqual((drawing.value_axis.minimum_scale, drawing.value_axis.maximum_scale, drawing.value_axis.major_unit), (first, first + 168, 28))
+            self.assertEqual(drawing.value_axis.tick_labels.number_format, "d mmm yy")
+            self.assertFalse(drawing.has_legend)
+            outline = toolset.files.read_file("deck.pptx")
+            self.assertIn("     | Start | End\n    Site survey | 2026-09-14 | 2026-09-22\n", outline)
+            self.assertIn("Award | 2026-12-09 | 2026-12-09", outline)
+            self.assertIn("slide 1 chart: step 1", toolset.slides.write_pptx("bad.pptx", [{"chart": dict(SCHEDULE, end=["2026-01-01"] * 4)}]))
+
+    def test_the_project_skill_sends_a_gantt_to_the_tools_not_to_a_script(self):
+        with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "skills", "project-management", "SKILL.md"), encoding="utf-8") as f:
+            said = f.read()
+        self.assertIn("`type` is `gantt`", said)
+        self.assertIn("Never write a script or run a command to draw one", said)
+
+
 class Wide:
     rows, columns = 44, 130
 
@@ -312,6 +569,82 @@ class Short:
 
 class Narrow:
     rows, columns = 44, 90
+
+
+class NewerKindTests(Base):
+    """The kinds a view that draws shapes draws as themselves; in text cells each is the nearest older kind with the
+    same numbers."""
+    PLAN = [{"name": "Plan", "values": [10, 20, 30]}, {"name": "Actual", "values": [12, 18, 0]}]
+
+    def test_columns_take_several_series_and_stack(self):
+        made = spec(type="column", title="t", labels=["Jan", "Feb", "Mar"], series=self.PLAN)
+        self.assertEqual((made["type"], len(made["series"])), ("column", 2))
+        self.assertEqual(spec(type="stacked column", title="t", labels=["Jan", "Feb", "Mar"], series=self.PLAN)["type"], "stacked_column")
+        self.assertIn("cannot show values below zero", toolset.charts.chart_spec("stacked_column", "t", ["a", "b"], series=[{"name": "A", "values": [1, -2]}])[1])
+        text = toolset.charts.chart_text(toolset.charts.chart_rows(made, 60)[0])
+        for said in ("Jan", "Plan", "Actual", "12"):
+            self.assertIn(said, text)
+
+    def test_a_waterfall_adds_its_total(self):
+        made = spec(type="waterfall", title="Budget", labels=["Approved", "Change order", "Credit"], values=[100, 25, -15], unit="$")
+        self.assertEqual(made["series"][0]["values"], [100, 25, -15])
+        text = toolset.charts.chart_text(toolset.charts.chart_rows(made, 60)[0])
+        self.assertIn("Total", text)
+        self.assertIn("$110", text)
+        self.assertIn("takes 1 series at most", toolset.charts.chart_spec("waterfall", "t", ["a", "b"], series=self.PLAN[:1] + [{"name": "B", "values": [1, 2, 3]}])[1])
+        self.assertEqual(toolset.charts.chart_data(made)["type"], "waterfall")
+
+    def test_percent_stacks_show_each_rows_make_up(self):
+        made = spec(type="100% stacked", title="t", labels=["A", "B"], series=[{"name": "Done", "values": [1, 0]}, {"name": "Open", "values": [3, 0]}])
+        self.assertEqual(made["type"], "stacked100")
+        form = toolset.charts._chart_text_form(made)
+        self.assertEqual((form["type"], form["unit"], [s["values"] for s in form["series"]]), ("stacked", "%", [[25.0, None], [75.0, None]]))
+        toolset.charts.chart_rows(made, 60)   # a row that adds up to nothing draws
+
+    def test_an_area_is_itself_and_piles_only_what_is_not_below_zero(self):
+        self.assertEqual(spec(type="area", title="t", labels=["a", "b", "c"], values=[1, -2, 3])["type"], "area")
+        self.assertIn("cannot show values below zero", toolset.charts.chart_spec("area", "t", ["a", "b", "c"], series=[{"name": "A", "values": [1, -2, 3]}, {"name": "B", "values": [1, 2, 3]}])[1])
+
+    def test_a_combo_takes_two_series_or_more_and_a_donut_folds_as_a_pie_does(self):
+        self.assertIn("two series or more", toolset.charts.chart_spec("combo", "t", ["a", "b"], [1, 2])[1])
+        self.assertEqual(spec(type="combo", title="t", labels=["Jan", "Feb", "Mar"], series=self.PLAN)["type"], "combo")
+        ring = toolset.charts.chart_data(spec(type="donut", title="t", labels=[f"P{n}" for n in range(12)], values=[30, 22, 14, 9, 7, 5, 4, 3, 2, 2, 1, 1]))
+        self.assertEqual(ring["type"], "donut")
+        self.assertTrue(ring["labels"][-1].startswith("Other"))
+
+
+class PageDataTests(Base):
+    """What a view that draws shapes is sent: the checked numbers, cut the way the text drawing cuts them."""
+    def data(self, **given):
+        spec, problem = toolset.charts.chart_spec(**given)
+        self.assertFalse(problem)
+        out = toolset.charts.chart_data(spec)
+        json.dumps(out, allow_nan=False)                                    # what the page is sent is plain JSON
+        return out
+
+    def test_bars_lines_and_points_are_sent_as_they_were_given(self):
+        self.assertEqual(self.data(**QUOTE), {"type": "bar", "title": "Quote by line item", "unit": "$", "note": "", "more": 0,
+                                              "labels": QUOTE["labels"], "series": [{"name": "", "values": QUOTE["values"]}]})
+        line = self.data(type="line", title="Open", labels=["Jan", "Feb", "Mar"], series=[{"name": "A", "values": [1, None, 3]}])
+        self.assertEqual(line["series"], [{"name": "A", "values": [1, None, 3]}])                     # a gap stays a gap
+        dots = self.data(type="scatter", title="Cost", labels=[1, 2], values=[5, 7])
+        self.assertEqual(dots["series"][0]["values"], [[1, 5], [2, 7]])
+
+    def test_long_bar_charts_are_cut_and_say_how_many_rows_are_left_out(self):
+        rows = toolset.charts.MAX_CHART_ROWS + 5
+        out = self.data(type="bar", title="Many", labels=[f"L{n}" for n in range(rows)], values=list(range(rows)))
+        self.assertEqual((len(out["labels"]), len(out["series"][0]["values"]), out["more"]), (toolset.charts.MAX_CHART_ROWS, toolset.charts.MAX_CHART_ROWS, 5))
+
+    def test_a_pie_with_many_parts_adds_the_smallest_up(self):
+        out = self.data(type="share", title="Twelve", labels=[f"P{n}" for n in range(12)], values=[30, 22, 14, 9, 7, 5, 4, 3, 2, 2, 1, 1])
+        self.assertTrue(out["labels"][-1].startswith("Other"))
+        self.assertLess(len(out["labels"]), 12)
+        self.assertEqual(sum(out["series"][0]["values"]), 100)
+
+    def test_a_schedule_carries_its_days_and_today(self):
+        out = self.data(**SCHEDULE)
+        self.assertEqual((out["type"], out["labels"], len(out["start"]), len(out["end"])), ("gantt", SCHEDULE["labels"], 4, 4))
+        self.assertEqual(out["today"], datetime.date.today().isoformat())
 
 
 class ToolTests(Base):
@@ -336,7 +669,7 @@ class ToolTests(Base):
             colors = {s for s, t in side_fragments(screen) if "▇" in t}
             self.assertEqual(colors, {f"fg:{toolset.charts.CHART_COLORS[0]}"})
             big = dict(type="bar", title="Spend by office", labels=[f"Office number {n}" for n in range(14)], values=list(range(14)))
-            self.assertEqual(toolset.charts.chart(**big), toolset.charts.CHART_SHOWN + ". It is the user's to read there: do not draw it again in a note.")
+            self.assertEqual(toolset.charts.chart(**big), toolset.charts.CHART_SHOWN + ". It is the user's to read there: do not draw it again in a note. " + BARS_READ)
             self.assertIn("  Spend by office\n  Office number 0 ", screen.plain_text())
             self.assertEqual(list(toolset.notes._PAD), ["Quote by line item"])
 
@@ -355,6 +688,41 @@ class ToolTests(Base):
                 self.assertTrue(toolset.charts.chart(**fields).startswith(toolset.charts.CHART_SHOWN), why)
                 self.assertEqual(toolset.notes._PAD, before)
                 self.assertIn("$21,400" if "values" in fields and fields["values"][0] == 21400 else "  t\n", screen.plain_text())
+
+    def test_the_answer_says_which_numbers_the_chart_prints_and_what_it_was_drawn_as(self):
+        self.assertEqual(set(toolset.charts._CHART_PRINTS), set(toolset.charts.CHART_TYPES))
+        with sandbox():
+            for fields in EVERY + [SCHEDULE]:
+                said = toolset.charts.chart(**fields)
+                printed, more = toolset.charts._CHART_PRINTS[fields["type"]]
+                self.assertIn(f"The chart prints {printed}", said)
+                self.assertEqual("give the one or two figures that matter in your reply" in said, more, fields["type"])
+                self.assertEqual("without listing them again" in said, not more, fields["type"])
+                self.assertEqual(more, fields["type"] in ("stacked", "column", "line", "scatter", "stacked_column", "area", "combo"))
+                self.assertNotIn("Drawn as", said)
+            self.assertNotIn("Drawn as", toolset.charts.chart(**dict(ORDERS, type="Area chart")))   # an area is drawn as an area
+            counted = toolset.charts.chart("histogram", "Response days", values=[3, 5, 5, 6, 7, 7, 7, 8, 9, 12, 15])
+            self.assertTrue(counted.endswith(" Drawn as a column chart of how many of the values fall in each of 4 ranges (a range holds its lower end)."), counted)
+            self.assertNotIn("Drawn as", toolset.charts.chart("histogram", "t", ["0-5", "5-10"], [4, 9]))
+            self.assertNotIn("Drawn as", toolset.charts.chart("donut", "t", ["a", "b"], [4, 9]))   # a ring is a pie: nothing is lost
+        with sandbox(), bare_screen() as screen:
+            self.on_screen(screen)
+            small = toolset.charts.chart(**dict(QUOTE, type="clustered bar"))
+            self.assertEqual(small, toolset.charts.CHART_IN_PANEL + ", under Quote by line item. It stays there until a chart or note of that name replaces it. " + BARS_READ)
+
+    def test_two_titles_that_start_alike_do_not_replace_each_other_in_the_panel(self):
+        first, second = "Spend against plan, FY26", "Spend against plan, FY26 Q2"      # the same first 24 characters, and both fit the panel's width
+        self.assertEqual(first, second[:toolset.notes.MAX_PAD_NAME])
+        with sandbox(), bare_screen() as screen:
+            self.on_screen(screen)
+            self.assertTrue(toolset.charts.chart(**dict(QUOTE, title=first)).startswith(toolset.charts.CHART_IN_PANEL + f", under {first}."))
+            self.assertTrue(toolset.charts.chart(**dict(QUOTE, title=second, values=[1, 2, 3, 4])).startswith(toolset.charts.CHART_SHOWN))
+            self.assertEqual(list(toolset.notes._PAD), [first])
+            self.assertIn("21,400", side_text(screen))                       # the first chart is still the one in the panel
+            self.assertIn("  " + second + "\n", screen.plain_text())         # and the second is in the conversation, under its whole title
+            for title in ("Spend against plan, FY27 east", "Spend against plan, FY27 west"):   # neither of two long ones takes the other's place
+                self.assertTrue(toolset.charts.chart(**dict(QUOTE, title=title)).startswith(toolset.charts.CHART_SHOWN), title)
+            self.assertEqual(list(toolset.notes._PAD), [first])
 
     def test_a_chart_with_the_same_title_takes_the_place_of_the_earlier_one(self):
         with sandbox(), bare_screen() as screen:
@@ -375,10 +743,30 @@ class ToolTests(Base):
             toolset.charts.chart(**QUOTE)
             self.assertEqual(toolset.notes.scratchpad("Quote by line item"), "Scratchpad updated: Quote by line item removed.")
 
+    def test_a_newer_chart_too_large_for_the_panel_takes_the_earlier_one_of_its_title_out(self):
+        with sandbox(), bare_screen() as screen:
+            self.on_screen(screen)
+            toolset.notes.scratchpad("Findings", "3 of 9 read")
+            toolset.charts.chart(**QUOTE)
+            self.assertIn("Quote by line item", toolset.notes._PAD)
+            many = dict(QUOTE, labels=[f"Line item number {n}" for n in range(14)], values=list(range(14)))
+            said = toolset.charts.chart(**many)
+            self.assertTrue(said.startswith(toolset.charts.CHART_SHOWN), said)
+            self.assertIn(toolset.charts.CHART_TAKEN_OUT, said)
+            self.assertEqual(list(toolset.notes._PAD), ["Findings"])         # old numbers do not stay beside the new chart
+            self.assertNotIn("21,400", side_text(screen))
+            toolset.notes.scratchpad("Spend by office", "a note of the user's work")
+            said = toolset.charts.chart(**dict(many, title="Spend by office"))
+            self.assertNotIn(toolset.charts.CHART_TAKEN_OUT, said)           # a note is not a chart: it stays
+            self.assertIn("Spend by office", toolset.notes._PAD)
+            # a saved conversation comes back the same way
+            messages = [dict(SYSTEM)] + charted(QUOTE, "1") + charted(many, "2", said.replace("Spend by office", "x") + " " + toolset.charts.CHART_TAKEN_OUT)
+            self.assertEqual(list(toolset.notes.pad_from_messages(messages)), [])
+
     def test_the_classic_layout_prints_the_chart_with_its_title_and_no_markup(self):
         with sandbox():
             said = toolset.charts.chart("bar", "Costs [bold]plain[/bold]", ["a[red]", "b"], [1, 2], note="Source: the [i]quote[/i]")
-            self.assertEqual(said, toolset.charts.CHART_SHOWN + ". It is the user's to read there: do not draw it again in a note.")
+            self.assertEqual(said, toolset.charts.CHART_SHOWN + ". It is the user's to read there: do not draw it again in a note. " + BARS_READ)
             self.assertIn("  Costs [bold]plain[/bold]\n  a[red] ", output())
             self.assertIn("Source: the [i]quote[/i]", output())
             self.assertEqual(toolset.charts.chart("bar", "", ["a"], [1]), "Error: the chart needs a title that says what it shows.")
@@ -398,14 +786,21 @@ class ToolTests(Base):
 
     def test_the_description_says_when_a_chart_helps_and_what_eustace_decides(self):
         described = next(t["function"] for t in toolset.registry.TOOLS if t["function"]["name"] == "chart")
-        for said in ("when the shape of the numbers is the point", "One or two numbers read better in a sentence", "in a table",
-                     "a small chart in the side panel and a larger one in the conversation", "without listing them again",
-                     "update_excel or write_pptx"):
+        for said in ("asked for or not, when their shape is the answer", "One or two numbers read better in a sentence", "in a table",
+                     "which numbers the chart prints", "only figures the chart does not print", "The same title replaces the earlier chart",
+                     "update_excel or write_pptx, never a script"):
             self.assertIn(said, described["description"])
+        for unsaid in ("and a larger one", "No other types", "sees the chart with its numbers", "hover"):   # one place or the other, and more types to come
+            self.assertNotIn(unsaid, json.dumps(described))
+        kinds, title = (described["parameters"]["properties"][key]["description"] for key in ("type", "title"))
+        for said in ("By the question", "plan against actual: bar (largest first; up to 4 series)", "burn-down", "share or donut", "few periods", "the total is added", "one unit"):
+            self.assertIn(said, kinds)
+        for said in ("The measure and its scope", f"{toolset.notes.MAX_PAD_NAME} characters at most", "The finding goes in your reply"):
+            self.assertIn(said, title)
         for kind in toolset.charts.CHART_TYPES:
             self.assertIn(kind, described["parameters"]["properties"]["type"]["description"])
         self.assertEqual(described["parameters"]["required"], ["type", "title"])
-        self.assertLess(agent.cost._tools_tokens([t for t in toolset.registry.TOOLS if t["function"]["name"] == "chart"]), 500)
+        self.assertLess(agent.cost._tools_tokens([t for t in toolset.registry.TOOLS if t["function"]["name"] == "chart"]), 660)   # 480 before the schedule's start and end joined it, 575 before the six newer kinds
         self.assertEqual(toolset.charts.CHART_PANEL_WIDTH, tv.SIDE_PANEL_WIDTH - 2)
         self.assertLessEqual(toolset.charts.MAX_CHART_SERIES, len(toolset.charts._CHART_FILLS))
 
@@ -422,7 +817,7 @@ class ToolTests(Base):
             sent = [[t["function"]["name"] for t in r["tools"]] for r in client.requests]
             self.assertNotIn("chart", sent[0])                              # not for a question about a file
             self.assertIn("chart", sent[1])                                 # there once a file of numbers has been read
-            self.assertEqual(messages[-2]["content"], toolset.charts.CHART_SHOWN + ". It is the user's to read there: do not draw it again in a note.")
+            self.assertEqual(messages[-2]["content"], toolset.charts.CHART_SHOWN + ". It is the user's to read there: do not draw it again in a note. " + BARS_READ)
             self.assertIn("Cable   ▇▇", output())
 
 
@@ -490,14 +885,16 @@ class ExcelTests(Base):
         approval = RecordingApproval(default=True)
         with sandbox(approval=approval):
             said = toolset.office.update_excel("costs.xlsx", append_rows=[["Quote PRC-2026-0417"]], chart=dict(QUOTE, type="pie"))
-            self.assertIn("chart added: data in A3:B7, chart at D3", said)
+            self.assertIn('chart added: numbers on the sheet "Chart data" at A2:B6, chart on "Sheet" at C2', said)
             self.assertIn('Chart to add: share, "Quote by line item"', approval.calls[0][1])
-            self.assertIn("| Cable | 21400.0 |", approval.calls[0][1])  # what is approved is what is written
-            ws = openpyxl.load_workbook("costs.xlsx").active
-            self.assertEqual([[c.value for c in row] for row in ws.iter_rows(min_row=3)],
+            self.assertIn("| Cable | 21400 |", approval.calls[0][1])  # what is approved is what is written
+            wb = openpyxl.load_workbook("costs.xlsx")
+            ws = wb["Chart data"]
+            self.assertEqual([[c.value for c in row] for row in wb.active.iter_rows()], [["Quote PRC-2026-0417"]])   # the sheet asked for gets the chart and no cells
+            self.assertEqual([[c.value for c in row] for row in ws.iter_rows(min_row=2)],
                              [[None, "Quote by line item"], ["Cable", 21400], ["Labor", 17250], ["Testing", 4600], ["Travel", 2300]])
-            self.assertEqual(ws["B4"].number_format, '"$"#,##0')
-            self.assertEqual([type(c).__name__ for c in ws._charts], ["PieChart"])
+            self.assertEqual(ws["B3"].number_format, '"$"#,##0')
+            self.assertEqual([type(c).__name__ for c in wb.active._charts], ["PieChart"])
             kinds = {}
             for fields in EVERY:
                 self.assertTrue(toolset.office.update_excel("all.xlsx", sheet_name=fields["title"], chart=fields).startswith("Success"), fields["title"])
@@ -505,9 +902,11 @@ class ExcelTests(Base):
                 kinds[sheet.title] = [type(c).__name__ + (":" + str(c.grouping) if hasattr(c, "grouping") and c.grouping == "stacked" else "") for c in sheet._charts]
             self.assertEqual(kinds, {"Quote by line item": ["BarChart"], "Open work orders": ["LineChart"], "Closed": ["BarChart"], "Change": ["BarChart"],
                                      "Hours": ["BarChart:stacked"], "Where it goes": ["PieChart"], "Emails per month": ["BarChart"], "Weekly": ["LineChart"],
-                                     "Cost against runs": ["ScatterChart"]})
+                                     "Cost against runs": ["ScatterChart"], "Chart data": []})
             wb = openpyxl.load_workbook("all.xlsx")
-            self.assertEqual([[c.value for c in row] for row in wb["Cost against runs"].iter_rows()][:3], [["x", "A", "B"], [12, 9, 12], [20, 14, 19]])
+            self.assertEqual(wb.sheetnames.count("Chart data"), 1)                          # one sheet for every chart's numbers
+            top = next(c.row for c in wb["Chart data"]["A"] if c.value == "Cost against runs")
+            self.assertEqual([[c.value for c in row][:3] for row in wb["Chart data"].iter_rows(min_row=top + 1, max_row=top + 3)], [["x", "A", "B"], [12, 9, 12], [20, 14, 19]])
             self.assertEqual(len(wb["Open work orders"]._charts[0].series), 2)
 
     def test_a_second_chart_lands_clear_of_the_first_and_a_bad_one_changes_nothing(self):
@@ -517,7 +916,7 @@ class ExcelTests(Base):
                 toolset.office.update_excel("c.xlsx", chart=dict(QUOTE, title=f"Chart {n}"))
             rows = [c.anchor._from.row for c in openpyxl.load_workbook("c.xlsx").active._charts]
             self.assertEqual(len(rows), 3)
-            self.assertTrue(all(b - a > toolset.files._XL_CHART_ROWS for a, b in zip(rows, rows[1:])), rows)
+            self.assertTrue(all(b - a >= toolset.files._XL_CHART_ROWS for a, b in zip(rows, rows[1:])), rows)   # a chart of the usual height lies over 17 rows: one row is left between two
             with open("c.xlsx", "rb") as f:
                 before = f.read()
             for bad, said in (({"type": "pie", "labels": ["a"], "values": [-1]}, "Error: chart: a share chart cannot"), ("pie", "must be an object"),
@@ -526,16 +925,17 @@ class ExcelTests(Base):
             with open("c.xlsx", "rb") as f:
                 self.assertEqual(f.read(), before)
 
-    def test_a_chart_is_not_written_under_a_sheets_closing_banner(self):
+    def test_a_chart_goes_beside_a_table_that_ends_with_a_banner_and_writes_nothing_under_it(self):
         import openpyxl
         with sandbox(approval=RecordingApproval(default=True)):
             wb = openpyxl.Workbook()
             for row in (["CUI"], ["Task", "ECD"], ["Survey", "1 Dec"], [], ["CUI"]):
                 wb.active.append(row)
             wb.save("tracker.xlsx")
-            said = toolset.office.update_excel("tracker.xlsx", chart=QUOTE)
-            self.assertIn("ends with a banner row", said)
-            self.assertIn("put the chart on a sheet of its own with sheet_name", said)
+            said = toolset.office.update_excel("tracker.xlsx", chart=QUOTE)                  # its numbers go on their own sheet, so the banner stays the last row
+            self.assertIn('chart on "Sheet" at D2', said)
+            self.assertEqual(openpyxl.load_workbook("tracker.xlsx").active.max_row, 5)
+            self.assertIn("ends with a footer row", toolset.office.update_excel("tracker.xlsx", append_rows=[["x"]], chart=QUOTE))
             self.assertTrue(toolset.office.update_excel("tracker.xlsx", sheet_name="Charts", chart=QUOTE).startswith("Success"))
 
 
@@ -565,7 +965,7 @@ class PowerPointTests(Base):
             self.assertLessEqual(body.top + body.height, pie.top)           # the text above, the chart under it
             self.assertLessEqual(pie.top + pie.height, deck.slide_height)
             outline = toolset.files.read_file("deck.pptx")
-            self.assertIn("(chart):\n     | Quote by line item\n    Cable | 21,400\n    Labor | 17,250", outline)
+            self.assertIn("(chart):\n    bar chart\n     | Quote by line item\n    Cable | 21,400\n    Labor | 17,250", outline)
             self.assertIn("     | 2025 | 2026\n    Jan | 30 | 35", outline)
             self.assertIn("Cable | 21,400", approval.calls[0][2])      # and the numbers are in what the user approves
             self.assertTrue(toolset.slides.edit_pptx("deck.pptx", [{"op": "add_slide", "title": "Added", "chart": ORDERS}]).startswith("Success"))

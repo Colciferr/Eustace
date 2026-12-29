@@ -121,11 +121,50 @@ def find_projects() -> tuple[list[dict], list[str]]:
     return found, unread
 
 
-def _cell(text) -> str:
-    """A piece of the record's own text, as one line of bounded length with nothing hidden in it."""
+OLD_NAMES_KEY = "old_record_names"   # config.json: "keep" once the user has said no to renaming old records
+
+
+def rename_records(paths: list[str]) -> tuple[list[str], list[str]]:
+    """Gives each record in `paths` (still called _project.md) the name PROJECT.md. Only the file's name changes.
+    Returns (the new paths, a line for each that was left with why). One is left when its location is protected or
+    passes through a link, or its folder already has a PROJECT.md."""
+    done, failed = [], []
+    for path in paths:
+        target = os.path.join(os.path.dirname(path), toolset.project.PF_NAME)
+        try:
+            if security.paths._has_link_component(path) or security.paths._is_protected_path(path) or security.paths._is_sensitive_canon(path):
+                raise OSError("the location is protected or passes through a link")
+            if os.path.exists(target):
+                raise OSError(f"the folder already has a {toolset.project.PF_NAME}")
+            os.rename(path, target)
+            done.append(target)
+        except OSError as e:
+            failed.append(f"{path}: {e.strerror or e}")
+    if done or failed:
+        security.paths.log_event("records_renamed", renamed=done, failed=failed)
+    return done, failed
+
+
+def rename_old_records() -> list[str]:
+    """Brings the records of the projects the user keeps up to their name of today: one still called _project.md
+    is renamed PROJECT.md as it is found, without a question (it is the same file, read either way). Returns the
+    new paths. Nothing is renamed once the user has said no to /project rename; one that cannot be renamed is left
+    and read under its old name."""
+    try:
+        if core.config._read_config().get(OLD_NAMES_KEY) == "keep":
+            return []
+        old = [p["record"] for p in find_projects()[0] if p["old_name"]]
+        return rename_records(old)[0] if old else []
+    except Exception:      # a screen is being drawn: a rename that cannot be made is not its problem
+        return []
+
+
+def _cell(text, most: int = 0) -> str:
+    """A piece of the record's own text, as one line of bounded length (STATUS_CELL, or `most`) with nothing hidden in it."""
+    most = most or STATUS_CELL
     shown = "".join(f"\\u{ord(ch):04x}" if unicodedata.category(ch) == "Cf" else ch for ch in str(text))   # no hidden or reordering characters
     flat = " ".join(security.paths._visible_controls(shown).split())
-    return flat if len(flat) <= STATUS_CELL else flat[:STATUS_CELL - 4].rstrip() + " ..."
+    return flat if len(flat) <= most else flat[:most - 4].rstrip() + " ..."
 
 
 def _facts(folder: str) -> dict | str:

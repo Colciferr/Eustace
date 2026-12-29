@@ -96,7 +96,8 @@ class View:
 
     def show_card(self, kind: str, data: dict) -> bool:
         """Offers the view something to draw in its own way instead of as printed text: "approval" (what an
-        approval is about, for the question that follows), "saved" (the files a request changed), "tip". True
+        approval is about, for the question that follows), "saved" (the files a request changed), "tip", "chart"
+        (a chart for the conversation: its "data" as toolset.charts.chart_data gives it, and its "text"). True
         when the view has taken it; False leaves the caller to print it."""
         raise NotImplementedError
 

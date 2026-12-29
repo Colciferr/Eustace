@@ -1,7 +1,9 @@
 """Office and Outlook tools: macro workbooks survive an update, and the calendar query is built in the
 order Outlook requires."""
 import io
+from datetime import datetime
 import os
+import openpyxl
 import types
 import unittest
 import zipfile
@@ -55,7 +57,7 @@ class ExcelTextStaysTextTests(unittest.TestCase):
             chart = {"type": "bar", "title": "=cmd", "labels": ["=A1", "b"], "values": [1, 2]}
             self.assertIn("Success", toolset.office.update_excel("chart.xlsx", chart=chart))
             import openpyxl
-            cells = [c for row in openpyxl.load_workbook("chart.xlsx").active.iter_rows() for c in row if c.value is not None]
+            cells = [c for sheet in openpyxl.load_workbook("chart.xlsx") for row in sheet.iter_rows() for c in row if c.value is not None]   # the chart's numbers are on a sheet of their own
             self.assertTrue(cells)
             self.assertEqual([c.value for c in cells if c.data_type == "f"], [])
 
@@ -67,9 +69,8 @@ class ExcelTextStaysTextTests(unittest.TestCase):
             self.assertIn("1 value starting with '=' was stored as text", said)
             self.assertEqual(self.kinds("book.xlsx", "C31", "C32"), [("=SUM(B1:B30)", "f"), ("=not this one", "s")])
             shown = approval.calls[0][1]
-            self.assertLess(shown.index("Formulas, which Excel works out"), shown.index("Cell updates (31)"))
-            self.assertIn("C31 := =SUM(B1:B30)", shown)
-            self.assertIn("(+6 more cells)", shown)
+            self.assertLess(shown.index("Formulas, which Excel works out"), shown.index("Cells to change (31)"))
+            self.assertIn("C31: (empty)  ->  =SUM(B1:B30)", shown)
 
     def test_a_formula_named_for_a_cell_that_has_none_changes_nothing(self):
         approval = RecordingApproval(default=True)
@@ -131,13 +132,163 @@ class ExcelMacroTests(unittest.TestCase):
             self.assertEqual(approval.calls, [])
             self.assertEqual(os.listdir(ws), [])
 
-    def test_existing_workbook_prompt_warns_about_rewrite(self):
+    def test_the_prompt_names_what_a_save_drops_and_says_nothing_when_nothing_is(self):
         approval = RecordingApproval(default=True)
-        with sandbox(approval=approval):
+        with sandbox(approval=approval) as (ws, _):
             toolset.office.update_excel("book.xlsx", append_rows=[["a"]])
-            self.assertNotIn("rewritten", approval.calls[0][1])
             toolset.office.update_excel("book.xlsx", append_rows=[["b"]])
-            self.assertIn("rewritten", approval.calls[1][1])
+            self.assertNotIn("Note:", approval.calls[1][1])
+            # the same workbook with a text box drawn on it, which the library does not keep
+            path = os.path.join(ws, "book.xlsx")
+            with zipfile.ZipFile(path, "a") as z:
+                z.writestr("xl/drawings/drawing9.xml", '<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"><xdr:sp></xdr:sp></xdr:wsDr>')
+            result = toolset.office.update_excel("book.xlsx", append_rows=[["c"]])
+            self.assertIn("saving will drop these from the workbook: text boxes and drawn shapes", approval.calls[2][1])
+            self.assertIn("The save dropped these from the workbook", result)
+
+
+class RightSheetRightTypeTests(unittest.TestCase):
+    """update_excel writes to the sheet that was meant, stores a value the way its column does, and says what it did."""
+
+    def _book(self):
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Tracker"
+        ws.append(["ID", "Task", "Due", "Budget", "Done"])
+        ws.append(["00123", "Survey", datetime(2026, 11, 5), 1200.5, 0.25])
+        ws.append(["00124", "Install", datetime(2026, 12, 1), 300, 0.5])
+        for row in (2, 3):
+            ws.cell(row, 3).number_format, ws.cell(row, 5).number_format = "dd-mmm-yy", "0%"
+        ws["D4"] = "=SUM(D2:D3)"
+        wb.create_sheet("Archive")
+        wb.active = 1
+        wb.save("book.xlsx")
+
+    def test_a_sheet_name_in_another_case_is_the_same_sheet_and_no_name_asks_which(self):
+        with sandbox(approval=RecordingApproval(default=True)) as (ws, _):
+            self._book()
+            self.assertIn("has several sheets (Tracker, Archive)", toolset.office.update_excel("book.xlsx", cell_updates={"B2": "x"}))
+            for name in ("tracker", " Tracker ", "'Tracker'"):
+                self.assertIn("(sheet 'Tracker')", toolset.office.update_excel("book.xlsx", sheet_name=name, cell_updates={"B2": name}))
+            self.assertEqual(openpyxl.load_workbook(os.path.join(ws, "book.xlsx")).sheetnames, ["Tracker", "Archive"])
+            self.assertIn("cannot be a sheet name", toolset.office.update_excel("book.xlsx", sheet_name="Q1/Q2", cell_updates={"A1": "x"}))
+            approval = security.paths.APPROVAL_HANDLER
+            self.assertIn("a new sheet", toolset.office.update_excel("book.xlsx", sheet_name="Notes", cell_updates={"A1": "x"}))
+            self.assertIn("Sheet:    Notes (a new sheet)", approval.calls[-1][1])
+
+    def test_values_are_stored_the_way_their_column_holds_them(self):
+        with sandbox(approval=RecordingApproval(default=True)) as (ws, _):
+            self._book()
+            toolset.office.update_excel("book.xlsx", sheet_name="Tracker", cell_updates={"D2": "$1,500", "E2": "45%", "C2": "7 Dec 2026", "A2": "00125"})
+            sheet = openpyxl.load_workbook(os.path.join(ws, "book.xlsx"))["Tracker"]
+            self.assertEqual([sheet[c].value for c in ("A2", "C2", "D2", "E2")], ["00125", datetime(2026, 12, 7), 1500, 0.45])
+
+    def test_appended_rows_go_under_the_last_value_typed_like_the_rows_above(self):
+        with sandbox(approval=RecordingApproval(default=True)) as (ws, _):
+            wb = openpyxl.Workbook()
+            sheet = wb.active
+            sheet.append(["ID", "Due", "Budget"])
+            sheet.append(["00123", datetime(2026, 11, 5), 1200.5])
+            sheet["B2"].number_format = "dd-mmm-yy"
+            for row in range(3, 60):
+                sheet.cell(row, 1).border = openpyxl.styles.Border(left=openpyxl.styles.Side(style="thin"))   # an empty ruled grid
+            wb.save("grid.xlsx")
+            result = toolset.office.update_excel("grid.xlsx", append_rows=[["00124", "2026-12-07", "2500"]])
+            self.assertIn("1 rows appended as row 3", result)
+            self.assertIn("Rows to add (1), as row 3:", security.paths.APPROVAL_HANDLER.calls[-1][1])
+            sheet = openpyxl.load_workbook(os.path.join(ws, "grid.xlsx")).active
+            self.assertEqual([c.value for c in sheet[3]], ["00124", datetime(2026, 12, 7), 2500])
+            self.assertEqual(sheet["B3"].number_format, "dd-mmm-yy")
+
+    def test_a_table_takes_appended_rows_in(self):
+        from openpyxl.worksheet.table import Table
+        with sandbox(approval=RecordingApproval(default=True)) as (ws, _):
+            wb = openpyxl.Workbook()
+            sheet = wb.active
+            for row in (["Item", "Cost"], ["a", 1], ["b", 2]):
+                sheet.append(row)
+            sheet.add_table(Table(displayName="Costs", ref="A1:B3"))
+            wb.save("t.xlsx")
+            toolset.office.update_excel("t.xlsx", append_rows=[["c", 3]])
+            self.assertEqual(openpyxl.load_workbook(os.path.join(ws, "t.xlsx")).active.tables["Costs"].ref, "A1:B4")
+
+    def test_the_card_shows_old_and_new_and_a_merged_cell_is_written_at_its_start(self):
+        approval = RecordingApproval(default=True)
+        with sandbox(approval=approval) as (ws, _):
+            self._book()
+            wb = openpyxl.load_workbook("book.xlsx")
+            wb["Tracker"].merge_cells("A6:C6")
+            wb["Tracker"]["A6"] = "Notes"
+            wb.save("book.xlsx")
+            toolset.office.update_excel("book.xlsx", sheet_name="Tracker", cell_updates={"B2": "Site survey", "B6": "Remarks", "D4": "none"})
+            detail = approval.calls[-1][1]
+            self.assertIn("B2: Survey  ->  Site survey", detail)
+            self.assertIn("A6: Notes  ->  Remarks", detail)
+            self.assertIn("Replaces the formula in: D4", detail)
+            self.assertEqual(openpyxl.load_workbook(os.path.join(ws, "book.xlsx"))["Tracker"]["A6"].value, "Remarks")
+
+    def test_what_cannot_be_done_is_said_before_the_user_is_asked(self):
+        approval = RecordingApproval(default=True)
+        with sandbox(approval=approval) as (ws, _):
+            self._book()
+            for name in ("old.xls", "data.csv", "b.xlsb"):
+                self.assertIn("Error", toolset.office.update_excel(name, cell_updates={"A1": "x"}))
+            self.assertIn("single cells", toolset.office.update_excel("book.xlsx", sheet_name="Tracker", cell_updates={"A1:B2": "x"}))
+            self.assertIn("nothing to change", toolset.office.update_excel("book.xlsx", sheet_name="Tracker"))
+            with open("locked.xlsx", "wb") as f:
+                f.write(b"\xd0\xcf\x11\xe0" + b"\0" * 600)
+            self.assertIn("protected with a password", toolset.office.update_excel("locked.xlsx", cell_updates={"A1": "x"}))
+            self.assertEqual(approval.calls, [])
+            self.assertEqual(sorted(n for n in os.listdir(ws) if ":" not in n), ["book.xlsx", "locked.xlsx"])
+
+    def test_a_new_workbook_has_a_bold_header_that_stays_in_view(self):
+        with sandbox(approval=RecordingApproval(default=True)) as (ws, _):
+            toolset.office.update_excel("new.xlsx", append_rows=[["Item", "Description"], ["a", "A long description of the item"], ["b", 2]])
+            sheet = openpyxl.load_workbook(os.path.join(ws, "new.xlsx")).active
+            self.assertTrue(sheet["A1"].font.bold)
+            self.assertEqual(sheet.freeze_panes, "A2")
+            self.assertGreater(sheet.column_dimensions["B"].width, 25)
+
+
+class ProtectedViewTests(unittest.TestCase):
+    """A file Eustace makes opens in Protected View once. The user's own file, changed after they approved the
+    change, opens the way it did before."""
+
+    def test_a_new_file_is_marked_and_an_existing_file_keeps_the_state_it_had(self):
+        with sandbox(approval=RecordingApproval(default=True)):
+            self.assertIn("Success", toolset.office.update_excel("new.xlsx", sheet_name="Data", append_rows=[["a", "b"]]))
+            self.assertTrue(security.paths._has_mark_of_the_web("new.xlsx"))
+            self.assertIn("Success", toolset.office.update_excel("new.xlsx", sheet_name="Data", append_rows=[["c", "d"]]))
+            self.assertTrue(security.paths._has_mark_of_the_web("new.xlsx"))          # it had the mark: it keeps it
+
+            wb = openpyxl.Workbook()
+            wb.active.title = "Data"
+            wb.active.append(["a", "b"])
+            wb.save("mine.xlsx")
+            self.assertIn("Success", toolset.office.update_excel("mine.xlsx", sheet_name="Data", append_rows=[["c", "d"]]))
+            self.assertFalse(security.paths._has_mark_of_the_web("mine.xlsx"))
+
+
+class ReadExcelTests(unittest.TestCase):
+    def test_rows_carry_their_numbers_and_a_formula_without_a_result_shows_its_text(self):
+        with sandbox(approval=RecordingApproval(default=True)):
+            wb = openpyxl.Workbook()
+            sheet = wb.active
+            sheet.title = "Data"
+            sheet["A1"] = "Budget tracker"
+            sheet.append([])
+            sheet.append(["Item", "Due", "Done", "Cost"])
+            sheet.append(["a\nsecond line", datetime(2026, 11, 5), 0.25, 10])
+            sheet["C4"].number_format = "0%"
+            sheet["D5"] = "=SUM(D4:D4)"
+            sheet["AN4"].font = openpyxl.styles.Font(bold=True)
+            wb.create_sheet("Rates").sheet_state = "hidden"
+            wb.save("r.xlsx")
+            text = toolset.files.read_file("r.xlsx")
+            self.assertIn("R1: Budget tracker\nR3: Item | Due | Done | Cost\nR4: a / second line | 2026-11-05 | 25% | 10\nR5:  |  |  | =SUM(D4:D4)", text)
+            self.assertIn("### Sheet: Rates (a hidden sheet)", text)
+            self.assertIn("has no stored result yet", text)
+            self.assertIn("the first value of each row is column C", toolset.files.read_file("r.xlsx", sheet="data", range="C3:D5"))
 
 
 class _FakeEvent:
