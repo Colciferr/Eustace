@@ -23,7 +23,7 @@ _TURN = {"id": 0, "actions": 0, "tokens": 0}  # id: incremented at the start of 
 # "using" = documents read (paths), "changed" = (path, existed before) for every file a write tool was cleared to change.
 _ACTIVITY: dict = {"using": [], "changed": []}
 READING_TOOLS = {"read_file": ("path",), "fill_docx_template": ("template_path",), "write_pptx": ("template_path",),
-                 "edit_pptx": ("path",), "update_excel": ("path",), "insert_tracker_row": ("path",), "update_tracker_row": ("path",),
+                 "edit_pptx": ("path",), "edit_docx": ("path",), "update_excel": ("path",), "insert_tracker_row": ("path",), "update_tracker_row": ("path",),
                  "update_project": ("path",), "project_status": ("path",)}
 
 

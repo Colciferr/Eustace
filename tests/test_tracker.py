@@ -1,5 +1,5 @@
 """insert_tracker_row and update_tracker_row: rows go into and are changed in a table that sits inside a layout
-(CUI banner, header row, data, blank spacer, merged CUI footer) without row numbers and without disturbing it."""
+(banner, header row, data, blank spacer, merged footer banner) without row numbers and without disturbing it."""
 import os
 import random
 import stat
@@ -297,7 +297,7 @@ class InsertIntoTrackerTests(TrackerCase):
         title, detail, diff = self.approval.calls[0]
         self.assertIn("Add 1 row to sheet 'Timeline & History'", title)
         self.assertIn("+ R6: 2026-11-15 | CE meeting", detail)
-        self.assertIn("rewritten", detail)
+        self.assertNotIn("Note:", detail)     # nothing in this workbook is lost by a save, so nothing is said
         self.assertIn("\n+2026-11-15 | CE meeting |  |  | \n", diff)
         self.assertEqual([line for line in diff.splitlines() if line.startswith("-") and not line.startswith("---")], [])
         with open("tracker.xlsx", "rb") as f:
@@ -464,12 +464,12 @@ class InsertIntoTrackerTests(TrackerCase):
             before = f.read()
         real = toolset.tracker._xl_insert_rows
 
-        def loses_the_footer_merge(wb, ws, idx, n, grow=0):
+        def loses_the_footer_merge(wb, ws, idx, n, grow=0, **more):
             for m in [m.coord for m in ws.merged_cells.ranges if m.max_row >= idx]:
                 ws.unmerge_cells(m)
             ws.insert_rows(idx, n)
 
-        def moves_one_row_too_few(wb, ws, idx, n, grow=0):
+        def moves_one_row_too_few(wb, ws, idx, n, grow=0, **more):
             real(wb, ws, idx + 1, n, grow)
 
         for broken in (loses_the_footer_merge, moves_one_row_too_few):
@@ -611,7 +611,7 @@ class AppendBelowAFooterTests(TrackerCase):
         with open("tracker.xlsx", "rb") as f:
             before = f.read()
         result = toolset.office.update_excel("tracker.xlsx", "Timeline & History", append_rows=[["2026-12-05", "Award"]])
-        self.assertIn("ends with a banner row (row 8: CUI)", result)
+        self.assertIn("ends with a footer row (row 8: CUI)", result)
         self.assertIn("insert_tracker_row", result)
         self.assertEqual(self.approval.calls, [])
         with open("tracker.xlsx", "rb") as f:
@@ -669,6 +669,190 @@ class TrackerHelperTests(unittest.TestCase):
         }.items():
             with self.subTest(coord=coord, grow=grow):
                 self.assertEqual(toolset.tracker._xl_shift_coord(coord, 5, 2, grow), expected)
+
+BUDGET = ["Item", "Owner", "Cost", "Status"]
+
+
+def make_budget(path="budget.xlsx", strict=False):
+    """A table that ends in a Total row, with the things around it that point at its rows: a second total out to
+    the side, a name, a summary sheet, a dropdown fed from a list sheet and a chart."""
+    from openpyxl.chart import BarChart, Reference
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Budget"
+    last = table(ws, 1, BUDGET, [["Survey", "Lee", 1200, "Open"], ["Permit", "Ortiz", 300, "Closed"], ["Trench", "Lee", 4500, "Open"]])   # rows 2-4
+    ws.cell(5, 1, "Total").font = Font(bold=True)
+    ws.cell(5, 3, "=SUM(C2:C4)").font = Font(bold=True)
+    ws.cell(5, 3).border = Border(top=Side(style="double"))
+    ws["F1"], ws["F2"] = "Open items", '=COUNTIF($D$2:$D$4,"Open")'
+    wb.defined_names["Costs"] = DefinedName("Costs", attr_text="Budget!$C$2:$C$4")
+    lists = wb.create_sheet("Lists")
+    for r, word in enumerate(["Open", "In work", "Closed"], 1):
+        lists.cell(r, 1, word)
+    status = DataValidation(type="list", formula1="=Lists!$A$1:$A$3", showErrorMessage=strict)
+    status.add(f"D2:D{last}")
+    ws.add_data_validation(status)
+    summary = wb.create_sheet("Summary")
+    summary["A1"], summary["B1"] = "Spent", "=SUM(Budget!C2:C4)"
+    pick = DataValidation(type="list", formula1="=Budget!$A$2:$A$4")
+    pick.add("A5")
+    summary.add_data_validation(pick)
+    chart = BarChart()
+    chart.add_data(Reference(ws, min_col=3, min_row=1, max_row=4), titles_from_data=True)
+    chart.set_categories(Reference(ws, min_col=1, min_row=2, max_row=4))
+    summary.add_chart(chart, "D2")
+    wb.save(path)
+    return path
+
+
+class TotalsAndWhatPointsAtTheTableTests(TrackerCase):
+    """A new row belongs above the Total row, and what adds the table up has to take it in: what a careful person
+    does by hand after Excel inserts the row."""
+
+    def add(self, rows, path="budget.xlsx", **more):
+        return toolset.tracker.insert_tracker_row(path, "Budget", rows, **more)
+
+    def test_a_new_row_goes_above_the_total_row_and_looks_like_a_data_row(self):
+        make_budget()
+        result = self.add([{"Item": "Backfill", "Owner": "Ortiz", "Cost": "$900", "Status": "open"}])
+        self.assertIn("Success", result)
+        self.assertIn("R5: Backfill | Ortiz | 900 | Open", result)
+        self.assertIn("Totals row: row 6.", result)
+        ws = openpyxl.load_workbook("budget.xlsx")["Budget"]
+        self.assertEqual([c.value for c in ws[5][:4]], ["Backfill", "Ortiz", 900, "Open"])     # a number, and the list's spelling
+        self.assertEqual((ws["A6"].value, ws["C6"].value), ("Total", "=SUM(C2:C5)"))
+        self.assertFalse(ws["C5"].font.bold)                    # the data rows' look, not the Total row's
+        self.assertTrue(ws["C6"].font.bold)
+        self.assertEqual(ws["C5"].fill.fgColor.rgb, ws["C4"].fill.fgColor.rgb)
+
+    def test_everything_that_took_in_the_last_data_row_takes_in_the_new_one(self):
+        make_budget()
+        result = self.add([{"Item": "Backfill", "Cost": 900}, {"Item": "Seed", "Cost": 50}])
+        self.assertIn("Stretched to take in the new rows:", result)
+        self.assertIn("C2:C6 (was C2:C4)", result)
+        wb = openpyxl.load_workbook("budget.xlsx")
+        ws = wb["Budget"]
+        self.assertEqual(ws["C7"].value, "=SUM(C2:C6)")
+        self.assertEqual(ws["F2"].value, '=COUNTIF($D$2:$D$6,"Open")')
+        self.assertEqual(wb.defined_names["Costs"].attr_text, "Budget!$C$2:$C$6")
+        self.assertEqual(wb["Summary"]["B1"].value, "=SUM(Budget!C2:C6)")
+        self.assertEqual(wb["Summary"].data_validations.dataValidation[0].formula1, "=Budget!$A$2:$A$6")
+        self.assertEqual(str(ws.data_validations.dataValidation[0].sqref), "D2:D6")            # the new rows have the dropdown
+        with zipfile.ZipFile("budget.xlsx") as z:
+            chart = next(z.read(n).decode() for n in z.namelist() if "charts/chart" in n)
+        self.assertIn("$C$2:$C$6", chart)
+        self.assertIn("$A$2:$A$6", chart)
+        self.assertIn("Stretched to take in the new rows:", self.approval.calls[0][1])
+
+    def test_a_range_that_ends_on_its_own_row_is_a_running_total_and_is_left_alone(self):
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Budget"
+        table(ws, 1, ["Item", "Cost", "So far"], [["a", 1, "=SUM(B$2:B2)"], ["b", 2, "=SUM(B$2:B3)"], ["c", 3, "=SUM(B$2:B4)"]])
+        wb.save("budget.xlsx")
+        self.assertIn("Success", self.add([{"Item": "d", "Cost": 4}]))
+        ws = openpyxl.load_workbook("budget.xlsx")["Budget"]
+        self.assertEqual([ws.cell(r, 3).value for r in range(2, 6)], ["=SUM(B$2:B2)", "=SUM(B$2:B3)", "=SUM(B$2:B4)", "=SUM(B$2:B5)"])
+        self.assertEqual(ws["A5"].value, "d")              # every row adds something up, and none of them is a totals row
+
+    def test_a_row_in_date_order_in_the_middle_stretches_nothing_twice(self):
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Budget"
+        table(ws, 1, ["Date", "Cost"], [[datetime(2026, 1, 5), 1], [datetime(2026, 2, 5), 2], [datetime(2026, 3, 5), 3]])
+        ws["A5"], ws["B5"] = "Total", "=SUM(B2:B4)"
+        wb.save("budget.xlsx")
+        result = self.add([{"Date": "2026-01-20", "Cost": 9}, {"Date": "2026-04-01", "Cost": 7}])
+        self.assertIn("Success", result)
+        ws = openpyxl.load_workbook("budget.xlsx")["Budget"]
+        self.assertEqual([ws.cell(r, 2).value for r in range(2, 8)], [1, 9, 2, 3, 7, "=SUM(B2:B6)"])
+
+    def test_a_value_that_is_not_on_a_strict_dropdown_is_refused_with_the_choices(self):
+        make_budget(strict=True)
+        with open("budget.xlsx", "rb") as f:
+            before = f.read()
+        result = self.add([{"Item": "Backfill", "Status": "Done"}])
+        self.assertIn("'Status' has a dropdown in this table and 'Done' is not on its list. Use one of: Open; In work; Closed", result)
+        self.assertEqual(self.approval.calls, [])
+        result = toolset.tracker.update_tracker_row("budget.xlsx", "Budget", [{"find": {"Item": "Permit"}, "set": {"Status": "finished"}}])
+        self.assertIn("update 1: 'Status' has a dropdown", result)
+        with open("budget.xlsx", "rb") as f:
+            self.assertEqual(f.read(), before)
+        result = toolset.tracker.update_tracker_row("budget.xlsx", "Budget", [{"find": {"Item": "Survey"}, "set": {"Status": "in WORK"}}])
+        self.assertIn("Success", result)
+        self.assertEqual(openpyxl.load_workbook("budget.xlsx")["Budget"]["D2"].value, "In work")
+
+    def test_a_value_that_is_not_on_a_lenient_dropdown_is_saved_and_said(self):
+        make_budget()
+        result = self.add([{"Item": "Backfill", "Status": "Done"}])
+        self.assertIn("Success", result)
+        self.assertIn("'Status' has a dropdown (Open; In work; Closed); 'Done' is not on its list.", result)
+        self.assertIn("'Done' is not on its list", self.approval.calls[0][1])
+
+    def test_two_values_for_one_merged_cell_are_both_kept(self):
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Budget"
+        table(ws, 1, ["Item", "Note", "More"], [["a", "one note across both", None]])
+        ws.merge_cells("B2:C2")
+        wb.save("budget.xlsx")
+        self.assertIn("Success", self.add([{"Item": "b", "Note": "spans"}]))
+        ws = openpyxl.load_workbook("budget.xlsx")["Budget"]
+        self.assertEqual(sorted(m.coord for m in ws.merged_cells.ranges), ["B2:C2", "B3:C3"])     # one value: merged like its neighbor
+        self.assertIn("Success", self.add([{"Item": "c", "Note": "left", "More": "right"}]))
+        ws = openpyxl.load_workbook("budget.xlsx")["Budget"]
+        self.assertEqual([c.value for c in ws[4]], ["c", "left", "right"])
+        self.assertEqual(sorted(m.coord for m in ws.merged_cells.ranges), ["B2:C2", "B3:C3"])
+        result = toolset.tracker.update_tracker_row("budget.xlsx", "Budget", [{"find": {"Item": "a"}, "set": {"Note": "x", "More": "y"}}])
+        self.assertIn("'Note' and 'More' are one merged cell in row 2 (B2); give it one value", result)
+
+    def test_a_table_with_another_beside_it_is_its_own_table_and_is_never_cut_through(self):
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Budget"
+        table(ws, 1, ["Name", "Role"], [["Lee", "PM"], ["Ortiz", "CE"]])
+        for r, row in enumerate([["Vendor", "Value"], ["Acme", 1], ["Bolt", 2], ["Cask", 3], ["Dune", 4], ["Total", "=SUM(E2:E5)"]], 1):
+            ws.cell(r, 4, row[0]), ws.cell(r, 5, row[1])
+        wb.save("budget.xlsx")
+        with open("budget.xlsx", "rb") as f:
+            before = f.read()
+        result = self.add([{"Name": "Park", "Role": "QA"}])
+        self.assertIn("columns D to E hold something else beside this table down to row 6, and a new sheet row at row 4 would cut through it", result)
+        self.assertEqual(self.approval.calls, [])
+        with open("budget.xlsx", "rb") as f:
+            self.assertEqual(f.read(), before)
+        result = self.add([{"Vendor": "Echo", "Value": 5}])                 # the longer table has nothing beside its end
+        self.assertIn("R6: Echo | 5", result)
+        ws = openpyxl.load_workbook("budget.xlsx")["Budget"]
+        self.assertEqual((ws["D7"].value, ws["E7"].value, ws["A3"].value), ("Total", "=SUM(E2:E6)", "Ortiz"))
+        result = toolset.tracker.update_tracker_row("budget.xlsx", "Budget", [{"find": {"Name": "Ortiz"}, "set": {"Role": "Lead"}}])
+        self.assertIn("R3: Ortiz | Lead", result)
+        self.assertNotIn("Bolt", result)
+
+    def test_a_blank_row_inside_the_data_is_pointed_out(self):
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Budget"
+        table(ws, 1, ["Item", "Cost"], [["a", 1], ["b", 2], [None, None], ["c", 3], ["d", 4]])
+        wb.save("budget.xlsx")
+        result = self.add([{"Item": "e", "Cost": 5}])
+        self.assertIn("Check the layout: row 5 is blank and rows 6 to 7 below it hold more entries under these columns.", result)
+        self.assertIn("Check the layout: row 5 is blank", self.approval.calls[0][1])
+        self.assertEqual(openpyxl.load_workbook("budget.xlsx")["Budget"]["A4"].value, "e")
+
+    def test_a_date_with_slashes_is_read_the_way_the_column_shows_its_dates(self):
+        for number_format, typed, expected in (("dd/mm/yyyy", "03/04/2026", datetime(2026, 4, 3)), ("m/d/yyyy", "03/04/2026", datetime(2026, 3, 4)),
+                                               ("m/d/yyyy", "25/12/2026", datetime(2026, 12, 25)), ('[$-809]d "of" mmmm yyyy', "3.4.2026", datetime(2026, 4, 3))):
+            with self.subTest(number_format=number_format, typed=typed):
+                wb = openpyxl.Workbook()
+                ws = wb.active
+                ws.title = "Budget"
+                table(ws, 1, ["Date", "Item"], [[datetime(2026, 1, 5), "a"]])
+                ws["A2"].number_format = number_format
+                wb.save("budget.xlsx")
+                self.assertIn("Success", self.add([{"Date": typed, "Item": "b"}], order_by="none"))
+                ws = openpyxl.load_workbook("budget.xlsx")["Budget"]
+                self.assertEqual((ws["A3"].value, ws["A3"].number_format), (expected, number_format))
 
 
 if __name__ == "__main__":
