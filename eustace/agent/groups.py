@@ -28,12 +28,12 @@ _OUTLOOK_WORDS = (r"e-?mail(s|ed|ing)?|inbox|outlook|calendars?|meetings?|appoin
                   r"mail|mailbox|msg")
 TOOL_GROUPS: dict[str, dict] = {
     "documents": {
-        "tools": ("write_docx", "fill_docx_template", "update_excel", "write_pptx", "edit_pptx"),
+        "tools": ("write_docx", "edit_docx", "fill_docx_template", "update_excel", "write_pptx", "edit_pptx"),
         "words": (r"docx?|xlsx?|pptx?|word|excel|spreadsheets?|workbooks?|worksheets?|powerpoint|slides?|decks?|"
                   r"briefings?|presentations?|memos?|memorand(um|a)|templates?|letters?|reports?",),
     },
     "outlook": {
-        "tools": ("list_inbox", "open_email", "create_draft_email", "emails_to_pdf", "print_email_to_pdf",
+        "tools": ("list_inbox", "open_email", "save_email", "create_draft_email", "emails_to_pdf", "print_email_to_pdf",
                   "list_calendars", "get_calendar"),
         "words": (_OUTLOOK_WORDS,),
     },
@@ -87,9 +87,9 @@ def _group_names(value) -> list[str]:
 )
 def load_tools(group: str) -> str:
     """Load a group of tools that is not in your tool list yet. You can call them from your next reply on.
-    Groups: documents (create or change Word, Excel and PowerPoint files: write_docx, fill_docx_template,
-    update_excel, write_pptx, edit_pptx); outlook (the inbox, the calendar, draft emails, emails to PDF:
-    list_inbox, open_email, create_draft_email, emails_to_pdf, print_email_to_pdf, list_calendars, get_calendar);
+    Groups: documents (create or change Word, Excel and PowerPoint files: write_docx, edit_docx,
+    fill_docx_template, update_excel, write_pptx, edit_pptx); outlook (the inbox, the calendar, draft emails, emails to PDF:
+    list_inbox, open_email, save_email, create_draft_email, emails_to_pdf, print_email_to_pdf, list_calendars, get_calendar);
     outlook_rules (Outlook mail rules and color categories: manage_outlook_rules, manage_outlook_categories);
     projects (a project's record and tracker spreadsheets: project_status, update_project, insert_tracker_row,
     update_tracker_row); scratchpad (notes the user reads beside the conversation during long work); charts (draw

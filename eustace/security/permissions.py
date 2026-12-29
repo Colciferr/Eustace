@@ -245,7 +245,7 @@ def _skill_script_call(command: str) -> tuple[dict, str] | None:
         if not found or not found.group("script").strip("\"'").lower().endswith(".ps1"):
             return None
     rest = found.group("rest") or ""
-    if _SHELL_RULE_FORBIDDEN.search(rest):
+    if _computes(rest):
         return None
     skill = _own_skill_of(found.group("script").strip("\"'"))
     return (skill, rest) if skill else None
@@ -279,7 +279,7 @@ def shell_deny_match(command: str) -> str | None:
 # that asks again.
 UNTRUSTED_TOOLS = {"web_search": "a web search result", "read_clipboard": "text from the clipboard",
                    "list_inbox": "email subject lines", "get_calendar": "calendar entries from other people",
-                   "emails_to_pdf": "email subject lines"}   # its PDFs are named after the subjects
+                   "emails_to_pdf": "email subject lines", "save_email": "email subject lines"}   # their files are named after the subjects
 _UNTRUSTED: dict = {"sources": []}   # what this conversation contains, in the order it arrived
 _NOT_READ = ("Error", "Security", "Operation aborted", "(Clipboard is empty", "Nothing was")
 # read_file and read_clipboard hand back the text itself, so its first word is the author's: a file or a copied
@@ -491,6 +491,7 @@ _ANY_CMDLET_PARAMS = {"erroraction": "v"}   # -ErrorAction SilentlyContinue is o
 _NOT_PLAIN = re.compile(r"[`$&(){}<>\[\]@%#!^\u2018-\u201f\u2010-\u2015\u00a0]|::")
 _PLAIN_PIECE = re.compile(r"""(?P<word>(?:"[^"]*"|'[^']*'|[^\s"'|;])+)|(?P<pipe>\|)|(?P<end>[;\n])|[ \t]+""")
 _QUOTED_TWICE = re.compile(r"""["']["']\S|\S["']["']""")   # "a""b": PowerShell reads a quote there, this reader would not
+_WHOLLY_QUOTED = re.compile(r"""(?:"[^"]*"|'[^']*')(?:,(?:"[^"]*"|'[^']*'))*,?""")
 _PARAMETER = re.compile(r"-[A-Za-z]+")
 _NUMBER = re.compile(r"-\d+(\.\d+)?")
 
@@ -512,8 +513,12 @@ def _plain_statements(command: str) -> list[list[list[tuple[str, bool]]]] | None
             # each quoted stretch without its own quotes: "it's" keeps its apostrophe
             said = "".join(a or b or c for a, b, c in re.findall(r""""([^"]*)"|'([^']*)'|([^"']+)""", word))
             quotes = '"' in word or "'" in word
-            if quotes and word[0] == "-":
-                return None   # -Rec"urse": a parameter to this reader, and maybe not to PowerShell
+            if quotes and not _WHOLLY_QUOTED.fullmatch(word):
+                # 'x'C:\file is two arguments to PowerShell (a pattern and a file), x"y"z is one, and -Rec"urse" may be
+                # a parameter: a word with a quote in it is read only when all of it is quoted strings, one or a list
+                return None
+            if not quotes and (word[0] == "," or ",-" in word):
+                return None   # a list that starts on the word before, or one with a -Word in it (see _stage_not_read_only)
             # a command's name counts as quoted with a quote anywhere in it, a value only when it starts with one
             statements[-1][-1].append((said, quotes if not statements[-1][-1] else word[0] in "\"'"))
         elif piece.group("pipe"):
@@ -559,8 +564,16 @@ def _stage_not_read_only(stage: list[tuple[str, bool]], first: bool, after_objec
     if cmdlet == "select-string" and after_objects:
         return f"'{name}' would read the files that the commands before it name"
     params = {**_ANY_CMDLET_PARAMS, **spec["params"]}
-    positional, takes, named_pattern = [], "", False
+    # Select-String takes its pattern from -Pattern wherever that stands, and then its first bare word is a file:
+    # `Select-String ..\secret.txt -Pattern x` must have that word checked as a path
+    positional, takes, listing = [], "", False
+    named_pattern = any(not was_quoted and word.lower() == "-pattern" for word, was_quoted in words)
     for word, was_quoted in words:
+        # after a comma PowerShell goes on with the list, so `x, -Context ..\secret.txt` gives -Context to the list as
+        # one more item and reads the path as the next argument, which nothing here would have checked
+        if listing and not was_quoted and word.startswith("-"):
+            return f"'{word}' follows a comma, and PowerShell would read it as one more item of the list"
+        listing = word.endswith(",") and not was_quoted
         if takes:
             if not was_quoted and word.startswith("-") and not _NUMBER.fullmatch(word):
                 return f"'{word}' stands where a value should, and PowerShell would read it as a parameter"
@@ -569,7 +582,6 @@ def _stage_not_read_only(stage: list[tuple[str, bool]], first: bool, after_objec
             kind = params.get(word[1:].lower())
             if not kind or (kind == "p" and cmdlet == "select-string" and not first):
                 return f"'{word}' is not a parameter of {name} that Eustace knows to be harmless"
-            named_pattern = named_pattern or word[1:].lower() == "pattern"
             takes = "" if kind == "s" else kind
             continue
         elif not was_quoted and word.startswith("-") and not _NUMBER.fullmatch(word):
@@ -635,6 +647,15 @@ READ_RULE_NAME = "read"
 _RULE_RE = re.compile(r"^([a-z_]+)\((.*)\)$", re.DOTALL)
 # A shell rule never matches a command that chains, pipes, redirects, or substitutes another command
 _SHELL_RULE_FORBIDDEN = re.compile(r"[;|&\n\r`<>]|[$@]\(")
+_QUOTED_STRETCH = re.compile(r""""[^"]*"|'[^']*'""")
+
+
+def _computes(text: str) -> bool:
+    """Whether a command, or what follows a script's path, chains, pipes, redirects or works something out
+    before it runs. PowerShell runs what stands in ( ) or { } wherever it is an argument, so
+    `report.py (Set-Content budget.xlsx '')` empties the workbook first; inside quotes a bracket is only a
+    character, as in --title "Q3 (final) plan", and $( ) is refused in or out of them."""
+    return bool(_SHELL_RULE_FORBIDDEN.search(text) or re.search(r"[(){}]", _QUOTED_STRETCH.sub("", text)))
 
 
 def _config_list(key: str) -> list[str]:
@@ -692,7 +713,7 @@ def _rule_path_matches(pattern: str, target: str) -> bool:
 def _shell_rule_matches(pattern: str, command: str) -> bool:
     """Exact command, or a prefix when the rule ends in *. Chained or redirected commands never match."""
     cmd, pat = command.strip(), pattern.strip()
-    if not cmd or not pat or _SHELL_RULE_FORBIDDEN.search(cmd):
+    if not cmd or not pat or _computes(cmd):
         return False
     if pat.endswith("*"):
         return cmd.casefold().startswith(pat[:-1].casefold())
@@ -726,7 +747,7 @@ def rule_candidate(kind: str, tool_name: str, target: str | None = None, command
         return None
     if kind == "shell":
         cmd = (command or "").strip()
-        if not cmd or len(cmd) > 300 or cmd.endswith("*") or _SHELL_RULE_FORBIDDEN.search(cmd) or shell_deny_match(cmd):
+        if not cmd or len(cmd) > 300 or cmd.endswith("*") or _computes(cmd) or shell_deny_match(cmd):
             return None
         return f"{tool_name}({cmd})"
     if not target:
@@ -757,6 +778,11 @@ def rule_candidate(kind: str, tool_name: str, target: str | None = None, command
 # (/permissions projects) switches the whole thing off.
 IN_PROJECTS = "projects_folder"
 PROJECTS_ASK_KEY = "projects_ask"
+# A projects folder on a network drive is one other people may work in too, so it asks as before until the user
+# says it is theirs to change: "projects_on_network": true (/permissions projects network on). Every other check
+# of the folder still applies there.
+PROJECTS_NETWORK_KEY = "projects_on_network"
+PROJECTS_NETWORK_HOW = "/permissions projects network on lets Eustace work there without asking"
 # What is saved unasked: documents and plain notes. A list of what may, not of what may not: a .url, a .lnk, a
 # script or a page that runs when it is opened is none of these, and neither is a name without an extension.
 FREE_WRITE_TYPES = (".docx", ".xlsx", ".xlsm", ".pptx", ".pdf", ".txt", ".md", ".csv", ".tsv")
@@ -788,10 +814,13 @@ def projects_folder_refusal(folder: str) -> str:
         real = os.path.realpath(folder)
         if not os.path.isabs(folder) or not os.path.isdir(real):
             return "is not a folder on this PC right now"
-        if os.path.normcase(real) != os.path.normcase(os.path.abspath(folder)) or security.paths._has_link_component(real):
+        # a drive letter mapped to a share resolves to the share's own name; that is the drive, not a link in the way
+        drive, rest = os.path.splitdrive(os.path.abspath(folder))
+        straight = os.path.join(os.path.realpath(drive + os.sep), rest.lstrip("\\/"))
+        if os.path.normcase(real) != os.path.normcase(straight) or security.paths._has_link_component(real):
             return "is reached through a link to another folder"
-        if security.paths._on_network_drive(real):
-            return "is on a network drive, which other people work on too"
+        if security.paths._on_network_drive(real) and not projects_on_network():
+            return f"is on a network drive, which other people work on too ({PROJECTS_NETWORK_HOW} if the folder is yours to change)"
         if os.path.dirname(real) == real:
             return "is a whole drive"
         if security.guard._is_under(os.path.realpath(os.path.expanduser("~")), real):
@@ -811,6 +840,11 @@ def projects_folder_refusal(folder: str) -> str:
 def projects_ask() -> bool:
     """Whether the user switched unasked work in the projects folder off (config.json "projects_ask")."""
     return core.config._read_config().get(PROJECTS_ASK_KEY) is True
+
+
+def projects_on_network() -> bool:
+    """Whether the user said a projects folder on a network drive is theirs to work in unasked."""
+    return core.config._read_config().get(PROJECTS_NETWORK_KEY) is True
 
 
 def projects_free_off() -> str:
