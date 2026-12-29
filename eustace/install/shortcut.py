@@ -11,7 +11,7 @@ from eustace import core, install
 # --- The shortcut ---
 # Someone who does not live in PowerShell should not have to open it and type a word to get Eustace. The shortcut
 # starts this install through its own Python (python.exe -P -m eustace), never through eustace.exe, which some
-# PCs refuse to run, and it starts in the Documents folder. --window says the console window is Eustace's own, so
+# PCs refuse to run, and it starts in the Eustace folder in Documents. --window says the console window is Eustace's own, so
 # a start that fails waits for Enter before the window, and what it said, is gone. It is made by Windows' own shell-link object, reached
 # with ctypes: no PowerShell (whose restricted language mode on a managed PC cannot make COM objects) and no
 # compiled package. The first start of an install makes it, once; after that it is the user's to keep or delete.
@@ -128,6 +128,15 @@ def _known_folder(csidl: int) -> str:
     return ""
 
 
+def _tell_windows() -> None:
+    """Has the desktop and the Start menu drawn again after a shortcut was written or removed. Without it a new
+    icon can show the picture Windows remembers for an older one, and a removed one can stay until a refresh."""
+    try:
+        ctypes.windll.shell32.SHChangeNotify(0x08000000, 0, None, None)   # SHCNE_ASSOCCHANGED: icons are read again
+    except Exception:
+        pass
+
+
 def _shortcut_paths() -> list[tuple[str, str]]:
     """(where in words, the shortcut's file) for each place a shortcut goes."""
     places = (("your desktop", _known_folder(_CSIDL_DESKTOP)), ("the Start menu", _known_folder(_CSIDL_PROGRAMS)))
@@ -144,10 +153,22 @@ def _icon_path() -> str:
     return ""
 
 
+START_FOLDER_NAME = "Eustace"
+
+
 def _start_folder() -> str:
-    """Where a start from the shortcut works: the Documents folder, or the account's own folder without one."""
+    """Where a start from the shortcut works: a folder named Eustace in Documents, made here when it is not
+    there. All of Documents is often the whole of someone's OneDrive, which is more than a first request should
+    reach over. Documents itself when the folder cannot be made, and the account's own folder without Documents."""
     documents = install.startcmd._documents_dir()
-    return documents if documents and os.path.isdir(documents) else os.path.expanduser("~")
+    if not documents or not os.path.isdir(documents):
+        return os.path.expanduser("~")
+    folder = os.path.join(documents, START_FOLDER_NAME)
+    try:
+        os.makedirs(folder, exist_ok=True)
+    except OSError:
+        return documents
+    return folder if os.path.isdir(folder) else documents
 
 
 def _is_ours(path: str) -> bool:
@@ -159,10 +180,25 @@ def _is_ours(path: str) -> bool:
         return False
 
 
-def _mark(write: bool = False) -> bool:
-    """Whether a shortcut was made or taken away on purpose before. write=True records that now."""
+def _is_another_installs(path: str) -> bool:
+    """Whether one of Eustace's shortcuts starts another copy of Eustace that is still on this PC. Such a
+    shortcut is that copy's: an uninstall of this one leaves it."""
+    try:
+        return install.startcmd._another_python(_read_link(path)["program"])
+    except Exception:
+        return False
+
+
+def _mark(write: bool = False, forget: bool = False) -> bool:
+    """Whether a shortcut was made or taken away on purpose before. write=True records that now. forget=True
+    (the uninstall) takes the record away: Eustace installed again is a first start again, and makes its shortcut."""
     mark = os.path.join(install.update._UPDATE_HOME, _SHORTCUT_MARK)
-    if write:
+    if forget:
+        try:
+            os.remove(mark)
+        except OSError:
+            pass
+    elif write:
         try:
             os.makedirs(install.update._UPDATE_HOME, exist_ok=True)
             with open(mark, "w", encoding="utf-8") as f:
@@ -185,11 +221,16 @@ def _make_shortcuts(only_existing: bool = False) -> tuple[list[str], list[str]]:
         try:
             if only_existing and install.font._same_path(_read_link(path)["program"], sys.executable):
                 continue   # it starts this install already
-            _write_link(path, sys.executable, SHORTCUT_ARGUMENTS, _start_folder(), _icon_path(), SHORTCUT_ABOUT)
+            # one that is there keeps the folder it starts in: that is where the person's work has been
+            before = (_read_link(path).get("folder") or "") if exists else ""
+            _write_link(path, sys.executable, SHORTCUT_ARGUMENTS, before if before and os.path.isdir(before) else _start_folder(),
+                        _icon_path(), SHORTCUT_ABOUT)
             made.append(where)
         except Exception as e:
             problems.append(f"Could not write {path} ({type(e).__name__}: {e}).")
     problems.extend(_make_fix_shortcut())
+    if made:
+        _tell_windows()
     return made, problems
 
 
@@ -226,7 +267,7 @@ def _shortcut_command() -> int:
     for line in problems:
         print(f"[!!] {line}")
     if made:
-        print(f"[ok] Eustace is now on {' and in '.join(made)}. A double click starts it in your Documents folder.\n"
+        print(f"[ok] Eustace is now on {' and in '.join(made)}. A double click starts it in the Eustace folder in your Documents.\n"
               '     "Fix Eustace" in the Start menu checks this install when something is wrong.\n'
               "     eustace --remove-shortcut takes both away again.")
     elif not problems:
@@ -234,23 +275,25 @@ def _shortcut_command() -> int:
     return 0 if made else 1
 
 
-def _remove_shortcuts() -> list[str]:
+def _remove_shortcuts(ours_only: bool = False) -> list[str]:
     """Deletes the shortcuts Eustace made. Returns lines saying what was removed, for --remove-shortcut and
-    --uninstall."""
+    --uninstall. ours_only (the uninstall): a shortcut that starts another copy of Eustace still on this PC stays."""
     removed = []
     for where, path in _shortcut_paths():
-        if os.path.lexists(path) and _is_ours(path):
+        if os.path.lexists(path) and _is_ours(path) and not (ours_only and _is_another_installs(path)):
             try:
                 os.remove(path)
                 removed.append(f"[ok] Removed the Eustace shortcut from {where}")
             except OSError as e:
                 removed.append(f"[!!] Could not remove {path} ({e}); delete it yourself.")
     fix = _fix_shortcut_path()
-    if fix and os.path.lexists(fix) and _is_ours(fix):
+    if fix and os.path.lexists(fix) and _is_ours(fix) and not (ours_only and _is_another_installs(fix)):
         try:
             os.remove(fix)
         except OSError as e:
             removed.append(f"[!!] Could not remove {fix} ({e}); delete it yourself.")
+    if removed:
+        _tell_windows()
     return removed
 
 
@@ -275,7 +318,8 @@ def _ensure_shortcuts() -> None:
         first = not _mark()
         made, problems = _make_shortcuts(only_existing=not first)
         if first:
-            _mark(write=True)
+            if made or not problems:   # a first start that could not write one tries again at the next
+                _mark(write=True)
             if made:
                 NOTICE["text"] = (f"New: Eustace is on {' and in '.join(made)} now, so a double click starts it. "
                                   "eustace --remove-shortcut takes it away.")

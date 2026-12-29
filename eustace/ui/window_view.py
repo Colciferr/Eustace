@@ -62,7 +62,7 @@ PREVIEW_SECONDS = 0.1            # a reply being streamed is sent again at most 
 DEFAULT_COLUMNS = 96             # how wide prints are made until the page has said how wide it is
 REDRAW_SECONDS = 0.2             # a width that changes (the preview opens, the window is dragged) settles before prints are drawn again
 COLUMN_RANGE = (40, 160)
-SIDE_MIN_PIXELS = 1000          # how wide the window must be for the side column, in the page's own pixels
+SIDE_MIN_PIXELS = 840           # how wide the window must be for the side column, in the page's own pixels
 ROW_PIXELS = 22                  # about the height of a row of the side panel
 PREVIEW_POLL_SECONDS = 1.0       # how often the file in the preview is looked at for changes
 TODO_ROWS_KEPT = 6               # rows the user's list always has under Eustace's notes
@@ -105,6 +105,32 @@ def find_edge() -> str | None:
     return None
 
 
+SMALL_SCREEN = (1440, 900)    # a screen no larger than this, either way, gets the window maximized
+LARGEST_WINDOW = (1600, 1040)
+
+
+def screen_size() -> tuple[int, int] | None:
+    """The main screen's width and height as Windows tells a program (scaled by the display setting unless the
+    program asked for real pixels); None anywhere else, or when Windows does not say."""
+    try:
+        import ctypes
+        user = ctypes.windll.user32
+        size = int(user.GetSystemMetrics(0)), int(user.GetSystemMetrics(1))
+        return size if min(size) > 0 else None
+    except Exception:
+        return None
+
+
+def window_arguments(screen: tuple[int, int] | None) -> list[str]:
+    """How Edge is told to size the window: maximized on a small screen (a laptop, or a display scaled up), most
+    of a large one, and the fixed size when the screen is not known."""
+    if not screen:
+        return [f"--window-size={WINDOW_SIZE}"]
+    if screen[0] <= SMALL_SCREEN[0] or screen[1] <= SMALL_SCREEN[1]:
+        return ["--start-maximized"]
+    return [f"--window-size={min(int(screen[0] * 0.85), LARGEST_WINDOW[0])},{min(int(screen[1] * 0.88), LARGEST_WINDOW[1])}"]
+
+
 def open_window(url: str) -> None:
     """Edge with one page and no tabs or address bar. When Edge is already running this hands the page to it
     and returns at once, so the process started here is not something to wait on."""
@@ -112,7 +138,7 @@ def open_window(url: str) -> None:
     if edge is None:
         raise NoWindow("Microsoft Edge was not found on this PC.")
     try:
-        subprocess.Popen([edge, f"--app={url}", f"--window-size={WINDOW_SIZE}"],
+        subprocess.Popen([edge, f"--app={url}", *window_arguments(screen_size())],
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except OSError as e:
         raise NoWindow(f"Microsoft Edge could not be started: {e}") from e
@@ -258,35 +284,16 @@ def settings_data() -> dict:
 
 
 # ---- the cat's animation when Eustace starts ---------------------------------------------------------
-# It is short (ui.logo.SECONDS), a click or a key ends it, and it is the whole of it only at the first start of a
-# day: later starts that day only type the name out. config.json "startup_animation": false (/animation off)
-# stops both, and so does Windows when its own animations are off (the page asks for prefers-reduced-motion).
-HELLO_MARK = "hello-day"        # in the settings folder: the day of the last start that showed the cat
-
-
+# It is short (ui.logo.SECONDS), a click or a key ends it, and every start plays it. config.json
+# "startup_animation": false (/animation off) stops it, and so does Windows when its own animations are off (the
+# page asks for prefers-reduced-motion).
 def _animation_wanted() -> bool:
     return core.config._read_config().get("startup_animation", True) is not False
 
 
 def startup_animation() -> str:
-    """What the window plays as it opens: "full" for the cat and then the name, "name" for the name alone, ""
-    for nothing. Asking counts as a start: the first "full" of a day writes that day down."""
-    if not _animation_wanted():
-        return ""
-    path, today = os.path.join(core.env.EUSTACE_HOME, HELLO_MARK), time.strftime("%Y-%m-%d")
-    try:
-        with open(path, encoding="utf-8") as f:
-            if f.read(20).strip() == today:
-                return "name"
-    except (OSError, ValueError):
-        pass
-    try:
-        os.makedirs(core.env.EUSTACE_HOME, exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(today)
-    except OSError:
-        pass
-    return "full"
+    """What the window plays as it opens: "full" for the cat and then the name, "" for nothing."""
+    return "full" if _animation_wanted() else ""
 
 
 def _bow_frames() -> list:
@@ -468,6 +475,7 @@ def connections_data() -> dict:
         items.append({"project": card["number"], "record": not card["doc"], "kind": kind, "text": clean(line), "title": clean(card["title"]), "doc": clean(card["doc"]),
                       "date": card["date"], "on": one(card).get("on") or "", "loose": card["loose"], "source": sources.setdefault(id(card["source"]), len(sources))})
     return {"today": toolset.project._pf_today(), "projects": list(projects.values()), "left_out": len(cards) - len(shown),
+            "not_set_up": [clean(p["name"]) for p in agent.projects.find_projects()[0] if not p["record"]][:12],
             "most_read": agent.connections.MAX_READ, "near": agent.connections.nearness(shown), "items": items,
             "not_read": [{"doc": clean(os.path.basename(doc)), "why": clean(why)} for doc, why in agent.connections.FAILED[:6]], "not_read_count": len(agent.connections.FAILED),
             "links": [{"key": link["key"], "kind": link["kind"], "title": clean(link["title"]), "why": clean(link["why"]), "task": clean(link["task"]),
@@ -502,6 +510,41 @@ def _file_name(path: str) -> str:
     return security.paths._visible_controls(os.path.basename(path.rstrip("\\/")) or path)
 
 
+# What the list under a typed "/" offers in the window: the commands that have no button anywhere, each said in
+# plain words. Every other command still works when typed in full; Help lists them all.
+TYPED_MENU = (("/remember", "Keep a note for next time. Example: /remember the vendor needs 10 days' notice"),
+              ("/notes", "See what Eustace remembers about this project and about you"),
+              ("/todo", "Add to your own to-do list. Example: /todo call the vendor"),
+              ("/copy", "Copy Eustace's last reply"),
+              ("/undo", "Take back your last request and the files it changed"),
+              ("/save", "Save this conversation under a name. Example: /save budget review"),
+              ("/fork", "Try something in a copy of this conversation"),
+              ("/compact", "Shorten a very long conversation so Eustace keeps up"),
+              ("/forget", "Delete a conversation from this PC for good"))
+PROSE_COLUMNS = 2000             # the width words are drawn at for the page to wrap them itself: no line of them is that long
+_DRAWN_FOR_A_WIDTH = re.compile(r"\S {3,}\S|[\u2500-\u259f]")   # columns kept apart by spaces, or a frame's own characters
+SIDE_WIDTH_RANGE = (240, 4000)   # the widths of the side column a person can have set, in the page's pixels
+
+
+def kept_side(changes: dict | None = None) -> dict:
+    """How this person left the side column, from one start to the next: {"on", "side", "pane"} (shown or not, its
+    width alone and with the preview in it; None is the page's own width). The page cannot keep this itself: its
+    address has another port at every start, and a browser's storage goes by the address. With changes, what the
+    page reports is checked, merged in and saved."""
+    def checked(found) -> dict:
+        found = found if isinstance(found, dict) else {}
+        width = lambda v: int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and SIDE_WIDTH_RANGE[0] <= v <= SIDE_WIDTH_RANGE[1] else None
+        return {"on": found.get("on") is not False, "side": width(found.get("side")), "pane": width(found.get("pane")),
+                "tech": found.get("tech") is True}   # tech: each step also shows its raw details (Help has the switch)
+    kept = checked(core.config._read_config().get("window_side"))
+    if changes:
+        merged = checked({**kept, **{k: v for k, v in changes.items() if k in kept}})
+        if merged != kept:
+            core.config._update_config(window_side=merged)
+        kept = merged
+    return kept
+
+
 def side_data() -> dict:
     """What the side panel says, top to bottom as in the terminal: Eustace's progress on the plan, its notes, the
     files of this request, the user's own list. Lists are copied first: the request's thread writes them while
@@ -515,7 +558,7 @@ def side_data() -> dict:
         else:
             notes.append({"name": clean(str(name)), "text": str(text)})
     using, changed = _request_files()
-    return {"tasks": [{"text": clean(str(t["text"])), "status": str(t["status"])} for t in list(toolset.plan._TASKS)],
+    return {"tasks": [{"text": clean(str(t["text"])), "status": str(t["status"])} for t in ([] if toolset.plan.finished_earlier() else list(toolset.plan._TASKS))],
             "notes": [] if toolset.notes.pad_hidden() else notes, "notes_hidden": bool(notes) and toolset.notes.pad_hidden(),
             "using": [{"at": at, "name": _file_name(path), "see": ui.preview.kind_of(path) is not None} for at, path in enumerate(using)][-SIDE_FILES:],
             "using_earlier": max(len(using) - SIDE_FILES, 0),
@@ -641,7 +684,7 @@ class _Hub:
         self.lock = threading.RLock()
         self.state: dict = {"items": [], "status": None, "preview": "", "mode": "busy", "ask": None, "queued": [],
                             "bar": {}, "ended": False, "commands": [], "start": "talk", "side": None, "side_has": False, "pane": None,
-                            "side_min": SIDE_MIN_PIXELS}
+                            "side_min": SIDE_MIN_PIXELS, "kept": kept_side()}
         self.pages: list[queue.Queue] = []
         self.ever = False            # a page has connected at some point
         self.empty_since = 0.0       # when the last page went
@@ -928,7 +971,7 @@ class _WindowView(ui.view.View):
     def _panel_has(self) -> bool:
         """Whether the side panel has something to show, by the terminal view's rule: a plan's steps, notes, files of
         this request, or the user's list (before the first message, only a list with something left to do)."""
-        return bool(toolset.plan._TASKS or toolset.notes._PAD or security.checkpoints._ACTIVITY["using"] or security.checkpoints._ACTIVITY["changed"]
+        return bool((toolset.plan._TASKS and not toolset.plan.finished_earlier()) or toolset.notes._PAD or security.checkpoints._ACTIVITY["using"] or security.checkpoints._ACTIVITY["changed"]
                     or toolset.todo.todo_open() or (self.started and toolset.todo.todo_items()))
 
     def _panel_up(self) -> bool:
@@ -941,7 +984,7 @@ class _WindowView(ui.view.View):
         """The rows Eustace's notes have, which decides whether a chart goes among them (toolset.charts): those of
         the whole side column, since the panel scrolls under the preview pane and nothing in it is ever cut."""
         rows = max(self.pixels[1] - 110, 0) // ROW_PIXELS
-        tasks, todos = len(toolset.plan._TASKS), len(toolset.todo.todo_items())
+        tasks, todos = 0 if toolset.plan.finished_earlier() else len(toolset.plan._TASKS), len(toolset.todo.todo_items())
         return rows - (tasks + 3 if tasks else 0) - min(todos + 2 if todos else 0, TODO_ROWS_KEPT) - 2
 
     def _look(self, poll: bool = False) -> None:
@@ -978,10 +1021,29 @@ class _WindowView(ui.view.View):
         sink = core.term.Console(file=io.StringIO(), width=self.columns, **_SINK)
         with sink.capture() as capture:
             sink.print(*objects, **kwargs)
-        printed = ui.status._sym(capture.get().replace("\r", ""))
+        printed = capture.get().replace("\r", "")   # the page has fonts of its own: the marks stay whatever the console's font lacks (ui.status._sym)
         whole = printed.endswith("\n") and str(kwargs.get("end", "\n")).endswith("\n")
         text = Text.from_ansi(printed[:-1] if whole else printed)
         return text_html(text), text.plain + ("\n" if whole else "")
+
+    def _prose(self, objects, kwargs) -> str | None:
+        """The HTML of a print that is only words (a greeting, a note, what went wrong), for the page to set in its
+        own typeface and wrap itself; None for anything drawn for a width (a table, a panel, a rule, columns kept
+        apart by spaces), which stays as the terminal would show it."""
+        words = lambda o: isinstance(o, (str, Text)) or (isinstance(o, Padding) and isinstance(o.renderable, (str, Text)))
+        if not objects or not all(words(o) for o in objects) or not str(kwargs.get("end", "\n")).endswith("\n"):
+            return None
+        sink = core.term.Console(file=io.StringIO(), width=PROSE_COLUMNS, **_SINK)
+        with sink.capture() as capture:
+            sink.print(*objects, **{k: v for k, v in kwargs.items() if k not in ("no_wrap", "overflow", "crop")})
+        lines = [line for line in Text.from_ansi(capture.get().replace("\r", "").rstrip("\n")).split("\n")]
+        for line in lines:
+            line.rstrip()
+        said = [line.plain for line in lines]
+        if not any(said) or any(_DRAWN_FOR_A_WIDTH.search(line) for line in said):
+            return None
+        indent = min(len(line) - len(line.lstrip(" ")) for line in said if line)
+        return text_html(Text("\n").join(line[indent:] for line in lines))
 
     def _printed(self, objects, kwargs, detail: bool) -> None:
         """Takes one print into the conversation. Called on any thread. Prints are grouped as the Textual view
@@ -992,6 +1054,7 @@ class _WindowView(ui.view.View):
                 self._hush.append((objects, kwargs, detail))
                 return
         whole = str(kwargs.get("end", "\n")).endswith("\n")
+        result = False
         reply = None if detail else _reply_of(objects)
         try:
             drawn, plain = (reply_html(reply), reply.rstrip("\n") + "\n") if reply is not None else self._drawn(objects, kwargs)
@@ -1008,10 +1071,10 @@ class _WindowView(ui.view.View):
             elif detail and last is not None and last["kind"] in ("tool", "detail"):
                 item = last
             elif not detail and whole and last is not None and last["kind"] in ("tool", "detail") and plain.lstrip().startswith(DONE_MARK):
-                item, detail = last, True    # "✓ ..." under an action is that action's result: one of its details
+                item, detail, result = last, True, True    # "✓ ..." under an action is that action's result: one of its details, in plain words
             elif not detail and len(objects) == 1 and isinstance(objects[0], ui.commands._UserMessage):
                 item = self._new_item("you")   # what the person sent: the page draws it in its own type
-                item["data"] = {"text": core.term.visible_controls(objects[0].text)}
+                item["data"] = {"text": core.term.visible_controls(objects[0].text), "when": core.term.visible_controls(str(getattr(objects[0], "when", "")))}
             elif not detail and whole and plain.lstrip().startswith(SUMMARY_MARK):
                 item = self._new_item("summary")   # the line that closes a request: its steps fold under it
                 item["data"] = {"text": plain.strip().lstrip(SUMMARY_MARK).strip()}
@@ -1021,7 +1084,13 @@ class _WindowView(ui.view.View):
                         self._tell_item(step)
             else:
                 item = self._new_item("detail" if detail else "plain")
-            item["parts"].append({"h": drawn, "d": bool(detail)})
+            prose = None
+            if reply is None and not detail and item["kind"] == "plain" and not item["open"]:   # not the rest of a line left unfinished
+                try:
+                    prose = self._prose(objects, kwargs)
+                except Exception:
+                    prose = None
+            item["parts"].append({"h": prose, "d": False, "p": True} if prose is not None else {"h": drawn, "d": True, "r": True} if result else {"h": drawn, "d": bool(detail)})
             item["plain"].append(plain)
             # what was printed and how wide it was drawn, for _redraw; a reply is HTML that the page wraps itself
             item["printed"].append(None if reply is not None else (objects, kwargs, self.columns))
@@ -1054,7 +1123,9 @@ class _WindowView(ui.view.View):
                     except Exception:   # it was drawn once; it stays as it was
                         continue
                     item["printed"][at] = (printed[0], printed[1], self.columns)
-                    if drawn != item["parts"][at]["h"]:
+                    if item["parts"][at].get("p"):   # words the page wraps itself: only the copy kept as text has a width
+                        item["plain"][at] = plain
+                    elif drawn != item["parts"][at]["h"]:
                         item["parts"][at] = {**item["parts"][at], "h": drawn}
                         item["plain"][at] = plain
                         changed = True
@@ -1114,12 +1185,16 @@ class _WindowView(ui.view.View):
                               "cells": [[clean(str(part)) for part in cell[:3]] for cell in data.get("cells") or []],
                               "lines": [[str(mark), clean(str(line))] for mark, line in data.get("lines") or []],
                               "counts": list(data.get("counts") or [0, 0]), "more": int(data.get("more") or 0),
+                              "cells_more": int(data.get("cells_more") or 0),
                               "details": clean(str(data.get("details", "")))[:CARD_DETAIL_CHARS]}
                 return True
-            if kind in ("saved", "tip"):
+            if kind in ("saved", "tip", "error"):
                 item = self._new_item(kind)
+                if kind == "error":   # what went wrong, in words, with the request it stopped: the page offers to send it again
+                    data = {"head": clean(str(data.get("head", ""))), "text": clean(str(data.get("text", ""))), "request": str(data.get("request", ""))[:SENT_LIMIT]}
                 item["data"] = data
-                item["plain"].append("Saved: " + ", ".join(f["name"] for f in data["files"]) + "\n" if kind == "saved" else "Tip: " + data["text"] + "\n")
+                item["plain"].append("Saved: " + ", ".join(f["name"] for f in data["files"]) + "\n" if kind == "saved"
+                                     else data["head"] + "\n" + data["text"] + "\n" if kind == "error" else "Tip: " + data["text"] + "\n")
                 item["printed"].append(None)
                 item["parts"].append({"h": "", "d": False})
                 self._tell_item(item)
@@ -1193,7 +1268,8 @@ class _WindowView(ui.view.View):
             tokens = security.checkpoints._TURN["tokens"]
             credits_state = "ok" if percent is None or percent > low else "warn" if percent > lower else "bad"
             # one word for the whole of it, worst first: the page shows it with a dot, and the rest behind a click
-            word = (["Key problem", "bad"] if state == "locked" else ["Low credits", credits_state] if credits_state != "ok"
+            word = (["Key problem", "bad"] if state == "locked" else ["Out of credits", "bad"] if left and left[0] <= 0
+                    else ["Low credits", credits_state] if credits_state != "ok"
                     else ["Service not reached", "warn"] if state == "unreachable" else ["Key expires soon", "warn"] if state == "ok" and service.limits.key_expiry()
                     else ["Ready", "ok"])
             return {"word": word, "folder": ui.commands._short_folder(), "project": _project_name(),
@@ -1243,6 +1319,8 @@ class _WindowView(ui.view.View):
         if mode != "input":
             self._then.clear()   # the command had a question to ask: the ones after it are left for the person to ask for again
         with self._lock:
+            if mode == "input" and self.queued:   # sent after read_input looked at the queue: with no one to take
+                return self._next_queued()        # it later, it would wait there while Eustace waits for a message
             self._answered.clear()
             self._result, self._abort = None, False
             self._asked += 1
@@ -1279,12 +1357,16 @@ class _WindowView(ui.view.View):
                 return text
             if self.queued and not self.closed:
                 self._end_hush(replay=False)
-                self._turn_from = self._count
-                text = self.queued.popleft()
-                self.started = self.started or not text.lstrip().startswith("/")
-                self.hub.set(queued=list(self.queued))
-                return text
+                return self._next_queued()
         return self._ask("input", prefill=prefill)
+
+    def _next_queued(self) -> str:
+        """The oldest message that waited its turn, as the next one read. Called with the view's lock held."""
+        self._turn_from = self._count
+        text = self.queued.popleft()
+        self.started = self.started or not text.lstrip().startswith("/")
+        self.hub.set(queued=list(self.queued))
+        return text
 
     def ask_menu(self, question: str, options: list[tuple[str, str]], allow_view: bool = False,
                  index: int | None = None, notes: dict[str, str] | None = None) -> str | None:
@@ -1379,10 +1461,8 @@ class _WindowView(ui.view.View):
                     pass
                 elif self._mode in ("menu", "line"):
                     self._finish(None if self._mode == "menu" else "")
-        elif what == "unqueue":
-            with self._lock:
-                self.queued.clear()
-                self.hub.set(queued=[])
+        elif what == "unqueue":   # Take back: what waits goes back into the box
+            self.unsend()
         elif what == "size":
             number = lambda value: isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value < 100_000
             columns = data.get("columns")
@@ -1397,6 +1477,8 @@ class _WindowView(ui.view.View):
             self._look()
         elif what == "pane":
             return self._pane_asked(data)
+        elif what == "keep":   # the side column as the person left it, for the next start
+            self.hub.state["kept"] = kept_side(data)
         elif what == "todo":
             # a click on an item of the user's list ticks it, or opens it again: it names the item and what it is to become
             n, done = data.get("n"), data.get("done")
@@ -1473,7 +1555,7 @@ class _WindowView(ui.view.View):
         serving = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True)
         serving.start()
         try:
-            self.hub.set(commands=[[name, entry[0]] for name, entry in ui.tips.COMMANDS.items()], bar=self._bar(),
+            self.hub.set(commands=[list(row) for row in TYPED_MENU if row[0] in ui.tips.COMMANDS], bar=self._bar(),
                          start="home" if _starts_on_home() else "talk")
             self.launch(self.server.url)
             if not self.hub.connected.wait(CONNECT_SECONDS):
@@ -1719,25 +1801,36 @@ button.entry:hover{background:var(--raised)}
 .reply th{background:var(--panel);color:var(--strong)}
 .reply blockquote{margin:8px 0;padding:2px 12px;border-left:3px solid var(--line);color:var(--dim)}
 .reply hr{border:0;border-top:1px solid var(--line);margin:14px 0}
-.item.tool pre:first-child{cursor:pointer;color:var(--dim)}
-.item.tool pre:first-child:hover{color:var(--text)}
+.item.tool pre:first-child{color:var(--dim)}
+body.tech .item.tool pre:first-child{cursor:pointer}
+body.tech .item.tool pre:first-child:hover{color:var(--text)}
+.item pre.p{font-family:"Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,sans-serif;font-size:15px;line-height:1.45;white-space:pre-wrap;overflow-wrap:anywhere;overflow-x:visible}
 .item .d{display:none;color:var(--dim)}
-.item.open .d,body.details .item .d{display:block}
+body.tech .item.open .d,body.details.tech .item .d,body.details .item .d.r{display:block}
 .item.tool pre:first-child,.item.summary pre,.item.you,.item.saved,.item.tip{font-family:"Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,sans-serif;font-size:15px}
 .item.folded{display:none}
 .item.folded.show,body.details .item.folded{display:block}
 .item.summary{margin:6px 0 4px}
 .item.summary button{border:0;padding:2px 8px;color:var(--dim);font-size:13px;border-radius:6px}
 .item.summary button:hover{color:var(--text)}
-.item.you{margin:2px 0 8px;padding:8px 12px;background:var(--panel);border-left:3px solid var(--blue);border-radius:0 8px 8px 0;color:var(--strong);white-space:pre-wrap;overflow-wrap:anywhere}
+.item.you .when{float:right;margin:2px 0 0 14px;color:var(--dim);font-size:12px;font-weight:400}
+.item.you{margin:14px 0 8px;padding:8px 12px;background:var(--panel);border-left:3px solid var(--blue);border-radius:0 8px 8px 0;color:var(--strong);white-space:pre-wrap;overflow-wrap:anywhere}
 .item.saved{margin:10px 0;border:1px solid color-mix(in srgb,var(--green) 55%,var(--line));border-radius:12px;background:var(--panel);padding:8px 12px}
 .item.saved h6{margin:0 0 4px;font-size:13px;color:var(--green);font-weight:600;display:flex;align-items:center;gap:8px}
 .item.saved h6 button{margin-left:auto}
-.savedfile{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:3px 0}
-.savedfile b{color:var(--strong);font-weight:600;overflow-wrap:anywhere}
-.savedfile small{color:var(--dim);font-size:13px;margin-right:auto}
+.savedfile{display:flex;gap:8px;align-items:center;padding:3px 0}
+.savedfile b{color:var(--strong);font-weight:600;overflow-wrap:anywhere;flex:0 1 auto;min-width:0}
+.savedfile small{color:var(--dim);font-size:13px;margin-right:auto;flex:1 1 0;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.savedfile button{flex:none}
+.forgood{color:var(--dim);font-size:13px;margin:2px 0 6px}.forgood button{display:block;margin-top:4px;padding:2px 10px;font-size:13px}
+.savedfile.dim{color:var(--dim);font-size:13px;opacity:1}
 .item.saved button{padding:1px 10px;font-size:13px}
 .item.saved.old button{display:none}
+.item.error{margin:10px 0;border:1px solid color-mix(in srgb,var(--red) 55%,var(--line));border-radius:12px;background:var(--panel);padding:8px 12px;font-family:"Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,sans-serif;font-size:15px}
+.item.error h6{margin:0 0 4px;font-size:13px;color:var(--red);font-weight:600}
+.item.error p{margin:0 0 6px;color:var(--strong);white-space:pre-wrap;overflow-wrap:anywhere}
+.item.error button{padding:1px 10px;font-size:13px}
+.item.error.old button{display:none}
 .item.tip{margin:8px 0;color:var(--dim);font-size:13px}
 .item.tip button{border:0;padding:0 4px;color:var(--blue);font-size:13px}
 .item.starter{margin:6px 0}
@@ -1940,6 +2033,10 @@ padding:5px 8px;text-align:left;overflow:hidden;font-size:12.5px;line-height:1.3
 .find button.title{display:block;border:0;padding:0;background:none;color:var(--strong);font-weight:600;text-align:left;margin:2px 0;white-space:normal}
 .find>button.main{margin-top:8px}
 .find p{margin:4px 0 6px;font-size:.92em;overflow-wrap:anywhere;max-height:12em;overflow:hidden}
+.factlines{display:flex;flex-direction:column;gap:5px;margin-top:8px}
+.factlines button{display:block;text-align:left;border-left:3px solid var(--c);padding:3px 8px;white-space:normal;font-size:.9em}
+.factlines small{display:block;color:var(--dim);font-size:.88em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.factlines .more{color:var(--dim);font-size:.85em}
 .chips{display:flex;flex-wrap:wrap;gap:5px}
 .chips button{font-size:.82em;padding:1px 8px;border-left:3px solid var(--c);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .find .task{margin-top:8px;padding-top:8px;border-top:1px solid var(--line);font-size:.92em}
@@ -1957,8 +2054,11 @@ body.home #foot{display:none}
 #status canvas{color:var(--blue);margin:-7px 0 3px}
 #queued div{color:var(--dim);padding:0 2px 6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #queued span{color:var(--text)}
+#queued button.link{border:0;padding:0 2px 6px;color:var(--blue);font-size:13px}
 #card{display:none;border:1px solid var(--yellow);border-radius:12px;padding:14px 16px;margin:0 0 10px;background:var(--panel)}
-#card.on{display:block}
+#card.on{display:block;max-height:calc(100vh - 250px);overflow-y:auto}
+#card.approval #choices{position:sticky;bottom:-14px;z-index:1;background:var(--panel);padding:8px 0 14px;margin-bottom:-14px}
+#note:empty{display:none}
 #question{white-space:pre-wrap;color:var(--strong);font-weight:600;margin-bottom:10px}
 #choices{display:flex;flex-direction:column;align-items:flex-start;gap:8px}
 #card.approval #choices{flex-direction:row;flex-wrap:wrap;align-items:center}
@@ -2032,7 +2132,7 @@ max-height:260px;overflow-y:auto;box-shadow:0 6px 24px rgba(0,0,0,.35);z-index:5
 <div id="home"><div id="homein"></div></div>
 <div id="map">
   <div id="mapbar"><span id="mapprojects"></span><input id="mapsearch" type="search" placeholder="Find in the facts" autocomplete="off" spellcheck="false">
-    <button id="maplinked" aria-pressed="false" title="Show only the facts a connection touches">Linked only</button>
+    <button id="maplinked" aria-pressed="false" title="Show only the facts a connection joins, large enough to read">Connected only</button>
     <button id="maprecent" aria-pressed="false" title="Show only facts from documents dated in the last 30 days">Last 30 days</button>
     <span id="mapcount"></span>
     <span class="hint"><button title="How to read the map" aria-label="How to read the map">?</button><div>Each box is one fact, from a tracker or from a document Eustace has read. Facts that share words sit near each other. A red number on a box counts its conflicts, a yellow one its other connections. Drag to move, scroll to zoom.</div></span></div>
@@ -2054,7 +2154,7 @@ max-height:260px;overflow-y:auto;box-shadow:0 6px 24px rgba(0,0,0,.35);z-index:5
     <button id="stop" hidden>Stop</button>
     <button id="go" class="main">Send</button>
   </div>
-  <div id="keys"><span><b>Enter</b> sends</span><span><b>Shift+Enter</b> new line</span><span><b>Esc</b> stops Eustace</span></div>
+  <div id="keys"><span><b>Enter</b> sends</span><span><b>Shift+Enter</b> new line</span><span id="keyesc" hidden><b>Esc</b> stops Eustace</span></div>
 </div>
 <button id="working" title="Go to the conversation"><canvas id="bow2" aria-hidden="true"></canvas><span></span><small>Show</small></button>
 </div>
@@ -2081,7 +2181,10 @@ let S = {items: [], status: null, preview: "", mode: "busy", ask: null, queued: 
 let opened = false;   // the first screen has been chosen
 let shownAsk = 0, sent = [], sentAt = -1, draft = "", pick = -1, lost = false;
 const GRACE = 400;   // milliseconds
+const SENT_LIMIT = __SENT_LIMIT__;
 let lastMode = "", readAt = "";
+let filled = "";      // the request last put back into the box (/undo)
+let asked = false;   // Eustace has waited for a message at least once: before that it is starting, not working
 
 function post(what, data) {
   return fetch(base + "api/" + what, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(data || {})}).catch(() => {});
@@ -2123,10 +2226,9 @@ function working(on) {
   if (!on && bowTimer) { clearInterval(bowTimer); bowTimer = bowAt = 0; drawBow(); }
 }
 function redraw() { if (!greeting) drawMark(); drawBow(); }   // the page's zoom or its colors changed
-// A start's animation. "full": the cat washes a paw and winks in the middle of the window, shrinks into the head
-// on its way to the corner, and the name types out beside it. "name": only the name types out. Each step draws
-// the whole of its frame, so a frame the PC was too busy for is passed over. A click or a key ends it at once.
-function hello(kind) {
+// A start's animation: the cat washes a paw and winks in the middle of the window, shrinks into the head on its
+// way to the corner, and the name types out beside it. Each step draws the whole of its frame, so a frame the PC was too busy for is passed over. A click or a key ends it at once.
+function hello() {
   if (greeting) return;
   const over = $("hello"), c = over.firstElementChild, steps = [];
   const show = (rows, px, a, fly) => {   // a: how far the picture is from the window's middle (0) to the corner (1)
@@ -2135,10 +2237,8 @@ function hello(kind) {
     c.style.left = x + (to.left - x) * a + "px"; c.style.top = y + (to.top - y) * a + "px";
   };
   const corner = letters => { if (over.className) uncovered = performance.now(); over.className = ""; drawMark(letters); };
-  if (kind === "full") {
-    for (const [pose, frames] of LOGO.cat) for (let i = 0; i < frames; i++) steps.push(() => show(LOGO.poses[pose], whole(4), 0));
-    LOGO.shrink.slice(0, -1).forEach(([size, times], i) => steps.push(() => show(size === 64 ? LOGO.poses.sit : LOGO.icons[size], whole(times), (i + 1) / LOGO.shrink.length, true)));
-  }
+  for (const [pose, frames] of LOGO.cat) for (let i = 0; i < frames; i++) steps.push(() => show(LOGO.poses[pose], whole(4), 0));
+  LOGO.shrink.slice(0, -1).forEach(([size, times], i) => steps.push(() => show(size === 64 ? LOGO.poses.sit : LOGO.icons[size], whole(times), (i + 1) / LOGO.shrink.length, true)));
   for (const letters of [0].concat(LOGO.typed)) steps.push(() => corner(letters));
   const end = e => {
     // while the cat covers the page, the key or the click that ends it does nothing else: a question may be waiting unseen
@@ -2173,16 +2273,23 @@ function drawItem(item) {
   } else if (item.kind === "starter") {
     const b = el("button"); b.innerHTML = item.parts[0].h; b.dataset.fill = item.fill; node.appendChild(b);
   } else if (item.kind === "you" && item.data) {
-    node.textContent = item.data.text;
+    if (item.data.when) node.appendChild(el("span", "when", item.data.when));   // when it was sent, set by the page: no ruled line of terminal type
+    node.appendChild(document.createTextNode(item.data.text));
   } else if (item.kind === "saved" && item.data) {
     // the files a request changed: each with what can be done next. What a file is called is put in as text.
-    const head = el("h6", "", "Saved"), undo = fileButton("Undo", "/undo", "Puts back every file this request changed");
+    const head = el("h6", "", "Saved"), undo = fileButton("Undo", item.data.turn ? "/undo card " + item.data.turn : "/undo", "Puts back every file this request changed. Asks first.");
     head.appendChild(undo); node.appendChild(head);
     for (const f of item.data.files) {
-      const row = el("div", "savedfile"); row.appendChild(el("b", "", f.name === "PROJECT.md" ? "Project notes (kept by Eustace)" : f.name)); row.appendChild(el("small", "", (f.new ? "New" : "Changed") + " \u00b7 " + f.folder));
+      if (f.name === "PROJECT.md") continue;   // Eustace's own record of the project: said in one line below, not offered as a file
+      const row = el("div", "savedfile"); row.appendChild(el("b", "", f.name)); row.appendChild(el("small", "", (f.new ? "New" : "Changed") + " \u00b7 " + f.folder));
       row.appendChild(fileButton("Open", "/open " + f.n)); row.appendChild(fileButton("Show in folder", "/show " + f.n)); node.appendChild(row);
     }
     if (item.data.more) node.appendChild(el("div", "savedfile", "and " + item.data.more + " more"));
+    if (item.data.files.some(f => f.name === "PROJECT.md")) node.appendChild(el("div", "savedfile dim", "Project notes updated"));
+  } else if (item.kind === "error" && item.data) {
+    // a request that could not be finished: what happened, what to do, and one button that sends it again
+    node.appendChild(el("h6", "", item.data.head)); node.appendChild(el("p", "", item.data.text));
+    if (item.data.request) { const again = el("button", "", "Try again"); again.dataset.again = item.n; again.title = "Sends the same request again"; node.appendChild(again); }
   } else if (item.kind === "tip" && item.data) {
     node.appendChild(document.createTextNode("Tip: " + item.data.text + " "));
     const stop = el("button", "", "Stop tips"); stop.dataset.run = "/tips off"; stop.dataset.stay = "1"; node.appendChild(stop);
@@ -2193,12 +2300,13 @@ function drawItem(item) {
     node.appendChild(b);
   } else {
     for (const part of item.parts) {
-      const pre = el("pre", part.d ? "d" : ""); pre.innerHTML = part.h; node.appendChild(pre);
+      const pre = el("pre", part.d ? (part.r ? "d r" : "d") : part.p ? "p" : ""); pre.innerHTML = part.h; node.appendChild(pre);
     }
     if (item.kind === "detail") node.classList.add("alld");
   }
   if (fresh) $("talk").insertBefore(node, $("preview"));
   if (item.kind === "saved" || item.kind === "summary") ageSaved();
+  if (item.kind === "you" && fresh) document.querySelectorAll("#talk .item.error").forEach(node => node.classList.add("old"));   // Try again is for the newest request only
   hasSteps();
 }
 function ageSaved() {   // Open, Show in folder and Undo mean the newest request: an older request's card keeps its names and loses its buttons
@@ -2207,7 +2315,7 @@ function ageSaved() {   // Open, Show in folder and Undo mean the newest request
 }
 function hasSteps() {
   const any = S.items.some(i => i.kind === "tool" || i.kind === "detail"), b = $("details");
-  b.disabled = !any; b.title = any ? "Show every step Eustace took, and what each one did" : "Nothing to show yet";
+  b.disabled = !any; b.title = any ? "Show every step Eustace took" : "Nothing to show yet";
 }
 function drawAll() {
   const talk = $("talk"); talk.textContent = "";
@@ -2223,15 +2331,21 @@ function drawBar() {
   const badges = $("badges"); badges.textContent = "";
   for (const badge of b.badges || []) badges.appendChild(el("span", "badge", badge));
   // one word says how things stand; the rest (model, size, credits, key, folder) is behind a click on it
-  const busy = S.mode === "busy" && !!S.status && !S.ended, word = b.word || ["Ready", "ok"];
+  // "Working" for as long as a request runs, between its steps too; a waiting question outranks everything
+  const busy = S.mode === "busy" && asked && !S.ended, asking = (S.mode === "menu" || S.mode === "line") && !S.ended, word = b.word || ["Ready", "ok"];
   $("stateproject").textContent = b.project || "";
-  $("stateword").textContent = busy && word[1] === "ok" ? "Working" : word[0];
-  $("state").className = busy && word[1] === "ok" ? "busy" : word[1] === "ok" ? "" : word[1];
+  $("stateword").textContent = asking ? "Needs you" : busy && word[1] === "ok" ? "Working" : word[0];
+  $("state").className = asking ? "warn" : busy && word[1] === "ok" ? "busy" : word[1] === "ok" ? "" : word[1];
   const panel = $("statepanel"); panel.textContent = "";
   for (const [label, text, cls] of [["Project", b.project, ""], ["Folder", b.folder, ""], ["Model", b.model, ""], ["Conversation", b.tokens, ""],
                                     ["Credits", b.credits, b.credits_state], ["API key", b.api, b.api_state]])
-    if (text) { panel.appendChild(el("span", "", label)); panel.appendChild(el("div", cls || "", text)); }
+    if (text) { panel.appendChild(el("span", "", label)); panel.appendChild(el("div", cls || "", unlabelled(label, text))); }
   fitBar();
+}
+function unlabelled(label, text) {
+  // a row says its label once: "API key: Locked", not "API key: API key locked"; "Credits: 41% left"
+  const rest = label === "API key" ? text.replace(/^(Checking )?API key /, "$1") : label === "Credits" ? text.replace(" credits left", " left") : text;
+  return rest === "OK" ? rest : rest.charAt(0).toUpperCase() + rest.slice(1);
 }
 function fitBar() {
   // A top row with more to say than it has room for: the project's name gives way first, then the letters of
@@ -2254,6 +2368,7 @@ function approvalCard(ask, shownAt) {
     for (const h of ["", "Before", "After"]) head.appendChild(el("th", "", h));
     table.appendChild(head);
     for (const [column, was, now] of card.cells) { const tr = el("tr"); tr.appendChild(el("th", "", column)); tr.appendChild(el("td", "was", was || "(empty)")); tr.appendChild(el("td", "now", now || "(empty)")); table.appendChild(tr); }
+    if (card.cells_more) { const tr = el("tr"), td = el("td", "", "and " + card.cells_more + " more changed " + (card.cells_more === 1 ? "cell" : "cells") + " under Show details"); td.colSpan = 3; tr.appendChild(td); table.appendChild(tr); }
     body.appendChild(table);
   } else if (card.lines.length) {
     const pre = el("pre", "mono");
@@ -2261,24 +2376,31 @@ function approvalCard(ask, shownAt) {
     if (card.more) pre.appendChild(el("div", "", "... and " + card.more + " more " + (card.more === 1 ? "line" : "lines") + " under Show details"));
     body.appendChild(pre);
   }
-  const verb = /save/i.test(label("yes")) ? "Save" : /run/i.test(label("yes")) ? "Run" : /search/i.test(label("yes")) ? "Search" : "Allow";
-  const again = keys.filter(k => k === "all" || k === "rule");
-  let pick = null, box = null;
+  const verb = /undo/i.test(label("yes")) ? "Undo" : /save/i.test(label("yes")) ? "Save" : /run/i.test(label("yes")) ? "Run" : /search/i.test(label("yes")) ? "Search" : "Allow";
+  // "Don't ask again" beside the buttons lasts only until Eustace is closed. A rule for good is a step of its own,
+  // behind a link, with its own button and what it means in words: never one stray click from Save.
+  const session = keys.includes("all"), rules = keys.filter(k => k === "rule");
+  let box = null;
   const answer = key => { if (performance.now() - Math.max(shownAt, uncovered) >= GRACE) post("answer", {id: ask.id, key}); };
   const yes = el("button", "main", verb); yes.dataset.key = "yes";
-  yes.addEventListener("click", () => answer(box && box.checked ? (pick ? pick.value : again[0]) : "yes"));
+  yes.addEventListener("click", () => answer(box && box.checked ? "all" : "yes"));
   const no = el("button", "", "Don\u2019t " + verb.toLowerCase()); no.dataset.key = "no";
   no.addEventListener("click", () => answer(null));
   choices.appendChild(yes); choices.appendChild(no);
-  if (again.length) {
-    // "Yes, and never ask again for changes like this in <folder>..." reads here as the end of "Don't ask again ..."
-    const tail = key => key === "all" ? "for this kind of change, until I close Eustace" : label(key).replace(/^Yes, and (never ask again |always allow )?/, "") || label(key);
-    const row = el("label"); box = el("input"); box.type = "checkbox"; row.appendChild(box); row.appendChild(document.createTextNode("Don\u2019t ask again"));
-    if (again.length > 1) { pick = el("select"); pick.setAttribute("aria-label", "How long"); for (const k of again) pick.appendChild(new Option(tail(k), k)); pick.addEventListener("change", () => { box.checked = true; say(); }); row.appendChild(pick); }
-    else row.appendChild(document.createTextNode(" " + tail(again[0])));
-    const say = () => { $("note").textContent = box.checked ? (ask.notes || {})[pick ? pick.value : again[0]] || "" : ""; };
-    box.addEventListener("change", say);
+  if (session) {
+    const row = el("label"); box = el("input"); box.type = "checkbox"; row.appendChild(box);
+    row.appendChild(document.createTextNode("Don\u2019t ask again for this kind of change, until I close Eustace"));
+    box.addEventListener("change", () => { $("note").textContent = box.checked ? (ask.notes || {}).all || "" : ""; });
     more.appendChild(row);
+  }
+  for (const key of rules) {
+    // "Yes, and never ask again for changes like this in <folder>" reads here as the end of "Never ask again ..."
+    const tail = label(key).replace(/^Yes, and (never ask again |always allow )?/, "") || label(key);
+    const open = el("button", "link", "Never ask again\u2026"), rule = el("div", "forgood"); rule.hidden = true; open.setAttribute("aria-expanded", "false");
+    rule.appendChild(document.createTextNode(verb + " this, and never ask again " + tail + ", on any day. Settings, under Permissions, lists these and removes them. "));
+    const always = el("button", "", verb + " and never ask again"); always.addEventListener("click", () => answer(key)); rule.appendChild(always);
+    open.addEventListener("click", () => { rule.hidden = !rule.hidden; open.setAttribute("aria-expanded", String(!rule.hidden)); toEnd(); });
+    more.appendChild(open); more.appendChild(rule);
   }
   if (keys.includes("tell")) { const tell = el("button", "link", "Tell Eustace what to do instead"); tell.addEventListener("click", () => answer("tell")); more.appendChild(tell); }
   if (card.details) {
@@ -2289,13 +2411,20 @@ function approvalCard(ask, shownAt) {
 }
 function drawState() {
   const mode = S.ended ? "ended" : S.mode;
-  $("status").classList.toggle("on", !!S.status && !S.ended);
+  if (mode === "input") asked = true;
+  // the line that says what Eustace is doing gives way to its question: the card says what is asked
+  $("status").classList.toggle("on", !!S.status && !S.ended && mode !== "menu" && mode !== "line");
   working(!!S.status && !S.ended);
   $("status").lastElementChild.textContent = S.status || "";
   const q = $("queued"); q.textContent = "";
-  for (const text of (S.queued || []).slice(0, 3)) {
-    const row = el("div", "", "Sending at the next step: "); row.appendChild(el("span", "", text.replace(/\s+/g, " "))); q.appendChild(row);
-  }
+  const waits = S.queued || [];
+  // a typed command is not a note for the work under way: it runs when that is done, and what was sent after it follows it
+  const held = waits.findIndex(text => /^\s*\//.test(text));
+  waits.slice(0, 3).forEach((text, at) => {
+    const row = el("div", "", held >= 0 && at >= held ? "Sending when Eustace is done: " : "Sending at the next step: "); row.appendChild(el("span", "", text.replace(/\s+/g, " "))); q.appendChild(row);
+  });
+  if (waits.length > 3) q.appendChild(el("div", "", "and " + (waits.length - 3) + " more"));
+  if (waits.length) { const back = el("button", "link", "Take back"); back.id = "unqueue"; back.title = "Puts what is waiting back in the box"; q.appendChild(back); }
   const ask = S.ask || {};
   const menu = mode === "menu", line = mode === "line";
   $("card").classList.toggle("on", menu || line);
@@ -2331,18 +2460,25 @@ function drawState() {
   }
   if (mode === "input" && ask.id !== shownAsk) {
     shownAsk = ask.id;
-    if (ask.prefill && !$("box").value) { $("box").value = ask.prefill; grow(); }
+    if (ask.prefill && (!$("box").value || $("box").value === filled)) { $("box").value = filled = ask.prefill; grow(); }   // over nothing, or over the last request put back and left as it was
     $("box").focus();
   }
   $("stop").hidden = mode !== "busy";
   $("box").placeholder = menu ? "Answer with the buttons above (what you type here is sent afterward)"
+    : line ? "Type your answer here or in the box above"
     : mode === "busy" ? "Eustace is working. What you send now joins at its next step" : "Ask Eustace";
+  // Esc is named only while it does something, and for what it does then
+  $("keyesc").hidden = !(mode === "busy" || menu || line);
+  $("keyesc").lastChild.textContent = mode === "busy" ? " stops Eustace" : " answers no";
   for (const b of [$("newtalk"), $("earlier"), $("paneopen"), $("updatenow")]) b.disabled = mode !== "input";
   if ((menu || line) && document.body.classList.contains("home")) show("talk");
   // away from the conversation there is no message box: one slim row says what Eustace is doing, and leads back
-  const busy = mode === "busy" && !!S.status;
-  document.body.classList.toggle("busy", busy);
-  $("working").children[1].textContent = S.status || "";
+  // ... and a question that waits there is said on every screen, in the window's title too (the taskbar shows it)
+  const busy = mode === "busy" && !!S.status, waiting = menu || line;
+  document.body.classList.toggle("busy", busy || waiting);
+  $("working").children[1].textContent = waiting ? "Eustace has a question for you" : S.status || "";
+  $("working").lastElementChild.textContent = waiting ? "Answer" : "Show";
+  document.title = waiting ? "Eustace is asking" : "Eustace";
   if (mode === "input" && lastMode !== "input" && document.body.classList.contains("home")) loadHome();
   else if (document.body.classList.contains("map") && busy && S.status !== readAt && /^Reading \d+ of \d+/.test(S.status)) loadMap();   // each document's facts land on the map as it is read
   readAt = S.status;
@@ -2355,7 +2491,7 @@ function drawState() {
 function apply(event) {
   const stick = nearEnd();
   if (event.t === "all") {
-    S = event.state; lost = false; drawAll(); drawBar(); drawState(); drawSide(); toEnd();
+    S = event.state; lost = false; if (!opened) { useKept(); measure(); } drawAll(); drawBar(); drawState(); drawSide(); toEnd();
     // Eustace opens on Home when there are projects, unless a question is already waiting in the conversation
     if (!opened) { opened = true; if (S.start === "home" && S.mode !== "menu" && S.mode !== "line" && !S.ended) show("home"); }
     return;
@@ -2366,13 +2502,13 @@ function apply(event) {
     drawItem(event.item);
   } else if (event.t === "clear") { S.items = []; S.preview = ""; drawAll(); }
   else if (event.t === "drop") { S.items = S.items.filter(i => i.kind !== event.kind); for (const n of document.querySelectorAll(".item." + event.kind)) n.remove(); }
-  else if (event.t === "hello") hello("full");   // /animation: asked for, so it plays whatever Windows says of animations
+  else if (event.t === "hello") hello();   // /animation: asked for, so it plays whatever Windows says of animations
   else if (event.t === "did") { toast(event.said); if (screen !== "talk") loadHome(); }
   else if (event.t === "box") { const box = $("box"); box.value = event.text + (box.value ? "\n" + box.value : ""); grow(); box.focus(); }
   else if (event.t === "set") {
     Object.assign(S, event.set);
     if ("preview" in event.set) drawPreview();
-    if ("bar" in event.set) drawBar();
+    if ("bar" in event.set || "status" in event.set) drawBar();
     if ("side" in event.set || "pane" in event.set || "side_has" in event.set) drawSide();
     drawState();
   }
@@ -2384,9 +2520,16 @@ function send(text, stay) {
   text = text == null ? $("box").value : text;
   if (!text.trim() || S.ended) return;
   if (text === $("box").value) { $("box").value = ""; grow(); }
+  if (/^\/help\s*$/i.test(text)) { hideSuggest(); return show("help"); }   // typed /help is the Help screen, not the terminal's manual
   sent.push(text); if (sent.length > 200) sent.shift();
   sentAt = -1; hideSuggest();
-  post("send", {text}); if (!stay && document.body.classList.contains("home")) show("talk"); toEnd();
+  // a message Eustace did not take (too long, or the page lost it) goes back into the box: nothing typed is lost unsaid
+  post("send", {text}).then(r => {
+    if (r && r.ok) return;
+    const box = $("box"); if (!box.value) { box.value = text; grow(); }
+    toast(text.length > SENT_LIMIT ? "That message is too long to send. Shorten it, or save it as a file and ask Eustace to read the file." : "That message was not sent. Try again.");
+  });
+  if (!stay && document.body.classList.contains("home")) show("talk"); toEnd();
 }
 // A button's command. It was not typed, so the conversation does not show it as typed. With stay, what it says
 // comes back as a short note on this screen (the "did" event) and nothing moves; without, it runs in the conversation.
@@ -2441,20 +2584,23 @@ $("box").addEventListener("keydown", e => {
   const box = $("box"), open = $("suggest").classList.contains("on"), found = open ? matches() : [];
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
     e.preventDefault();
-    if (open && pick >= 0 && found[pick]) { box.value = found[pick][0] + " "; hideSuggest(); } else send();
+    // the list is open: Enter takes the row picked, or the first when what is typed is only part of a command's name
+    const whole = found.some(([name]) => name === box.value), take = pick >= 0 ? found[pick] : whole ? null : found[0];
+    if (open && take) { box.value = take[0] + " "; hideSuggest(); } else send();
   } else if (open && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
     e.preventDefault(); pick = (pick + (e.key === "ArrowDown" ? 1 : -1) + found.length + (pick < 0 && e.key === "ArrowUp" ? 1 : 0)) % found.length; drawSuggest();
   } else if (open && e.key === "Tab") { e.preventDefault(); box.value = (found[Math.max(pick, 0)] || [box.value])[0] + " "; hideSuggest(); }
-  else if (e.key === "ArrowUp" && !box.value.includes("\n") && (sentAt >= 0 || !box.value) && sent.length) {
+  else if (e.key === "ArrowUp" && sent.length && (!box.value || (sentAt >= 0 && box.value === sent[sentAt]))) {   // only over an empty box or a recalled message left as it was: never over something typed
     e.preventDefault(); if (sentAt < 0) { draft = box.value; sentAt = sent.length; }
     sentAt = Math.max(sentAt - 1, 0); box.value = sent[sentAt]; grow();
-  } else if (e.key === "ArrowDown" && sentAt >= 0) {
+  } else if (e.key === "ArrowDown" && sentAt >= 0 && box.value === sent[sentAt]) {
     e.preventDefault(); sentAt += 1;
     if (sentAt >= sent.length) { sentAt = -1; box.value = draft; } else box.value = sent[sentAt]; grow();
   }
 });
 $("go").addEventListener("click", () => { send(); $("box").focus(); });
 $("stop").addEventListener("click", () => post("stop"));
+$("queued").addEventListener("click", e => { if (e.target.id === "unqueue") post("unqueue"); });
 $("lineok").addEventListener("click", () => post("line", {id: (S.ask || {}).id, text: $("line").value}));
 $("line").addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); $("lineok").click(); } });
 $("choices").addEventListener("keydown", e => {
@@ -2465,7 +2611,7 @@ $("choices").addEventListener("keydown", e => {
 document.addEventListener("keydown", e => {
   // a question with buttons is open and the focus is somewhere else (a click in the conversation): the arrow keys
   // and Enter go back to its buttons. Enter then only puts the focus there, so nothing is approved by a stray key.
-  if (S.mode === "menu" && !S.ended && !$("choices").contains(document.activeElement) && (document.activeElement !== $("box") || !$("box").value)
+  if (S.mode === "menu" && !S.ended && !$("card").contains(document.activeElement) && (document.activeElement !== $("box") || !$("box").value)
       && ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Enter", "Tab"].includes(e.key)) {
     const first = $("choices").children[(S.ask || {}).index || 0];
     if (first) { e.preventDefault(); first.focus(); }
@@ -2488,6 +2634,8 @@ $("more").addEventListener("click", e => { e.stopPropagation(); menus("more"); }
 $("state").addEventListener("click", e => { e.stopPropagation(); menus("state"); });
 document.addEventListener("click", e => { if (!e.target.closest("#statepanel")) menus(""); for (const h of document.querySelectorAll(".hint.on")) if (!h.contains(e.target)) h.classList.remove("on"); });
 $("talk").addEventListener("click", e => {
+  const again = e.target.closest("[data-again]");
+  if (again) { const failed = S.items.find(i => i.n === Number(again.dataset.again)); if (failed && S.mode === "input") send(failed.data.request); return; }
   const fill = e.target.closest("[data-fill]");
   if (fill) { $("box").value = fill.dataset.fill; grow(); $("box").focus(); return; }
   const act = e.target.closest("[data-run]");
@@ -2508,7 +2656,7 @@ $("details").addEventListener("click", () => { $("details").setAttribute("aria-p
 // The colors follow Windows: light or dark, as its own setting says, with no switch of Eustace's to keep in step.
 matchMedia("(prefers-color-scheme: light)").addEventListener("change", redraw);
 redraw();
-{ const kind = document.documentElement.dataset.hello; if ((kind === "full" || kind === "name") && !still.matches) hello(kind); }
+if (document.documentElement.dataset.hello === "full" && !still.matches) hello();
 
 // ---- home: today, the projects, one project. Everything from a record is put in as text, never as HTML ----
 let homeAt = null;   // null: the lists; a number: that project's page
@@ -2694,7 +2842,7 @@ function drawSettings(d) {
     setRow("Projects folder", d.folders.length ? d.folders.join(", ") : "Not chosen yet", stayButton(d.folders.length ? "Add a folder" : "Choose folder", "/project folder choose")),
     setRow("Tips", "One line under a reply when a feature fits what you asked", switchOf(d.tips, "/tips", "Tips")),
     setRow("Update notice", "Says when a new release is available", switchOf(d.update_check, "/update", "Update notice")),
-    setRow("Startup animation", "The cat, at the first start of each day", switchOf(d.animation, "/animation", "Startup animation")),
+    setRow("Startup animation", "The cat, each time Eustace starts", switchOf(d.animation, "/animation", "Startup animation")),
     d.update ? setRow("Eustace " + d.update + " is available", "Updating closes Eustace and installs it", stayButton("Update", "/update")) : setRow("Updates", "", stayButton("Check for updates", "/update"))]));
   root.appendChild(col);
   root.appendChild(el("div", "sub", "Eustace " + d.version));
@@ -2722,6 +2870,11 @@ function drawHelp(d) {
   const fix = el("div"); fix.appendChild(el("div", "row", d.fix));
   for (const p of d.problems) { const r = el("div", "row"); r.appendChild(el("div", "what", "A saved procedure did not load: " + p.name)); r.appendChild(el("div", "more", p.why + ". " + p.fix)); r.lastChild.style.whiteSpace = "normal"; fix.appendChild(r); }
   root.appendChild(fold("Fix a problem", fix, d.problems.length > 0));
+  // Show steps lists what Eustace did in plain words. The raw account of each step is for whoever supports Eustace.
+  const tech = el("label", "row"), box = el("input"); box.type = "checkbox"; box.checked = document.body.classList.contains("tech");
+  box.addEventListener("change", () => { document.body.classList.toggle("tech", box.checked); (S.kept = S.kept || {}).tech = box.checked; post("keep", {tech: box.checked}); });
+  tech.appendChild(box); tech.appendChild(document.createTextNode(" Show the technical details of each step (tool data and service messages) when Show steps is on"));
+  root.appendChild(fold("Technical details", tech));
   root.appendChild(el("div", "sub", "Eustace " + d.version));
 }
 // ---- earlier conversations: a list of its own, not a question printed into the conversation ----
@@ -3056,7 +3209,8 @@ const KIND = {clash: ["Conflict", "var(--red)"], tight: ["No room", "var(--yello
 const HUES = ["var(--blue)", "var(--magenta)", "var(--green)", "var(--cyan)", "var(--yellow)"];
 const CW = 172, CH = 92, FAR = 0.5, NS = "http://www.w3.org/2000/svg";
 const M = {data: null, sig: "", Y: [], slot: [], cols: 0, rows: 0, k: 1, x: 0, y: 0, fit: 1, off: new Set(), query: "", linked: false, recent: false,
-           pick: null, item: null, cells: [], of: [], asked: 0, kind: ""};
+           pick: null, item: null, cells: [], of: [], asked: 0, kind: "", chose: false, lay: ""};
+const CROWDED = 60;   // with more facts than this a map of all of them is too small to read: it opens on the connected ones
 function seeded(a) { return () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
 // Places n points in the plane so that near ones in the given distances stay near (t-SNE, the exact small-n form).
 function tsne(dist, n, perplexity, steps) {
@@ -3108,12 +3262,19 @@ function projectOf(number) { return M.data.projects.find(p => p.number === numbe
 function hue(number) { return HUES[Math.max(0, M.data.projects.findIndex(p => p.number === number)) % HUES.length]; }
 function label(it) { return it.text; }
 function from(it) { return it.record ? projectOf(it.project).name + ": the tracker" : it.title; }
-function place() {   // each item's spot between 0 and 1 both ways, from how near the items are, then one cell each
-  const n = M.data.items.length, view = $("mapview"), W = view.clientWidth || 800, H = view.clientHeight || 500;
+function tie() {   // which connections each fact is in, and whether the map opens on the connected facts alone
+  const d = M.data; M.of = d.items.map(() => []);
+  for (const link of d.links) for (const i of link.items) M.of[i].push(link);
+  if (!M.chose) M.linked = d.items.length > CROWDED && M.of.some(of => of.length);
+  const b = $("maplinked"); b.classList.toggle("on", M.linked); b.setAttribute("aria-pressed", String(M.linked));
+}
+function place() {   // each fact on the map gets a spot between 0 and 1 both ways, from how near they are, then one cell each
+  const all = M.data.items.map((_, i) => i), tied = all.filter(i => M.of[i].length), ids = M.linked && tied.length ? tied : all;
+  const n = ids.length, view = $("mapview"), W = view.clientWidth || 800, H = view.clientHeight || 500;
   if (n < 4) M.Y = Array.from({length: n}, (_, i) => [n > 1 ? i / (n - 1) : 0.5, 0.5]);
   else {
     const dist = new Float64Array(n * n);
-    for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) dist[i * n + j] = 1 - near(i, j) / 100;
+    for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) dist[i * n + j] = 1 - near(ids[i], ids[j]) / 100;
     const Y = tsne(dist, n, Math.max(2, Math.min(8, (n - 1) / 3)), n > 150 ? 350 : 600);
     let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
     for (let i = 0; i < n; i++) { x0 = Math.min(x0, Y[2 * i]); x1 = Math.max(x1, Y[2 * i]); y0 = Math.min(y0, Y[2 * i + 1]); y1 = Math.max(y1, Y[2 * i + 1]); }
@@ -3121,16 +3282,17 @@ function place() {   // each item's spot between 0 and 1 both ways, from how nea
   }
   M.cols = Math.max(1, Math.min(n, Math.round(Math.sqrt(n * (W / H) * (CH / CW))) || 1)); M.rows = Math.ceil(n / M.cols) || 1;
   const cells = M.cols * M.rows;
-  M.slot = n ? assign(M.Y.map(([x, y]) => Array.from({length: cells}, (_, c) => { const dx = x * (M.cols - 1) - c % M.cols, dy = y * (M.rows - 1) - Math.floor(c / M.cols); return dx * dx + dy * dy; }))) : [];
+  const got = n ? assign(M.Y.map(([x, y]) => Array.from({length: cells}, (_, c) => { const dx = x * (M.cols - 1) - c % M.cols, dy = y * (M.rows - 1) - Math.floor(c / M.cols); return dx * dx + dy * dy; }))) : [];
+  M.slot = all.map(() => -1); ids.forEach((i, at) => { M.slot[i] = got[at]; });      // -1: a fact that is not on the map as it is laid out now
 }
+function relay() { place(); build(); frame(null, false); paint(); M.lay = JSON.stringify([M.linked, M.of.map(of => of.length > 0)]); }
 function build() {   // the cells, where place() put them
   const stage = $("stage"), d = M.data; stage.textContent = "";
   const svg = document.createElementNS(NS, "svg"); svg.id = "lines"; stage.appendChild(svg);
   stage.style.width = M.cols * CW + "px"; stage.style.height = M.rows * CH + "px";
-  M.of = d.items.map(() => []);
-  for (const link of d.links) for (const i of link.items) M.of[i].push(link);
   M.cells = d.items.map((it, i) => {
-    const s = M.slot[i], c = el("button", "cell" + (M.of[i].length ? " has" : "")); c.dataset.item = i; c.style.setProperty("--c", hue(it.project));
+    const s = M.slot[i]; if (s < 0) return null;
+    const c = el("button", "cell" + (M.of[i].length ? " has" : "")); c.dataset.item = i; c.style.setProperty("--c", hue(it.project));
     it.cx = (s % M.cols) * CW + CW / 2; it.cy = Math.floor(s / M.cols) * CH + CH / 2;
     c.style.left = (it.cx - CW / 2 + 4) + "px"; c.style.top = (it.cy - CH / 2 + 4) + "px";
     const k = el("div", "k"); k.appendChild(el("span", "", it.kind));
@@ -3155,7 +3317,7 @@ function frame(items, glide) {   // the view moved so that these items fill it; 
   let x0 = 0, y0 = 0, x1 = M.cols * CW, y1 = M.rows * CH, below = 44;      // room at the bottom for the note and the zoom buttons
   if (items) {
     below = 0;
-    const its = items.map(i => M.data.items[i]), pad = 36;
+    const its = items.filter(i => M.slot[i] >= 0).map(i => M.data.items[i]), pad = 36; if (!its.length) return;
     x0 = Math.min(...its.map(it => it.cx)) - CW / 2 - pad; x1 = Math.max(...its.map(it => it.cx)) + CW / 2 + pad;
     y0 = Math.min(...its.map(it => it.cy)) - CH / 2 - pad; y1 = Math.max(...its.map(it => it.cy)) + CH / 2 + pad;
   }
@@ -3169,8 +3331,7 @@ function zoom(by, px, py) {
 }
 function seen(i) {   // whether the filters leave this item in
   const it = M.data.items[i];
-  if (M.off.has(it.project)) return false;
-  if (M.linked && !M.of[i].length) return false;
+  if (M.slot[i] < 0 || M.off.has(it.project)) return false;
   if (M.recent && !it.record && !(it.date && (new Date(M.data.today + "T12:00:00") - new Date(it.date + "T12:00:00")) / 864e5 <= 30)) return false;
   const q = M.query.trim().toLowerCase();
   return !q || [label(it), it.kind, it.title, it.doc].join(" ").toLowerCase().includes(q);
@@ -3181,6 +3342,7 @@ function paint() {
   const lit = active ? new Set(active.flatMap(l => l.items)) : null; if (lit && M.item != null) lit.add(M.item);
   const ok = d.items.map((_, i) => seen(i));
   M.cells.forEach((c, i) => {
+    if (!c) return;
     c.classList.toggle("dim", !ok[i] || (lit ? !lit.has(i) : false));
     c.classList.toggle("sel", M.item === i); c.classList.toggle("ring", !!lit && lit.has(i) && M.item !== i);
   });
@@ -3198,7 +3360,8 @@ function paint() {
   }
   $("stage").classList.toggle("focus", !!active);
   const shown = ok.filter(Boolean).length;
-  $("mapcount").textContent = (shown === d.items.length ? shown + (shown === 1 ? " fact" : " facts") : shown + " of " + d.items.length + " facts")
+  $("mapcount").textContent = (shown === d.items.length ? shown + (shown === 1 ? " fact" : " facts") : shown + (M.linked && M.slot.includes(-1) ? " connected" : "") + " of " + d.items.length + " facts")
+
     + (d.left_out ? "  \u00b7  " + d.left_out + " older ones are not on the map" : "");
   panel(ok);
 }
@@ -3211,10 +3374,14 @@ function card(link) {
   const rows = el("div", "factrows"); rows.appendChild(el("span", "", "Found")); rows.appendChild(el("div", "", link.why));
   if (link.task) { rows.appendChild(el("span", "", "Next step")); rows.appendChild(el("div", "", link.task)); }
   c.appendChild(rows);
-  const chips = el("div", "chips");
-  for (const i of link.items.slice(0, 6)) { const b = el("button", "", label(d.items[i])); b.dataset.item = i; b.style.setProperty("--c", hue(d.items[i].project)); chips.appendChild(b); }
-  if (link.items.length > 6) chips.appendChild(el("span", "more", "and " + (link.items.length - 6) + " more"));
-  c.appendChild(chips);
+  const lines = el("div", "factlines");   // the facts it rests on, each with where it came from: two that read alike are told apart
+  for (const i of link.items.slice(0, 8)) {
+    const it = d.items[i], b = el("button"); b.dataset.item = i; b.style.setProperty("--c", hue(it.project)); b.title = "Show this fact on the map";
+    b.appendChild(el("small", "", it.kind + " \u00b7 " + (it.record ? "the tracker" : it.title) + (link.projects.length > 1 ? " \u00b7 " + projectOf(it.project).name : "")));
+    b.appendChild(el("span", "", label(it))); lines.appendChild(b);
+  }
+  if (link.items.length > 8) lines.appendChild(el("span", "more", "and " + (link.items.length - 8) + " more"));
+  c.appendChild(lines);
   if (link.task) {
     const here = link.items.length && projectOf(d.items[link.items[0]].project).here;
     if (link.kind !== "unlogged") { const b = el("button", "main", "Add to tracker"); b.dataset.command = "/connections task " + link.key; b.title = "Eustace proposes the task and asks before it saves"; c.appendChild(b); }
@@ -3247,6 +3414,8 @@ function panel(ok) {
       for (const f of d.not_read) u.appendChild(el("div", "", (f.doc ? f.doc + ": " : "") + f.why));
       root.appendChild(u);
     }
+    if (d.not_set_up && d.not_set_up.length) root.appendChild(el("div", "unread", (d.not_set_up.length === 1 ? "1 project folder has" : d.not_set_up.length + " project folders have")
+      + " no record yet, so nothing from " + (d.not_set_up.length === 1 ? "it" : "them") + " is here: " + d.not_set_up.join(", ") + ". Set " + (d.not_set_up.length === 1 ? "it" : "them") + " up from Home."));
     if (!list.length) root.appendChild(el("div", "empty", d.links.length ? "Nothing among the facts shown." : "No connections found in the facts on record."));
     for (const link of list) root.appendChild(card(link));
   } else {
@@ -3268,7 +3437,7 @@ function panel(ok) {
       root.appendChild(chips);
     }
     if (others.length) {
-      root.appendChild(el("h6", "", "Nearest by shared words"));
+      root.appendChild(el("h6", "", "Related facts"));
       const chips = el("div", "chips"); for (const i of others) { const b = el("button", "", label(d.items[i])); b.dataset.item = i; b.style.setProperty("--c", hue(d.items[i].project)); chips.appendChild(b); } root.appendChild(chips);
     }
   }
@@ -3288,10 +3457,15 @@ function drawMap(data) {
   empty.classList.remove("on"); $("map").classList.remove("none");
   const sig = JSON.stringify([data.items.map(it => [it.project, it.doc, it.text]), data.near]), fresh = sig !== M.sig;
   M.data = data;
-  if (fresh) { M.sig = sig; M.pick = null; M.item = null; place(); }
-  else { if (!data.links.some(l => l.key === M.pick)) M.pick = null; if (M.item != null && M.item >= data.items.length) M.item = null; }
+  tie();
+  // the same facts can be joined differently (a day passes, a tracker row changes): the map is laid out again when what is on it changes
+  const lay = JSON.stringify([M.linked, M.of.map(of => of.length > 0)]), again = fresh || lay !== M.lay; M.lay = lay;
+  if (fresh) { M.sig = sig; M.pick = null; M.item = null; }
+  if (again) place();
+  if (!data.links.some(l => l.key === M.pick)) M.pick = null;
+  if (M.item != null && (M.item >= data.items.length || M.slot[M.item] < 0)) M.item = null;
   build();
-  if (fresh) frame(null, false); else move(false);
+  if (again) frame(null, false); else move(false);
   paint();
 }
 function loadMap() {
@@ -3307,7 +3481,11 @@ $("mapbar").addEventListener("click", e => {
   const hint = e.target.closest(".hint > button"); if (hint) { e.stopPropagation(); hint.parentNode.classList.toggle("on"); return; }
   const b = e.target.closest("button"); if (!b || !M.data) return;
   if (b.dataset.toggle) { const n = Number(b.dataset.toggle); if (M.off.has(n)) M.off.delete(n); else M.off.add(n); b.setAttribute("aria-pressed", String(!M.off.has(n))); }
-  else if (b.id === "maplinked") { M.linked = !M.linked; b.classList.toggle("on", M.linked); b.setAttribute("aria-pressed", String(M.linked)); }
+  else if (b.id === "maplinked") {   // the map is laid out again with the connected facts alone, or with all of them
+    M.linked = !M.linked; M.chose = true; b.classList.toggle("on", M.linked); b.setAttribute("aria-pressed", String(M.linked));
+    if (M.item != null && M.linked && !M.of[M.item].length) M.item = null;
+    return relay();
+  }
   else if (b.id === "maprecent") { M.recent = !M.recent; b.classList.toggle("on", M.recent); b.setAttribute("aria-pressed", String(M.recent)); }
   paint();
 });
@@ -3320,7 +3498,13 @@ $("mappanel").addEventListener("click", e => {
   if (kind) { M.kind = kind.dataset.kind; M.pick = null; return paint(); }
   if (e.target.closest("#mapback")) { M.item = null; M.pick = null; return paint(); }
   const item = e.target.closest("[data-item]");
-  if (item) { M.item = Number(item.dataset.item); M.pick = null; paint(); return frame([M.item], true); }
+  if (item) {
+    M.item = Number(item.dataset.item); M.pick = null;
+    if (M.slot[M.item] < 0) {   // a fact that is not on the map of connected facts: the map of all of them, at this one
+      M.linked = false; M.chose = true; $("maplinked").classList.remove("on"); $("maplinked").setAttribute("aria-pressed", "false"); place(); build(); frame(null, false);
+    }
+    paint(); return frame([M.item], true);
+  }
   const found = e.target.closest("[data-link]"), link = found && M.data.links.find(l => l.key === found.dataset.link);
   if (link) { M.pick = M.pick === link.key ? null : link.key; M.item = null; paint(); if (M.pick && link.items.length) frame(link.items, true); }
 });
@@ -3350,7 +3534,12 @@ $("zoomfit").addEventListener("click", () => frame(null, true));
 
 let told = 0;
 let sideOn = true, toldAll = "";
-try { sideOn = localStorage.getItem("eustace-side") !== "off"; } catch (e) {}
+function useKept() {   // the side column as it was left at the last start (Eustace keeps it: the page's address changes)
+  const kept = S.kept || {};
+  sideOn = kept.on !== false;
+  document.body.classList.toggle("tech", kept.tech === true);
+  for (const name of ["pane", "side"]) if (kept[name] > 0) document.documentElement.style.setProperty("--" + name + "-width", kept[name] + "px");
+}
 function measure() {
   // the conversation's width in characters (kept as it was while another screen is shown), the window's size, and
   // whether the side column is wanted: Eustace decides from these what goes beside the conversation
@@ -3586,7 +3775,7 @@ $("panel").addEventListener("click", e => {
   const file = e.target.closest("[data-list]");
   if (file) post("pane", {show: {list: file.dataset.list, at: Number(file.dataset.at), name: file.dataset.name}});
 });
-function sideSwitch() { sideOn = !sideOn; try { localStorage.setItem("eustace-side", sideOn ? "on" : "off"); } catch (e) {} drawSide(); }
+function sideSwitch() { sideOn = !sideOn; post("keep", {on: sideOn}); drawSide(); }
 $("sidetoggle").addEventListener("click", sideSwitch);
 document.addEventListener("keydown", e => {
   if (!e.ctrlKey || e.altKey || e.shiftKey || e.metaKey) return;
@@ -3597,17 +3786,17 @@ document.addEventListener("keydown", e => {
 function sideWidth(px) {
   const name = document.body.classList.contains("pane") ? "pane" : "side", root = document.documentElement.style;
   if (px == null) root.removeProperty("--" + name + "-width"); else root.setProperty("--" + name + "-width", Math.round(px) + "px");
-  try { if (px == null) localStorage.removeItem("eustace-" + name + "-width"); else localStorage.setItem("eustace-" + name + "-width", String(Math.round(px))); } catch (e) {}
+  return {[name]: px == null ? null : Math.round(px)};
 }
-try { for (const name of ["pane", "side"]) { const px = Number(localStorage.getItem("eustace-" + name + "-width")); if (px > 0) document.documentElement.style.setProperty("--" + name + "-width", px + "px"); } } catch (e) {}
 $("divider").addEventListener("pointerdown", e => {
   e.preventDefault(); $("divider").setPointerCapture(e.pointerId); $("divider").classList.add("drag");
-  const move = m => sideWidth(Math.max(240, innerWidth - m.clientX));
-  const done = () => { $("divider").classList.remove("drag"); $("divider").removeEventListener("pointermove", move); measure(); };
+  let set = null;
+  const move = m => { set = sideWidth(Math.max(240, innerWidth - m.clientX)); };
+  const done = () => { $("divider").classList.remove("drag"); $("divider").removeEventListener("pointermove", move); if (set) post("keep", set); measure(); };
   $("divider").addEventListener("pointermove", move);
   $("divider").addEventListener("pointerup", done, {once: true}); $("divider").addEventListener("pointercancel", done, {once: true});
 });
-$("divider").addEventListener("dblclick", () => { sideWidth(null); measure(); });
+$("divider").addEventListener("dblclick", () => { post("keep", sideWidth(null)); measure(); });
 addEventListener("pagehide", () => { navigator.sendBeacon(base + "api/bye", new Blob(["{}"], {type: "application/json"})); });
 
 function listen() {
@@ -3619,4 +3808,4 @@ function listen() {
 drawAll(); measure(); listen(); $("box").focus();
 </script></body></html>
 """
-PAGE = PAGE.replace("__MAIL_EVERY__", str(ui.commands.MAIL_EVERY)).replace("__LOGO__", _page_logo()).replace("__ICON__", base64.b64encode(ui.logo.ico()).decode("ascii"))
+PAGE = PAGE.replace("__MAIL_EVERY__", str(ui.commands.MAIL_EVERY)).replace("__SENT_LIMIT__", str(SENT_LIMIT)).replace("__LOGO__", _page_logo()).replace("__ICON__", base64.b64encode(ui.logo.ico()).decode("ascii"))

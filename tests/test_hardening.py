@@ -1112,6 +1112,15 @@ class ReleaseDisciplineTests(unittest.TestCase):
         # a plain --update would answer "not out for 3 days yet" minutes after a release
         self.assertIn("eustace --update latest", self.read(".github", "workflows", "publish.yml"))
 
+    def test_the_release_page_opens_by_saying_which_file_to_take(self):
+        publish = self.read(".github", "workflows", "publish.yml")
+        self.assertIn("--notes-file notes.md --generate-notes", publish)
+        for words in ("## Which file to download", "**Install-Eustace.cmd** is the one to try first",
+                      "**Eustace-$VERSION.msi** is an ordinary Windows installer",
+                      "The system administrator has set policies to prevent this installation",
+                      "Windows protected your PC", "More info", "Run anyway", "It needs no admin rights"):
+            self.assertIn(words, publish)
+
 
 class AgentLoopStillWorksTests(unittest.TestCase):
     def test_a_request_is_recorded_by_size_and_hash_not_by_its_words(self):
