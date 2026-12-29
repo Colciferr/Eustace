@@ -28,7 +28,7 @@ def _session_when(item: dict) -> str:
         return str(item.get("updated_at", ""))
     days = (datetime.now().date() - when.date()).days
     day = "Today" if days == 0 else "Yesterday" if days == 1 else when.strftime("%a") if 0 < days < 7 else when.strftime("%b %d")
-    return f"{day} {when:%H:%M}"
+    return f"{day} " + f"{when:%I:%M %p}".lstrip("0")   # the clock as the credits line says it (service.limits._clock)
 
 
 def _standing_rules_line() -> str:
@@ -39,7 +39,7 @@ def _standing_rules_line() -> str:
         return ""
     shown = ", ".join(rules[:3]) + (f", and {len(rules) - 3} more" if len(rules) > 3 else "")
     return (f"[yellow]Runs without asking ({len(rules)} saved rule{'s' if len(rules) != 1 else ''}):[/yellow] "
-            f"{escape(shown)} [dim]· /allow lists and removes them[/dim]")
+            f"{escape(shown)} [dim]· /permissions lists and removes them[/dim]")
 
 
 def _print_start_screen() -> None:

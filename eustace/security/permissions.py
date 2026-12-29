@@ -245,7 +245,7 @@ def _skill_script_call(command: str) -> tuple[dict, str] | None:
         if not found or not found.group("script").strip("\"'").lower().endswith(".ps1"):
             return None
     rest = found.group("rest") or ""
-    if _SHELL_RULE_FORBIDDEN.search(rest):
+    if _computes(rest):
         return None
     skill = _own_skill_of(found.group("script").strip("\"'"))
     return (skill, rest) if skill else None
@@ -279,7 +279,7 @@ def shell_deny_match(command: str) -> str | None:
 # that asks again.
 UNTRUSTED_TOOLS = {"web_search": "a web search result", "read_clipboard": "text from the clipboard",
                    "list_inbox": "email subject lines", "get_calendar": "calendar entries from other people",
-                   "emails_to_pdf": "email subject lines"}   # its PDFs are named after the subjects
+                   "emails_to_pdf": "email subject lines", "save_email": "email subject lines"}   # their files are named after the subjects
 _UNTRUSTED: dict = {"sources": []}   # what this conversation contains, in the order it arrived
 _NOT_READ = ("Error", "Security", "Operation aborted", "(Clipboard is empty", "Nothing was")
 # read_file and read_clipboard hand back the text itself, so its first word is the author's: a file or a copied
@@ -289,6 +289,7 @@ _RAW_TEXT_TOOLS = ("read_file", "read_clipboard")
 # "outside": the call was let through to read outside the working folder (_confirm_outside_workspace)
 _OUTSIDE_TEXT = {"returned": False, "outside": False}
 OUTSIDE_FILE = "a file from outside the working folder"
+COMMAND_OUTPUT = "what a command printed"
 TODO_FROM_OUTSIDE = "a to-do item written while text from outside was in the conversation"
 # A path in a command that leaves the working folder however the folder is spelled: a drive, a share, the home
 # folder, a variable, or a step up. A drive path is then resolved, and one inside the working folder is no such path.
@@ -374,7 +375,12 @@ def _untrusted_label(name: str, args: dict, result: str, returned: bool | None =
             if not security.guard._is_under(canon, security.paths._workspace_root()):
                 return OUTSIDE_FILE
     if name == "run_powershell" and str(result).startswith("Exit code"):
-        return _command_reads_outside(str(args.get("command") or ""))
+        # A command Eustace can read as a plain look-up in the working folder prints what is already here, and a
+        # skill's own script is the user's. Any other command that printed something may have printed what someone
+        # else wrote (git log, the clipboard, a page it fetched), whatever it names.
+        command = str(args.get("command") or "")
+        printed = "\n--- std" in str(result) and bool(shell_not_read_only(command)) and not _skill_script_call(command)
+        return _command_reads_outside(command) or (COMMAND_OUTPUT if printed else "")
     if name == "update_todo_list" and any(t.get("outside") for t in toolset.todo.todo_items()):
         return TODO_FROM_OUTSIDE   # every answer of that tool holds the whole list
     return OUTSIDE_FILE if outside else ""
@@ -390,7 +396,8 @@ def note_untrusted(label: str) -> None:
     if first:
         security.paths.log_event("untrusted_text", source=label)
         if PERMISSION_MODE == "auto":
-            core.term.console.print(f"  [dim yellow]This conversation now contains {escape(label)}, which someone else wrote. Commands "
+            whose = "may hold someone else's words" if label == COMMAND_OUTPUT else "someone else wrote"
+            core.term.console.print(f"  [dim yellow]This conversation now contains {escape(label)}, which {whose}. Commands "
                           "ask before they run from here on; /new starts a conversation without it.[/dim yellow]")
 
 
@@ -427,7 +434,11 @@ _RISK_WORDS = {"deletes files": "Deletes files. A command's changes can't be und
                "opens or contacts a web address": "Opens or contacts a web address, which can carry data out.",
                "reaches a network share": "Reads from or writes to another computer.",
                "reads saved credentials": "Reads saved passwords, keys or certificates.",
-               "hides what runs": "Runs something that is not spelled out in the command itself."}
+               "hides what runs": "Runs something that is not spelled out in the command itself.",
+               "starts another interpreter": "Opens a second command window that Eustace can't see into.",
+               "drives another program through COM": "Works another program, such as Outlook or Excel, behind the scenes.",
+               "touches Eustace's instruction files, skills or git internals": "Touches the files that tell Eustace how to behave.",
+               "runs inline code": "Runs a small program written into the command itself."}
 # --- What auto mode runs without asking: only a command that plainly looks things up. The deny-list above names
 # what is dangerous, and a list of dangers is never complete: a name can be built from pieces, a path spelled a
 # dozen ways, and `'' > tracker.xlsx` empties a workbook without one word the list knows. So auto mode asks the
@@ -491,6 +502,7 @@ _ANY_CMDLET_PARAMS = {"erroraction": "v"}   # -ErrorAction SilentlyContinue is o
 _NOT_PLAIN = re.compile(r"[`$&(){}<>\[\]@%#!^\u2018-\u201f\u2010-\u2015\u00a0]|::")
 _PLAIN_PIECE = re.compile(r"""(?P<word>(?:"[^"]*"|'[^']*'|[^\s"'|;])+)|(?P<pipe>\|)|(?P<end>[;\n])|[ \t]+""")
 _QUOTED_TWICE = re.compile(r"""["']["']\S|\S["']["']""")   # "a""b": PowerShell reads a quote there, this reader would not
+_WHOLLY_QUOTED = re.compile(r"""(?:"[^"]*"|'[^']*')(?:,(?:"[^"]*"|'[^']*'))*,?""")
 _PARAMETER = re.compile(r"-[A-Za-z]+")
 _NUMBER = re.compile(r"-\d+(\.\d+)?")
 
@@ -512,8 +524,12 @@ def _plain_statements(command: str) -> list[list[list[tuple[str, bool]]]] | None
             # each quoted stretch without its own quotes: "it's" keeps its apostrophe
             said = "".join(a or b or c for a, b, c in re.findall(r""""([^"]*)"|'([^']*)'|([^"']+)""", word))
             quotes = '"' in word or "'" in word
-            if quotes and word[0] == "-":
-                return None   # -Rec"urse": a parameter to this reader, and maybe not to PowerShell
+            if quotes and not _WHOLLY_QUOTED.fullmatch(word):
+                # 'x'C:\file is two arguments to PowerShell (a pattern and a file), x"y"z is one, and -Rec"urse" may be
+                # a parameter: a word with a quote in it is read only when all of it is quoted strings, one or a list
+                return None
+            if not quotes and (word[0] == "," or ",-" in word):
+                return None   # a list that starts on the word before, or one with a -Word in it (see _stage_not_read_only)
             # a command's name counts as quoted with a quote anywhere in it, a value only when it starts with one
             statements[-1][-1].append((said, quotes if not statements[-1][-1] else word[0] in "\"'"))
         elif piece.group("pipe"):
@@ -559,8 +575,16 @@ def _stage_not_read_only(stage: list[tuple[str, bool]], first: bool, after_objec
     if cmdlet == "select-string" and after_objects:
         return f"'{name}' would read the files that the commands before it name"
     params = {**_ANY_CMDLET_PARAMS, **spec["params"]}
-    positional, takes, named_pattern = [], "", False
+    # Select-String takes its pattern from -Pattern wherever that stands, and then its first bare word is a file:
+    # `Select-String ..\secret.txt -Pattern x` must have that word checked as a path
+    positional, takes, listing = [], "", False
+    named_pattern = any(not was_quoted and word.lower() == "-pattern" for word, was_quoted in words)
     for word, was_quoted in words:
+        # after a comma PowerShell goes on with the list, so `x, -Context ..\secret.txt` gives -Context to the list as
+        # one more item and reads the path as the next argument, which nothing here would have checked
+        if listing and not was_quoted and word.startswith("-"):
+            return f"'{word}' follows a comma, and PowerShell would read it as one more item of the list"
+        listing = word.endswith(",") and not was_quoted
         if takes:
             if not was_quoted and word.startswith("-") and not _NUMBER.fullmatch(word):
                 return f"'{word}' stands where a value should, and PowerShell would read it as a parameter"
@@ -569,7 +593,6 @@ def _stage_not_read_only(stage: list[tuple[str, bool]], first: bool, after_objec
             kind = params.get(word[1:].lower())
             if not kind or (kind == "p" and cmdlet == "select-string" and not first):
                 return f"'{word}' is not a parameter of {name} that Eustace knows to be harmless"
-            named_pattern = named_pattern or word[1:].lower() == "pattern"
             takes = "" if kind == "s" else kind
             continue
         elif not was_quoted and word.startswith("-") and not _NUMBER.fullmatch(word):
@@ -620,7 +643,7 @@ def shell_risk(command: str) -> str:
         return f"Runs a script that is part of the skill '{script[0]['name']}'. What it does is up to the skill."
     if not shell_not_read_only(command):
         return "Only looks things up in the working folder. It changes nothing."
-    return "May change files or settings. Eustace can't tell from the command alone, so read it before you say yes."
+    return "Eustace can't tell what this does from the command alone, so read it before you say yes."
 
 
 def untrusted_note() -> str:
@@ -635,6 +658,15 @@ READ_RULE_NAME = "read"
 _RULE_RE = re.compile(r"^([a-z_]+)\((.*)\)$", re.DOTALL)
 # A shell rule never matches a command that chains, pipes, redirects, or substitutes another command
 _SHELL_RULE_FORBIDDEN = re.compile(r"[;|&\n\r`<>]|[$@]\(")
+_QUOTED_STRETCH = re.compile(r""""[^"]*"|'[^']*'""")
+
+
+def _computes(text: str) -> bool:
+    """Whether a command, or what follows a script's path, chains, pipes, redirects or works something out
+    before it runs. PowerShell runs what stands in ( ) or { } wherever it is an argument, so
+    `report.py (Set-Content budget.xlsx '')` empties the workbook first; inside quotes a bracket is only a
+    character, as in --title "Q3 (final) plan", and $( ) is refused in or out of them."""
+    return bool(_SHELL_RULE_FORBIDDEN.search(text) or re.search(r"[(){}]", _QUOTED_STRETCH.sub("", text)))
 
 
 def _config_list(key: str) -> list[str]:
@@ -692,7 +724,7 @@ def _rule_path_matches(pattern: str, target: str) -> bool:
 def _shell_rule_matches(pattern: str, command: str) -> bool:
     """Exact command, or a prefix when the rule ends in *. Chained or redirected commands never match."""
     cmd, pat = command.strip(), pattern.strip()
-    if not cmd or not pat or _SHELL_RULE_FORBIDDEN.search(cmd):
+    if not cmd or not pat or _computes(cmd):
         return False
     if pat.endswith("*"):
         return cmd.casefold().startswith(pat[:-1].casefold())
@@ -726,23 +758,185 @@ def rule_candidate(kind: str, tool_name: str, target: str | None = None, command
         return None
     if kind == "shell":
         cmd = (command or "").strip()
-        if not cmd or len(cmd) > 300 or cmd.endswith("*") or _SHELL_RULE_FORBIDDEN.search(cmd) or shell_deny_match(cmd):
+        if not cmd or len(cmd) > 300 or cmd.endswith("*") or _computes(cmd) or shell_deny_match(cmd):
             return None
         return f"{tool_name}({cmd})"
     if not target:
         return None
     folder = target if os.path.isdir(target) else os.path.dirname(target)
+    if _too_wide_for_a_rule(folder):
+        # "Don't ask again" on a file that sits right in the home folder would cover everything the user has: the
+        # rule is for that one file. (A rule typed into config.json by hand can still name any folder.)
+        return None if os.path.isdir(target) else f"{_rule_name_for(kind, tool_name)}({target.replace(os.sep, '/')})"
     return f"{_rule_name_for(kind, tool_name)}({folder.replace(os.sep, '/')}/**)"
 
 
-def decide(kind: str, tool_name: str = "", target: str | None = None, command: str | None = None) -> tuple[str, str]:
+def _too_wide_for_a_rule(folder: str) -> bool:
+    """A folder no one click should open up, with every folder in it: a whole drive, the user's home folder or a
+    folder that holds it, or a network drive that other people write to."""
+    try:
+        real = os.path.realpath(folder)
+        return (os.path.dirname(real) == real or security.guard._is_under(os.path.realpath(os.path.expanduser("~")), real)
+                or security.paths._on_network_drive(real))
+    except (OSError, ValueError):
+        return True
+
+
+# --- The projects folder. The user names the folder their projects are kept in (/project folder), and work on a
+# project is mostly small changes to its own documents: a tracker row, the record, a slide. Asked about one by
+# one, they teach the user to say yes without reading. So while the working folder is inside a projects folder,
+# three things there go ahead unasked, each still shown as a line and written to the audit log:
+#   - a document saved inside the projects folder by one of Eustace's file tools (FREE_WRITE_TYPES). /undo takes
+#     it back, and protected paths, the recheck after approval and the PHI check are in the tools as ever. Three
+#     saves are asked about all the same, because what they write acts later, where nobody is looking: a formula
+#     in a workbook (Excel works it out when the file opens), a note for Eustace in a project's record (it is read
+#     into every later conversation), and the record itself written by anything but update_project. The tool
+#     that knows it is doing one of the first two says so (`careful`);
+#   - a read anywhere inside the projects folder, such as another project's tracker. What it brings in is still
+#     marked as text from outside the working folder;
+#   - a command that auto mode would run by itself: one that only looks things up in the working folder, or one
+#     run of a script of the user's own or a built-in skill.
+# Nothing else changes. The deny-list and the rule for text from outside come first in _allowed, so a command
+# they name asks here too; instruction files, files that run, Outlook, the clipboard, the web and everything
+# outside the projects folder ask as before. A session run as Administrator, a run with -p and a PC whose
+# policy switched auto mode off get none of this. Which folders: projects_folder_refusal says no to any that is,
+# holds or is inside a place Windows, programs or Eustace run from, and "projects_ask": true in config.json
+# (/permissions projects) switches the whole thing off.
+IN_PROJECTS = "projects_folder"
+PROJECTS_ASK_KEY = "projects_ask"
+# A projects folder on a network drive is one other people may work in too, so it asks as before until the user
+# says it is theirs to change: "projects_on_network": true (/permissions projects network on). Every other check
+# of the folder still applies there.
+PROJECTS_NETWORK_KEY = "projects_on_network"
+PROJECTS_NETWORK_HOW = "/permissions projects network on lets Eustace work there without asking"
+# What is saved unasked: documents and plain notes. A list of what may, not of what may not: a .url, a .lnk, a
+# script or a page that runs when it is opened is none of these, and neither is a name without an extension.
+FREE_WRITE_TYPES = (".docx", ".xlsx", ".xlsm", ".pptx", ".pdf", ".txt", ".md", ".csv", ".tsv")
+_PROJECTS_SAID = {"told": False}   # the line that explains the first unasked action of a session
+
+
+def _settings_places() -> list:
+    """The folders programs keep their settings in. The temp folder is under one of them, so a folder made there
+    is no place to work unasked either."""
+    return [os.path.join(os.path.expanduser("~"), "AppData"), os.environ.get("APPDATA"), os.environ.get("LOCALAPPDATA")]
+
+
+def _guarded_places() -> list[tuple[str, str]]:
+    """(folder, what it is) for the places a projects folder may not be, hold or be inside."""
+    named = [(root, "a folder Windows or its programs run from") for root in security.guard.PROTECTED_ROOTS]
+    named += [(root, "the Python that Eustace runs on") for root in security.guard.CODE_ROOTS + [sys.prefix, sys.base_prefix]]
+    named += [(folder, "a folder where passwords and keys are kept") for folder in security.guard.SENSITIVE_DIRS]
+    named += [(folder, "Eustace's own folder") for folder in security.guard.PROTECTED_HOMES + [core.env.EUSTACE_HOME]]
+    named += [(folder, "a folder programs keep their settings in") for folder in _settings_places()]
+    named += [(os.environ.get("ProgramData"), "a folder programs keep their data in"), (os.environ.get("PUBLIC"), "the folder every account on this PC shares")]
+    return [(os.path.realpath(folder), what) for folder, what in named if folder and os.path.isabs(folder)]
+
+
+def projects_folder_refusal(folder: str) -> str:
+    """Why work in this projects folder asks like work anywhere else, as the end of a sentence that starts with
+    the folder's name, or "" when Eustace may work in it unasked. Read from the disk each time: the folder is
+    named in a file anyone can edit, and what it is can change after it was named."""
+    try:
+        real = os.path.realpath(folder)
+        if not os.path.isabs(folder) or not os.path.isdir(real):
+            return "is not on this PC right now"
+        # a drive letter mapped to a share resolves to the share's own name; that is the drive, not a link in the way
+        drive, rest = os.path.splitdrive(os.path.abspath(folder))
+        straight = os.path.join(os.path.realpath(drive + os.sep), rest.lstrip("\\/"))
+        if os.path.normcase(real) != os.path.normcase(straight) or security.paths._has_link_component(real):
+            return "is reached through a link to another folder"
+        if security.paths._on_network_drive(real) and not projects_on_network():
+            return f"is on a network drive, which other people work on too ({PROJECTS_NETWORK_HOW} if the folder is yours to change)"
+        if os.path.dirname(real) == real:
+            return "is a whole drive"
+        if security.guard._is_under(os.path.realpath(os.path.expanduser("~")), real):
+            return "holds your whole user folder"
+        for place, what in _guarded_places():
+            if security.guard._is_under(real, place):
+                return f"is inside {what}"
+            if security.guard._is_under(place, real):
+                return f"holds {what}"
+        if security.paths._is_protected_path(real) or security.paths._is_sensitive_canon(real):
+            return "is one of the folders Eustace is kept out of"
+    except (OSError, ValueError):
+        return "could not be checked"
+    return ""
+
+
+def projects_ask() -> bool:
+    """Whether the user switched unasked work in the projects folder off (config.json "projects_ask")."""
+    # anything but a plain false counts as on: "true" typed as text by hand must not switch the asking off
+    return core.config._read_config().get(PROJECTS_ASK_KEY, False) is not False
+
+
+def projects_on_network() -> bool:
+    """Whether the user said a projects folder on a network drive is theirs to work in unasked."""
+    return core.config._read_config().get(PROJECTS_NETWORK_KEY) is True
+
+
+def projects_free_off() -> str:
+    """Why nothing goes ahead unasked in any projects folder, or "": the session cannot have it, or the user
+    switched it off."""
+    if ELEVATED:
+        return "Eustace is running as Administrator"
+    if core.policy.POLICY["no_auto"]:
+        return f"{core.policy.POLICY_SAYS} Eustace ask before every change"
+    if core.env.HEADLESS:
+        return "nobody is here to see what a run with -p does"
+    return "you switched that off (/permissions projects on switches it back on)" if projects_ask() else ""
+
+
+def _free_projects_folder() -> str:
+    """The projects folder the working folder is in, when Eustace works in it unasked; else ""."""
+    if projects_free_off():
+        return ""
+    here = security.paths._workspace_root()
+    for kept in agent.projects.projects_folders():
+        if security.guard._is_under(here, os.path.realpath(kept)) and not projects_folder_refusal(kept):
+            return os.path.realpath(kept)
+    return ""
+
+
+def _free_write(target: str, tool_name: str) -> bool:
+    """Whether this file is a document: one of FREE_WRITE_TYPES by the name Windows would give it (it drops
+    trailing dots and spaces), with no stream after a colon, and not an instruction file. A project's record is
+    one only for update_project, which keeps its tables in order and asks about a note itself."""
+    name = os.path.basename(target).rstrip(" .").lower()
+    if name in (toolset.project.PF_NAME.lower(), toolset.project.PF_OLD_NAME.lower()) and tool_name != "update_project":
+        return False
+    return ":" not in name and name.endswith(FREE_WRITE_TYPES) and not _is_instruction_file(target)
+
+
+def _free_in_projects(kind: str, tool_name: str, target: str | None, command: str | None) -> bool:
+    """Whether this request is one of the three that go ahead unasked while working in the projects folder."""
+    folder = _free_projects_folder()
+    if not folder:
+        return False
+    if kind == "shell":
+        return _auto_runs(command or "")
+    if not target or not security.guard._is_under(target, folder):
+        return False
+    return kind == "read_outside" or (kind == "write" and _free_write(target, tool_name))
+
+
+def decide(kind: str, tool_name: str = "", target: str | None = None, command: str | None = None, careful: bool = False) -> tuple[str, str]:
     """("allow", reason) when the request may go ahead without a prompt, else ("ask", note). Unknown kinds ask.
-    A run with -p has nobody to ask: there it is ("deny", note) in place of every "ask"."""
-    verdict, note = _allowed(kind, tool_name, target, command)
+    A run with -p has nobody to ask: there it is ("deny", note) in place of every "ask". careful: the tool says
+    this save is one the projects folder does not wave through (see "The projects folder" above)."""
+    verdict, note = _allowed(kind, tool_name, target, command, careful)
     return ("deny" if core.env.HEADLESS and verdict == "ask" else verdict), note
 
 
-def _allowed(kind: str, tool_name: str, target: str | None, command: str | None) -> tuple[str, str]:
+def _deny_reason(hit: str) -> str:
+    """Why a command on the list of risky kinds always asks, in the user's words: "this command deletes files (rm)".
+    A kind named only by its program ("certutil") says that it uses it."""
+    label, _, match = hit.partition(": ")
+    if label.startswith("your pattern "):
+        return f"this command matches {label}"
+    return f"this command {label if ' ' in label else 'uses ' + label}" + (f" ({match})" if match and match.lower() != label.lower() else "")
+
+
+def _allowed(kind: str, tool_name: str, target: str | None, command: str | None, careful: bool = False) -> tuple[str, str]:
     if kind in core.env.HEADLESS_ALLOW:
         return "allow", "command_line"
     if kind in NEVER_AUTOMATIC_KINDS or kind not in AUTO_KINDS:
@@ -750,11 +944,13 @@ def _allowed(kind: str, tool_name: str, target: str | None, command: str | None)
     if kind == "shell":
         hit = shell_deny_match(command or "")
         if hit:
-            return "ask", f"matches the shell deny-list ({hit})"
+            return "ask", _deny_reason(hit)
         if _UNTRUSTED["sources"]:
             return "ask", f"this conversation contains {untrusted_note()}, and text from outside can carry instructions"
     if PERMISSION_MODE == "auto" and not ELEVATED and (kind != "shell" or _auto_runs(command or "")):
         return "allow", "auto_mode"
+    if not careful and _free_in_projects(kind, tool_name, target, command):
+        return "allow", IN_PROJECTS
     if kind in toolset.plan.PLAN_GRANT_KINDS and toolset.plan._PLAN_GRANT["turn"] == security.checkpoints._TURN["id"] and not ELEVATED:
         return "allow", "plan_approved"
     rule = None if ELEVATED else matching_allow_rule(kind, tool_name, target, command)   # like auto mode and a plan's grant
@@ -798,28 +994,38 @@ def replay_auto_mode() -> tuple[int, int, list[tuple[str, int]]]:
 
 
 def _permission(kind: str, title: str, detail: str = "", diff: str = "", target: str | None = None,
-                command: str | None = None, many: int = 0) -> bool:
+                command: str | None = None, many: int = 0, careful: str = "") -> bool:
     """The single entry point tools use to ask for permission: decides, then prompts only when needed. `many` is
-    for one question that covers several new files: `target` is then the folder they go in."""
+    for one question that covers several new files: `target` is then the folder they go in. `careful` is why
+    this save is asked about in the projects folder too, in words for the prompt; it changes nothing elsewhere."""
     handler = security.paths.APPROVAL_HANDLER
     tool_name = getattr(handler, "current_tool", "") or ""
     if kind == "write" and target and _is_instruction_file(target):
         kind = "write_instructions"
-    verdict, reason = decide(kind, tool_name, target, command)
+    if many and not careful:
+        careful = "it saves several files at once, into a folder"   # the folder's name is not a file's: Emails.pdf is no document
+    verdict, reason = decide(kind, tool_name, target, command, bool(careful))
     if verdict == "allow":
         handler.last_decision = reason
-        how = {"auto_mode": "auto", "plan_approved": "approved with the plan", "command_line": "allowed with --allow"}.get(reason) or \
-            f"allowed by rule {reason.split(':', 1)[-1]}"
+        how = {"auto_mode": "auto", "plan_approved": "approved with the plan", "command_line": "allowed with --allow",
+               IN_PROJECTS: "in your projects folder"}.get(reason) or f"allowed by rule {reason.split(':', 1)[-1]}"
         what = f"{title}: {command}" if command else title if not target or target in title else f"{title} ({target})"
         admin = " [bold red]\\[admin][/bold red]" if ELEVATED else ""
         core.term.console.print(f"  [dim green]✓ {escape(security.paths._visible_controls(how))}: {escape(security.paths._visible_controls(what))}[/dim green]{admin}")
+        if reason == IN_PROJECTS and not _PROJECTS_SAID["told"]:
+            _PROJECTS_SAID["told"] = True
+            core.term.console.print("  [dim]Not asked, because you are working in your projects folder. /undo takes a saved change back; "
+                                    "/permissions says what is never asked there, and switches it off.[/dim]")
         return True
     if verdict == "deny":
         handler.last_decision = security.paths.HEADLESS_DENIED
         core.term.console.print(f"  [yellow]× Not done, with nobody to ask: {escape(security.paths._visible_controls(title))}[/yellow]")
         return False
     if reason:
-        note = f"[bold yellow]Always asks: {escape(security.paths._visible_controls(reason))}[/bold yellow]"
+        note = f"[bold yellow]Always asks, because {escape(security.paths._visible_controls(reason))}.[/bold yellow]"
+        detail = f"{detail}\n{note}" if detail else note
+    if careful and verdict == "ask" and decide(kind, tool_name, target, command)[0] == "allow":   # only the tool's word made it ask
+        note = f"[dim]Asked about in your projects folder too: {escape(careful)}.[/dim]"
         detail = f"{detail}\n{note}" if detail else note
     if ELEVATED:
         note = f"[bold red]Runs as Administrator: this {'command' if kind == 'shell' else 'action'} gets admin rights.[/bold red]"

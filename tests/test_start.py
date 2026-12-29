@@ -793,7 +793,7 @@ class FirstStartTests(unittest.TestCase):
             self.assertEqual(len(s.calls), 1)
 
     def test_a_python_already_checked_is_not_checked_again_and_another_python_is(self):
-        with self._start(record={"python": PYTHON, "kind": "none"}) as s:
+        with self._start(record={"python": PYTHON, "kind": "none", "version": core.base.VERSION}) as s:
             install.startcmd._check_start_command()
             self.assertEqual(s.calls, [])
         with self._start(record={"python": PYTHON + ".old", "kind": "cmd"}) as s:
@@ -817,26 +817,47 @@ class FirstStartTests(unittest.TestCase):
                 self.assertNotIn("does not run", shown)  # when it ends well, the detours are not the user's concern
                 self.assertEqual(len(s.waits), 1)
 
-    def test_a_start_from_the_shortcut_or_the_installer_does_not_wait_for_enter_when_it_ended_well(self):
-        notes = ["[ok] Made eustace.cmd", "[ok] From now on: type eustace"]
-        with self._start(result={"works": True, "changed": True, "kind": "cmd", "notes": notes}) as s, \
-                mock.patch.object(sys, "argv", ["cli", "--window"]):
-            install.startcmd._check_start_command()
-            self.assertIn("From now on", s.out.getvalue())
-            self.assertEqual(s.waits, [])
-        # what could not be set up is still held on the screen until it is read
-        with self._start(result={"works": False, "changed": False, "kind": "none", "notes": ["[!!] no way worked"]}) as s, \
-                mock.patch.object(sys, "argv", ["cli", "--window"]):
-            install.startcmd._check_start_command()
-            self.assertEqual(len(s.waits), 1)
+    def test_a_start_from_the_icon_or_the_installer_checks_in_the_background_and_says_and_waits_for_nothing(self):
+        for result in ({"works": True, "changed": True, "kind": "cmd", "notes": ["[ok] Made eustace.cmd", "[ok] From now on: type eustace"]},
+                       {"works": False, "changed": False, "kind": "none", "notes": ["[!!] no way worked"]}):
+            with self._start(result=result) as s, mock.patch.object(sys, "argv", ["cli", "--window"]):
+                install.startcmd._check_start_command()
+                install.startcmd._BACKGROUND_CHECK["thread"].join(10)
+                self.assertEqual(s.calls, [None])   # checked, with nobody asked
+                self.assertEqual((s.waits, s.out.getvalue()), ([], ""))
 
-    def test_a_failure_shows_everything_that_was_found(self):
+    def test_a_background_check_that_breaks_is_logged_and_not_repeated_every_time(self):
+        with self._start(error=RuntimeError("boom")) as s, mock.patch.object(sys, "argv", ["cli", "--window"]), \
+                self.assertLogs("eustace", "WARNING"):
+            install.startcmd._check_start_command()
+            install.startcmd._BACKGROUND_CHECK["thread"].join(10)
+            self.assertEqual((s.waits, s.out.getvalue()), ([], ""))
+            with open(os.path.join(s.home, "start.json"), encoding="utf-8") as f:
+                self.assertEqual(json.load(f)["kind"], "none")
+
+    def test_a_typed_start_that_could_not_set_the_word_up_says_so_plainly_and_names_the_icon(self):
         notes = ["[..] eustace.exe does not run on this PC.", "[!!] This line always does: & python -m eustace"]
         with self._start(result={"works": False, "changed": False, "kind": "none", "notes": notes}) as s:
             install.startcmd._check_start_command()
-            self.assertIn("does not run", s.out.getvalue())
-            self.assertIn("always does", s.out.getvalue())
+            shown = s.out.getvalue()
+            self.assertIn('The typed word "eustace" could not be set up on this PC. Eustace itself is installed and works.', shown)
+            self.assertIn("Start it from the Eustace icon on your Desktop or in the Start menu.", shown)
+            self.assertIn("start.log", shown)
+            self.assertNotIn("does not run", shown)   # what each PowerShell said is in the log, not on the first screen
+            self.assertNotIn("[!!]", shown)           # Eustace is about to start: this is not a failed install
             self.assertEqual(len(s.waits), 1)
+
+    def test_a_word_that_could_not_be_set_up_is_tried_again_after_an_update_and_not_before(self):
+        with self._start(record={"python": PYTHON, "kind": "none", "version": core.base.VERSION}) as s:
+            install.startcmd._check_start_command()
+            self.assertEqual(s.calls, [])
+        with self._start(record={"python": PYTHON, "kind": "none", "version": "1.0.0"}) as s:
+            install.startcmd._check_start_command()
+            self.assertEqual(len(s.calls), 1)
+        with self._start(record={"python": PYTHON, "kind": "cmd", "version": "1.0.0"}) as s, \
+                mock.patch.object(install.startcmd, "_start_went_bad", lambda record: False):
+            install.startcmd._check_start_command()
+            self.assertEqual(s.calls, [])   # a way that works is not checked again because the version changed
 
     def test_a_check_that_breaks_never_stops_the_start_and_is_not_repeated_every_time(self):
         with self._start(error=RuntimeError("boom")) as s, self.assertLogs("eustace", "WARNING"):
@@ -1014,7 +1035,8 @@ class UserInstallTests(unittest.TestCase):
 
     def _helper_calls(self, extra):
         calls = []
-        argv = ["-c", "0", "eustace==9.9.9", "1.0.0", "hash"] + extra
+        # the release already installed, asked for again: the one kind of release that takes both pip steps
+        argv = ["-c", "0", "eustace==1.0.0", "1.0.0", "hash"] + extra
         cwd = os.getcwd()
         with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
             os.chdir(tmp)
@@ -1022,7 +1044,7 @@ class UserInstallTests(unittest.TestCase):
                 stack.enter_context(mock.patch.object(sys, "argv", argv))
                 stack.enter_context(mock.patch.object(subprocess, "call", lambda a: calls.append(a) or 0))
                 stack.enter_context(mock.patch("time.sleep", lambda s: None))
-                stack.enter_context(mock.patch("builtins.input", lambda *a: ""))
+                stack.enter_context(mock.patch("builtins.input", mock.Mock(side_effect=EOFError)))   # the window is closed
                 stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
                 with self.assertRaises(SystemExit):
                     exec(compile(install.update._UPDATE_HELPER, "<update helper>", "exec"), {"__name__": "__main__"})
@@ -1138,7 +1160,7 @@ class UninstallRemovesStartTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as home, contextlib.ExitStack() as stack:
             for name, value in (("_UPDATE_HOME", home), ("_remove_star_font", lambda: 0),
                                 ("_installed_font_files", lambda: []), ("_on_windows", lambda: True),
-                                ("_remove_start_command", removal), ("_uninstall_command", lambda: (["py", "-m", "x"], "hint"))):
+                                ("_is_installed", lambda: True), ("_remove_start_command", removal), ("_uninstall_command", lambda: (["py", "-m", "x"], "hint"))):
                 stack.enter_context(mock.patch.object(owner(name), name, value))
             popen = stack.enter_context(mock.patch.object(subprocess, "Popen"))
             out = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
@@ -1194,6 +1216,7 @@ class UninstallRemovesStartTests(unittest.TestCase):
     def test_answering_no_removes_nothing(self):
         called = []
         with mock.patch.object(install.startcmd, "_remove_start_command", lambda later=None: called.append(1) or []), \
+                mock.patch.object(install.startcmd, "_is_installed", lambda: True), \
                 mock.patch("builtins.input", lambda *a: "n"), contextlib.redirect_stdout(io.StringIO()):
             install.uninstall._uninstall(["--uninstall"])
         self.assertEqual(called, [])

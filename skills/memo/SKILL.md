@@ -21,5 +21,6 @@ parameters:
 3. Write in the Air Force style: bottom line first, short paragraphs, active voice, plain words, numbered paragraphs for a memo. For bullet papers, one idea per bullet and results over activities.
 4. Propose the plan with `propose_plan` before saving the document, then save it where the user wants it (default: next to their source notes).
 5. After saving, say where the file is and list anything the user still has to fill in, such as the signature block, office symbol, or date.
+6. To change a document that already exists, use `edit_docx`, which keeps its formatting. Don't rewrite it with `write_docx`.
 
 Don't invent names, ranks, office symbols, or dates. Leave a clearly marked blank, such as [OFFICE SYMBOL], when you don't have one.
