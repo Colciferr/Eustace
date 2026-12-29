@@ -28,12 +28,15 @@ if os.name != "nt":   # .cmd files are written in the console's code page, an en
 # program must be one application control lets through wherever Python runs; see the top of this file.
 STARTED = {
     ("eustace/install/doctor.py", "sys.executable"),          # a second Eustace, to see that all of it loads
+    ("eustace/install/doctor.py", "pip"),                     # python -m pip, to fetch a library that is missing
     ("eustace/install/handover.py", "clip"),                  # System32\clip.exe, by full path
     ("eustace/install/startcmd.py", "argv + "),               # eustace.cmd through cmd.exe (see RunsThisVersionTests)
     ("eustace/install/startcmd.py", "shell"),                 # PowerShell, by full path
     ("eustace/install/startcmd.py", "base"),                  # the Python pipx runs under
     ("eustace/install/uninstall.py", "command"),              # in the uninstall window: python -m pipx, or python -m pip
     ("eustace/install/uninstall.py", "command[0]"),           # the uninstall window itself: that same Python
+    ("eustace/install/uninstall.py", "clean"),                # after that window: System32 cmd.exe and ping.exe, by full path,
+                                                              # to delete the Python the install block fetched
     ("eustace/install/uninstall.py", "msiexec"),              # Windows Installer, by full path, for an install it made
     ("eustace/install/update.py", "cmd"),                     # the update window of such an install: cmd.exe, by full path
     ("eustace/install/update.py", "step"),                    # in the update window: python -m pip

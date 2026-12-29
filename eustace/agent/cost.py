@@ -145,7 +145,7 @@ class _ChatRequest:
     def _wait(self, seconds: float, saying: str) -> None:
         """Waits with `saying` on the status line. ESC or Ctrl+C ends the wait and the request."""
         ui.status._clear_status_line()
-        ui.status._show_status_line(f"{saying} (press ESC or Ctrl+C to stop)")
+        ui.status._show_status_line(f"{saying[:1].upper() + saying[1:]} (press ESC or Ctrl+C to stop)")
         until = time.monotonic() + seconds
         while time.monotonic() < until:
             ui.esc.check_user_abort()

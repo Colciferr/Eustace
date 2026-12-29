@@ -81,13 +81,26 @@ class WhatCallsForAGroupTests(unittest.TestCase):
             ("chart the quote by line item", ["charts"]),
             ("How much did we spend per month?", ["charts"]),
             ("show the trend as a graph in the Excel file", ["documents", "charts"]),
+            ("are we over budget?", ["charts"]),
+            ("burn rate for the last six months", ["charts"]),
+            ("rank the vendors by price", ["charts"]),
+            ("is the backlog growing or shrinking?", ["charts"]),
+            ("show the distribution of invoice sizes", ["charts"]),
+            ("how many actions per owner", ["charts"]),
+            ("is the vendor getting slower?", ["charts"]),
+            ("put the three bids side by side", ["charts"]),
+            ("how are we doing on hours used against hours allotted?", ["charts"]),
+            ("show me the schedule", ["outlook", "charts"]),
+            ("put forecast.xlsx next to actuals.csv", ["documents"]),          # a file's name is not a question about its numbers
         ):
             self.assertEqual(self.groups(said), expected, said)
 
     def test_words_that_only_look_alike_call_for_nothing(self):
         for said in ("what is in this folder?", "reword this paragraph", "my password is expired", "in other words, yes",
                      "what are the rules in this regulation?", "list the categories in notes.txt", "thanks", "",
-                     "is api.genai.mil up?", "detailed projections please", "run the script and reply with the output"):
+                     "is api.genai.mil up?", "detailed projections please", "run the script and reply with the output",
+                     "draw up a punch list from these notes", "the faster we sign the better", "what is the falling object rule?",
+                     "what's the average.txt file about?", "burn-in test results are in the folder", "which step comes after the design review?"):
             self.assertEqual(self.groups(said), [], said)
 
     def test_rules_need_outlook_in_the_same_message(self):

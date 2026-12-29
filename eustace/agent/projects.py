@@ -121,11 +121,12 @@ def find_projects() -> tuple[list[dict], list[str]]:
     return found, unread
 
 
-def _cell(text) -> str:
-    """A piece of the record's own text, as one line of bounded length with nothing hidden in it."""
+def _cell(text, most: int = 0) -> str:
+    """A piece of the record's own text, as one line of bounded length (STATUS_CELL, or `most`) with nothing hidden in it."""
+    most = most or STATUS_CELL
     shown = "".join(f"\\u{ord(ch):04x}" if unicodedata.category(ch) == "Cf" else ch for ch in str(text))   # no hidden or reordering characters
     flat = " ".join(security.paths._visible_controls(shown).split())
-    return flat if len(flat) <= STATUS_CELL else flat[:STATUS_CELL - 4].rstrip() + " ..."
+    return flat if len(flat) <= most else flat[:most - 4].rstrip() + " ..."
 
 
 def _facts(folder: str) -> dict | str:
