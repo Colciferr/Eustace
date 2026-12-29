@@ -106,7 +106,7 @@ if "--help" in _ARGS or "-h" in _ARGS:
         "              leads to eustace.exe, which some PCs refuse to run), set up a way that does. No admin\n"
         "              rights. The first start of an install runs this check once by itself.\n"
         "  --shortcut      Put a shortcut to Eustace on your desktop and in the Start menu, so a double click\n"
-        "              starts it in your Documents folder. The first start of an install does this once by itself.\n"
+        "              starts it in the Eustace folder in your Documents. The first start of an install does this once by itself.\n"
         "  --remove-shortcut   Take that shortcut away again. Eustace then never makes it by itself.\n"
         "  --window        What the shortcut starts Eustace with: the window is Eustace's own, so when Eustace\n"
         "              stops with an error it waits for Enter before the window closes.\n"
@@ -119,7 +119,7 @@ if "--help" in _ARGS or "-h" in _ARGS:
         "  --support       Write one file to send to whoever supports Eustace: version, settings and the ends of\n"
         "              the logs, with the API key, your name and what you typed left out. Nothing is sent.\n"
         "  --uninstall     Remove Eustace, its font and its shortcut, in a new window, after asking (--yes skips\n"
-        "              the question).\n"
+        "              the question). Uninstall in Windows' list of installed apps does the same.\n"
         "              Your .eustace folder (API key, config, saved sessions, audit log) is kept.\n"
     )
     raise SystemExit(0)

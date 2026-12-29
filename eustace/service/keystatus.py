@@ -78,13 +78,15 @@ def note_api_error(e: Exception) -> None:
         _set_api_status(*found)
 
 
-def check_api_key() -> tuple[str, str]:
+def check_api_key(client=None) -> tuple[str, str]:
     """Asks the service whether the key works, without starting a conversation: the model list first (free),
     then, unless that answered cleanly, a one-token request to the chat endpoint, which is the one that counts
-    (a gateway can answer 403 or 404 for an address it does not serve, whatever the key)."""
-    if core.key.client is None:
+    (a gateway can answer 403 or 404 for an address it does not serve, whatever the key). `client` is one made
+    for a key that is not in use yet (core.key.replace_api_key); left out, the key in use is checked."""
+    client = client or core.key.client
+    if client is None:
         return "unknown", "not connected yet"
-    quick = core.key.client.with_options(timeout=API_CHECK_TIMEOUT_SECONDS, max_retries=0)
+    quick = client.with_options(timeout=API_CHECK_TIMEOUT_SECONDS, max_retries=0)
     try:
         _list_models(quick)
         return "ok", ""
@@ -105,6 +107,8 @@ def start_api_key_check() -> threading.Thread:
     def work():
         try:
             _set_api_status(*check_api_key())
+            if API_STATUS["state"] == "ok":
+                _live_models()   # kept in LISTED for the Model box in Settings, which must not wait for the service
         except Exception as e:  # never let the check take Eustace down
             _set_api_status("unknown", f"the check failed ({type(e).__name__})")
 
@@ -151,6 +155,9 @@ def weights_label(model_id: str) -> str:
     return "{:g}x in, {:g}x out".format(*pair) if pair else ""
 
 
+LISTED: dict = {"models": []}   # the chat models the service last listed (_live_models), for screens that cannot wait for it
+
+
 def _live_models() -> list[tuple[str, str]]:
     """Chat model IDs the service itself lists right now, so /model shows new ones without a code change.
     Empty when the service has no model list, the key is locked, or it does not answer within a few seconds."""
@@ -169,6 +176,7 @@ def _live_models() -> list[tuple[str, str]]:
             found.append(mid)
         # GenAI.mil lists most models twice, with and without tools. Eustace needs the tool-enabled one.
         found = [mid for mid in found if f"{mid}-withtools" not in found]
+        LISTED["models"] = sorted(set(found))
         return [(mid, f"Listed by {core.backend.BACKEND_NAME}") for mid in sorted(set(found))]
     except Exception:
         return []

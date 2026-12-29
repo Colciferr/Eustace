@@ -649,7 +649,7 @@ class FeedTests(unittest.TestCase):
             os.remove(path)
             feed.poll()
             time.sleep(0.05)
-            self.assertEqual(feed.state["changed"], {"cells": {"Tracker": {(4, 4)}}})   # gone: what was shown stays
+            self.assertEqual(feed.state["changed"], {"cells": {"Tracker": {(4, 4)}}})   # gone for a moment, as during a save: what was shown stays
             p.reset()
             feed.poll()
             self.assertIsNone(feed.state)
@@ -685,13 +685,13 @@ class FeedTests(unittest.TestCase):
             self.assertIsNone(p._WATCH["path"])          # reading alone does not bring the pane up
             other = deck(os.path.join(ws, "d.pptx"))
             p.watch(other)
-            result = toolset.office.update_excel("t.xlsx", cell_updates={"D4": "Complete"})
+            result = toolset.office.update_excel("t.xlsx", sheet_name="Tracker", cell_updates={"D4": "Complete"})
             self.assertIn("Success", result)
             self.assertEqual(p._WATCH["path"], path)
             kept = p._BEFORE[os.path.normcase(path)]
             self.assertTrue(kept.startswith(os.path.join(home, "checkpoints")))
             self.assertEqual(fed(p.Feed())["changed"], {"cells": {"Tracker": {(4, 4)}}})
-            toolset.office.update_excel("t.xlsx", cell_updates={"D5": "Complete"})    # the same request: still against its start
+            toolset.office.update_excel("t.xlsx", sheet_name="Tracker", cell_updates={"D5": "Complete"})    # the same request: still against its start
             self.assertEqual(p._BEFORE[os.path.normcase(path)], kept)
             self.assertEqual(fed(p.Feed())["changed"], {"cells": {"Tracker": {(4, 4), (5, 4)}}})
             toolset.office.update_excel("made.xlsx", cell_updates={"A1": "x"})
@@ -929,6 +929,92 @@ class InTheViewTests(unittest.TestCase):
         with sandbox() as (ws, _):
             self.book = workbook(os.path.join(ws, "t.xlsx"))
             self.sit(script)
+
+
+
+class TrueMarksTests(unittest.TestCase):
+    """The marks show what a change changed, and nothing else."""
+
+    def _book(self, change=lambda sheet: None, cached=True):
+        import openpyxl
+        wb = openpyxl.Workbook()
+        sheet = wb.active
+        sheet.title = "Actions"
+        sheet.append(["ID", "Task", "Budget", "Spent", "Left"])
+        for n in range(1, 9):
+            sheet.append([f"A-{n:02}", f"Task {n}", 1000 * n, 100 * n, f"=C{n + 1}-D{n + 1}"])
+        sheet.append(["Total", None, "=SUM(C2:C9)", "=SUM(D2:D9)", "=SUM(E2:E9)"])
+        change(sheet)
+        buf = io.BytesIO()
+        wb.save(buf)
+        data = buf.getvalue()
+        if cached:      # as Excel saves it: every formula with its result
+            import re as _re
+            out = io.BytesIO()
+            with zipfile.ZipFile(io.BytesIO(data)) as src, zipfile.ZipFile(out, "w") as dst:
+                for item in src.infolist():
+                    blob = src.read(item.filename)
+                    if item.filename == "xl/worksheets/sheet1.xml":
+                        blob = _re.sub(rb"<f>([^<]*)</f><v\s*/>|<f>([^<]*)</f><v></v>", lambda m: b"<f>" + (m.group(1) or m.group(2)) + b"</f><v>7</v>", blob)
+                    dst.writestr(item, blob)
+            data = out.getvalue()
+        return p.shot_of(data, "sheet")
+
+    def test_a_save_that_drops_formula_results_marks_only_the_cell_that_changed(self):
+        before = self._book()
+        self.assertFalse(before.sheets[0].cells[(2, 5)].formula)       # Excel's file shows results
+        after = self._book(lambda sheet: sheet.__setitem__("B3", "Task two, renamed"), cached=False)
+        self.assertTrue(after.sheets[0].cells[(2, 5)].formula)         # ours shows the formulas
+        changed = p.changes(before, after)
+        self.assertEqual(changed, {"cells": {"Actions": {(3, 2)}}})
+        self.assertEqual(p.count_said(changed), "1 cell changed")
+
+    def test_a_row_put_in_marks_that_row_and_a_changed_formula_is_still_seen(self):
+        def insert(sheet):
+            sheet.insert_rows(5)
+            for c, value in enumerate(["A-NEW", "New task", 50, 5, "=C5-D5"], start=1):
+                sheet.cell(5, c, value)
+            for n in range(6, 11):
+                sheet.cell(n, 5, f"=C{n}-D{n}")
+            for c, letter in ((3, "C"), (4, "D"), (5, "E")):
+                sheet.cell(11, c, f"=SUM({letter}2:{letter}10)")
+        changed = p.changes(self._book(), self._book(insert, cached=False))
+        self.assertEqual(changed, {"cells": {"Actions": {(5, 1), (5, 2), (5, 3), (5, 4), (5, 5)}}})
+        grown = p.changes(self._book(), self._book(lambda sheet: sheet.__setitem__("C10", "=SUM(C2:C8)"), cached=False))
+        self.assertEqual(grown, {"cells": {"Actions": {(10, 3)}}})
+
+    def test_a_removed_row_slide_and_paragraph_are_counted(self):
+        changed = p.changes(self._book(), self._book(lambda sheet: sheet.delete_rows(4), cached=True))
+        self.assertEqual(changed.get("removed"), (1, "row"))
+        before, after = p.Shot("slides"), p.Shot("slides")
+        make = lambda title: p.Slide([p.Shape(2, "title", (0, 0, 1, 1), lines=[(0, title)])])
+        before.slides, after.slides = [make("One"), make("Two"), make("Three")], [make("One"), make("Three")]
+        self.assertEqual(p.count_said(p.changes(before, after)), "1 slide removed")
+        one, two = p.Shot("text"), p.Shot("text")
+        one.paragraphs, two.paragraphs = [("body", "a"), ("body", "b"), ("body", "c")], [("body", "a"), ("body", "c")]
+        self.assertEqual(p.count_said(p.changes(one, two)), "1 paragraph removed")
+
+    def test_a_changed_table_cell_on_a_slide_is_marked(self):
+        before, after = p.Shot("slides"), p.Shot("slides")
+        table = lambda cost: p.Slide([p.Shape(3, "table", (0, 0, 1, 1), rows=[["Unit", "Cost"], ["IT", cost]])])
+        before.slides, after.slides = [table("$60,000")], [table("$65,900")]
+        self.assertEqual(p.changes(before, after), {"slides": {0}, "shapes": {0: {3: {1}}}})
+
+    def test_a_file_that_is_gone_is_said_to_be_gone(self):
+        with sandbox(approval=RecordingApproval(default=True)) as (ws, _):
+            import openpyxl
+            path = os.path.join(ws, "t.xlsx")
+            wb = openpyxl.Workbook()
+            wb.active["A1"] = "x"
+            wb.save(path)
+            p.watch(path)
+            feed = p.Feed()
+            self.assertIsNotNone(fed(feed)["shot"])
+            os.remove(path)
+            with mock.patch.object(p, "GONE_SECONDS", 0.0):
+                state = fed(feed)
+            self.assertIsNone(state["shot"])
+            self.assertIn("no longer there", state["error"])
 
 
 if __name__ == "__main__":
