@@ -484,16 +484,12 @@ class RenameOldRecordsTests(Case):
         make_project(self.kept, "Charlie")
         keep_in(self.kept)
 
-    def test_the_list_offers_it_and_a_yes_renames_them_all(self):
+    def test_the_list_renames_them_all_as_it_finds_them_without_a_question(self):
         state = new_state()
-        with typed():
-            ui.startscreen._submit(state, "/project")
-        self.assertIn("2 records still called _project.md", output())
         before = [read(p) for p in self.old]
-        with typed("y"):
-            ui.startscreen._submit(state, "/project rename")
-        for path in self.old:
-            self.assertIn(path, output().replace("\n", ""))
+        with typed():      # nothing is asked: a question here would find no answer
+            ui.startscreen._submit(state, "/project")
+        self.assertIn("2 records called _project.md renamed to PROJECT.md. Nothing in them changed.", " ".join(output().split()))
         self.assertFalse(any(os.path.exists(p) for p in self.old))
         self.assertEqual([read(os.path.join(os.path.dirname(p), "PROJECT.md")) for p in self.old], before)
         self.assertEqual(len(events("records_renamed")[0]["renamed"]), 2)

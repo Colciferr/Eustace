@@ -240,6 +240,7 @@ def home_data() -> dict:
     """Today and the projects board (eustace/agent/board.py), read on this PC at no cost, and the emails the mail
     room (eustace/agent/filing.py) asks about. Meetings are left out: Outlook is asked on the session's thread only."""
     here = os.getcwd()
+    agent.projects.rename_old_records()      # a record still called _project.md gets today's name as Home finds it
     try:
         folders = [security.paths._visible_controls(security.checkpoints._friendly_folder(folder)) for folder in agent.projects.projects_folders()]
     except Exception:
@@ -248,8 +249,6 @@ def home_data() -> dict:
     mail = [{"n": n, "id": a["entry_id"] if re.fullmatch(r"[0-9A-Fa-f]{16,}", str(a["entry_id"])) else str(n), "received": str(a["received"])[:16], "subject": clean(agent.projects._cell(a["subject"], agent.filing.SUBJECT_SHOWN)), "why": clean(agent.projects._cell(str(a.get("why", "")), 60)), "projects": [{"number": p["number"], "name": clean(p["name"])} for p in a["projects"]]}
             for n, a in enumerate(agent.filing.asks(), start=1)]
     return {"today": agent.board.today(meetings=False), "board": agent.board.board(here=here), "ahead": agent.board.ahead(), "greeting": ui.startscreen._greeting(), "folders": folders, "wait_days": agent.board.STALE_WAIT_DAYS, "mail": mail,
-            # records still called _project.md: read as they are, and offered a rename once (a no to /project rename is remembered)
-            "old_names": 0 if core.config._read_config().get(ui.commands.OLD_NAMES_KEY) == "keep" else len(ui.commands._old_records("")),
             "mail_status": agent.filing.status(),
             "mail_filed": [{"n": n, "id": f["entry_id"] if re.fullmatch(r"[0-9A-Fa-f]{16,}", str(f["entry_id"])) else "", "at": f["at"], "subject": clean(agent.projects._cell(f["subject"], agent.filing.SUBJECT_SHOWN)), "project": clean(f["project"]["name"]) if f["project"] else "", "there": f["there"]}
                            for n, f in enumerate(agent.filing.filed()[:ui.commands.MAIL_FILED_SHOWN], start=1)]}
@@ -3712,10 +3711,7 @@ function drawHome(data) {
   const alsoRow = (name, text, cls) => { const n = numberOf(name), row = el(n ? "button" : "div", "row" + cls, text); if (n) row.dataset.project = n; return row; };   // a line about a project opens it
   for (const [name, n] of t.unfiled) also.push(alsoRow(name, n + (n === 1 ? " file" : " files") + " to file in " + name, ""));
   for (const [name, why] of t.problems) also.push(alsoRow(name, name + ": " + why, " late"));
-  if (data.old_names) {   // a record under its old name works as it is: this only offers to bring the name up to date
-    const row = el("div", "row filedrow"), go = el("button", "", "Rename"); go.dataset.command = "/project rename"; go.title = "Lists them and asks before it renames. Only the file's name changes.";
-    row.appendChild(el("div", "", data.old_names === 1 ? "1 project record has its old name, _project.md" : data.old_names + " project records have their old name, _project.md")); row.appendChild(go); also.push(row);
-  }
+
   if (b.no_project) also.push(el("div", "row", b.no_project + (b.no_project === 1 ? " conversation is" : " conversations are") + " not in a project"));
   const any = dueDay || DUE_TABS.some(([name]) => lists[name].length);   // with nothing in any list, "Start here" has already said so; a day past the week can still be listed
   const under = el("div"); if (any) under.appendChild(dueCard(lists, data.ahead));
