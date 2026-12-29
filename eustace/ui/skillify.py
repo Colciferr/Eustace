@@ -58,8 +58,8 @@ Rules:
 - If the record shows no work that could be repeated (questions and answers only), reply with the single word NONE."""
 
 _PRODUCING_TOOLS = frozenset((
-    "write_file", "edit_file", "write_docx", "fill_docx_template", "update_excel", "insert_tracker_row",
-    "update_tracker_row", "update_project", "write_pptx", "edit_pptx", "create_draft_email", "emails_to_pdf",
+    "write_file", "edit_file", "write_docx", "edit_docx", "fill_docx_template", "update_excel", "insert_tracker_row",
+    "update_tracker_row", "update_project", "write_pptx", "edit_pptx", "create_draft_email", "emails_to_pdf", "save_email",
     "print_email_to_pdf", "manage_outlook_rules", "manage_outlook_categories"))
 _FAILED = ("Error", "Security", "Operation aborted", "Not run")
 
