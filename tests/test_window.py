@@ -1134,6 +1134,27 @@ class QuestionTests(WindowCase):
         page.post("send", {"text": "/exit"})
         self.ended()
 
+    def test_what_is_sent_just_as_eustace_turns_to_wait_is_read_and_not_left_waiting(self):
+        got = []
+
+        def work(view):
+            ended = view._end_hush
+
+            def arrives(replay):   # between read_input's look at the queue and the question: the page still shows "busy"
+                view._end_hush = ended
+                view._from_page("send", {"text": "just in time"})
+                ended(replay)
+            view._end_hush = arrives
+            got.append(view.read_input())
+            got.append(view.read_input())
+
+        view, page = self.start(work)
+        page.until(lambda s: s["mode"] == "input" and not s["queued"])
+        self.assertEqual(got, ["just in time"])
+        self.assertTrue(view.started)
+        page.post("send", {"text": "/exit"})
+        self.ended()
+
     def test_stop_ends_the_step_under_way_once(self):
         got = []
 
