@@ -256,12 +256,12 @@ class PreviewFaithfulnessTests(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_update_excel_discloses_truncated_cells(self):
-        updates = {f"A{i}": i for i in range(1, 31)}
+        updates = {f"A{i}": i for i in range(1, 71)}
         out = toolset.office.update_excel(os.path.join(self.tmp, "book.xlsx"), cell_updates=updates)
         self.assertIn("Operation aborted", out)
         _, detail, _ = self.cap.calls[0]
-        self.assertIn("Cell updates (30):", detail)
-        self.assertIn("(+5 more cells)", detail)
+        self.assertIn("Cells to change (70)", detail)
+        self.assertIn("and 10 more: 10 in column A (rows 61 to 70)", detail)
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "book.xlsx")))
 
     def test_write_docx_previews_title(self):

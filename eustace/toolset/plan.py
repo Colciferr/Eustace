@@ -17,6 +17,7 @@ MAX_PLAN_TEXT = 300
 TASK_STATUSES = ("pending", "in_progress", "done")
 TASK_MARKS = {"pending": ("·", "dim"), "in_progress": ("❯", "bold cyan"), "done": ("✓", "green")}
 _TASKS: list[dict] = []           # the current checklist: [{"text", "status"}]
+_TASKS_SET = {"turn": 0}          # the request (security.checkpoints._TURN["id"]) that last set the checklist
 _PLAN_GRANT = {"turn": None}      # the turn in which the user approved a plan without per-file prompts
 PLAN_GRANT_KINDS = {"write", "read_outside"}  # never shell, Outlook, the clipboard, or instruction files
 
@@ -107,6 +108,13 @@ def task_progress() -> str:
 
 def set_tasks(tasks: list[dict]) -> None:
     _TASKS[:] = [dict(t) for t in tasks]
+    _TASKS_SET["turn"] = security.checkpoints._TURN["id"]
+
+
+def finished_earlier() -> bool:
+    """Whether the checklist is one an earlier request finished: every step done, and not touched by the request
+    under way. The window's side panel leaves such a list out, so "Progress: done" is never read as this request's."""
+    return bool(_TASKS) and all(t.get("status") == "done" for t in _TASKS) and _TASKS_SET["turn"] != security.checkpoints._TURN["id"]
 
 
 def tasks_from_messages(messages: list[dict]) -> list[dict]:
@@ -267,6 +275,9 @@ def update_tasks(tasks: list[dict]) -> str:
         now = next((t["text"] for t in clean if t["status"] == "in_progress"), "")
         if now:
             core.term.console.print(f"  [cyan]❯[/cyan] [dim]{escape(now)}[/dim]")   # the side panel holds the whole list
+    elif getattr(ui.view.SCREEN, "cards", False):
+        # the window with no room for its side panel: the list as ordinary lines of the conversation, not a frame
+        core.term.console.print(Text.assemble((f"Progress: {done} of {len(clean)} done\n", "bold"), _render_tasks(clean)))
     else:
         core.term.console.print(Panel(_render_tasks(clean), title=f"[cyan]Progress {done}/{len(clean)}[/cyan]", title_align="left",
                             border_style="dim cyan", box=ui.status._panel_box(), padding=(0, 1)))

@@ -77,8 +77,11 @@ class AutoShellTests(unittest.TestCase):
 
     def test_quotes_are_read_the_way_powershell_reads_them(self):
         read = security.permissions._plain_statements
-        self.assertEqual(read("Get-Content \"it's.txt\" 'a \"b\" c' x\"y z\"w"),
-                         [[[("Get-Content", False), ("it's.txt", True), ('a "b" c', True), ("xy zw", False)]]])
+        self.assertEqual(read("Get-Content \"it's.txt\" 'a \"b\" c' 'x','y z'"),
+                         [[[("Get-Content", False), ("it's.txt", True), ('a "b" c', True), ("x,y z", True)]]])
+        # 'x'C:\file is a pattern and a file to PowerShell: a word is read only when all of it is quoted, or none
+        for command in ("Get-Content x\"y z\"w", "Select-String 'x'notes.txt", "Get-Content .\\\"sub folder\"", "Select-String \"a\"'b' notes.txt"):
+            self.assertIsNone(read(command), command)
         with sandbox() as (ws, _), mode("auto"):
             for command in ('Get"-"Content notes.txt', "'Get-Content' notes.txt", 'Get-ChildItem -Rec"urse"', "Get-Content -'Path' notes.txt",
                             'Get-Content "notes.txt', "Get-Content 'a''b.txt'", 'Get-Date -Format "a""b"'):
@@ -93,6 +96,36 @@ class AutoShellTests(unittest.TestCase):
             except OSError:
                 self.skipTest("this account may not make links")
             self.assertEqual(verdict("Get-Content \"li'nk/secret.txt\""), "ask")
+
+    def test_a_word_powershell_reads_as_a_file_is_checked_as_one(self):
+        """Four spellings that had a file outside the working folder read with no question (3.19.5)."""
+        with sandbox() as (ws, _), mode("auto"):
+            with open(os.path.join(os.path.dirname(ws), "secret.txt"), "w") as f:
+                f.write("x")
+            for name in ("notes.txt", "a b.txt"):
+                with open(name, "w") as f:
+                    f.write("due")
+            for command in ("Select-String ../secret.txt -Pattern x",          # -Pattern named later: the bare word is the file
+                            "Select-String ../secret.txt -SimpleMatch -Pattern x",
+                            "Select-String 'x'../secret.txt",                  # a quote with more stuck to it: two arguments
+                            "Select-String x, -Context ../secret.txt",         # -Context joins the list, the path is the file
+                            "Select-String x ,-Context ../secret.txt", "Select-String x,-Context ../secret.txt",
+                            "Import-Csv -Header a, -Encoding ../secret.txt",
+                            "Get-ChildItem | Select-Object Name, -First ../secret.txt"):
+                self.assertEqual(verdict(command), "ask", command)
+            for command in ("Select-String notes.txt -Pattern due", 'Select-String -Pattern "due","overdue" -Path notes.txt',
+                            'Get-Content -Path "notes.txt","a b.txt"', "Get-ChildItem | Select-Object 'Name','Length'",
+                            "Get-ChildItem | Select-Object Name, Length, LastWriteTime", 'Get-ChildItem -Include "*.xlsx","*.docx" -Recurse'):
+                self.assertEqual(verdict(command), "allow", f"{command}: {security.permissions.shell_not_read_only(command)}")
+
+    def test_brackets_outside_quotes_are_something_that_runs(self):
+        computes = security.permissions._computes
+        for text in (" (Set-Content budget.xlsx '')", " {calc}", ' "$(calc)"', " a; b", " @(1)"):
+            self.assertTrue(computes(text), text)
+        for text in (' --title "Q3 (final) plan"', " 'it (x)' --out report.docx", ""):
+            self.assertFalse(computes(text), text)
+        self.assertFalse(security.permissions._shell_rule_matches("Get-ChildItem*", "Get-ChildItem (Set-Content budget.xlsx '')"))
+        self.assertTrue(security.permissions._shell_rule_matches("Get-ChildItem*", "Get-ChildItem sub"))
 
     def test_looking_things_up_in_the_working_folder_still_runs(self):
         with sandbox() as (ws, _), mode("auto"):

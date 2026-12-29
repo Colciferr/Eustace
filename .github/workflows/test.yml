@@ -258,6 +258,30 @@ jobs:
           if ($says -ne $env:EUSTACE_WANT) { Write-Host "fix.cmd from cmd.exe: $says"; exit 1 }
           $says = (powershell -NoLogo -NoProfile -Command "~\.eustace\fix --version") -join ""
           if ($says -ne $env:EUSTACE_WANT) { Write-Host "~\.eustace\fix from PowerShell: $says"; exit 1 }
+      - name: With a library gone, a start says so in plain words, and the fix file fetches it again
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          # what an update that stopped partway leaves: Eustace is there, something it needs is not
+          & $env:EUSTACE_PY -P -m pip uninstall -y --disable-pip-version-check rich
+          if ($LASTEXITCODE -ne 0) { Write-Host "pip could not remove rich; this step would test nothing."; exit 1 }
+          $start = (cmd /d /c "`"$env:EUSTACE_PY`" -P -m eustace -p hello 2>&1") -join "`n"
+          $start
+          foreach ($want in "Eustace cannot start: a part of it is missing", "No module named 'rich'", "Fix Eustace", "-P -m eustace --fix") {
+            if ($start -notmatch [regex]::Escape($want)) { Write-Host "Missing from what the start said: $want"; exit 1 }
+          }
+          if ($start -match "Traceback") { Write-Host "The start showed a traceback."; exit 1 }
+          $says = (cmd /d /c "`"$env:USERPROFILE\.eustace\fix.cmd`" --version") -join ""
+          if ($says -ne $env:EUSTACE_WANT) { Write-Host "fix.cmd does not answer with rich gone: $says"; exit 1 }
+          $out = (cmd /d /c "`"$env:USERPROFILE\.eustace\fix.cmd`" 2>&1") -join "`n"
+          $out
+          foreach ($want in "A part of Eustace was missing and has been put back", "No module named 'rich'", "All of Eustace v") {
+            if ($out -notmatch [regex]::Escape($want)) { Write-Host "Missing from what the fix file said: $want"; exit 1 }
+          }
+          & $env:EUSTACE_PY -P -c "import rich"
+          if ($LASTEXITCODE -ne 0) { Write-Host "rich is still gone after the check."; exit 1 }
+          $says = (& $env:EUSTACE_PY -P -m eustace --version) -join ""
+          if ($says -ne $env:EUSTACE_WANT) { Write-Host "Eustace does not answer after the check: $says"; exit 1 }
       - name: eustace --uninstall, typed, removes the program and every trace of the start command
         shell: powershell
         working-directory: ${{ runner.temp }}
@@ -562,13 +586,28 @@ jobs:
           "n" | eustace --uninstall
           & $python -P -c $importable
           if ($LASTEXITCODE -ne 0 -or -not (Test-Path $font)) { Write-Host "Answering no still uninstalled."; exit 1 }
-          eustace --uninstall --yes
-          if ($LASTEXITCODE -ne 0) { exit 1 }
+          # A start lists Eustace in Windows' installed apps (nobody answers its first question, so it ends there).
+          # Uninstall is then run the way Windows runs it from that list: the listed command, through cmd.exe.
+          $apps = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Eustace"
+          # (it ends with Python's own words on the error stream, which must not end this step)
+          $ErrorActionPreference = "Continue"
+          $null = '' | & $python -P -m eustace 2>&1
+          $ErrorActionPreference = "Stop"
+          $entry = Get-ItemProperty $apps -ErrorAction SilentlyContinue
+          "Listed: $($entry.DisplayName) $($entry.DisplayVersion): $($entry.UninstallString)"
+          if ($entry.DisplayName -ne "Eustace" -or "Eustace v$($entry.DisplayVersion)" -ne $env:EUSTACE_WANT) { Write-Host "Eustace is not listed among the installed apps."; exit 1 }
+          if ($entry.UninstallString -ine "`"$python`" -P -m eustace --uninstall --window") { Write-Host "Its Uninstall does not go through this Python."; exit 1 }
+          if (-not (Test-Path "$([Environment]::GetFolderPath('Desktop'))\Eustace.lnk")) { Write-Host "The start made no shortcut; its removal would not be tested."; exit 1 }
+          $run = Start-Process "$env:SystemRoot\System32\cmd.exe" -ArgumentList "/d /s /c `"$($entry.UninstallString) --yes`"" -NoNewWindow -Wait -PassThru
+          if ($run.ExitCode -ne 0) { exit 1 }
           $log = "$env:USERPROFILE\.eustace\uninstall.log"
           for ($i = 0; $i -lt 60 -and -not (Test-Path $log); $i++) { Start-Sleep -Seconds 5 }
           if (-not (Test-Path $log)) { Write-Host "The uninstall window never finished."; exit 1 }
           Get-Content $log
           if (-not (Select-String -Path $log -Pattern "exit=0" -Quiet)) { exit 1 }
+          if (Test-Path $apps) { Write-Host "Eustace is still listed among the installed apps."; exit 1 }
+          if (Test-Path "$([Environment]::GetFolderPath('Desktop'))\Eustace.lnk") { Write-Host "The shortcut is still on the desktop."; exit 1 }
+          if (Test-Path "$env:USERPROFILE\.eustace\shortcut-made") { Write-Host "The uninstall kept the record that a shortcut was made, so Eustace installed again would make none."; exit 1 }
           & $python -P -c "import importlib.util, sys; sys.exit(importlib.util.find_spec('cli') is not None or importlib.util.find_spec('eustace') is not None)"
           if ($LASTEXITCODE -ne 0) { Write-Host "Eustace is still importable."; exit 1 }
           if (Test-Path $font) { Write-Host "The font file is still there."; exit 1 }
@@ -650,6 +689,64 @@ jobs:
           if ($out -notmatch "is here\. Looking for a newer one") { Write-Host "The working install was not updated in place."; exit 1 }
           if ($out -match "Installing Eustace") { Write-Host "A working install was replaced instead of updated."; exit 1 }
           if ($out -match "\[!!\]") { exit 1 }
+          if (-not (Test-Path "$env:USERPROFILE\.eustace\mine.txt")) { Write-Host "A file in the settings folder is gone."; exit 1 }
+      - name: With a copy from plain pip beside it, the block removes that copy and leaves one Eustace
+        # the state of a PC whose owner installed an earlier Eustace with "pip install --user": that copy lives
+        # in Python's own packages, where pipx never looks, and "python -m eustace" would go on starting it
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          $ErrorActionPreference = "Continue"
+          $wheel = (Get-ChildItem "$env:RUNNER_TEMP\wheels\eustace-*.whl" | Select-Object -First 1).FullName
+          python -m pip install --quiet --user --no-deps --disable-pip-version-check $wheel
+          python -P -c "import importlib.metadata as m; print(m.version('eustace'))"
+          if ($LASTEXITCODE -ne 0) { Write-Host "The copy from plain pip did not install, so its removal would not be tested."; exit 1 }
+          $block = Get-Content "$env:GITHUB_WORKSPACE\install-block.ps1" -Raw
+          $out = ($block | powershell -NoLogo -NoProfile -Command - 2>&1 | ForEach-Object { "$_" }) -join "`n"
+          $out
+          if ($out -notmatch "Another copy of Eustace \(v[\d.]+\) is on this PC too") { Write-Host "The block did not see the copy from plain pip."; exit 1 }
+          if ($out -notmatch "That copy is removed") { Write-Host "The block did not remove it."; Get-Content "$env:USERPROFILE\.eustace\install.log" -Tail 40; exit 1 }
+          if ($out -notmatch [regex]::Escape("[ok] $env:EUSTACE_WANT is installed. Starting it...")) { exit 1 }
+          if ($out -notmatch "Next time, start it from the Eustace icon") { Write-Host "Nothing said how to start Eustace next time."; exit 1 }
+          python -P -c "import importlib.metadata as m; m.version('eustace')" 2>$null
+          if ($LASTEXITCODE -eq 0) { Write-Host "The copy from plain pip is still there."; exit 1 }
+          $run = "$env:PIPX_HOME\venvs\eustace\Scripts\python.exe"
+          $says = (& $run -P -m eustace --version) -join ""
+          if ($says -ne $env:EUSTACE_WANT) { Write-Host "The pipx copy no longer answers: $says"; exit 1 }
+          if (-not (Test-Path "$env:USERPROFILE\.eustace\mine.txt")) { Write-Host "A file in the settings folder is gone."; exit 1 }
+          $out = ($block | powershell -NoLogo -NoProfile -Command - 2>&1 | ForEach-Object { "$_" }) -join "`n"
+          if ($out -match "Another copy of Eustace") { Write-Host "A second run still speaks of another copy."; $out; exit 1 }
+      - name: Make Install-Eustace.cmd, the same block as one file to double-click
+        shell: powershell
+        run: |
+          python installer\install_file.py "$env:RUNNER_TEMP\install-file\Install-Eustace.cmd"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02   # v4
+        with:
+          name: install-file
+          path: ${{ runner.temp }}\install-file\Install-Eustace.cmd
+          if-no-files-found: error
+      - name: Double-clicked from a folder with a space and a quote mark in its name, it does what the pasted block does
+        # cmd.exe is given the file's path in quotes, as a double click gives it. Nobody is there to press a key,
+        # so the window's last wait reads an empty file and ends.
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          $ErrorActionPreference = "Continue"
+          $folder = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\O'Brien files (new)"
+          $file = "$folder\Install-Eustace.cmd"
+          Copy-Item "$env:RUNNER_TEMP\install-file\Install-Eustace.cmd" $file
+          Set-Content "$env:RUNNER_TEMP\no-keys.txt" "" -Encoding ASCII
+          $run = Start-Process "$env:SystemRoot\System32\cmd.exe" -ArgumentList "/d /s /c `"`"$file`"`"" -NoNewWindow -Wait -PassThru `
+            -RedirectStandardInput "$env:RUNNER_TEMP\no-keys.txt" -RedirectStandardOutput "$env:RUNNER_TEMP\clicked.txt" -RedirectStandardError "$env:RUNNER_TEMP\clicked-err.txt"
+          $out = (Get-Content "$env:RUNNER_TEMP\clicked.txt", "$env:RUNNER_TEMP\clicked-err.txt") -join "`n"
+          $out
+          if ($run.ExitCode -ne 0) { Write-Host "The file ended with $($run.ExitCode)."; exit 1 }
+          if ($out -notmatch "is here\. Looking for a newer one") { Write-Host "The working install was not updated in place."; exit 1 }
+          if ($out -notmatch [regex]::Escape("[ok] $env:EUSTACE_WANT is installed. Starting it...")) { Write-Host "The file did not report the install."; exit 1 }
+          if ($out -notmatch "needs the address of your AI service") { Write-Host "Eustace itself did not start."; exit 1 }
+          if ($out -notmatch "You can close this window\.") { Write-Host "The window did not wait at the end."; exit 1 }
+          if ($out -match "\[!!\]|is not recognized|cannot find|language mode") { exit 1 }
           if (-not (Test-Path "$env:USERPROFILE\.eustace\mine.txt")) { Write-Host "A file in the settings folder is gone."; exit 1 }
       - name: A package index that offers nothing is named and logged, and the window stays open
         shell: powershell
@@ -799,8 +896,48 @@ jobs:
           $env:EUSTACE_PYTHON_FEED = "http://127.0.0.1:9"
           $out = ($block | & $shell -NoLogo -NoProfile -Command - 2>&1 | ForEach-Object { "$_" }) -join "`n"
           $out
-          if ($out -match "No Python 3\.11 or newer|\[!!\]") { Write-Host "The unpacked Python was not found again."; exit 1 }
+          if ($out -match "No Python that Eustace can use|\[!!\]") { Write-Host "The unpacked Python was not found again."; exit 1 }
           if ($out -notmatch "is here\. Looking for a newer one") { exit 1 }
+      - name: Uninstall from Windows' list of installed apps asks about the Python that was fetched, and removes it unless the answer is no
+        # The last start above listed this install. Its Uninstall is run as Windows runs it, the two questions
+        # answered yes. Afterwards the program, the fetched Python, the shortcut and the list entry are gone,
+        # and the settings folder is as it was.
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        env:
+          EUSTACE_UPDATE_NO_PAUSE: "1"
+        run: |
+          $ErrorActionPreference = "Continue"
+          $env:LOCALAPPDATA = "$env:RUNNER_TEMP\local"
+          $fetched = "$env:RUNNER_TEMP\local\Programs\Python\Python314-eustace"
+          $venv = "$env:USERPROFILE\pipx\venvs\eustace"
+          $apps = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Eustace"
+          $entry = Get-ItemProperty $apps -ErrorAction SilentlyContinue
+          "Listed: $($entry.DisplayName) $($entry.DisplayVersion): $($entry.UninstallString)"
+          if ("Eustace v$($entry.DisplayVersion)" -ne $env:EUSTACE_WANT) { Write-Host "Eustace is not listed among the installed apps."; exit 1 }
+          if ($entry.UninstallString -ine "`"$venv\Scripts\python.exe`" -P -m eustace --uninstall --window") { Write-Host "Its Uninstall does not go through the install's own Python."; exit 1 }
+          if (-not (Test-Path "$fetched\python.exe") -or -not (Test-Path $venv)) { Write-Host "Nothing to uninstall; the step would prove nothing."; exit 1 }
+          $log = "$env:USERPROFILE\.eustace\uninstall.log"
+          Remove-Item $log -ErrorAction SilentlyContinue
+          Set-Content "$env:RUNNER_TEMP\two-yes.txt" "y`r`n`r`n" -Encoding ASCII   # yes, then Enter alone: the second question's answer is yes unless the person says no
+          $run = Start-Process "$env:SystemRoot\System32\cmd.exe" -ArgumentList "/d /s /c `"$($entry.UninstallString)`"" -NoNewWindow -Wait -PassThru `
+            -RedirectStandardInput "$env:RUNNER_TEMP\two-yes.txt" -RedirectStandardOutput "$env:RUNNER_TEMP\asked.txt" -RedirectStandardError "$env:RUNNER_TEMP\asked-err.txt"
+          $out = (Get-Content "$env:RUNNER_TEMP\asked.txt", "$env:RUNNER_TEMP\asked-err.txt") -join "`n"
+          $out
+          if ($run.ExitCode -ne 0) { Write-Host "The uninstall ended with $($run.ExitCode)."; exit 1 }
+          if ($out -notmatch "put its own copy of Python on this PC" -or $out -notmatch [regex]::Escape($fetched)) { Write-Host "The fetched Python was not asked about."; exit 1 }
+          for ($i = 0; $i -lt 60 -and -not (Test-Path $log); $i++) { Start-Sleep -Seconds 5 }
+          if (-not (Test-Path $log)) { Write-Host "The uninstall window never finished."; exit 1 }
+          Get-Content $log
+          if (-not (Select-String -Path $log -Pattern "exit=0" -Quiet)) { exit 1 }
+          for ($i = 0; $i -lt 30 -and (Test-Path $fetched); $i++) { Start-Sleep -Seconds 2 }
+          if (Test-Path $fetched) { Write-Host "The fetched Python is still there:"; Get-ChildItem $fetched | Select-Object -First 10; exit 1 }
+          if (Test-Path $venv) { Write-Host "Eustace's program folder is still there."; exit 1 }
+          if (Test-Path $apps) { Write-Host "Eustace is still listed among the installed apps."; exit 1 }
+          if (Test-Path "$([Environment]::GetFolderPath('Desktop'))\Eustace.lnk") { Write-Host "The shortcut is still on the desktop."; exit 1 }
+          if (Test-Path "$env:USERPROFILE\.eustace\shortcut-made") { Write-Host "The uninstall kept the record that a shortcut was made, so Eustace installed again would make none."; exit 1 }
+          if (Test-Path "$env:USERPROFILE\.eustace\bin\eustace.cmd") { Write-Host "The typed command is still there."; exit 1 }
+          if (-not (Test-Path "$env:USERPROFILE\.eustace\mine.txt")) { Write-Host "The settings folder was touched."; exit 1 }
 
   signed-code-only:
     # A PC whose application control loads only signed compiled files (2.13.0). Python's own are signed by the
@@ -910,7 +1047,7 @@ jobs:
             $one = Python-At "python" @()
             "PYTHON " + ($one.V -ge [version]"3.11") + " " + (Test-Path $one.P)
             "FOUND " + (Find-Python).V
-            "QUICK " + (Run "python" "-c `"import sys; print('said this'); sys.exit(3)`"" 60) + " " + ($last.said -join "|")
+            "QUICK " + (Run "python" "-c `"import sys, time; print('said this'); time.sleep(1); sys.exit(3)`"" 60) + " " + ($last.said -join "|")
             "STUCK " + (Run (Join-Path $env:SystemRoot "System32\ping.exe") "-n 120 127.0.0.1" 20)
             "PATH " + ((Saved-Path) -match "System32")
           }
@@ -921,7 +1058,10 @@ jobs:
           [Environment]::SetEnvironmentVariable("__PSLockdownPolicy", $null, "Machine")
           $out
           foreach ($want in "MODE ConstrainedLanguage", "PYTHON True True", "FOUND 3\.\d+", "QUICK 3 said this", "STUCK stopped", "PATH True") {
-            if ($out -notmatch $want) { Write-Host "Missing: $want"; exit 1 }
+            # the log holds what Run caught. Seen once: "QUICK not started said this", a program that had run and
+            # ended before Windows PowerShell's Start-Process looked it up again by its number. The program above
+            # now lives for a second, which is still far quicker than any step of an install.
+            if ($out -notmatch $want) { Write-Host "Missing: $want"; "---- install.log"; Get-Content "$env:USERPROFILE\.eustace\install.log"; exit 1 }
           }
           if ($out -match "language mode|core types") { Write-Host "Something was refused."; exit 1 }
       - name: The install block, pasted where there is no Python, unpacks one and installs Eustace
@@ -942,7 +1082,7 @@ jobs:
           $out
           "---- install.log"; Get-Content "$env:USERPROFILE\.eustace\install.log"
           if (-not (Select-String -Path "$env:USERPROFILE\.eustace\install.log" -Pattern "ConstrainedLanguage" -Quiet)) { Write-Host "The block ran in full language."; exit 1 }
-          if ($out -notmatch "Getting Python for your account") { Write-Host "A Python was found; the unpack was not tested."; exit 1 }
+          if ($out -notmatch "Getting one for your account") { Write-Host "A Python was found; the unpack was not tested."; exit 1 }
           if ($out -match "language mode|core types|Could not unpack") { Write-Host "Something was refused."; exit 1 }
           if ($out -notmatch [regex]::Escape("[ok] Python 3.14")) { Write-Host "The unpacked Python was not used."; exit 1 }
           if ($out -notmatch [regex]::Escape("[ok] $env:EUSTACE_WANT is installed. Starting it...")) { Write-Host "The block did not report the install."; exit 1 }
@@ -951,6 +1091,34 @@ jobs:
           # with no second download of pip for a filtered network to refuse
           $log = Get-Content "$env:USERPROFILE\.eustace\install.log" -Raw
           if ($log -notmatch "creating shared libraries" -or $log -match "upgrading shared libraries" -or $out -match "Trying again") { Write-Host "pipx downloaded pip again."; exit 1 }
+      - name: Install-Eustace.cmd, double-clicked there, runs the same block in the same mode
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          $ErrorActionPreference = "Continue"
+          python "$env:GITHUB_WORKSPACE\installer\install_file.py" "$env:RUNNER_TEMP\clicked\Install-Eustace.cmd"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          # the PC of the step above: the Python it unpacked, the Eustace it installed
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
+          $env:LOCALAPPDATA = "$env:RUNNER_TEMP\local-block"
+          $env:ProgramFiles = "$env:RUNNER_TEMP\nothing"
+          $env:PIPX_HOME = "$env:RUNNER_TEMP\pipx-block"
+          $env:PIPX_BIN_DIR = "$env:RUNNER_TEMP\pipx-block-bin"
+          Set-Content "$env:RUNNER_TEMP\no-keys.txt" "" -Encoding ASCII
+          [Environment]::SetEnvironmentVariable("__PSLockdownPolicy", "4", "Machine")   # for the PowerShell the file starts; this one keeps full language
+          $run = Start-Process "$env:SystemRoot\System32\cmd.exe" -ArgumentList "/d /s /c `"`"$env:RUNNER_TEMP\clicked\Install-Eustace.cmd`"`"" -NoNewWindow -Wait -PassThru `
+            -RedirectStandardInput "$env:RUNNER_TEMP\no-keys.txt" -RedirectStandardOutput "$env:RUNNER_TEMP\clicked.txt" -RedirectStandardError "$env:RUNNER_TEMP\clicked-err.txt"
+          [Environment]::SetEnvironmentVariable("__PSLockdownPolicy", $null, "Machine")
+          $out = (Get-Content "$env:RUNNER_TEMP\clicked.txt", "$env:RUNNER_TEMP\clicked-err.txt") -join "`n"
+          $out
+          "---- install.log"; Get-Content "$env:USERPROFILE\.eustace\install.log"
+          if ($run.ExitCode -ne 0) { Write-Host "The file ended with $($run.ExitCode)."; exit 1 }
+          if (-not (Select-String -Path "$env:USERPROFILE\.eustace\install.log" -Pattern "ConstrainedLanguage" -Quiet)) { Write-Host "The block ran in full language."; exit 1 }
+          if ($out -match "language mode|core types|is not recognized|\[!!\]") { Write-Host "Something was refused."; exit 1 }
+          if ($out -match "Getting one for your account") { Write-Host "The unpacked Python was not found again."; exit 1 }
+          if ($out -notmatch "is here\. Looking for a newer one") { Write-Host "The working install was not updated in place."; exit 1 }
+          if ($out -notmatch [regex]::Escape("[ok] $env:EUSTACE_WANT is installed. Starting it...")) { Write-Host "The file did not report the install."; exit 1 }
+          if ($out -notmatch "You can close this window\.") { Write-Host "The window did not wait at the end."; exit 1 }
 
   old-bundled-pip:
     # A Python whose own pip is older than pipx accepts, and a pipx home that does not exist yet. The first try,
