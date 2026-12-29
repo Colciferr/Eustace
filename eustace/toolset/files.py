@@ -204,24 +204,167 @@ def _chart_number_format(unit: str, values=()) -> str:
 
 _XL_CHART_ROWS = 18   # the rows a chart 8.5 cm tall covers at Excel's usual row height
 _XL_ROW_EMU = 190500  # the height of a row at Excel's usual row height, in the unit a chart's size is kept in
+_XL_COL_EMU = 609600  # the width of a column at Excel's usual column width, in the same unit
+_XL_CM_EMU = 360000
+_XL_BESIDE_EMU = 50 * _XL_CM_EMU   # a sheet whose columns are wider than this in all (about a wide screen and a half) gets its chart under its rows: beside them it would be out of sight
+XL_CHART_DATA = "Chart data"       # the sheet that holds the numbers of the charts Eustace adds to a workbook
+
+
+def _xl_sizes(ws):
+    """(the width of a column, the height of a row) of a sheet, each a function of its number, in a chart's unit."""
+    wide, default_wide = {}, ws.sheet_format.defaultColWidth
+    for dim in list(ws.column_dimensions.values()):   # one entry can stand for a run of columns
+        first = dim.min or _xl_column_number(dim.index)
+        for c in range(first, (dim.max or first) + 1):
+            wide[c] = 0 if dim.hidden else int((dim.width * 7 + 5) * 9525) if dim.width else None
+    usual_col = int((default_wide * 7 + 5) * 9525) if default_wide else _XL_COL_EMU
+    usual_row = int(ws.sheet_format.defaultRowHeight * 12700) if ws.sheet_format.defaultRowHeight else _XL_ROW_EMU
+
+    def row(r):
+        dim = ws.row_dimensions[r] if r in ws.row_dimensions else None   # asked for outright, a row that was never written would be made
+        return usual_row if dim is None else 0 if dim.hidden else int(dim.height * 12700) if dim.height else usual_row
+    return (lambda c: usual_col if wide.get(c) is None else wide[c]), row
+
+
+def _xl_column_number(letters: str) -> int:
+    return _need("openpyxl", "Excel support").utils.column_index_from_string(letters)
+
+
+def _xl_span(start: int, emu: int, size) -> int:
+    """How many rows (or columns) a length covers from the one it starts in."""
+    count = 0
+    while emu > 0 and count < 2000:
+        emu -= size(start + count)
+        count += 1
+    return max(count, 1)
+
+
+def _xl_drawing_boxes(ws) -> list[tuple[int, int, int, int]]:
+    """The cells each chart and picture of a sheet lies over: (first row, first column, last row, last column), each
+    as large as it really is."""
+    col_emu, row_emu = _xl_sizes(ws)
+    boxes = []
+    for drawing in [*ws._charts, *ws._images]:
+        anchor = drawing.anchor
+        if isinstance(anchor, str):   # added since the workbook was opened: a cell, and the drawing's own size
+            if not re.fullmatch(r"[A-Za-z]{1,3}[0-9]{1,7}", anchor) or not hasattr(drawing, "width"):
+                continue
+            row, col = int(re.sub(r"\D", "", anchor)), _xl_column_number(re.sub(r"\d", "", anchor).upper())
+            unit = _XL_CM_EMU if hasattr(drawing, "series") or hasattr(drawing, "_charts") else 9525   # a chart's size is in cm, a picture's in pixels
+            boxes.append((row, col, row + _xl_span(row, int(drawing.height * unit), row_emu) - 1, col + _xl_span(col, int(drawing.width * unit), col_emu) - 1))
+            continue
+        start, to, ext = getattr(anchor, "_from", None), getattr(anchor, "to", None), getattr(anchor, "ext", None)
+        if start is None or not isinstance(start.row, int):
+            pos = getattr(anchor, "pos", None)   # placed by its distance from the sheet's corner, not by a cell
+            if pos is not None and ext is not None:
+                boxes.append((1, 1, _xl_span(1, int(pos.y) + int(ext.height), row_emu), _xl_span(1, int(pos.x) + int(ext.width), col_emu)))
+            continue
+        row, col = start.row + 1, start.col + 1
+        if to is not None:
+            boxes.append((row, col, to.row + 1, to.col + 1))
+        elif ext is not None:
+            boxes.append((row, col, row + _xl_span(row, int(ext.height) + int(start.rowOff or 0), row_emu) - 1, col + _xl_span(col, int(ext.width) + int(start.colOff or 0), col_emu) - 1))
+        else:
+            boxes.append((row, col, row + _XL_CHART_ROWS, col + 10))
+    return boxes
+
+
+def _xl_used(ws) -> tuple[int, int]:
+    """(the last row, the last column) of a sheet that holds anything, a merged cell counted whole; (0, 0) for an empty sheet."""
+    rows = toolset.tracker._xl_rows(ws)
+    last_row, last_col = max(rows, default=0), max((max(cells) for cells in rows.values()), default=0)
+    for merged in ws.merged_cells.ranges:
+        if merged.min_col in rows.get(merged.min_row, {}):
+            last_row, last_col = max(last_row, merged.max_row), max(last_col, merged.max_col)
+    return last_row, last_col
+
+
+def _xl_chart_reads(wb, title: str) -> bool:
+    """True when a chart of the workbook draws from the sheet of that name."""
+    quoted = ("'" + title.replace("'", "''") + "'!").lower()
+    for sheet in wb.worksheets:
+        for drawing in sheet._charts:
+            for part in getattr(drawing, "_charts", None) or [drawing]:   # a combo is two charts in one
+                for one in getattr(part, "series", None) or []:
+                    for held in (one.val, one.cat, one.xVal, one.yVal, one.tx):
+                        for kind in ("numRef", "strRef", "multiLvlStrRef"):
+                            f = getattr(getattr(held, kind, None), "f", None)
+                            if isinstance(f, str) and f.lstrip("=").lower().startswith((quoted, title.lower() + "!")):
+                                return True
+    return False
+
+
+def _xl_chart_data_sheet(wb, create: bool = True):
+    """(the name of the sheet the charts' numbers go on, the sheet itself or None while it is yet to be made).
+    It is "Chart data", at the end of the workbook. A sheet of that name is taken for Eustace's own when it is empty, or
+    when its first row is one heading in column A and a chart of the workbook draws from it, which is how
+    _xl_add_chart leaves it. Anything else of that name is the user's and is left alone: the numbers then go on
+    "Chart data 2", or the first such name that is free or Eustace's."""
+    n = 1
+    while True:
+        name = XL_CHART_DATA if n == 1 else f"{XL_CHART_DATA} {n}"
+        held = next((title for title in wb.sheetnames if title.lower() == name.lower()), None)   # Excel reads sheet names without regard to case
+        if held is None:
+            return name, (wb.create_sheet(title=name) if create else None)
+        sheet = wb[held]
+        if hasattr(sheet, "iter_rows"):   # a sheet of cells, not a chart that fills a sheet
+            rows = toolset.tracker._xl_rows(sheet)
+            if not rows or (list(rows.get(1, {})) == [1] and _xl_chart_reads(wb, held)):
+                return held, sheet
+        n += 1
+
+
+def _xl_is_chart_data(wb, title: str) -> bool:
+    """Whether the sheet of this name is one Eustace keeps charts' numbers on (see _xl_chart_data_sheet). Such a sheet
+    is not one of the sheets a person means by "the workbook's sheet"."""
+    if not re.fullmatch(re.escape(XL_CHART_DATA) + r"( \d+)?", title.strip(), re.I):
+        return False
+    sheet = wb[title]
+    if not hasattr(sheet, "iter_rows"):
+        return False
+    rows = toolset.tracker._xl_rows(sheet)
+    return not rows or (list(rows.get(1, {})) == [1] and _xl_chart_reads(wb, title))
+
+
+def _xl_chart_place(ws, wide: int, tall: int) -> tuple[str, bool]:
+    """(the cell a new chart of that size is anchored at, True when that is under the sheet's rows). Beside the rows
+    near the top, where rows added later never reach it. Under them on a sheet too wide for that. At the top left of
+    an empty sheet. Always clear of the cells that hold anything and of the charts and pictures already there."""
+    last_row, last_col = _xl_used(ws)
+    boxes = _xl_drawing_boxes(ws)
+    col_emu, row_emu = _xl_sizes(ws)
+    below = sum(col_emu(c) for c in range(1, last_col + 1)) > _XL_BESIDE_EMU
+    row, col = (last_row + 2, 1) if below else (2, last_col + 2) if last_col else (1, 1)
+    while True:
+        end_row, end_col = row + _xl_span(row, tall, row_emu) - 1, col + _xl_span(col, wide, col_emu) - 1
+        over = [box for box in boxes if box[0] <= end_row and row <= box[2] and box[1] <= end_col and col <= box[3]]
+        if not over:
+            break
+        row = max(box[2] for box in over) + 2   # under the lowest drawing in the way, with a row between
+    return f"{_need('openpyxl', 'Excel support').utils.get_column_letter(col)}{row}", below
 
 
 def _xl_add_chart(openpyxl, ws, spec: dict) -> str:
-    """Writes the chart's numbers under whatever the sheet holds and puts one of Excel's own charts beside them.
-    Returns where, for the tool's answer."""
+    """Puts one of Excel's own charts on the sheet, clear of what the sheet holds, and writes the chart's numbers on
+    the workbook's "Chart data" sheet (_xl_chart_data_sheet), under a heading with the chart's title and under the
+    numbers of the charts before it. The sheet asked for gets no cells: on a tracker a table of numbers under the
+    rows would be in the way of every row added later, and of its filters and totals.
+    Returns where both went, for the tool's answer."""
     from openpyxl.chart import AreaChart, BarChart, DoughnutChart, LineChart, PieChart, Reference, ScatterChart, Series
     from openpyxl.chart.label import DataLabelList
     from openpyxl.chart.legend import LegendEntry
     from openpyxl.chart.series import DataPoint
     from openpyxl.chart.shapes import GraphicalProperties
     table = _chart_table(spec)
-    top = ws.max_row + 2 if any(c.value is not None for row in ws.iter_rows() for c in row) else 1
-    for earlier in ws._charts:   # clear of the charts already on the sheet, each as tall as it really is
-        start = getattr(getattr(earlier.anchor, "_from", None), "row", None)
-        if isinstance(start, int):
-            to, ext = getattr(earlier.anchor, "to", None), getattr(earlier.anchor, "ext", None)
-            rows_tall = to.row - start + 1 if to is not None else -(-int(ext.height) // _XL_ROW_EMU) + 1 if ext is not None else _XL_CHART_ROWS
-            top = max(top, start + 1 + rows_tall + 1)
+    target = ws
+    ws = _xl_chart_data_sheet(target.parent)[1]   # from here to the anchor, ws is the sheet of the numbers
+    held = _xl_used(ws)[0]
+    heading = held + 2 if held else 1   # a blank row between one chart's numbers and the next
+    # A chart can lie on this sheet too (when it is the sheet that was asked for): the numbers go under it, not behind it.
+    heading = max([heading] + [box[2] + 2 for box in _xl_drawing_boxes(ws) if box[1] <= len(table[0])])
+    toolset.tracker._xl_set(ws.cell(row=heading, column=1), spec["title"] or "Untitled chart")
+    ws.cell(row=heading, column=1).font = openpyxl.styles.Font(bold=True)
+    top = heading + 1
     kind, series = spec["type"], spec["series"]
     if kind == "area" and len(table) == 2:
         kind = "column"   # an area needs two points to have a width: one point is drawn as the one column it is
@@ -235,6 +378,8 @@ def _xl_add_chart(openpyxl, ws, spec: dict) -> str:
                 cell.value, cell.number_format = (f"=D{top + r}-B{top + r}+1", "0") if c == 2 else (datetime.date.fromisoformat(value), "d mmm yyyy")
                 continue
             toolset.tracker._xl_set(cell, value)   # a label is text, also when it starts with "="
+            if not r and c:
+                cell.alignment = openpyxl.styles.Alignment(horizontal="right")   # a column's name over its numbers, which stand at the right
             if r and (c % 2 if paired else c):     # the unit belongs to the y of a point, not to its x
                 cell.number_format = number_format
     last, columns = top + len(table) - 1, len(table[0])
@@ -334,9 +479,10 @@ def _xl_add_chart(openpyxl, ws, spec: dict) -> str:
     rows = len(table) - 1
     tall = min(max(8.5, 0.7 * rows * (len(series) if kind == "bar" else 1) ** 0.5 + 3), 24) if kind in ("bar", "stacked", "stacked100", "gantt") else 8.5
     drawing.width, drawing.height = 24 if kind == "gantt" else 16, tall
-    anchor = f"{openpyxl.utils.get_column_letter(columns + 2)}{top}"
-    ws.add_chart(drawing, anchor)
-    return f"data in A{top}:{openpyxl.utils.get_column_letter(columns)}{last}, chart at {anchor}"
+    anchor, below = _xl_chart_place(target, int(drawing.width * _XL_CM_EMU), int(drawing.height * _XL_CM_EMU))
+    target.add_chart(drawing, anchor)
+    return (f'numbers on the sheet "{ws.title}" at A{top}:{openpyxl.utils.get_column_letter(columns)}{last}, chart on "{target.title}" at {anchor}'
+            + (", under the sheet's rows" if below else ""))
 
 
 def _pptx_add_chart(slide, spec: dict, left: int, top: int, width: int, height: int, titled: bool) -> None:
