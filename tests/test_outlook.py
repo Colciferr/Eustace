@@ -201,7 +201,7 @@ class SaveEmailToolTests(unittest.TestCase):
     def _run(self, approval, saved=None, why="", folder=""):
         calls = []
 
-        def save(entry_id, where):
+        def save(entry_id, where, same=None):
             calls.append((entry_id, where))
             return (saved or "", why)
         item = type("Item", (), {"Subject": "Quote PRC-2026-0417 \x1b[2J"})()
@@ -245,7 +245,7 @@ class SaveEmailToolTests(unittest.TestCase):
         self.assertIn("save_email", agent.groups.TOOL_GROUPS["outlook"]["tools"])
         self.assertIn("save_email", agent.groups.load_tools.__doc__)
         self.assertEqual(security.permissions.UNTRUSTED_TOOLS["save_email"], "email subject lines")
-        self.assertIn("Save the email as a .msg file (the outlook tools have one for that)", toolset.plan.PLAN_GUIDANCE)
+        self.assertIn("save it as a .msg file (the outlook tools have one for that; in a project the file is kept as the project's record)", toolset.plan.PLAN_GUIDANCE)
 
 
 class ClipboardTests(unittest.TestCase):

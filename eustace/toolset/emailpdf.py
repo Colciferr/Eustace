@@ -1206,28 +1206,49 @@ def save_email_file(entry_id: str, folder: str, unattended: bool = False, made: 
 @toolset.registry.tool(
     "Saving Outlook email",
     entry_id="The exact EntryID string of the email from `list_inbox`.",
-    folder="The folder to save it in (default: the working folder).",
+    folder="The folder to save it in. Default: the email folder of the project the working folder is in, where the "
+           "project keeps its email as its record; the working folder when it is in no project.",
 )
 def save_email(entry_id: str, folder: str = "") -> str:
-    """Save one Outlook email into a folder as a .msg file, the file dragging it there would make. `read_file`
-    on that file then gives the email's sender, recipients, text and attachment names, which Outlook itself does
-    not give. Use it when the user asks to read, summarize or file an email found with `list_inbox`. Nothing in
-    Outlook is changed and nothing is sent."""
+    """Save one Outlook email as a .msg file, the file dragging it into a folder would make. This is the way to
+    read an email: `read_file` on that file gives its sender, recipients, text and attachment names, which Outlook
+    itself does not give. In a project the file goes to the project's email folder and stays there as the
+    project's record of the email; an email the project already holds is not saved twice. Use it whenever the
+    user asks to read, summarize, answer or file an email found with `list_inbox`. Nothing in Outlook is changed
+    and nothing is sent."""
     try:
         entry_id = str(entry_id or "").strip()
         if not re.fullmatch(r"[0-9A-Fa-f]{16,}", entry_id):
             return "Error: save_email needs the EntryID of an email, as `list_inbox` gives it."
+        from eustace import agent
         where, err = security.paths._guard_write(str(folder or "").strip() or ".")
         if err:
             return err
         if not os.path.isdir(where):
             return f"Error: '{folder}' is not a folder."
+        held, make = [], ""
+        if not str(folder or "").strip():      # in a project, the email is the project's record: it goes where the project keeps its email
+            home = agent.projects.project_of(where)
+            project = next((p for p in agent.projects.find_projects()[0] if home and agent.projects._same(p["folder"], home)), None)
+            if project:
+                held = agent.filing.known([project])[0]["mail"]
+                place, err = security.paths._guard_write(agent.filing.email_folder(project["folder"], [h[3] for h in held]))
+                if not err and (os.path.isdir(place) or not os.path.lexists(place)):
+                    where, make = place, "" if os.path.isdir(place) else place
         _, ns = toolset.outlook._get_outlook_ns()
         subj = str(toolset.outlook._safe_prop(ns.GetItemFromID(entry_id), "Subject", "(Email)"))
         shown = security.paths._visible_controls(subj)
         if not security.permissions._permission("outlook", f"Save Outlook email as a file: {shown}", f"[cyan]Into {escape(where)}[/cyan]\n[dim]A copy of the email as a .msg file. Nothing in Outlook is changed.[/dim]"):
             return "Operation aborted: User did NOT approve saving the Outlook email."
-        saved, why = save_email_file(entry_id, where)
+        if make:
+            os.makedirs(make, exist_ok=True)
+
+        def same(made):
+            try:
+                return agent.filing.already(_read_msg_people(made), held)
+            except Exception:
+                return ""      # an export that cannot be read back is saved as it is
+        saved, why = save_email_file(entry_id, where, same=same if held else None)
         if not saved:
             return (f"Error saving the email: {why.rstrip('.')}. The other way: the user drags the email from Outlook's message list into "
                     f"'{where}' in File Explorer, and it arrives as the same .msg file.")

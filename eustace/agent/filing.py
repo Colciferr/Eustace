@@ -322,7 +322,8 @@ FIRST_DAYS = 14              # how far back the first check reads
 SEEN_KEPT, SETTLED_KEPT, ASKS_KEPT, SAVED_KEPT = 1000, 600, 20, 1000
 FILED_KEPT = 200             # the emails last filed that the mail room can still name, and take back
 EMAIL_FOLDER = "Emails"      # where a project's email goes when the project has no place for it yet
-_EMAIL_FOLDER_RE = re.compile(r"(e-?)?mails?|correspondence", re.I)
+_EMAIL_FOLDER_RE = re.compile(r"(?<![a-z])(?:(?:e-?)?mails?|correspondence)(?![a-z])", re.I)      # a word of the name: "02_Email_Traffic_PDFs", not "Mailing list"
+_NOT_EMAIL_FOLDER_RE = re.compile(r"(?<![a-z])(?:drafts?|templates?)(?![a-z])", re.I)
 SAVE_TRIES = 3               # an email that cannot be saved this many checks running is asked about instead
 CHECK_LASTS = 10 * 60        # seconds after which another check's mark is taken to be left over from a run that ended badly
 
@@ -379,7 +380,7 @@ def _recorded() -> tuple[list[dict], list[dict], list[str]]:
 def email_folder(folder: str, held=()) -> str:
     """Where in the project `folder` an email is filed, so that it is not one more loose file to deal with: the
     subfolder that holds most of the emails the project already saved (`held`, their paths), else a subfolder
-    named for email, else EMAIL_FOLDER, which the caller makes. Never the project's root."""
+    with email in its name (the first by name), else EMAIL_FOLDER, which the caller makes. Never the project's root."""
     root, counts = os.path.normcase(os.path.abspath(folder)), {}
     for path in held:
         where = os.path.dirname(os.path.abspath(path))
@@ -388,7 +389,7 @@ def email_folder(folder: str, held=()) -> str:
     if counts:
         return max(sorted(counts), key=counts.get)
     try:
-        named = sorted(e.name for e in os.scandir(folder) if e.is_dir() and _EMAIL_FOLDER_RE.fullmatch(e.name.strip(" _-.0123456789")))
+        named = sorted(e.name for e in os.scandir(folder) if e.is_dir() and _EMAIL_FOLDER_RE.search(e.name) and not _NOT_EMAIL_FOLDER_RE.search(e.name))
     except OSError:
         named = []
     return os.path.join(folder, named[0] if named else EMAIL_FOLDER)

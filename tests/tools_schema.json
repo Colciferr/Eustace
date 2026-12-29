@@ -1059,7 +1059,7 @@
     "type": "function",
     "function": {
       "name": "save_email",
-      "description": "Save one Outlook email into a folder as a .msg file, the file dragging it there would make. `read_file` on that file then gives the email's sender, recipients, text and attachment names, which Outlook itself does not give. Use it when the user asks to read, summarize or file an email found with `list_inbox`. Nothing in Outlook is changed and nothing is sent.",
+      "description": "Save one Outlook email as a .msg file, the file dragging it into a folder would make. This is the way to read an email: `read_file` on that file gives its sender, recipients, text and attachment names, which Outlook itself does not give. In a project the file goes to the project's email folder and stays there as the project's record of the email; an email the project already holds is not saved twice. Use it whenever the user asks to read, summarize, answer or file an email found with `list_inbox`. Nothing in Outlook is changed and nothing is sent.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1069,7 +1069,7 @@
           },
           "folder": {
             "type": "string",
-            "description": "The folder to save it in (default: the working folder)."
+            "description": "The folder to save it in. Default: the email folder of the project the working folder is in, where the project keeps its email as its record; the working folder when it is in no project."
           }
         },
         "required": [

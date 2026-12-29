@@ -103,7 +103,8 @@ MAIL_USAGE = (
     "/mail wrong 1 2   the same, and the copy goes to project 2 of /projects instead\n"
     "/mail off         stop filing email by itself (/mail on starts it again)"
 )
-_MAIL = {"at": None}         # when the mail room last checked in this run (time.monotonic), None before the first
+_MAIL = {"at": None, "no_look": False}      # when the mail room last checked in this run (time.monotonic), None before the first; whether Outlook refused to hand emails over
+MAIL_LOOK_FAILS = 2          # the emails Outlook may refuse to hand over, with none handed over, before a check stops asking
 
 
 def _mail_wanted() -> bool:
@@ -185,13 +186,24 @@ def _check_mail(quiet: bool) -> None:
             mail += [m for m in new if all(m["entry_id"] != had["entry_id"] for had in mail)]
         usable = lambda m: bool(re.fullmatch(r"[0-9A-Fa-f]{16,}", str(m["entry_id"])))
         work, read = tempfile.mkdtemp(prefix="eustace-look-"), {}      # the emails read to decide, each kept until the check is done
+        refused = [0]      # the emails Outlook would not hand over in this check
 
         def look(m):
             """An unsure email, read on this PC: who sent it and what it says, or None when it cannot be read."""
-            made = os.path.join(work, f"{len(read)}.msg")
+            # A PC whose Outlook refuses the export refuses it every time. Eustace then goes by subject lines, as it
+            # did before it read anything: it does not ask Outlook again and again, least of all with nobody watching.
+            if not read and (refused[0] >= MAIL_LOOK_FAILS or (quiet and _MAIL["no_look"])):
+                return None
+            made = os.path.join(work, f"{len(read) + refused[0]}.msg")
             try:
-                if toolset.emailpdf.export_email(m["entry_id"], made):
+                why = toolset.emailpdf.export_email(m["entry_id"], made)
+                if why:
+                    refused[0] += 1
+                    if not read and refused[0] == MAIL_LOOK_FAILS:
+                        _MAIL["no_look"] = True
+                        security.paths.log_event("email_not_read", why=why[:200])
                     return None
+                _MAIL["no_look"] = False
                 email = toolset.emailpdf._read_msg_people(made)
                 if security.paths._check_phi_guardrail(made, email["subject"] + "\n" + email["text"]):
                     return None

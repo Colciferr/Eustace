@@ -416,7 +416,7 @@ class MailCommandTests(MailCase):
         agent.board._SEEN.update(loaded=False, entries={})
         self.inbox = self.mail(*[(f"2026-12-19 09:{n:02d}:00", f"Bldg 1220 notice {n}") for n in range(agent.filing.LOOKS + 2)])
         self.said("/mail")
-        self.assertEqual((len(self.looked), self.saved, len(agent.filing.room()["asks"])), (agent.filing.LOOKS, [], agent.filing.LOOKS + 2))      # unread, each is a question: none is filed on its building alone
+        self.assertEqual((len(self.looked), self.saved, len(agent.filing.room()["asks"])), (ui.commands.MAIL_LOOK_FAILS, [], agent.filing.LOOKS + 2))      # unread, each is a question: none is filed on its building alone; Outlook is not asked for every one
 
     def test_an_email_the_project_already_holds_is_not_saved_again(self):
         self.inbox = self.mail(("2026-12-19 09:00:00", "WO 88123 done"))
@@ -529,6 +529,88 @@ class MailCommandTests(MailCase):
             core_env.HEADLESS = saved
 
 
+class SaveEmailInAProjectTests(MailCommandTests):
+    """save_email with no folder named: in a project, the email goes to the project's email folder as its record."""
+    ID = "00" + "CD" * 10
+
+    def tool(self, folder="", yes=True):
+        item = type("Item", (), {"Subject": "Quote PRC-2026-0417 revised"})()
+        ns = type("NS", (), {"GetItemFromID": lambda self, entry_id: item})()
+        asked = []
+
+        def permission(kind, title, detail="", *a, **k):
+            asked.append(detail)
+            return yes
+        with mock.patch.object(toolset.outlook, "_get_outlook_ns", lambda: (None, ns)), mock.patch.object(security.permissions, "_permission", permission):
+            return toolset.emailpdf.save_email(self.ID, folder), asked
+
+    def test_in_a_project_it_goes_to_the_email_folder_which_is_made_only_after_a_yes(self):
+        os.chdir(self.cabling)
+        result, asked = self.tool(yes=False)
+        self.assertIn(os.path.join("Cabling Upgrade", "Emails"), asked[0].replace("\n", ""))
+        self.assertFalse(os.path.exists(os.path.join(self.cabling, "Emails")))      # a no leaves nothing behind
+        result, _ = self.tool()
+        self.assertTrue(os.path.samefile(self.where[0], os.path.join(self.cabling, "Emails")))
+        self.assertIn("Success: saved the email", result)
+
+    def test_from_a_subfolder_it_still_goes_where_the_project_keeps_its_email(self):
+        put(os.path.join(self.cabling, "03_Archive", "old.msg"), "")
+        os.makedirs(os.path.join(self.cabling, "Drawings"))
+        os.chdir(os.path.join(self.cabling, "Drawings"))
+        held = [{"from": set(), "topics": set(), "mail": [("old", "2026-12-01", "a@example.org", os.path.join(self.cabling, "03_Archive", "old.msg"))]}]
+        with mock.patch.object(agent.filing, "known", lambda projects: held):
+            self.tool()
+        self.assertTrue(os.path.samefile(self.where[0], os.path.join(self.cabling, "03_Archive")))
+
+    def test_a_folder_that_is_named_is_the_folder_used(self):
+        os.makedirs(os.path.join(self.cabling, "Drawings"))
+        os.chdir(self.cabling)
+        self.tool(folder="Drawings")
+        self.assertTrue(os.path.samefile(self.where[0], os.path.join(self.cabling, "Drawings")))
+
+    def test_outside_any_project_it_is_the_working_folder(self):
+        elsewhere = os.path.join(self.kept, "..", "loose")
+        os.makedirs(elsewhere)
+        os.chdir(elsewhere)
+        self.tool()
+        self.assertTrue(os.path.samefile(self.where[0], elsewhere))
+
+
+class RefusedLookTests(MailCommandTests):
+    """A PC whose Outlook will not hand an email over to be read (a managed one may refuse): Eustace goes by
+    subject lines, asks instead of filing what it is unsure of, and stops trying."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(ui.commands._MAIL.update, no_look=False)
+        ui.commands._MAIL["no_look"] = False
+        self.inbox = self.mail(*((f"2026-12-19 {8 + n:02d}:00:00", f"Bldg 1220 notice {n}") for n in range(6)), ("2026-12-19 15:00:00", "Quote PRC-2026-0417 revised"))
+
+    def test_after_two_refusals_a_check_stops_asking_outlook_and_nothing_unsure_is_filed(self):
+        lines = self.said("/mail")[1]
+        self.assertEqual(len(self.looked), ui.commands.MAIL_LOOK_FAILS)      # not once for each unsure email
+        self.assertEqual(self.saved, [("06", "Cabling Upgrade")])            # the sure one is filed by its subject, as before
+        self.assertFalse(any("could not" in row for row in lines))             # and nothing about it is an error
+
+    def test_its_own_later_checks_do_not_try_again_but_a_typed_one_does(self):
+        ui.view.SCREEN = None
+        self.said("/mail")
+        self.assertTrue(ui.commands._MAIL["no_look"])
+        self.inbox += [{**self.inbox[0], "entry_id": "0a" + "CD" * 10, "received": "2026-12-19 16:00:00", "subject": "Bldg 1220 notice late"}]
+        ui.commands._check_mail(quiet=True)
+        self.assertEqual(len(self.looked), 2)
+        self.inbox += [{**self.inbox[0], "entry_id": "0b" + "CD" * 10, "received": "2026-12-19 17:00:00", "subject": "Bldg 1220 notice later"}]
+        self.texts = {"Bldg 1220 notice later": ("notices@example.org", "All occupants: the lot is closed.")}
+        self.said("/mail")      # asked for: tried again, and this time Outlook hands it over
+        self.assertEqual((len(self.looked), ui.commands._MAIL["no_look"]), (3, False))
+
+    def test_one_email_that_cannot_be_read_does_not_stop_the_others(self):
+        self.texts = {f"Bldg 1220 notice {n}": ("notices@example.org", "All occupants: fire drill.") for n in (0, 2, 3, 4, 5)}
+        self.said("/mail")
+        self.assertEqual(len(self.looked), 6)
+        self.assertFalse(ui.commands._MAIL["no_look"])
+
+
 class EmailFolderTests(MailCommandTests):
     """Where in a project a filed email goes, the list of what was filed, and taking one back."""
 
@@ -549,12 +631,24 @@ class EmailFolderTests(MailCommandTests):
         self.assertEqual(agent.filing.email_folder(self.cabling, [os.path.join(self.wireless, "x", "d.msg")]), os.path.join(self.cabling, "Emails"))      # another project's email says nothing
 
     def test_a_folder_already_named_for_email_is_used(self):
-        for name, fits in (("02_Correspondence", True), ("E-mail", True), ("Emails", True), ("mail", True), ("Email drafts", False), ("Mailing list", False)):
+        for name, fits in (("02_Correspondence", True), ("E-mail", True), ("Emails", True), ("mail", True), ("02_Email_Traffic_PDFs", True), ("Project emails 2026", True),
+                           ("Email drafts", False), ("Mailing list", False), ("Email_Templates", False), ("Retail", False), ("03_Originals_and_Archive", False)):
             with self.subTest(name=name):
                 made = os.path.join(self.wireless, name)
                 os.makedirs(made)
                 self.assertEqual(agent.filing.email_folder(self.wireless) == made, fits)
                 os.rmdir(made)
+
+    def test_a_numbered_layout_keeps_its_email_folder_until_saved_emails_say_otherwise(self):
+        for name in ("01_Key_Docs_and_Designs", "02_Email_Traffic_PDFs", "03_Originals_and_Archive"):
+            os.makedirs(os.path.join(self.cabling, name))
+        put(os.path.join(self.cabling, "02_Email_Traffic_PDFs", "2026-12-01 Quote.pdf"), "")
+        self.assertEqual(agent.filing.email_folder(self.cabling), os.path.join(self.cabling, "02_Email_Traffic_PDFs"))      # no second Emails folder beside it
+        self.inbox = self.mail(("2026-12-19 09:00:00", "Quote PRC-2026-0417 revised"))
+        self.said("/mail")
+        self.assertEqual((self.where, os.path.exists(os.path.join(self.cabling, "Emails"))), ([os.path.join(self.cabling, "02_Email_Traffic_PDFs")], False))
+        held = [os.path.join(self.cabling, "03_Originals_and_Archive", "old.msg")]      # where the project's .msg files already are wins
+        self.assertEqual(agent.filing.email_folder(self.cabling, held), os.path.join(self.cabling, "03_Originals_and_Archive"))
 
     def test_an_emails_folder_that_cannot_be_made_leaves_the_email_in_the_project(self):
         put(os.path.join(self.cabling, "Emails"), "a file of that name")
