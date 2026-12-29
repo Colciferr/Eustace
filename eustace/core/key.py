@@ -262,6 +262,39 @@ def ensure_api_key() -> str:
 
 
 
+def replace_api_key(raw: str) -> tuple[bool, str]:
+    """Puts a new API key in the place of the one in use, for the Settings screen: (whether it was replaced, one
+    sentence for the user). The new key is tried on the service first, and only a key the service accepts is
+    saved (the same protected way as at the first start) and used from then on. The key is never printed, logged
+    or kept anywhere else."""
+    from eustace import service   # loaded after this module (eustace/__init__.py)
+    key = _clean_api_key(raw)
+    if not key or key != (raw or "").strip() or len(key) > 512:
+        return False, "That is not a key: a key is one run of letters, digits and signs with no spaces. Nothing was changed."
+    if client is None:
+        return False, "Eustace is not connected to the AI service yet. Nothing was changed."
+    try:
+        fresh = service.client.with_key(client, key)
+        state, _ = service.keystatus.check_api_key(fresh)
+    except Exception as e:
+        install.font._LOG.warning("a new API key could not be tried: %s", type(e).__name__)
+        state = "unknown"
+    if state == "locked":
+        return False, "The AI service did not accept that key. The key you had is still in use."
+    if state != "ok":
+        return False, "The AI service could not be reached to try the new key. The key you had is still in use."
+    try:
+        _merge_env_line(core.env.global_env_path, core.backend.API_KEY_ENV, _wrap_key(key))
+    except OSError as e:
+        install.font._LOG.warning("a new API key could not be saved: %s", e)
+        return False, "The new key works, but it could not be saved on this PC. The key you had is still in use."
+    globals()["client"] = fresh
+    service.limits.SERVICE["unlock_url"] = ""
+    service.keystatus._set_api_status("ok")
+    security.paths.log_event("api_key_set", kept=key_at_rest(), where="settings")
+    return True, "The new key works and is saved."
+
+
 # The client is created lazily in main() so that importing this module (tests, --help) needs no key.
 client = None
 

@@ -560,16 +560,16 @@ class ShellRiskLineTests(unittest.TestCase):
         with sandbox():
             for command, said in (
                 ("Get-ChildItem | Sort-Object Length", "Only looks things up"),
-                ("git status", "May change files or settings"),   # git runs what the folder's own .git/config names
+                ("git status", "can't tell what this does"),   # git runs what the folder's own .git/config names
                 ("Get-Content notes.txt | Select-String budget", "Only looks things up"),
                 ("Remove-Item old.txt", "Deletes files"),
                 ("Invoke-WebRequest https://example.com", "Sends data out of this PC"),
                 ("nslookup example.com", "Reaches out over the network"),
                 ("Copy-Item a.xlsx \\\\srv\\share\\", "another computer"),
-                ("Set-Content report.txt 'x'", "May change files or settings"),
-                ("Get-Content a.txt; Set-Content b.txt 'x'", "May change files or settings"),   # a second command
+                ("Set-Content report.txt 'x'", "can't tell what this does"),
+                ("Get-Content a.txt; Set-Content b.txt 'x'", "can't tell what this does"),   # a second command
                 ("Get-Content $(Remove-Item x)", "Deletes files"),
-                ("Get-ChildItem > list.txt", "May change files or settings"),
+                ("Get-ChildItem > list.txt", "can't tell what this does"),
                 ("python build.py", "Runs a script file"),
             ):
                 self.assertIn(said, security.permissions.shell_risk(command), command)
@@ -942,7 +942,7 @@ class StandingRulesTests(unittest.TestCase):
             self.assertIn("Runs without asking (4 saved rules)", line)
             self.assertIn("run_powershell(git status)", line)
             self.assertIn("and 1 more", line)
-            self.assertIn("/allow", line)
+            self.assertIn("/permissions", line)
             ui.startscreen._print_start_screen()
             self.assertIn("Runs without asking (4 saved rules)", output())
 
@@ -1111,6 +1111,15 @@ class ReleaseDisciplineTests(unittest.TestCase):
     def test_the_release_check_asks_for_the_newest_release_by_name(self):
         # a plain --update would answer "not out for 3 days yet" minutes after a release
         self.assertIn("eustace --update latest", self.read(".github", "workflows", "publish.yml"))
+
+    def test_the_release_page_opens_by_saying_which_file_to_take(self):
+        publish = self.read(".github", "workflows", "publish.yml")
+        self.assertIn("--notes-file notes.md --generate-notes", publish)
+        for words in ("## Which file to download", "**Install-Eustace.cmd** is the one to try first",
+                      "**Eustace-$VERSION.msi** is an ordinary Windows installer",
+                      "The system administrator has set policies to prevent this installation",
+                      "Windows protected your PC", "More info", "Run anyway", "It needs no admin rights"):
+            self.assertIn(words, publish)
 
 
 class AgentLoopStillWorksTests(unittest.TestCase):

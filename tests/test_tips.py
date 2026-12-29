@@ -235,7 +235,7 @@ class TipTests(unittest.TestCase):
             core.term.console.width = 200
             ui.tips.offer_tip(state, "anything in my inbox?")
             first = output()
-            self.assertIn("Tip: Eustace can also read an email you drag in from Outlook.", first)
+            self.assertIn("Tip: Eustace can also read an email saved from Outlook.", first)
             self.assertIn("/tips off stops them", first)              # said with the first tip ever, and only then
             self.assertEqual(saved_tips(), {"used": [], "told": ["read_email"]})
             ui.tips.offer_tip(state, "anything in my inbox?")
