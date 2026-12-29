@@ -1,7 +1,14 @@
 & {
   # Installs Eustace for your account and starts it. No admin rights needed. Safe to paste again.
   $ErrorActionPreference = "Continue"
-  $dir = Join-Path $HOME ".eustace"
+  # Install-Eustace.cmd (installer/install_file.py) carries these same lines for a double click and names itself
+  # here, so that "again" is said the way this run was started. The name is not passed on to what is started.
+  $again = "Paste the lines again"
+  $given = "these lines"
+  if ($env:EUSTACE_INSTALL_FILE) { $again = "Double-click the install file again"; $given = "this file"; Remove-Item Env:EUSTACE_INSTALL_FILE }
+  # The account's own folder, where Eustace keeps its settings folder. Not $HOME: on a PC with a home drive on
+  # the network Windows PowerShell's $HOME is that drive, and the log would be written where Eustace never looks.
+  $dir = Join-Path $env:USERPROFILE ".eustace"
   $log = Join-Path $dir "install.log"
   New-Item -ItemType Directory -Force $dir | Out-Null
   Set-Content $log ("Eustace install " + (Get-Date -Format s) + ", PowerShell " + $PSVersionTable.PSVersion + ", " + $ExecutionContext.SessionState.LanguageMode)
@@ -10,7 +17,9 @@
     Say "[!!] $text" "Red"
     try { Get-Content $log -Raw | Set-Clipboard; $copied = " It is on your clipboard now: paste it into a message." } catch { }
     Say "     What happened is written in $log.$copied" "Gray"
-    Say "     Send it to the person who gave you these lines." "Gray"
+    Say "     Send it to the person who gave you $given." "Gray"
+    # the clipboard held the pasted lines until now; pasting again would paste the report into PowerShell
+    if ($copied -and $given -eq "these lines") { Say "     To try again, copy the lines again first: your clipboard now holds the report." "Gray" }
   }
   function Python-At($exe, $pre) {
     if (-not (Get-Command $exe -ErrorAction SilentlyContinue)) { return }
@@ -26,7 +35,13 @@
     $found += @(Get-ChildItem "$env:LOCALAPPDATA\Programs\Python\Python3*\python.exe", "$env:LOCALAPPDATA\Python\pythoncore-3*\python.exe",
       "$env:ProgramFiles\Python3*\python.exe" -ErrorAction SilentlyContinue | ForEach-Object { Python-At $_.FullName @() })
     foreach ($p in $found) { Add-Content $log "Python $($p.V) at $($p.P)" }
-    $found | Where-Object { $_.V -ge [version]"3.11" } | Sort-Object V -Descending | Select-Object -First 1
+    $state.pythons = @($found)
+    # Not the Microsoft Store's Python: Windows gives it a registry of its own, so the PATH entry, the font and
+    # the Settings entry Eustace writes would land where nothing else looks. And the newest that Eustace's tests
+    # run on, not the newest there is: a Python newer than that may have no build of a library yet.
+    $mine = @($found | Where-Object { $_.V -ge [version]"3.11" -and $_.P -notmatch "\\WindowsApps\\" })
+    $state.newer = @($mine | Where-Object { $_.V -gt [version]"3.15" } | Sort-Object V | Select-Object -First 1)
+    $mine | Where-Object { $_.V -le [version]"3.15" } | Sort-Object V -Descending | Select-Object -First 1
   }
   function Fetch($url, $file) {
     $ProgressPreference = "SilentlyContinue"
@@ -43,7 +58,7 @@
     $mine = (Get-ItemProperty "HKCU:\Environment" -ErrorAction SilentlyContinue).Path
     if ("$machine$mine") { "$machine;$mine" } else { $env:PATH }
   }
-  $state = @{ blocked = $false }
+  $state = @{ blocked = $false; pythons = @(); newer = @() }
   function Unpack-Python {
     # Python without an installer: python.org publishes each release as a plain archive on nuget.org. Locked-down
     # PCs often refuse the python.org installer ("Bad Image ... 0xc0e90002") yet let the signed python.exe run.
@@ -67,8 +82,9 @@
       # only what the Python Software Foundation signed is kept; whether this PC lets it run is tested next
       $signed = Get-AuthenticodeSignature "$work\x\tools\python.exe" -ErrorAction Stop
       Add-Content $log "Python $release from $feed, signature $($signed.Status), $($signed.SignerCertificate.Subject)"
-      if ("$($signed.Status)" -in "NotSigned", "HashMismatch" -or "$($signed.SignerCertificate.Subject)" -notmatch "O=Python Software Foundation") {
-        Say "[..] The download is not signed by the Python Software Foundation; not using it." "Gray"; return
+      # Valid is Windows' own word for: signed, unaltered, and by a signer this PC trusts. Anything else is refused.
+      if ("$($signed.Status)" -ne "Valid" -or "$($signed.SignerCertificate.Subject)" -notmatch "O=Python Software Foundation") {
+        Say "[..] Windows does not confirm the download as signed by the Python Software Foundation; not using it." "Gray"; return
       }
       Move-Item "$work\x\tools" $target -ErrorAction Stop
       if (Python-At "$target\python.exe" @()) { return $true }
@@ -125,11 +141,11 @@
     switch (Cause) {
       "certificate" { "This network checks secure connections with its own certificate, and Python here does not trust it." }
       "stopped" { "It had not finished in the time allowed and was stopped. The network here may be holding downloads back. " +
-        "Paste the lines again: finished downloads are kept, so each try gets further." }
+        "${again}: finished downloads are kept, so each try gets further." }
       "network" { "The download from the Python package index (pypi.org) did not get through in three tries. " +
-        "Paste the lines again in a few minutes: finished downloads are kept, so each try gets further." }
+        "$again in a few minutes: finished downloads are kept, so each try gets further." }
       "nothing" { "The Python package index was reached but offered nothing that fits. The network here may be filtering it." }
-      "locked" { "Windows would not let a file be replaced. Close every Eustace window and paste the lines again." }
+      "locked" { "Windows would not let a file be replaced. Close every Eustace window. $again." }
       default { "The step failed for a reason this check does not know." }
     }
   }
@@ -174,8 +190,13 @@
   $python = Find-Python
   $stuck = $false
   if (-not $python) {
-    Say "[..] No Python 3.11 or newer on this PC. Getting Python for your account (a 17 MB download)..." "Yellow"
+    Say "[..] No Python that Eustace can use on this PC. Getting one for your account (a 17 MB download)..." "Yellow"
     if (Unpack-Python) { $python = Find-Python }
+  }
+  if (-not $python -and $state.newer) {
+    # better a Python newer than the tests know than no Eustace: if a library has no build for it, pip says so
+    $python = $state.newer[0]
+    Say "[..] Using Python $($python.V), which is newer than Eustace has been tested with." "Yellow"
   }
   if (-not $python -and -not $state.blocked -and (Get-Command winget -ErrorAction SilentlyContinue)) {
     # The installer is the second try. winget is given 10 minutes: an installer that waits for an administrator
@@ -195,7 +216,7 @@
     $why = "Eustace needs Python 3.11 or newer, and this PC has none."
     if ($stuck) { $why = "Installing Python stopped after 10 minutes, most likely waiting for an administrator prompt that never appeared." }
     if ($state.blocked) { $why = "This PC's security rules do not let a Python run from your own folders." }
-    Give-Up "$why Open the Software Center (Start menu), install Python 3.11 or newer from it, then paste these lines again."
+    Give-Up "$why Open the Software Center (Start menu), install Python 3.11 or newer from it. $again."
     return
   }
   $py = $python.P
@@ -236,7 +257,23 @@
   if ($version -notmatch "^Eustace v") {
     Give-Up "Eustace was installed but does not start: $version"; return
   }
+  # One Eustace on the PC. A copy installed earlier with plain pip lives in that Python's own packages, not in the
+  # folder pipx keeps, so it was not seen above and is still there: "py -m eustace" would start it, and the two
+  # copies would take the typed word "eustace" from each other at each start. It is removed with pip, which
+  # leaves the settings folder and what the new copy set up alone. A copy that is a developer's folder of source
+  # code (an editable install) is not touched. Asked only now, with the new copy seen to work.
+  foreach ($p in @($state.pythons | Where-Object { $_.V -ge [version]"3.11" } | Sort-Object P -Unique)) {
+    $ask = "import importlib.metadata as m, json; d = m.distribution('eustace'); " +
+      "u = json.loads(d.read_text('direct_url.json') or '{}'); print('' if u.get('dir_info', {}).get('editable') else d.version)"
+    $old = "$(& $p.P -P -c $ask 2>$null | Select-Object -Last 1)".Trim()
+    if ($old -notmatch "^\d+\.\d+") { continue }
+    Say "[..] Another copy of Eustace (v$old) is on this PC too, installed another way. Removing it, so that there is one..." "Yellow"
+    $gone = Run $p.P "-P -m pip uninstall -y --disable-pip-version-check eustace" (Limit 300)
+    if ($gone -eq 0) { Say "[ok] That copy is removed. Your settings are kept." "Green" }
+    else { Say "[..] That copy could not be removed. The new one works; $log says why the other stayed." "Gray" }
+  }
   Say "[ok] $version is installed. Starting it..." "Green"
+  Say "     Next time, start it from the Eustace icon on your Desktop or in the Start menu." "Gray"
   & $run -P -m eustace
 }
 
