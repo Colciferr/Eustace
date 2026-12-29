@@ -133,6 +133,28 @@ def _no_index():
     raise OSError("the tests do not ask the package index")
 
 
+class TempFolder(tempfile.TemporaryDirectory):
+    """A temporary folder whose removal waits a moment on Windows. There, a file that was just written or deleted
+    can be held for an instant by another program (a virus scanner reading a new .cmd), and the folder then
+    cannot be removed: WinError 145, "The directory is not empty". Removal is tried again for five seconds. When
+    a second try was needed, what was in the folder and which threads were running go to stderr, so a writer of
+    Eustace's own, if that is what it was, is named in the test log. After five seconds the error stands."""
+
+    def cleanup(self):
+        until = time.monotonic() + 5
+        while True:
+            try:
+                return super().cleanup()
+            except OSError as e:
+                held = []
+                for folder, _, files in os.walk(self.name):
+                    held += [os.path.relpath(os.path.join(folder, name), self.name) for name in files]
+                print(f"\nTempFolder: {e}; in it: {held}; threads: {[t.name for t in threading.enumerate()]}", file=sys.__stderr__)
+                if time.monotonic() > until:
+                    raise
+                time.sleep(0.1)
+
+
 def _finish_update_looks():
     """Waits for every background look for a newer release that a test's start left running. The look writes
     update-check.json into whatever Eustace's folder is when it ends, which would otherwise be a later test's

@@ -12,7 +12,7 @@ import unittest
 from types import SimpleNamespace as NS
 from unittest import mock
 
-from _harness import cli, everywhere, owner
+from _harness import TempFolder, cli, everywhere, owner
 from eustace import agent, core, install, ui
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -244,7 +244,7 @@ class RunsThisVersionTests(unittest.TestCase):
 
 class ProfileBlockTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = TempFolder()
         self.addCleanup(self.tmp.cleanup)
         self.path = os.path.join(self.tmp.name, "WindowsPowerShell", "Microsoft.PowerShell_profile.ps1")
         patcher = mock.patch.object(sys, "executable", PYTHON)
@@ -340,7 +340,7 @@ class ProfileBlockTests(unittest.TestCase):
 
 class ShimTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = TempFolder()
         self.addCleanup(self.tmp.cleanup)
         for patcher in (mock.patch.object(install.update, "_UPDATE_HOME", self.tmp.name),
                         mock.patch.object(sys, "executable", PYTHON)):
@@ -497,7 +497,7 @@ class FixStartTests(unittest.TestCase):
 
     @contextlib.contextmanager
     def _pc(self, **kwargs):
-        with tempfile.TemporaryDirectory() as home, contextlib.ExitStack() as stack:
+        with TempFolder() as home, contextlib.ExitStack() as stack:
             pc = _PC(home, **kwargs)
             settings = os.path.join(home, ".eustace")
             for name, value in (("_UPDATE_HOME", settings), ("_start_shells", lambda: list(pc.shells)),
@@ -677,7 +677,7 @@ class FixStartTests(unittest.TestCase):
             self.assertEqual((result["works"], result["kind"]), (True, "function"))
 
     def test_an_older_copy_earlier_on_the_path_loses_to_the_cmd_file(self):
-        with tempfile.TemporaryDirectory() as old:
+        with TempFolder() as old:
             with self._pc(stale_exe=os.path.join(old, "eustace.exe")) as pc:
                 result = install.startcmd._fix_start()
                 self.assertIn("eustace.exe, a starter program", result["notes"][0])
@@ -749,7 +749,7 @@ class FirstStartTests(unittest.TestCase):
 
     @contextlib.contextmanager
     def _start(self, by_exe=False, installed=True, windows=True, record=None, result=None, error=None, enter=""):
-        with tempfile.TemporaryDirectory() as home, contextlib.ExitStack() as stack:
+        with TempFolder() as home, contextlib.ExitStack() as stack:
             if record is not None:
                 with open(os.path.join(home, "start.json"), "w", encoding="utf-8") as f:
                     json.dump(record, f)
@@ -946,7 +946,7 @@ class FixStartCommandTests(unittest.TestCase):
 
 class ExeCandidateTests(unittest.TestCase):
     def test_a_pipx_install_offers_only_pipxs_folder_of_commands(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with TempFolder() as tmp:
             prefix, bin_dir = os.path.join(tmp, "venvs", "eustace"), os.path.join(tmp, "bin")
             os.makedirs(os.path.join(prefix, "Scripts"))
             os.makedirs(bin_dir)
@@ -960,7 +960,7 @@ class ExeCandidateTests(unittest.TestCase):
                 self.assertEqual(install.startcmd._exe_candidates(), [])
 
     def test_without_pipxs_own_setting_its_usual_folder_is_the_one(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with TempFolder() as tmp:
             prefix, bin_dir = os.path.join(tmp, "pipx", "venvs", "eustace"), os.path.join(tmp, ".local", "bin")
             os.makedirs(prefix)
             os.makedirs(bin_dir)
@@ -974,7 +974,7 @@ class ExeCandidateTests(unittest.TestCase):
     def test_another_environments_scripts_folder_is_never_offered(self):
         # on the PATH it would put that environment's python.exe and pip.exe in front of the user's own
         import sysconfig
-        with tempfile.TemporaryDirectory() as prefix:
+        with TempFolder() as prefix:
             scripts = os.path.join(prefix, "Scripts")
             os.makedirs(scripts)
             open(os.path.join(scripts, "eustace.exe"), "w").close()
@@ -984,7 +984,7 @@ class ExeCandidateTests(unittest.TestCase):
 
     def test_a_plain_python_offers_its_scripts_folders_that_hold_the_exe(self):
         import sysconfig
-        with tempfile.TemporaryDirectory() as tmp:
+        with TempFolder() as tmp:
             user, main = os.path.join(tmp, "user"), os.path.join(tmp, "main")
             os.makedirs(user)
             os.makedirs(main)
@@ -1023,7 +1023,7 @@ class UserInstallTests(unittest.TestCase):
         self.assertEqual(agent.skills.BUILTIN_SKILLS_DIRS[0], os.path.join(share, "skills"))
 
     def _update_window_argv(self, user):
-        with tempfile.TemporaryDirectory() as home, mock.patch.object(subprocess, "Popen") as popen, \
+        with TempFolder() as home, mock.patch.object(subprocess, "Popen") as popen, \
                 mock.patch.object(install.update, "_UPDATE_HOME", home), mock.patch.object(install.update, "_in_user_site", lambda: user), \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(install.update._start_update_window("eustace==9.9.9"), 0)
@@ -1038,7 +1038,7 @@ class UserInstallTests(unittest.TestCase):
         # the release already installed, asked for again: the one kind of release that takes both pip steps
         argv = ["-c", "0", "eustace==1.0.0", "1.0.0", "hash"] + extra
         cwd = os.getcwd()
-        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+        with TempFolder() as tmp, contextlib.ExitStack() as stack:
             os.chdir(tmp)
             try:
                 stack.enter_context(mock.patch.object(sys, "argv", argv))
@@ -1086,13 +1086,13 @@ class PackagingTests(unittest.TestCase):
             sys.path[:] = saved_path
 
     def test_python_dash_m_eustace_is_the_same_main(self):
-        with tempfile.TemporaryDirectory() as work:
+        with TempFolder() as work:
             main, _ = self._import_eustace(work, work)
         self.assertIs(main, cli.main)
 
     def test_the_folder_eustace_is_started_in_is_taken_off_the_module_path(self):
         # a cli.py, openai.py or json.py lying in the user's working folder must never be imported
-        with tempfile.TemporaryDirectory() as work:
+        with TempFolder() as work:
             work = os.path.realpath(work)
             for first in (work, ""):
                 _, path = self._import_eustace(work, first)
@@ -1100,7 +1100,7 @@ class PackagingTests(unittest.TestCase):
                 self.assertNotIn("", path)
 
     def test_a_path_python_already_kept_safe_and_a_checkouts_own_folder_are_left_alone(self):
-        with tempfile.TemporaryDirectory() as work:
+        with TempFolder() as work:
             work = os.path.realpath(work)
             _, path = self._import_eustace(work, work, safe_path=True)        # -P: Python prepended nothing
             self.assertEqual(path[0], work)
@@ -1113,7 +1113,7 @@ class PackagingTests(unittest.TestCase):
     def test_a_planted_cli_in_the_working_folder_is_not_what_runs(self):
         if os.name != "nt":
             self.skipTest("cli.py imports Windows-only modules")
-        with tempfile.TemporaryDirectory() as work:
+        with TempFolder() as work:
             for name in ("cli.py", "rich.py", "openai.py"):
                 with open(os.path.join(work, name), "w") as f:
                     f.write("print('PLANTED'); raise SystemExit(7)\n")
@@ -1124,7 +1124,7 @@ class PackagingTests(unittest.TestCase):
                 self.assertEqual((done.returncode, done.stdout.strip()), (0, OURS), done.stderr)
 
     def test_every_command_eustace_sets_up_passes_dash_p(self):
-        with mock.patch.object(sys, "executable", PYTHON), tempfile.TemporaryDirectory() as home, \
+        with mock.patch.object(sys, "executable", PYTHON), TempFolder() as home, \
                 mock.patch.object(install.update, "_UPDATE_HOME", home):
             self.assertTrue(install.startcmd._start_command_line().endswith(" -P -m eustace"))
             self.assertIn(" -P -m eustace @args", install.startcmd._start_block())
@@ -1157,7 +1157,7 @@ class PackagingTests(unittest.TestCase):
 
 class UninstallRemovesStartTests(unittest.TestCase):
     def _uninstall(self, removal):
-        with tempfile.TemporaryDirectory() as home, contextlib.ExitStack() as stack:
+        with TempFolder() as home, contextlib.ExitStack() as stack:
             for name, value in (("_UPDATE_HOME", home), ("_remove_star_font", lambda: 0),
                                 ("_installed_font_files", lambda: []), ("_on_windows", lambda: True),
                                 ("_is_installed", lambda: True), ("_remove_start_command", removal), ("_uninstall_command", lambda: (["py", "-m", "x"], "hint"))):
@@ -1182,7 +1182,7 @@ class UninstallRemovesStartTests(unittest.TestCase):
         self.assertEqual(popen.call_args[0][0][-2:], ["hint", "C:\\Users\\me\\.eustace\\bin\\eustace.cmd"])
 
     def test_the_uninstall_window_deletes_what_it_was_left_and_the_folder_when_empty(self):
-        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+        with TempFolder() as tmp, contextlib.ExitStack() as stack:
             keep, gone = os.path.join(tmp, "keep"), os.path.join(tmp, "gone")
             os.makedirs(keep)
             os.makedirs(gone)
@@ -1224,3 +1224,32 @@ class UninstallRemovesStartTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TempFolderTests(unittest.TestCase):
+    def test_a_folder_held_for_a_moment_is_removed_on_a_later_try_and_one_held_for_good_is_an_error(self):
+        real, tries = tempfile.TemporaryDirectory.cleanup, []
+
+        def held_twice(folder):
+            tries.append(1)
+            if len(tries) < 3:
+                raise OSError(145, "The directory is not empty")
+            real(folder)
+        with mock.patch.object(tempfile.TemporaryDirectory, "cleanup", held_twice), mock.patch("time.sleep", lambda s: None), \
+                mock.patch.object(sys, "__stderr__", io.StringIO()) as said:
+            with TempFolder() as folder:
+                open(os.path.join(folder, "start.json"), "w").close()
+        self.assertFalse(os.path.exists(folder))
+        self.assertEqual(len(tries), 3)
+        self.assertIn("in it: ['start.json']", said.getvalue())   # what held it is named in the test log
+        self.assertIn("MainThread", said.getvalue())
+
+        def held_for_good(folder):
+            raise OSError(145, "The directory is not empty")
+        clock = iter(range(0, 1000, 2))
+        with mock.patch.object(tempfile.TemporaryDirectory, "cleanup", held_for_good), mock.patch("time.sleep", lambda s: None), \
+                mock.patch("time.monotonic", lambda: next(clock)), mock.patch.object(sys, "__stderr__", io.StringIO()):
+            kept = TempFolder()
+            with self.assertRaises(OSError):
+                kept.cleanup()
+        real(kept)
