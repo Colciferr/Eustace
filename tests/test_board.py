@@ -245,7 +245,7 @@ class TodayTests(BoardCase):
         self.addCleanup(setattr, toolset.outlook, "_calendar_events", real_events)
         found = agent.board.meetings_today()
         self.assertEqual(calls[-1], 9)
-        self.assertEqual(found[0], "2026-12-07 09:00 to 2026-12-07 09:30 (Busy): Stand-up")
+        self.assertEqual(found[0], "2026-12-07 09:00 to 2026-12-07 09:30: Stand-up")
         self.assertNotIn("\x1b", found[1])
         saved = core.env.DEV_MODE
         core.env.DEV_MODE = True
@@ -283,6 +283,146 @@ class AheadTests(BoardCase):
         keep_in()
         found = agent.board.ahead(DAY, days=3)
         self.assertEqual(([(d["mine"], d["others"]) for d in found["days"]], found["plans"]), ([(0, 0)] * 3, []))
+
+
+OURS = """---
+project: {name}
+---
+
+## Action Tracker
+| Action ID | Action Owner | Task | Assigned To | Due | Status | Opened |
+| --- | --- | --- | --- | --- | --- | --- |
+| A-01 | WAITING ON INTERNAL | Run the circuit | Tomas Greer | 2026-11-30 | Open | 2026-11-05 |
+| A-02 | MY ACTION (Jordan Avery) | Order the switch | Wes Holt | 2026-12-09 | Open | 2026-12-01 |
+| A-03 | MY ACTION (Jordan Avery) | Send the weekly report | | 2026-12-08 | Open | 2026-12-01 |
+| A-04 | MY ACTION (Jordan Avery) | Send the weekly report | | 2026-12-15 | Open | 2026-12-01 |
+
+## Schedule
+| Step | Name | Owner | Start | End | Done |
+| --- | --- | --- | --- | --- | --- |
+| 1 | Order the switch | Jordan Avery | 2026-12-01 | 2026-12-09 | No |
+| 2 | Write the handover | jordan  avery | 2026-12-08 | 2026-12-10 | No |
+| 3 | Pull cable | Avery Jordan | 2026-12-08 | 2026-12-11 | No |
+"""
+
+
+TWICE = """---
+project: {name}
+---
+
+## Action Tracker
+| Action ID | Action Owner | Task | Assigned To | Due | Status | Opened |
+| --- | --- | --- | --- | --- | --- | --- |
+| A-01 | WAITING ON INTERNAL | Dedicated 20 A circuit in closet 2B | Tomas Greer | 2026-12-04 | Open | 2026-11-05 |
+| A-02 | MY ACTION (Jordan Avery) | Call the fire marshal | | 2026-12-11 | Open | 2026-12-01 |
+| A-03 | WAITING ON VENDOR | Ship the switch | Wes Holt | 2026-12-30 | Open | 2026-11-20 |
+
+## Schedule
+| Step | Name | Owner | Start | End | Done |
+| --- | --- | --- | --- | --- | --- |
+| 1 | Dedicated circuit, closet 2B | Tomas Greer | 2026-11-30 | 2026-12-04 | No |
+| 2 | Write the handover | Jordan Avery | 2026-12-08 | 2026-12-11 | No |
+| 3 | Dedicated circuit, closet 2B | Elliot Brandt | 2026-11-30 | 2026-12-04 | No |
+| 4 | Ship the switch to site | Wes Holt | 2027-01-04 | 2027-01-08 | No |
+"""
+
+
+class CoveredTests(BoardCase):
+    """An action and the schedule step for the same work, named in different words, are one thing to do."""
+
+    def setUp(self):
+        super().setUp()
+        make_project(self.kept, "Alpha", text=TWICE)
+        self.day = dt.date(2026, 12, 10)
+
+    def test_a_step_an_action_stands_for_is_listed_once(self):
+        found = agent.board.today(self.day, meetings=False)
+        late = [(i["code"], i["also"]) for i in found["overdue"]]
+        self.assertIn(("A-01", ["Step 1"]), late)
+        self.assertNotIn("Step 1", [code for code, _ in late])
+
+    def test_the_same_words_with_another_owner_are_another_thing(self):
+        self.assertIn("Step 3", [i["code"] for i in agent.board.today(self.day, meetings=False)["overdue"]])
+
+    def test_the_same_owner_and_day_with_other_words_are_another_thing(self):
+        self.assertIn("Step 2", [i["code"] for i in agent.board.today(self.day, meetings=False)["week"]])
+
+    def test_the_same_words_outside_the_steps_days_are_another_thing(self):
+        self.assertEqual(agent.board._covers(agent.board.digests(self.day)[0][0]["digest"]), {0: 0})
+
+    def test_the_row_and_the_chart_count_it_once(self):
+        row = agent.board.board(self.day)["rows"][0]
+        self.assertEqual((row["overdue"], row["late"]), (1, 2))      # A-01 with step 1, and step 3
+        days = {d["date"]: d for d in agent.board.ahead(self.day)["days"]}
+        self.assertEqual(days[dt.date(2026, 12, 11)], {"date": dt.date(2026, 12, 11), "mine": 2, "others": 0})
+
+    def test_a_long_wait_that_is_overdue_is_a_wait_too(self):
+        found = agent.board.today(self.day, meetings=False)
+        self.assertEqual([(i["code"], i["days"], i["late"]) for i in found["waits"]], [("A-01", 35, 6), ("A-03", 20, 0)])
+        self.assertEqual([i["code"] for i in found["waiting"]], ["A-03"])      # /today's text says an overdue one once, under Overdue
+
+
+class WhoseTests(BoardCase):
+    """Whose move a thing is, and who to chase: what Home's lists and chart are sorted and colored by."""
+
+    def test_the_person_to_chase_is_named_not_the_status(self):
+        make_project(self.kept, "Alpha", text=OURS)
+        late = agent.board.today(DAY, meetings=False)["overdue"]
+        self.assertEqual([(i["code"], i["who"], i["mine"]) for i in late], [("A-01", "Tomas Greer", False)])      # not "WAITING ON INTERNAL"
+
+    def test_the_person_is_not_taken_from_a_column_of_dates_or_of_who_asked(self):
+        rows = "| A-01 | WAITING ON Sam Lee | Run the circuit | {} | 2026-11-30 | Open | 2026-11-05 |\n"
+        for n, (header, cell, who) in enumerate((("Date Assigned", "2026-11-05", "WAITING ON Sam Lee"), ("Assigned By", "Mara Lindqvist", "WAITING ON Sam Lee"),
+                                                 ("Assigned To", "Sam Lee", "Sam Lee"), ("POC", "Sam Lee", "Sam Lee"))):
+            make_project(self.kept, f"P{n}", text="---\nproject: {name}\n---\n\n## Action Tracker\n| Action ID | Action Owner | Task | " + header
+                         + " | Due | Status | Opened |\n| --- | --- | --- | --- | --- | --- | --- |\n" + rows.format(cell))
+        self.assertEqual([i["who"] for i in agent.board.today(DAY, meetings=False)["overdue"]], ["WAITING ON Sam Lee", "WAITING ON Sam Lee", "Sam Lee", "Sam Lee"])
+
+    def test_an_action_with_someone_else_does_not_wait_on_the_user(self):
+        make_project(self.kept, "Alpha", text=OURS.replace("| Run the circuit | Tomas Greer |", "| Run the circuit | Jordan Avery |"))
+        late = agent.board.today(DAY, meetings=False)["overdue"]
+        self.assertEqual([(i["who"], i["mine"]) for i in late], [("WAITING ON INTERNAL", False)])
+
+    def test_only_a_name_beside_my_action_is_the_users_name(self):
+        text = OURS.replace("MY ACTION (Jordan Avery)", "MY ACTION (Legal)").replace("| Jordan Avery | 2026-12-01", "| Legal | 2026-12-01")
+        make_project(self.kept, "Alpha", text=text + "| 4 | Review | see notes | 2026-12-08 | 2026-12-10 | No |\n")
+        make_project(self.kept, "Bravo", text=OURS.replace("WAITING ON INTERNAL", "WAITING ON Sam Lee (My Boss)").replace("| Avery Jordan |", "| My Boss |").replace("MY ACTION (Jordan Avery)", "Me"))
+        week = agent.board.today(DAY, meetings=False)["week"]
+        self.assertEqual([i["code"] for i in week if i["kind"] == "step" and i["mine"]], [])
+
+    def test_a_step_the_user_owns_is_the_users(self):
+        make_project(self.kept, "Alpha", text=OURS)
+        week = agent.board.today(DAY, meetings=False)["week"]
+        self.assertEqual([(i["code"], i["mine"]) for i in week if i["kind"] == "step"], [("Step 2", True), ("Step 3", False)])      # step 1 is A-02's work: the action is listed, with the step beside it
+        self.assertEqual([i["also"] for i in week if i["code"] == "A-02"], [["Step 1"]])
+        days = {d["date"].day: (d["mine"], d["others"]) for d in agent.board.ahead(DAY)["days"] if d["mine"] or d["others"]}
+        self.assertEqual(days, {8: (1, 0), 9: (1, 0), 10: (1, 0), 11: (0, 1), 15: (1, 0)})      # step 1 and A-02 are one thing; step 2 is the user's
+
+    def test_a_task_that_comes_round_again_is_due_each_time(self):
+        make_project(self.kept, "Alpha", text=OURS)
+        days = {d["date"].day: d["mine"] for d in agent.board.ahead(DAY)["days"]}
+        self.assertEqual((days[8], days[15]), (1, 1))
+
+    def test_of_two_things_on_one_day_the_users_own_is_first(self):
+        make_project(self.kept, "Alpha", text=OURS.replace("| 3 | Pull cable | Avery Jordan | 2026-12-08 | 2026-12-11 | No |",
+                                                           "| 3 | Pull cable | Vendor | 2026-12-01 | 2026-12-07 | No |\n| 4 | Sign off | Me | 2026-12-01 | 2026-12-07 | No |"))
+        found = agent.board.today(DAY, meetings=False)
+        self.assertEqual([(i["task"], i["mine"]) for i in found["due_today"]], [("Sign off", True), ("Pull cable", False)])
+
+    def test_a_late_step_makes_its_project_late(self):
+        make_project(self.kept, "Alpha", text="---\nproject: {name}\n---\n\n## Schedule\n| Step | Name | Owner | Start | End | Done |\n| --- | --- | --- | --- | --- | --- |\n"
+                     "| 1 | Survey | Vendor | 2026-11-01 | 2026-12-02 | No |\n\n## Timeline & History\n| Date | Milestone |\n| --- | --- |\n| 2026-12-05 | Started |\n")
+        self.busy("Bravo")
+        alpha, bravo = agent.board.board(DAY)["rows"]
+        self.assertEqual((alpha["flag"], alpha["why"], alpha["overdue"], alpha["late"]), ("AMBER", "Step 1 is 5 days late", 0, 1))
+        self.assertEqual((bravo["flag"], bravo["overdue"], bravo["late"]), ("RED", 1, 2))       # A-01, and step 2, which no overdue action is for
+
+    def test_a_record_that_cannot_be_read_is_not_named_by_its_path(self):
+        folder = make_project(self.kept, "Alpha")
+        with open(agent.projects.record_of(folder), "wb") as f:
+            f.write(bytes(range(256)) * 4)
+        said = agent.board.digests(DAY)[0][0]["digest"]["error"]
+        self.assertEqual(said, "The record is not a text file.")
 
 
 class BoardTests(BoardCase):
