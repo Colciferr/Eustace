@@ -9,15 +9,19 @@ from eustace import core, service, ui
 
 # ---------------------------------------------------------------------
 # API KEY STATUS: checked when Eustace starts and after every request, shown in the corner of the screen.
-# GenAI.mil keys lock themselves every few days and have to be unlocked by hand on its site.
+# GenAI.mil keys lock themselves every few days and have to be unlocked by hand on its site. Any other service
+# that refuses a key is told of in general words (locked_help, locked_label): its key is wrong, expired or without access.
 # ---------------------------------------------------------------------
 
 API_CHECK_TIMEOUT_SECONDS = 10.0
 API_STATUS: dict = {"state": "unknown", "detail": ""}   # unknown | checking | ok | locked | unreachable
 API_STATUS_LABELS = {"unknown": "API key not checked", "checking": "Checking API key", "ok": "API key OK",
                      "locked": "API key locked", "unreachable": "Can't reach the AI service"}
+API_REFUSED_LABEL = "API key not accepted"   # the "locked" state on a service other than GenAI.mil
 API_LOCKED_HELP = ("The AI service rejected your API key. GenAI.mil keys lock themselves every few days: unlock "
                    "yours on the GenAI.mil site, then type /key to check it again.")
+API_REFUSED_HELP = ("{name} rejected your API key. The key may be incorrect or expired, or it may not have access "
+                    "to this service. Replace the key in Settings, then type /key to check it again.")
 MODEL_REFUSED_HELP = "Your API key works, but it is not allowed to use this model. Type /model and pick another."
 _MODEL_REFUSED = re.compile(r"insufficient.{0,10}scope|scope.{0,40}model|model.{0,40}scope", re.IGNORECASE)
 
@@ -43,8 +47,16 @@ def _unlock_url(e: Exception) -> str:
 
 
 def locked_help() -> str:
+    """What to do about a key the service refused (401 or 403). Only GenAI.mil's keys lock themselves."""
     url = service.limits.SERVICE.get("unlock_url")
+    if not core.backend._on_genai_mil():
+        return API_REFUSED_HELP.format(name=core.backend.BACKEND_NAME) + (f" {core.backend.BACKEND_NAME} gives this address for it: {url}" if url else "")
     return API_LOCKED_HELP + (f" The service gives this address for unlocking it: {url}" if url else "")
+
+
+def locked_label() -> str:
+    """The "locked" state in a few words: GenAI.mil's keys lock, any other service's key was not accepted."""
+    return API_STATUS_LABELS["locked"] if core.backend._on_genai_mil() else API_REFUSED_LABEL
 
 
 def _api_state_for(e: Exception) -> tuple[str, str] | None:
@@ -108,7 +120,8 @@ def start_api_key_check() -> threading.Thread:
         try:
             _set_api_status(*check_api_key())
             if API_STATUS["state"] == "ok":
-                _live_models()   # kept in LISTED for the Model box in Settings, which must not wait for the service
+                # kept in LISTED for the Model box in Settings, which must not wait for the service
+                settle_model([m for m, _ in _live_models()])
         except Exception as e:  # never let the check take Eustace down
             _set_api_status("unknown", f"the check failed ({type(e).__name__})")
 
@@ -153,6 +166,22 @@ def weights_label(model_id: str) -> str:
     """'1x in, 2x out': the model's credit weights, or '' when the service has not given them."""
     pair = core.models.MODEL_INFO.get(model_id, {}).get("weights")
     return "{:g}x in, {:g}x out".format(*pair) if pair else ""
+
+
+NO_MODEL_HELP = "No model is selected for {name}. Type /model to select one."
+
+
+def settle_model(listed: list[str]) -> None:
+    """With no model selected (a service other than GenAI.mil, and none saved): takes the model Eustace starts
+    with where this service lists it, or the service's only model. Otherwise none stays selected and a request
+    says so (NO_MODEL_HELP): a model the service does not have is never sent to it."""
+    if core.models.MODEL:
+        return
+    if core.backend.DEFAULT_MODEL in listed:
+        core.models.MODEL = core.backend.DEFAULT_MODEL
+    elif len(listed) == 1:
+        core.models.MODEL = listed[0]
+        core.config._update_config(model=listed[0])
 
 
 LISTED: dict = {"models": []}   # the chat models the service last listed (_live_models), for screens that cannot wait for it

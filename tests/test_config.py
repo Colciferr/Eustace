@@ -3,16 +3,44 @@ import json
 import os
 import unittest
 
-from _harness import sandbox, typed
-from eustace import agent, core, install, security, toolset
+from unittest import mock
+
+from _harness import on_service, sandbox, typed
+from eustace import agent, core, install, security, service, toolset
 
 
 class ConfigTests(unittest.TestCase):
     def test_model_defaults_then_persists(self):
         with sandbox():
             self.assertEqual(core.models.load_saved_model(), core.backend.DEFAULT_MODEL)
+            with on_service():
+                self.assertEqual(core.models.load_saved_model(), core.backend.DEFAULT_MODEL)
+            with on_service("https://api.openai.com/v1"):   # GenAI.mil's models are not another service's
+                self.assertEqual(core.models.load_saved_model(), "")
+                self.assertEqual(core.backend.builtin_models(), [])
+                self.assertEqual(core.models.tool_enabled_model("gemini-4-neon"), "gemini-4-neon")
             core.config._update_config(model="custom-model")
             self.assertEqual(core.models.load_saved_model(), "custom-model")
+            with on_service("https://api.openai.com/v1"):
+                self.assertEqual(core.models.load_saved_model(), "custom-model")
+
+    def test_no_request_is_sent_while_no_model_is_selected(self):
+        from _harness import ScriptedClient, output, text
+        for listed, sent, model in (([], 0, ""), (["a", "b"], 0, ""), (["only"], 1, "only"),
+                                    (["a", core.backend.DEFAULT_MODEL], 1, core.backend.DEFAULT_MODEL)):
+            with sandbox(client=ScriptedClient([text("Hi.")])), on_service("https://api.openai.com/v1"), \
+                 mock.patch.object(service.keystatus, "_live_models", lambda: [(m, m) for m in listed]):
+                core.models.MODEL = ""
+                done = agent.loop.run_agent_turn([{"role": "system", "content": "s"}, {"role": "user", "content": "hi"}])
+                self.assertEqual((len(core.key.client.requests), core.models.MODEL, bool(done)), (sent, model, bool(sent)), listed)
+                if not sent:
+                    self.assertIn("No model is selected for OpenAI. Type /model to select one.", " ".join(output().split()))
+                self.assertEqual(core.config._read_config().get("model"), "only" if model == "only" else None)
+        with sandbox(), on_service("https://api.openai.com/v1"), mock.patch.object(service.keystatus, "_live_models", lambda: []):
+            core.models.MODEL = ""
+            self.assertEqual(agent.sessions.select_model_interactive(""), "")   # nothing to choose from: a name is typed
+            self.assertIn("did not give its list of models", " ".join(output().split()))
+            self.assertEqual(agent.sessions.select_model_interactive("gpt-z"), "gpt-z")
 
     def test_corrupt_config_reads_as_empty_and_is_repaired_on_write(self):
         with sandbox():

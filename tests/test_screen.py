@@ -13,7 +13,7 @@ import threading
 import time
 import unittest
 
-from _harness import cli, _presses, ScriptedClient, RecordingApproval, sandbox, text, call, typed, output, program_source, program_files, MODULES
+from _harness import cli, _presses, ScriptedClient, RecordingApproval, on_service, sandbox, text, call, typed, output, program_source, program_files, MODULES
 from rich import box
 from rich.cells import cell_len
 from eustace import agent, core, program, security, service, toolset, ui
@@ -189,7 +189,7 @@ class FullScreenSessionTests(unittest.TestCase):
             self.assertIsNone(ui.view.SCREEN)
 
     def test_a_narrow_window_keeps_the_key_indicator(self):
-        with sandbox(), bare_screen() as screen:
+        with sandbox(), on_service(), bare_screen() as screen:
             service.keystatus.API_STATUS.update(state="locked")
             class Size: rows, columns = 30, 40
             screen._size = lambda: Size
@@ -276,11 +276,39 @@ class ApiKeyStatusTests(unittest.TestCase):
                     def create(**kwargs):
                         raise Err(403)
 
-        with sandbox(client=Rejecting()):
+        with sandbox(client=Rejecting()), on_service():
             agent.loop.run_agent_turn([{"role": "system", "content": "s"}, {"role": "user", "content": "hi"}])
             self.assertEqual(service.keystatus.API_STATUS["state"], "locked")
             self.assertIn("unlock", output())
             self.assertIn("/key", output())
+
+    def test_only_genai_mil_is_said_to_lock_its_keys(self):
+        class Rejecting:
+            class chat:
+                class completions:
+                    @staticmethod
+                    def create(**kwargs):
+                        raise Err(401)
+
+        for url, name in (("https://api.openai.com/v1", "OpenAI"), ("https://api.groq.com/openai/v1", "Groq"),
+                          ("https://llm.example.org/v1", "llm.example.org")):
+            with sandbox(client=Rejecting()), on_service(url):
+                agent.loop.run_agent_turn([{"role": "system", "content": "s"}, {"role": "user", "content": "hi"}])
+                shown = " ".join(output().split())
+                self.assertEqual(service.keystatus.API_STATUS["state"], "locked")
+                self.assertIn(f"{name} rejected your API key. The key may be incorrect or expired".lower(), shown.lower())
+                self.assertIn("/key", shown)
+                self.assertNotIn("GenAI.mil", shown)
+                self.assertNotIn("lock", shown)
+                self.assertEqual(service.limits.api_label(), "API key not accepted")
+            with sandbox(client=self.Probe(models=Err(403), chat=Err(403))), on_service(url):
+                ui.commands._cmd_key({}, "")
+                self.assertIn("API key not accepted", output())
+                self.assertIn(f"{name} rejected your API key", " ".join(output().split()))
+                self.assertNotIn("GenAI.mil", output())
+        with sandbox(), on_service("https://llm.example.org/v1"):   # the address the service itself gives is still shown
+            service.limits.SERVICE["unlock_url"] = "https://llm.example.org/keys"
+            self.assertIn("https://llm.example.org/keys", service.keystatus.locked_help())
 
     def test_a_reply_arriving_clears_a_stale_warning(self):
         with sandbox(client=ScriptedClient([text("Hi.")])):
@@ -289,7 +317,7 @@ class ApiKeyStatusTests(unittest.TestCase):
             self.assertEqual(service.keystatus.API_STATUS["state"], "ok")
 
     def test_key_command(self):
-        with sandbox(client=self.Probe(models=Err(403), chat=Err(403))):
+        with sandbox(client=self.Probe(models=Err(403), chat=Err(403))), on_service():
             ui.commands._cmd_key({}, "")
             self.assertIn("API key locked", output())
             self.assertIn("unlock", output())
@@ -375,6 +403,9 @@ class EndpointSettingTests(unittest.TestCase):
             self.assertEqual(core.backend._backend_name(url.rstrip("/") + "/"), name)
         host, path = core.backend.IL5_ENDPOINT
         self.assertIn(("GenAI.mil", f"https://{host}{path}"), core.backend.PROVIDERS)
+        # the most common services first, then GenAI.mil, then the model servers on this PC
+        self.assertEqual(names, ["OpenAI", "Claude (Anthropic)", "Google Gemini", "OpenRouter", "Groq", "DeepSeek", "GenAI.mil",
+                                 "Ollama on this PC", "LM Studio on this PC"])
         self.assertEqual([core.backend.needs_no_key(url) for _, url in core.backend.PROVIDERS].count(True), 2)
         self.assertFalse(core.backend.needs_no_key("https://localhost.example.com/v1"))
 
@@ -417,7 +448,7 @@ class EndpointSettingTests(unittest.TestCase):
 
     def test_the_first_run_takes_a_service_by_its_number(self):
         with sandbox() as (_, home):
-            for answer, name in (("1", "GenAI.mil"), ("2", "OpenAI"), ("8", "Ollama on this PC")):
+            for answer, name in (("1", "OpenAI"), ("7", "GenAI.mil"), ("8", "Ollama on this PC")):
                 core.env.global_env_path = os.path.join(home, name + ".env")
                 core.backend.BACKEND_BASE_URL, core.backend.API_URL_WARNING = "", ""
                 core.term.console.input = lambda prompt="", answer=answer, **kw: answer

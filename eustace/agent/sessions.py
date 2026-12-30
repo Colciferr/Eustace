@@ -303,9 +303,13 @@ def select_model_interactive(arg: str = "") -> str:
     """Interactive /model selector that updates global MODEL and saves to <EUSTACE_HOME>/config.json."""
     choice = arg.strip()
 
-    models = list(core.backend.AVAILABLE_MODELS)
+    models = core.backend.builtin_models()
     known = {m[0] for m in models}
     models += [m for m in service.keystatus._live_models() if m[0] not in known]  # whatever the service lists beyond the built-in ones
+
+    if not choice and not models:   # a service other than GenAI.mil that gave no list: there is nothing to choose from
+        core.term.console.print(f"  [yellow]{escape(core.backend.BACKEND_NAME)} did not give its list of models. Type /model and the model's name.[/yellow]")
+        return core.models.MODEL
 
     # "/model" without a name: a list to choose from with the arrow keys, starting on the model in use
     if not choice and ui.commands._can_pick():

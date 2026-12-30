@@ -364,7 +364,7 @@ def settings_data() -> dict:
     rules = security.permissions._config_list("allow")
     # the box holds what the service itself last listed, the names Eustace knows first; before it has listed
     # anything (or where it has no list), the names Eustace knows. The model in use is always in it.
-    models, listed = [m_id for m_id, _ in core.backend.AVAILABLE_MODELS], list(service.keystatus.LISTED["models"])
+    models, listed = [m_id for m_id, _ in core.backend.builtin_models()], list(service.keystatus.LISTED["models"])
     if listed:
         models = [m for m in models if m in listed] + [m for m in listed if m not in models]
     try:
@@ -382,7 +382,7 @@ def settings_data() -> dict:
             "service_url": core.backend.BACKEND_BASE_URL, "service_fixed": core.key.service_fixed(),
             "services": [[name, url, url.rstrip("/").lower() == at] for name, url in core.backend.providers()],
             "models": [[m_id, clean(core.models.short_model_label(m_id)) + (" (chat only)" if core.models.is_chat_only(m_id) else "")]
-                       for m_id in models + ([core.models.MODEL] if core.models.MODEL not in models else [])],
+                       for m_id in models + ([core.models.MODEL] if core.models.MODEL and core.models.MODEL not in models else [])],
             "folders": folders, "projects": projects,
             "credits": service.limits.credits_label() or "", "api": service.limits.api_label(),
             "auto": security.permissions.PERMISSION_MODE == "auto", "elevated": bool(security.permissions.ELEVATED),
@@ -1396,7 +1396,7 @@ class _WindowView(ui.view.View):
                     else ["Checking key", "busy"] if state == "checking" else ["Key not checked", "warn"] if state == "unknown"
                     else ["Ready", "ok"])
             return {"word": word, "folder": ui.commands._short_folder(), "project": _project_name(),
-                    "model": core.models.short_model_label(core.models.MODEL),
+                    "model": core.models.short_model_label(core.models.MODEL) or "No model selected",
                     "tokens": ui.commands._tokens_label(tokens) if tokens else "",
                     "credits": service.limits.credits_label(short=True) if service.limits.credits_label() else "",
                     "credits_state": "ok" if percent is None or percent > low else "warn" if percent > lower else "bad",

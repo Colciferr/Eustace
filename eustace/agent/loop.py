@@ -112,6 +112,12 @@ def run_agent_turn(messages: list[dict], request: str | None = None) -> bool:
     used to name this turn's file changes in /undo (default: the latest user message). Returns whether the
     request was answered in full (not paused, stopped, or failed)."""
     partial_reply = ""
+    if not core.models.MODEL:   # a service other than GenAI.mil with no model saved: its own list may settle it
+        service.keystatus.settle_model([m for m, _ in service.keystatus._live_models()])
+    if not core.models.MODEL:   # still none: nothing is sent
+        help_text = service.keystatus.NO_MODEL_HELP.format(name=core.backend.BACKEND_NAME)
+        core.term.console.print(f"  [bold yellow]{escape(help_text.replace('Type /model to select one', 'Select one in Settings') if ui.tips._buttons() else help_text)}[/bold yellow]")
+        return False
     security.paths.APPROVAL_HANDLER.reset_turn()
     security.checkpoints._TURN["id"] += 1
     turn = security.checkpoints._TURN["id"]

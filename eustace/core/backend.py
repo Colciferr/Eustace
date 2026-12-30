@@ -41,13 +41,13 @@ def _endpoint_setting(raw: str | None, default: str = "") -> tuple[str, str]:
 # OpenAI-compatible requests (read 2026-12-30). The person picks one and pastes a key; "another service" takes
 # any address. An address is never guessed from a name: a service that is not here is typed in.
 PROVIDERS: tuple[tuple[str, str], ...] = (
-    ("GenAI.mil", "https://api.genai.mil/v1"),
     ("OpenAI", "https://api.openai.com/v1"),
     ("Claude (Anthropic)", "https://api.anthropic.com/v1/"),
     ("Google Gemini", "https://generativelanguage.googleapis.com/v1beta/openai/"),
     ("OpenRouter", "https://openrouter.ai/api/v1"),
     ("Groq", "https://api.groq.com/openai/v1"),
     ("DeepSeek", "https://api.deepseek.com"),
+    ("GenAI.mil", "https://api.genai.mil/v1"),
     ("Ollama on this PC", "http://localhost:11434/v1"),
     ("LM Studio on this PC", "http://localhost:1234/v1"),
 )
@@ -128,6 +128,23 @@ def il5_banner(columns: int) -> str:
         if len(wording) <= columns:
             return wording.center(columns)
     return ""
+
+
+def _models_built_in() -> bool:
+    """Whether DEFAULT_MODEL and AVAILABLE_MODELS are the models of the service in use. They are GenAI.mil's
+    (dev mode has its own), so they hold on GenAI.mil, in dev mode, and before any service is chosen. Any other
+    service has its own models: the one saved at the first start, or those it lists."""
+    return core.env.DEV_MODE or not BACKEND_BASE_URL or _on_genai_mil()
+
+
+def default_model() -> str:
+    """The model to start with when none is saved, or "" on a service that does not have it."""
+    return DEFAULT_MODEL if _models_built_in() else ""
+
+
+def builtin_models() -> list[tuple[str, str]]:
+    """The models Eustace knows without asking the service: none on a service that is not GenAI.mil."""
+    return list(AVAILABLE_MODELS) if _models_built_in() else []
 
 
 if core.env.DEV_MODE:

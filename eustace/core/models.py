@@ -5,8 +5,8 @@ from eustace import core
 
 
 def load_saved_model() -> str:
-    """The user's last selected model, or the backend default."""
-    return str(core.config._read_config().get("model") or "").strip() or core.backend.DEFAULT_MODEL
+    """The user's last selected model, or the backend default ("" on a service that does not have that model)."""
+    return str(core.config._read_config().get("model") or "").strip() or core.backend.default_model()
 
 
 TOOLS_SUFFIX = "-withtools"
@@ -27,7 +27,7 @@ def tool_enabled_model(model_id: str, known: list[str] | None = None) -> str:
     if not core.backend._on_genai_mil() or model_id.endswith(TOOLS_SUFFIX):
         return model_id
     twin = model_id + TOOLS_SUFFIX
-    return twin if twin in (known if known is not None else [m[0] for m in core.backend.AVAILABLE_MODELS]) else model_id
+    return twin if twin in (known if known is not None else [m[0] for m in core.backend.builtin_models()]) else model_id
 
 
 def is_chat_only(model_id: str) -> bool:
@@ -39,7 +39,7 @@ def is_chat_only(model_id: str) -> bool:
         return said is False
     if model_id.endswith(TOOLS_SUFFIX):
         return False
-    return tool_enabled_model(model_id, [*MODEL_INFO, *(m[0] for m in core.backend.AVAILABLE_MODELS)]) != model_id or said is not True
+    return tool_enabled_model(model_id, [*MODEL_INFO, *(m[0] for m in core.backend.builtin_models())]) != model_id or said is not True
 
 
 def chat_only_warning(model_id: str) -> str:

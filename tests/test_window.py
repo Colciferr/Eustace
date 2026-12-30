@@ -20,7 +20,7 @@ from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.table import Table
 
-from _harness import ScriptedClient, RecordingApproval, sandbox, text, call
+from _harness import ScriptedClient, RecordingApproval, output, sandbox, text, call
 from eustace import agent, core, install, program, security, service, ui
 
 wv = importlib.import_module("eustace.ui.window_view")
@@ -865,7 +865,8 @@ class HomeTests(WindowCase):
                     with mock.patch.object(service.keystatus, "check_api_key", lambda client=None: ("ok", "")):
                         done, said = core.key.replace_service(" " + openai + " ", " sk-new\n")
                         self.assertTrue(done)
-                        self.assertEqual(said, f"Eustace now uses OpenAI. Choose a model in the Model box: {core.models.MODEL} is not one of OpenAI's.")
+                        self.assertEqual(said, "Eustace now uses OpenAI, with the model gpt-x.")   # its only model
+                        self.assertEqual((core.models.MODEL, core.config._read_config().get("model")), ("gpt-x", "gpt-x"))
                         self.assertNotIn("sk-new", said)
                         self.assertEqual(core.key.client, ("client", "sk-new", openai))
                         self.assertEqual((core.backend.BACKEND_BASE_URL, core.backend.BACKEND_NAME), (openai, "OpenAI"))
@@ -876,6 +877,15 @@ class HomeTests(WindowCase):
                         listed[:] = [(core.models.MODEL, core.models.MODEL)]
                         self.assertEqual(core.key.replace_service("http://localhost:11434/v1", ""), (True, "Eustace now uses Ollama on this PC."))
                         self.assertEqual(made[-1], (core.key.LOCAL_KEY, "http://localhost:11434/v1"))
+                        listed[:] = [("llama-a", "llama-a"), ("llama-b", "llama-b")]   # several, and not the one in use: none is guessed
+                        self.assertEqual(core.key.replace_service("http://localhost:1234/v1", ""), (True, "Eustace now uses LM Studio on this PC. Select a model in the Model box."))
+                        self.assertEqual((core.models.MODEL, core.models.load_saved_model()), ("", ""))
+                        self.assertNotIn("", [m[0] for m in ui.window_view.settings_data()["models"]])
+                        listed[:] = []   # back on GenAI.mil, whose list did not come: the model Eustace starts with there
+                        self.assertEqual(core.key.replace_service("https://api.genai.mil/v1", "k"), (True, f"Eustace now uses GenAI.mil, with the model {core.backend.DEFAULT_MODEL}."))
+                        core.models.MODEL = core.backend.DEFAULT_MODEL   # and one of GenAI.mil's is never kept for a service with no list
+                        self.assertEqual(core.key.replace_service(openai, "sk-new"), (True, "Eustace now uses OpenAI. Select a model in the Model box."))
+                        self.assertEqual(core.models.MODEL, "")
                         core.backend.BACKEND_BASE_URL = "https://set.elsewhere.example/v1"   # in use, but not from Eustace's own file
                         done, said = core.key.replace_service(openai, "sk-new")
                         self.assertFalse(done)
@@ -906,6 +916,13 @@ class HomeTests(WindowCase):
                     self.assertEqual((core.models.MODEL, core.config._read_config().get("model"), len(asked)), ("gpt-b", "gpt-b", 3))
                     core.term.console.input = lambda *a, **kw: self.fail("a model is already chosen")
                     service.client._first_model()
+                # a service that gives no list: none of GenAI.mil's models is left selected for it
+                core.config._update_config(model="")
+                core.models.MODEL = core.backend.DEFAULT_MODEL
+                with mock.patch.object(service.keystatus, "_live_models", lambda: []):
+                    service.client._first_model()
+                self.assertEqual(core.models.MODEL, "")
+                self.assertIn("select a model in Settings", " ".join(output().split()))
             finally:
                 core.backend.BACKEND_BASE_URL, core.backend.BACKEND_NAME, core.models.MODEL = was
 
