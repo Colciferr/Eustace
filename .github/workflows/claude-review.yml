@@ -1,0 +1,65 @@
+name: Claude review
+
+# Claude reads each pull request once, when it is opened or leaves draft, and comments on what it finds.
+# The job's token can read the code and write comments on pull requests. It cannot push, tag, merge, or
+# change a workflow, so nothing here can start a release.
+# Needs one repository secret: CLAUDE_CODE_OAUTH_TOKEN (from "claude setup-token"), or ANTHROPIC_API_KEY
+# with the anthropic_api_key input in its place.
+
+on:
+  pull_request:
+    types: [opened, ready_for_review]
+
+concurrency:
+  group: claude-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+# What every job may do unless it says otherwise: read the code.
+permissions:
+  contents: read
+
+jobs:
+  review:
+    # Only the owner's pull requests from branches of this repository. A fork's run gets no secrets, and the
+    # action refuses forks and anyone without write access by itself; this line keeps a runner from starting.
+    if: >-
+      github.actor == 'Colciferr'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23   # v1.0.298
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # The workflow's own token, so the permissions above are the real limit. Without this line the
+          # action signs in as the Claude GitHub App, whose token can also write to the repository.
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          prompt: |
+            REPO: ${{ github.repository }}
+            PR NUMBER: ${{ github.event.pull_request.number }}
+
+            Review this pull request for Eustace, a Python command-line assistant for office work on Windows.
+            Read the diff and the code around it. Report only what you have checked against the code:
+
+            1. Bugs: wrong behavior, unhandled cases, a changed function whose callers were not updated.
+            2. Safety of what the program does on a user's PC: file writes and deletes, commands it runs,
+               what it sends to the model service, anything that lets text from a file or an email steer it.
+            3. Tests: a behavior change with no test, or a test that cannot fail.
+            4. Code that got longer where it could have reused what is already there.
+
+            The unit tests run only on Windows, in the Tests workflow. Do not try to run them here.
+            Do not comment on style, naming, or the README. Do not praise.
+            Put each finding as an inline comment on the line it is about, most serious first, and finish
+            with one short summary comment. If you find nothing, say so in one sentence.
+          claude_args: |
+            --model claude-sonnet-5-6
+            --max-turns 30
+            --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*)"

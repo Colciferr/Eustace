@@ -21,6 +21,9 @@ jobs:
     uses: ./.github/workflows/test.yml
 
   build:
+    # Only a tag the owner pushed is released. A tag pushed by anything else that can write here (the Claude
+    # workflow's app, another bot) builds nothing, so the publish job, which needs this one, does not run.
+    if: github.actor == 'Colciferr'
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
