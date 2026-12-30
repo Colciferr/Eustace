@@ -500,7 +500,7 @@
     "type": "function",
     "function": {
       "name": "update_project",
-      "description": "Write to a project's record, the PROJECT.md file in its folder, and keep the project's tracker workbook in step with it in the same call. The record holds every table of the tracker under the same column headers, so this one tool logs a timeline entry, opens, updates or closes an action, corrects a contact or changes an overview field: no row numbers, and no separate tracker call. It first takes in anything the user changed in the tracker by hand and says what. Called on a folder that has a tracker and no record, it creates the record from the tracker. It never deletes a row.",
+      "description": "Write to a project's record, the PROJECT.md file in its folder, and keep the project's tracker workbook in step with it in the same call. The record holds every table of the tracker under the same column headers, so this one tool logs a timeline entry, opens, updates or closes an action, corrects a contact or changes an overview field: no row numbers, and no separate tracker call. It first takes in anything the user changed in the tracker by hand and says what. Called on a folder that has a tracker and no record, it creates the record from the tracker. It never deletes a row. Add an action or a schedule step, and name its owner or its dates, only when a document, an email, the tracker or the user states it. A next step that is your own idea goes in your reply as a suggestion, and into the record only after the user says yes.",
       "parameters": {
         "type": "object",
         "properties": {
