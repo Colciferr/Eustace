@@ -2340,6 +2340,9 @@ body.map #home{display:none}
 #map.none{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr)}
 #map.none #mapbar,#map.none #mappanel,#map.none #mapzoom{display:none}
 #mapempty .blank{max-width:520px;border:0}
+#mapempty .cost{font-size:12.5px;margin:12px 0 0}
+#mapempty .peek{display:block;margin:14px auto 0;background:none;border:0;color:var(--dim);text-decoration:underline;cursor:pointer;font:inherit;font-size:12.5px}
+.beta{margin-left:6px;padding:1px 5px;border:1px solid var(--line);border-radius:8px;font-size:10px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--dim);vertical-align:1px}
 .kinds{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0 12px}
 .kinds button{font-size:13px;padding:1px 10px;border-radius:999px;border-color:color-mix(in srgb,var(--c,var(--line)) 60%,var(--line))}
 .kinds button.on{background:var(--raised);border-color:var(--c,var(--blue));color:var(--strong);font-weight:600}
@@ -2473,7 +2476,7 @@ max-height:260px;overflow-y:auto;box-shadow:0 6px 24px rgba(0,0,0,.35);z-index:5
 <div id="update"><span id="updatesays"></span><button id="updatenow" class="main" title="Closes Eustace and installs the new release in a window of its own">Update</button><button id="updatelater" title="Hides this until the next release">Later</button></div>
 <div id="top">
   <span class="name" role="img" aria-label="Eustace"><canvas id="mark"></canvas><canvas id="word"></canvas></span>
-  <span id="tabs"><button id="tab-home">Home</button><button id="tab-talk" class="on">Conversation</button><button id="tab-map">Connections</button><button id="tab-people">People</button></span>
+  <span id="tabs"><button id="tab-home">Home</button><button id="tab-talk" class="on">Conversation</button><button id="tab-map">Connections<span class="beta" title="New, and still being tuned: check what it finds before you rely on it">Beta</span></button><button id="tab-people">People</button></span>
   <span id="morewrap"><button id="more" aria-haspopup="menu" aria-controls="moremenu" aria-expanded="false" title="Drafts, History, and Settings">More &#9662;</button>
     <div id="moremenu" role="menu" hidden><button id="tab-mail" role="menuitem">Drafts</button><button id="tab-log" role="menuitem">History</button><button id="tab-set" role="menuitem">Settings</button></div></span>
   <button id="tab-help">Help</button>
@@ -4687,7 +4690,7 @@ function panel(ok) {
     const waits = d.projects.filter(p => p.unread), unread = waits.reduce((n, p) => n + p.unread, 0);
     if (unread) {   // what is not read yet, in one place, with one button that reads it wherever it is
       const u = el("div", "unread", unread + (unread === 1 ? " document is" : " documents are") + " not read yet, so " + (unread === 1 ? "its" : "their") + " facts are not here: "
-        + waits.map(p => p.name + " " + p.unread).join(", ") + ".");
+        + waits.map(p => p.name + " " + p.unread).join(", ") + ". Reading can take a few minutes.");
       const some = Math.min(unread, d.most_read), b = el("button", "", "Read " + (some === 1 ? "it" : (some < unread ? "the first " : "all ") + some) + " (one request each)");
       b.dataset.command = "/connections read all"; b.dataset.stay = "1"; u.appendChild(b); root.appendChild(u);
     }
@@ -4728,15 +4731,28 @@ function panel(ok) {
 }
 function drawMap(data) {
   const empty = $("mapempty");
-  if (!data || data.error || !data.items.length) {
+  const waits = data && !data.error ? data.projects.filter(p => p.unread) : [], unread = waits.reduce((n, p) => n + p.unread, 0);
+  // only the trackers' rows so far, and nothing joins them: the screen leads with what would fill it, not with a wall of boxes
+  const unreadOnly = unread > 0 && !M.peek && data.items.length > 0 && !data.links.length && data.items.every(it => it.record);
+  if (!data || data.error || !data.items.length || unreadOnly) {
     M.data = null; M.sig = ""; $("stage").textContent = ""; $("mappanel").textContent = ""; $("mapprojects").textContent = ""; $("mapcount").textContent = "";
     empty.textContent = "";
     if (data && data.error) empty.textContent = "Connections could not be read: " + data.error;
+    else if (unreadOnly) {
+      const some = Math.min(unread, data.most_read);
+      const b = blank("No documents have been read yet", "Connections are found by comparing what your trackers say with what your documents and saved emails say: an amount that does not match, a person who is away when a step needs them, a date a vendor cannot meet. "
+        + unread + (unread === 1 ? " document is" : " documents are") + " waiting to be read. So far there " + (data.items.length === 1 ? "is 1 fact" : "are " + data.items.length + " facts") + " from your trackers, and nothing to compare " + (data.items.length === 1 ? "it" : "them") + " with.",
+        "Read " + (some === 1 ? "it" : (some < unread ? "the first " : "all ") + some), "/connections read all", true);
+      b.appendChild(el("p", "cost", "Reading can take a few minutes, and uses one AI request for each document."));
+      b.appendChild(el("button", "peek", "Show the tracker facts anyway"));
+      empty.appendChild(b);
+    }
     else if (data && ((data.projects || []).length || (data.not_set_up || []).length)) {   // projects, and no fact from them yet
       const unread = (data.projects || []).some(p => p.unread);
       empty.appendChild(blank("No facts on record yet", "Each project's tracker puts its dates, amounts, and people here once the project is set up. Eustace adds more from every document and saved email it opens in a project folder while it works for you"
         + (unread ? ", or from all of them at once with the button below" : "") + ". Facts that conflict are then joined by a line.",
-        unread ? "Read the documents (one request each)" : "", "/connections read all", true));
+        unread ? "Read the documents" : "", "/connections read all", true));
+      if (unread) empty.lastChild.appendChild(el("p", "cost", "Reading can take a few minutes, and uses one AI request for each document."));
     }
     else empty.appendChild(blank("Nothing to connect yet", "This screen fills on its own. Once you choose the folder your project folders are in, each project's tracker puts its dates, amounts, and people here, and Eustace adds more from every document and saved email it opens while it works for you. Facts that conflict across your projects are then joined by a line.",
       "Choose your projects folder", "/project folder choose", true));
@@ -4762,6 +4778,7 @@ function loadMap() {
   fetch(base + "connections").then(r => r.json()).then(data => { if (asked === M.asked && screen === "map") drawMap(data); }).catch(() => {});
 }
 $("mapempty").addEventListener("click", e => {
+  if (e.target.closest(".peek")) { M.peek = true; return loadMap(); }
   const command = e.target.closest("[data-command]");
   if (command) { if (S.mode === "input") run(command.dataset.command, command.dataset.stay === "1"); else toast("Eustace is working. Try again when it is done."); }
 });
