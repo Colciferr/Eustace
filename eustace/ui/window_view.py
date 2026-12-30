@@ -581,7 +581,8 @@ def connections_data() -> dict:
     command /connections read, which says its count first."""
     clean = security.paths._visible_controls
     found = agent.connections.items()
-    links = agent.connections.links(found)
+    every = agent.connections.links(found, settled=True)
+    links = [link for link in every if "resolved" not in link]
     cards = agent.connections.facts(found)
     linked = {id(c) for link in links for c in link["claims"]}
     one = lambda card: card["claims"][0]
@@ -609,6 +610,8 @@ def connections_data() -> dict:
             "not_set_up": [clean(p["name"]) for p in agent.projects.find_projects()[0] if not p["record"]][:12],
             "most_read": agent.connections.MAX_READ, "near": agent.connections.nearness(shown), "items": items,
             "not_read": [{"doc": clean(os.path.basename(doc)), "why": clean(why)} for doc, why in agent.connections.FAILED[:6]], "not_read_count": len(agent.connections.FAILED),
+            "resolved": [{"key": link["key"], "kind": link["kind"], "title": clean(link["title"]), "said": clean(link["resolved"]["said"]), "on": link["resolved"]["on"],
+                          "projects": [clean(name) for name in link["projects"]]} for link in every if "resolved" in link],
             "links": [{"key": link["key"], "kind": link["kind"], "title": clean(link["title"]), "why": clean(link["why"]), "task": clean(link["task"]),
                        "projects": [clean(name) for name in link["projects"]], "items": [at[id(c)] for c in link["claims"] if id(c) in at]} for link in links]}
 
@@ -2395,6 +2398,12 @@ padding:5px 8px;text-align:left;overflow:hidden;font-size:12.5px;line-height:1.3
 .find .tag span{color:var(--dim);font-weight:400;text-transform:none;letter-spacing:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .find button.title{display:block;border:0;padding:0;background:none;color:var(--strong);font-weight:600;text-align:left;margin:2px 0;white-space:normal}
 .find>button.main{margin-top:8px}
+.find>button.resolve{margin:8px 0 0 6px}
+.find>.factlines+button.resolve,.find>.factrows+button.resolve{margin-left:0}
+.find .settle{margin-top:10px;padding-top:10px;border-top:1px solid var(--line);cursor:default}
+.find .settle textarea{display:block;width:100%;box-sizing:border-box;resize:vertical;margin-bottom:8px;padding:7px 9px;border:1px solid var(--line);border-radius:8px;background:var(--ground);color:var(--text);font:inherit}
+.find .settle button{margin-right:6px}
+.find .settle small{display:block;margin-top:8px;color:var(--dim)}
 .find p{margin:4px 0 6px;font-size:.92em;overflow-wrap:anywhere;max-height:12em;overflow:hidden}
 .factlines{display:flex;flex-direction:column;gap:5px;margin-top:8px}
 .factlines button{display:block;text-align:left;border-left:3px solid var(--c);padding:3px 8px;white-space:normal;font-size:.9em}
@@ -3217,7 +3226,7 @@ function apply(event) {
   } else if (event.t === "clear") { S.items = []; S.preview = ""; drawAll(); }
   else if (event.t === "drop") { S.items = S.items.filter(i => i.kind !== event.kind); for (const n of document.querySelectorAll(".item." + event.kind)) n.remove(); }
   else if (event.t === "hello") hello();   // /animation: asked for, so it plays whatever Windows says of animations
-  else if (event.t === "did") { toast(event.said); if (screen !== "talk") loadHome(); }
+  else if (event.t === "did") { toast(event.said); if (screen !== "talk") loadHome(); if (screen === "map") loadMap(); }
   else if (event.t === "box") { const box = $("box"); box.value = event.text + (box.value ? "\n" + box.value : ""); grow(); box.focus(); }
   else if (event.t === "set") {
     Object.assign(S, event.set);
@@ -4652,10 +4661,17 @@ function paint() {
 }
 function card(link) {
   // closed, a card is its kind and its title; the one that is chosen says what was found, what to do, and where it came from
-  const d = M.data, kind = KIND[link.kind] || [link.kind, "var(--dim)"], on = M.pick === link.key, c = el("div", "find" + (on ? " on" : "")); c.dataset.link = link.key; c.style.setProperty("--c", kind[1]);
+  const d = M.data, kind = KIND[link.kind] || [link.kind, "var(--dim)"], on = M.pick === link.key || link.said != null, c = el("div", "find" + (on ? " on" : "") + (link.said != null ? " still" : "")); c.dataset.link = link.key; c.style.setProperty("--c", kind[1]);
   const tag = el("div", "tag", kind[0]); tag.appendChild(el("span", "", link.projects.length > 1 ? link.projects.length + " projects" : link.projects[0] || "")); c.appendChild(tag);
   const title = el("button", "title", link.title); title.setAttribute("aria-expanded", String(on)); c.appendChild(title);
   if (!on) return c;
+  if (link.said != null) {   // one the user resolved: what they said, and the way back
+    const rows = el("div", "factrows"); rows.appendChild(el("span", "", "You said")); rows.appendChild(el("div", "", link.said || "Nothing"));
+    if (link.on) { rows.appendChild(el("span", "", "Resolved")); rows.appendChild(el("div", "", day(link.on))); }
+    c.appendChild(rows);
+    const b = el("button", "", "Reopen"); b.dataset.command = "/connections reopen " + link.key; b.dataset.stay = "1"; c.appendChild(b);
+    return c;
+  }
   const rows = el("div", "factrows"); rows.appendChild(el("span", "", "Found")); rows.appendChild(el("div", "", link.why));
   if (link.task) { rows.appendChild(el("span", "", "Next step")); rows.appendChild(el("div", "", link.task)); }
   c.appendChild(rows);
@@ -4672,21 +4688,35 @@ function card(link) {
     if (link.kind !== "unlogged") { const b = el("button", "main", "Add to tracker"); b.dataset.command = "/connections task " + link.key; b.title = "Eustace proposes the task and asks before it saves"; c.appendChild(b); }
     else if (here) { const b = el("button", "", "List them"); b.dataset.command = "/file"; c.appendChild(b); }
   }
+  if (M.settle === link.key) {   // resolving: the user says what settles it, in their own words
+    const f = el("div", "settle"), t = el("textarea"); t.id = "settletext"; t.rows = 3; t.maxLength = 400; t.value = M.said || "";
+    t.placeholder = "What is the right answer, or what did Eustace miss? For example: these are two separate charges on the same quote.";
+    t.setAttribute("aria-label", "What resolves this connection");
+    f.appendChild(t);
+    const save = el("button", "main", "Save and resolve"); save.id = "settlesave"; f.appendChild(save);
+    const no = el("button", "", "Cancel"); no.id = "settleno"; f.appendChild(no);
+    f.appendChild(el("small", "", "Saved with the project's facts on this PC. This connection leaves the list, and Eustace is told what you said when it reads more documents."));
+    c.appendChild(f);
+  } else { const b = el("button", "resolve", "Resolve"); b.dataset.settle = link.key; b.title = "Say what settles this, or what Eustace missed"; c.appendChild(b); }
   return c;
 }
 function panel(ok) {
   const d = M.data, root = $("mappanel"), was = root.dataset.at, at = M.item == null ? "all" : "item" + M.item, keep = was === at ? root.scrollTop : 0;
+  if (document.activeElement && document.activeElement.id === "settletext") M.focus = true;   // typing goes on across a redraw
   root.textContent = ""; root.dataset.at = at;
   if (M.item == null) {
     const all = d.links.filter(l => !l.items.length || l.items.some(i => ok[i]));
-    if (M.kind && !all.some(l => l.kind === M.kind)) M.kind = "";
-    const list = all.filter(l => !M.kind || l.kind === M.kind);
+    if (M.kind && M.kind !== "resolved" && !all.some(l => l.kind === M.kind)) M.kind = "";
+    const done = (d.resolved || []).map(l => Object.assign({items: []}, l));
+    if (M.kind === "resolved" && !done.length) M.kind = "";
+    const list = M.kind === "resolved" ? done : all.filter(l => !M.kind || l.kind === M.kind);
     root.appendChild(el("h4", "", "Connections"));
     const kinds = el("div", "kinds");   // what was found, by kind: each chip is a filter
     const chip = (kind, text, n, color) => { const b = el("button", M.kind === kind ? "on" : "", text + " "); b.appendChild(el("small", "", String(n))); b.dataset.kind = kind; if (color) b.style.setProperty("--c", color); kinds.appendChild(b); };
     chip("", "All", all.length);
     for (const kind in KIND) { const n = all.filter(l => l.kind === kind).length; if (n) chip(kind, KIND[kind][0], n, KIND[kind][1]); }
-    if (all.length) root.appendChild(kinds);
+    if (done.length) chip("resolved", "Resolved", done.length);
+    if (all.length || done.length) root.appendChild(kinds);
     const waits = d.projects.filter(p => p.unread), unread = waits.reduce((n, p) => n + p.unread, 0);
     if (unread) {   // what is not read yet, in one place, with one button that reads it wherever it is
       const u = el("div", "unread", unread + (unread === 1 ? " document is" : " documents are") + " not read yet, so " + (unread === 1 ? "its" : "their") + " facts are not here: "
@@ -4703,6 +4733,8 @@ function panel(ok) {
       + " no record yet, so nothing from " + (d.not_set_up.length === 1 ? "it" : "them") + " is here: " + d.not_set_up.join(", ") + ". Set " + (d.not_set_up.length === 1 ? "it" : "them") + " up from Home."));
     if (!list.length) root.appendChild(el("div", "empty", d.links.length ? "Nothing among the facts shown." : "No connections found in the facts on record."));
     for (const link of list) root.appendChild(card(link));
+    const t = $("settletext"); if (t && M.focus) { t.focus(); t.setSelectionRange(t.value.length, t.value.length); }
+    M.focus = false;
   } else {
     const it = d.items[M.item], back = el("button", "", "\u2190 All connections"); back.id = "mapback"; root.appendChild(back);
     const head = el("div", "find still"); head.style.setProperty("--c", hue(it.project)); head.style.marginTop = "10px";
@@ -4795,10 +4827,21 @@ $("mapbar").addEventListener("click", e => {
   paint();
 });
 $("mapsearch").addEventListener("input", e => { M.query = e.target.value; paint(); });
+$("mappanel").addEventListener("input", e => { if (e.target.id === "settletext") M.said = e.target.value; });
 $("mappanel").addEventListener("click", e => {
   if (!M.data) return;
   const command = e.target.closest("[data-command]");
   if (command) { if (S.mode === "input") run(command.dataset.command, command.dataset.stay === "1"); else toast("Eustace is working. Try again when it is done."); return; }
+  const settle = e.target.closest("[data-settle]");
+  if (settle) { M.settle = settle.dataset.settle; M.said = ""; M.focus = true; return paint(); }
+  if (e.target.closest("#settleno")) { M.settle = null; return paint(); }
+  if (e.target.closest("#settlesave")) {
+    const said = M.said.replace(/\s+/g, " ").trim();
+    if (!said) { toast("Say what settles it first."); $("settletext").focus(); return; }
+    if (S.mode !== "input") return toast("Eustace is working. Try again when it is done.");
+    run("/connections resolve " + M.settle + " " + said, true); M.settle = null; M.pick = null; return;
+  }
+  if (e.target.closest(".settle")) return;
   const kind = e.target.closest("[data-kind]");
   if (kind) { M.kind = kind.dataset.kind; M.pick = null; return paint(); }
   if (e.target.closest("#mapback")) { M.item = null; M.pick = null; return paint(); }

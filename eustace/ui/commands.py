@@ -1303,7 +1303,9 @@ CONNECTIONS_USAGE = (
     "/connections read      have this project's new documents read for their facts (one request each; the count is shown first)\n"
     "/connections read all  the same for every project\n"
     "/connections 3         connection 3 in full\n"
-    "/connections 3 task    have Eustace add its proposed task to the tracker"
+    "/connections 3 task    have Eustace add its proposed task to the tracker\n"
+    "/connections 3 resolve the quote lists two separate charges    connection 3 is settled, and why: it leaves the list\n"
+    "/connections 3 reopen  bring a resolved connection back"
 )
 _LINK_COLOR = {"clash": "red", "tight": "yellow", "behind": "yellow", "due": "yellow", "unlogged": "cyan"}
 _LINKS: list[dict] = []      # the connections /connections last listed, by their numbers there
@@ -1370,6 +1372,28 @@ def _cmd_connections(state: dict, arg: str) -> str | None:
             if not folder or agent.projects._same(project["folder"], folder):
                 core.term.console.print(f"  [dim]{_plural(count, 'document')} of {_shown(project['name'])} not read yet"
                                         + (": /connections read reads them, one request each.[/dim]" if folder else ": /connections read all reads them, one request each.[/dim]"))
+        return None
+    settle = (len(words) >= 2 and words[0] in ("resolve", "reopen") and re.fullmatch(r"[0-9a-f]{8}", words[1])) or (len(words) >= 2 and words[0].isdigit() and words[1] in ("resolve", "reopen"))
+    if settle:        # the user says a connection is settled, and why: kept with the project's facts, on this PC
+        back = "reopen" in words[:2]
+        if words[0].isdigit():
+            every = agent.connections.links(settled=True) if back else _LINKS
+            listed = [link for link in every if not back or "resolved" in link]
+            if not 1 <= int(words[0]) <= len(listed):
+                core.term.console.print(f"  [dim yellow]There is no connection {words[0]} in the list. /connections lists them.[/dim yellow]")
+                return None
+            key = listed[int(words[0]) - 1]["key"]
+        else:
+            key = words[1]
+        said = arg.split(None, 2)[2].strip() if len(arg.split(None, 2)) > 2 else ""
+        if not back and not said:
+            core.term.console.print("  [dim yellow]Say what settles it after the word resolve: what Eustace missed, or what the right answer is.[/dim yellow]")
+            return None
+        link = agent.connections.resolve(key, said, back=back)
+        if isinstance(link, str):
+            core.term.console.print(f"  [dim yellow]{_shown(link)} /connections lists what is there now.[/dim yellow]")
+            return None
+        core.term.console.print(f"  [green]{'Open again' if back else 'Resolved'}:[/green] {_shown(link['title'])}" + ("" if back else " [dim]It leaves the list, and later readings are told what you said.[/dim]"))
         return None
     by_key = len(words) == 2 and words[0] == "task" and re.fullmatch(r"[0-9a-f]{8}", words[1])
     if by_key or (words[0].isdigit() and words[1:] in ([], ["task"])):

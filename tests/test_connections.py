@@ -504,6 +504,42 @@ class LinkTests(ConnectionsCase):
         self.assertEqual(self.titles([mine, self.item(1, old, ids=["a-01"])]), [])
 
 
+class ChargesAndResolvingTests(LinkTests):
+    def test_two_charges_under_one_quote_number_are_not_a_conflict(self):
+        amount = lambda of, v: {"k": "amount", "of": of, "v": v}
+        quote = self.item(1, amount("DATA-Y-20260716 one-time installation and configuration", 70), amount("DATA-Y-20260716 yearly service total", 911.4),
+                          amount("DATA-Y-20260716 monthly Premium Wi-Fi service", 75.95), doc="Quote DATA-Y-20260716.pdf")
+        self.assertEqual(self.titles([quote]), [])
+        # the same charge in another document, at another amount, still is; and so is the whole against the whole
+        self.assertEqual(self.titles([quote, self.item(1, amount("DATA-Y-20260716 installation", 90), doc="b.txt")]),
+                         [("clash", "Two different amounts for DATA-Y-20260716 one-time installation and configuration")])
+        self.assertEqual(self.titles([quote, self.item(1, amount("Quote DATA-Y-20260716", 911.4), doc="b.txt")]), [])       # the whole, beside named charges
+        self.assertEqual(self.titles([self.item(1, amount("Quote Q-3391", 10)), self.item(1, amount("Q-3391 total", 12), doc="b.txt")]), [("clash", "Two different amounts for Quote Q-3391")])
+        # one document giving one charge two values is a list, not a disagreement
+        self.assertEqual(self.titles([self.item(1, amount("PO 4471", 10), amount("PO 4471", 12))]), [])
+
+    def test_a_resolved_connection_leaves_the_list_and_later_readings_are_told(self):
+        self.documents()
+        C.read_new(self.alpha)
+        first = C.links(today=TODAY)[0]
+        self.assertEqual(C.resolve("00000000", "x"), "That connection is no longer among the facts on record.")
+        self.assertIs(type(C.resolve(first["key"], "The quote was revised on `3 Dec`;\nthe tracker is right.")), dict)
+        self.assertNotIn(first["key"], [link["key"] for link in C.links(today=TODAY)])
+        kept = next(link for link in C.links(today=TODAY, settled=True) if link["key"] == first["key"])
+        self.assertEqual(kept["resolved"]["said"], "The quote was revised on '3 Dec'; the tracker is right.")
+        put(os.path.join(self.alpha, "new note.txt"), "A new note.")
+        C.read_new(self.alpha)                                   # a reading keeps what was resolved, and is told of it
+        self.assertIn(first["key"], C._resolved(self.alpha))
+        self.assertIn("The user has settled these, so take what they say as true: " + first["title"] + ": The quote was revised", json.dumps(self.model.requests[-1]["messages"]))
+        C.resolve(first["key"], back=True)
+        self.assertIn(first["key"], [link["key"] for link in C.links(today=TODAY)])
+
+    def test_something_due_keeps_its_key_as_the_days_pass(self):
+        due = self.item(1, {"k": "due", "of": "Answer the vendor", "by": "2026-12-04"})
+        keys = [C.links([due], dt.date(2026, 12, n))[0]["key"] for n in (10, 11)]
+        self.assertEqual(keys[0], keys[1])
+
+
 class CommandTests(ConnectionsCase):
     def said(self, line):
         word, _, arg = line.partition(" ")
@@ -520,6 +556,21 @@ class CommandTests(ConnectionsCase):
         self.assertEqual(lines[1], "None found in the facts on record.")
         self.assertIn("4 documents of Alpha not read yet: /connections read reads them, one request each.", lines)
         self.assertEqual(self.model.requests, [])
+
+    def test_a_connection_is_resolved_and_reopened_by_its_number(self):
+        self.documents()
+        os.chdir(self.alpha)
+        self.said("/connections read")
+        _, lines = self.said("/connections 1 resolve")
+        self.assertIn("Say what settles it after the word resolve", " ".join(lines))
+        _, lines = self.said("/connections 1 resolve The Quote Was Revised; the tracker is right")
+        self.assertIn("Resolved: Two different amounts for PRC-2026-0417", " ".join(lines))
+        self.assertEqual([v["said"] for v in C._resolved(self.alpha).values()], ["The Quote Was Revised; the tracker is right"])
+        _, lines = self.said("/connections")
+        self.assertNotIn("Two different amounts for PRC-2026-0417", " ".join(lines))
+        _, lines = self.said("/connections 1 reopen")
+        self.assertIn("Open again: Two different amounts for PRC-2026-0417", " ".join(lines))
+        self.assertEqual(C._resolved(self.alpha), {})
 
     def test_read_then_one_in_full_then_its_task(self):
         self.documents()

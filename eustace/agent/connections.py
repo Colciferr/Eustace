@@ -132,6 +132,55 @@ def _kept(folder: str) -> dict:
     return {str(k): v for k, v in items.items() if isinstance(v, dict) and isinstance(v.get("hash"), str) and isinstance(v.get("facts"), dict)} if isinstance(items, dict) else {}
 
 
+MAX_SAID = 400               # characters of what the user says when resolving a connection
+MAX_RESOLVED = 200           # resolved connections kept for one project; the oldest go first
+
+
+def _resolved(folder: str) -> dict:
+    """{link key: {"title", "said", "on"}}: the connections of this project the user has resolved, and what they said."""
+    try:
+        with open(_facts_path(folder), "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    kept = data.get("resolved") if isinstance(data, dict) else None
+    if not isinstance(kept, dict):
+        return {}
+    return {str(k): {"title": _line(v.get("title", "")), "said": agent.projects._cell(str(v.get("said", ""))).replace("`", "'")[:MAX_SAID], "on": _iso(v.get("on", ""))}
+            for k, v in kept.items() if re.fullmatch(r"[0-9a-f]{8}", str(k)) and isinstance(v, dict)}
+
+
+def _save(target: str, folder: str, kept: dict, resolved: dict | None = None) -> None:
+    """Writes the facts file whole: the documents' facts, and the resolved connections (as they are when not given)."""
+    resolved = _resolved(folder) if resolved is None else resolved
+    toolset.textio._swap_in(json.dumps({"version": 1, "items": kept, **({"resolved": resolved} if resolved else {})}, indent=1, ensure_ascii=False).encode("utf-8"), target)
+
+
+def resolve(key: str, said: str = "", back: bool = False) -> dict | str:
+    """Marks the link with this key as resolved, with what the user said about it (what Eustace missed, why it is
+    settled, the right answer), in the facts file of the link's first project; `back` opens it again. The link
+    is then left out of links(), and later readings of that project's documents are told what was said.
+    Returns the link, or why not as a sentence."""
+    link = next((link for link in links(settled=True) if link["key"] == key), None)
+    if link is None:
+        return "That connection is no longer among the facts on record."
+    folder = link["items"][0]["folder"]
+    target, err = security.paths._guard_write(_facts_path(folder))
+    if err or not security.guard._is_under(target, os.path.realpath(folder)):
+        return err or "the facts file is a link out of the folder"
+    resolved = _resolved(folder)
+    resolved.pop(key, None)
+    if not back:
+        resolved[key] = {"title": _line(link["title"]), "said": agent.projects._cell(said).replace("`", "'")[:MAX_SAID], "on": f"{toolset.project._pf_today():%Y-%m-%d}"}
+        for old in list(resolved)[:-MAX_RESOLVED]:
+            del resolved[old]
+    try:
+        _save(target, folder, _kept(folder), resolved)
+    except OSError as e:
+        return f"the facts file could not be written: {e}"
+    return link
+
+
 def _hash(path: str) -> str:
     try:
         with open(path, "rb") as f:
@@ -220,6 +269,9 @@ def read_new(folder: str, progress=lambda done, total, doc: None, most: int = MA
     present = set(documents(folder, facts["tracker"]))
     kept = {d: v for d, v in _kept(folder).items() if d in present}       # a document that is gone takes its facts with it
     anchors, done, failed = _anchors(facts), 0, []
+    told = [f"{v['title']}: {v['said']}" for v in _resolved(folder).values() if v["said"]][-20:]
+    if told:      # what the user has said when resolving a connection: their own words, and the reading goes by them
+        anchors += "\nThe user has settled these, so take what they say as true: " + " | ".join(told)
     try:
         for n, doc in enumerate(waiting[:most], start=1):
             progress(n, min(len(waiting), most), doc)
@@ -230,7 +282,7 @@ def read_new(folder: str, progress=lambda done, total, doc: None, most: int = MA
                 FAILED.append((doc, found))
                 continue
             kept[doc] = {"hash": digest, "read": READ_VERSION, "facts": found}
-            toolset.textio._swap_in(json.dumps({"version": 1, "items": kept}, indent=1, ensure_ascii=False).encode("utf-8"), target)
+            _save(target, folder, kept)
             done += 1
     except KeyboardInterrupt:
         STOPPED[0] = True
@@ -412,6 +464,46 @@ def _of_key(item: dict, of: str, own_words: bool = False) -> str:
     return next(iter(refs)) if refs else (f"{item['number']}:" if own_words else "") + agent.filing._flat(of)
 
 
+_TOTAL_WORDS = frozenset("quote quoted amount total price cost value sum full overall grand contract order invoice estimate award".split())
+
+
+def _charge(of: str) -> frozenset:
+    """Which charge under a reference number an amount is for, as its telling words: "one-time installation"
+    and "yearly service total" are two charges, "Quote Q-12" and "Q-12 total" are both the whole of it (no words)."""
+    return frozenset(w for w in _WORD_RE.findall(of.lower()) if not any(ch.isdigit() for ch in w) and w not in _COMMON and w not in _TOTAL_WORDS)
+
+
+def _charges(pairs: list) -> list[list]:
+    """The amounts that go by one name, split into the ones that are for the same charge. A quote lists several
+    charges under its one number, and they are not each other's corrections: amounts are compared when the
+    words for the charge agree (one's are all among the other's), an amount for the whole joins a charge only
+    when no second charge is named, and a document that gives one charge two values is listing, not disagreeing."""
+    parts: list[tuple[frozenset, list]] = []
+    whole = []
+    for pair in pairs:
+        words = _charge(pair[0]["of"])
+        if not words:
+            whole.append(pair)
+            continue
+        for at, (known, group) in enumerate(parts):
+            if words <= known or known <= words:
+                group.append(pair)
+                parts[at] = (known | words, group)
+                break
+        else:
+            parts.append((words, [pair]))
+    groups = [group for _, group in parts]
+    if len(groups) == 1:
+        groups[0].extend(whole)
+    elif whole:
+        groups.append(whole)
+    out = []
+    for group in groups:
+        lists = [it for n, (_, it) in enumerate(group) if len({c["v"] for c, other in group if other is it}) > 1 and not any(other is it for _, other in group[:n])]
+        out.append([pair for pair in group if not any(pair[1] is it for it in lists)])
+    return out
+
+
 def _who_key(who: str) -> str:
     """Who or where a claim is about, as compared: a person by surname, anything else by its words run together."""
     return agent.filing._surname(who) or agent.filing._flat(who)
@@ -463,22 +555,23 @@ def _listed(names: list[str]) -> str:
     return " and ".join(filter(None, ["; ".join(shown[:-1]), shown[-1]])) + (f" and {len(names) - 3} more" if len(names) > 3 else "")
 
 
-def links(found: list[dict] | None = None, today: date | None = None) -> list[dict]:
+def links(found: list[dict] | None = None, today: date | None = None, settled: bool = False) -> list[dict]:
     """The links between the facts of `found` (default: items()), most pressing kind first. Each has "kind"
     (clash, tight, behind, due, unlogged), a title, why (a sentence from the facts), the items it joins, the
     very claims of those items it rests on ("claims": for documents nothing cites, the first claim of each), the
     projects it touches, a proposed task, and a key: eight letters that name this link for as long as its
-    kind, title and items stay the same, so a screen can ask for the link it showed and no other."""
+    kind, title and items stay the same, so a screen can ask for the link it showed and no other. A link the user
+    has resolved (resolve()) is left out; with `settled` it is there too, with what they said under "resolved"."""
     found = items() if found is None else found
     today = today or toolset.project._pf_today()
     every = lambda kind: [(c, it) for it in found for c in it["claims"] if c["k"] == kind]
     out = []
 
-    def push(kind, title, why, pairs, task):
+    def push(kind, title, why, pairs, task, about=""):       # `about`: what names the link when its title counts days
         its = [it for _, it in pairs]
         its = [it for n, it in enumerate(its) if it not in its[:n]]
         claims = [c for n, (c, _) in enumerate(pairs) if c is not None and not any(c is other for other, _ in pairs[:n])]
-        name, nth = "\n".join([kind, title, *(f"{it['folder']}|{it['doc']}" for it in its)]), 0
+        name, nth = "\n".join([kind, about or title, *(f"{it['folder']}|{it['doc']}" for it in its)]), 0
         key = hashlib.sha256(name.encode("utf-8", "replace")).hexdigest()[:8]
         while any(link["key"] == key for link in out):       # two links alike in all of that still go by different keys
             nth += 1
@@ -492,7 +585,7 @@ def links(found: list[dict] | None = None, today: date | None = None) -> list[di
     groups: dict[str, list] = {}
     for c, it in every("amount"):
         groups.setdefault(_of_key(it, c["of"], own_words=True), []).append((c, it))
-    for cs in groups.values():
+    for cs in [part for group in groups.values() for part in _charges(group)]:
         values = sorted({c["v"] for c, _ in cs})
         if len(values) < 2:
             continue
@@ -634,7 +727,8 @@ def links(found: list[dict] | None = None, today: date | None = None) -> list[di
         if late < -TIGHT_DAYS or late > STALE_DAYS or _of_key(it, c["of"]).startswith(f"{it['number']}:"):
             continue
         push("due", f"{c['of']} " + (f"is {_days(late)} overdue" if late > 0 else "is due today" if late == 0 else f"is due in {_days(-late)}"),
-             f"Due {_day_text(c['by'])}, says {_named(it)}. The tracker has no action for it.", [(c, it)], f"Add an action to the tracker: {c['of']}, due {c['by']}.")
+             f"Due {_day_text(c['by'])}, says {_named(it)}. The tracker has no action for it.", [(c, it)], f"Add an action to the tracker: {c['of']}, due {c['by']}.",
+             about=f"{c['of']} due {c['by']}")
 
     # Documents nothing in the tracker cites
     for number in sorted({it["number"] for it in found}):
@@ -644,7 +738,14 @@ def links(found: list[dict] | None = None, today: date | None = None) -> list[di
                  ", ".join(f"{it['title']}" + (f" ({_day_text(it['date'])})" if it["date"] else "") for it in loose[:6]) + f". Nothing in the record of {loose[0]['project']} cites them.",
                  [(next(iter(it["claims"]), None), it) for it in loose], "Log them in the tracker's history and file them: /file does both.")
     order = {"clash": 0, "tight": 1, "behind": 2, "due": 3, "unlogged": 4}
-    return sorted(out, key=lambda link: order[link["kind"]])
+    out.sort(key=lambda link: order[link["kind"]])
+    answers = {}
+    for folder in dict.fromkeys(it["folder"] for it in found):
+        answers.update(_resolved(folder))
+    for link in out:
+        if link["key"] in answers:
+            link["resolved"] = answers[link["key"]]
+    return out if settled else [link for link in out if "resolved" not in link]
 
 
 def waiting() -> list[tuple[dict, int]]:
