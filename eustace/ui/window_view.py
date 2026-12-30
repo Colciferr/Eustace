@@ -2337,7 +2337,7 @@ body.map #home{display:none}
 #mapbar{grid-column:1 / 3;display:flex;gap:8px;align-items:center;padding:8px 14px;border-bottom:1px solid var(--line);font-size:13px;white-space:nowrap;min-width:0}
 #mapbar>*{flex:none}
 #mapprojects{display:flex;gap:6px;overflow-x:auto;flex:0 1 auto;min-width:60px;scrollbar-width:none}
-#map.none{grid-template-columns:minmax(0,1fr)}
+#map.none{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr)}
 #map.none #mapbar,#map.none #mappanel,#map.none #mapzoom{display:none}
 #mapempty .blank{max-width:520px;border:0}
 .kinds{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0 12px}
@@ -4732,7 +4732,13 @@ function drawMap(data) {
     M.data = null; M.sig = ""; $("stage").textContent = ""; $("mappanel").textContent = ""; $("mapprojects").textContent = ""; $("mapcount").textContent = "";
     empty.textContent = "";
     if (data && data.error) empty.textContent = "Connections could not be read: " + data.error;
-    else empty.appendChild(blank("Nothing to connect yet", "Eustace keeps the facts it finds in your trackers and documents, one by one, and looks for dates, amounts, and people that conflict across your projects. Choose the folder your project folders are in to start.",
+    else if (data && ((data.projects || []).length || (data.not_set_up || []).length)) {   // projects, and no fact from them yet
+      const unread = (data.projects || []).some(p => p.unread);
+      empty.appendChild(blank("No facts on record yet", "Each project's tracker puts its dates, amounts, and people here once the project is set up. Eustace adds more from every document and saved email it opens in a project folder while it works for you"
+        + (unread ? ", or from all of them at once with the button below" : "") + ". Facts that conflict are then joined by a line.",
+        unread ? "Read the documents (one request each)" : "", "/connections read all", true));
+    }
+    else empty.appendChild(blank("Nothing to connect yet", "This screen fills on its own. Once you choose the folder your project folders are in, each project's tracker puts its dates, amounts, and people here, and Eustace adds more from every document and saved email it opens while it works for you. Facts that conflict across your projects are then joined by a line.",
       "Choose your projects folder", "/project folder choose", true));
     empty.classList.add("on"); $("map").classList.add("none"); return;
   }
