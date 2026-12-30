@@ -1786,3 +1786,13 @@ class EmptyConnectionsTests(unittest.TestCase):
     def test_the_tab_says_beta(self):
         from eustace.ui import window_view
         self.assertIn('<button id="tab-map">Connections<span class="beta"', window_view.PAGE)
+
+
+class ResolveConnectionTests(unittest.TestCase):
+    """A connection's card has Resolve: the user says what settles it, and the resolved ones stay in reach."""
+
+    def test_the_page_asks_and_sends_the_answer(self):
+        from eustace.ui import window_view
+        for words in ('el("button", "resolve", "Resolve")', '"/connections resolve " + M.settle + " " + said', '"/connections reopen " + link.key',
+                      'chip("resolved", "Resolved", done.length)', "What is the right answer, or what did Eustace miss?"):
+            self.assertIn(words, window_view.PAGE)
