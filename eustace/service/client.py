@@ -298,6 +298,7 @@ def with_key(client, api_key: str, base_url: str = ""):
 
 def _init_client() -> None:
     pass  # (its names live in other modules now)
+    chosen_now = not core.backend.BACKEND_BASE_URL   # no service yet: it is chosen here, and its model after it
     base_url = core.key.ensure_api_url()   # before the key, so the key prompt can name the service
     core.key.confirm_service_host(base_url)
     api_key = core.key.ensure_api_key()
@@ -314,7 +315,7 @@ def _init_client() -> None:
     # launches (os.startfile handlers, PowerShell) can inherit it.
     for name in ("STARK_API_KEY", "GEMINI_API_KEY"):
         os.environ.pop(name, None)
-    if core.key._CHOSEN["now"]:
+    if chosen_now:
         _first_model()
 
 

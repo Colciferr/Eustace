@@ -47,16 +47,12 @@ def ensure_api_url() -> str:
     url = _choose_service()
     if not url:
         raise SystemExit("Eustace needs an AI service to work with. Start it again to choose one.")
-    _CHOSEN["now"] = True
     _merge_env_line(core.env.global_env_path, core.backend.API_URL_ENV, url)
     core.term.console.print(f"[dim]Saved to {escape(core.env.global_env_path)}[/dim]")
     security.paths.log_event("service_address_set", host=urlsplit(url).hostname or "")
     core.backend.BACKEND_BASE_URL, core.backend.BACKEND_NAME = url, core.backend._backend_name(url)
     _remember_service_host(url)   # typed here just now: nothing to ask about
     return url
-
-
-_CHOSEN = {"now": False}   # the service was chosen in this run: the model is chosen next (service.client._first_model)
 
 
 def _choose_service() -> str:

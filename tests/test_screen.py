@@ -402,7 +402,6 @@ class EndpointSettingTests(unittest.TestCase):
             answers = ["", "0", other, "", "http://example.mil/v1", " https://svc.genai.mil/v1 "]
             core.term.console.input = lambda prompt="", **kw: answers.pop(0)
             self.assertEqual(core.key.ensure_api_url(), "https://svc.genai.mil/v1")
-            self.assertTrue(core.key._CHOSEN["now"])
             self.assertEqual((core.backend.BACKEND_BASE_URL, core.backend.BACKEND_NAME), ("https://svc.genai.mil/v1", "GenAI.mil"))
             with open(core.env.global_env_path, encoding="utf-8") as f:
                 self.assertIn("EUSTACE_API_URL=https://svc.genai.mil/v1", f.read())
