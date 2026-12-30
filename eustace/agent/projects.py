@@ -208,6 +208,29 @@ def status_lines(folder: str, facts: dict | str | None = None) -> list[str]:
     return lines
 
 
+GREETING_GUIDANCE = (
+    "\n# Greetings\n"
+    "- When a message is only a greeting or small talk (\"good morning\", \"hi\", \"thanks\"), answer in one short "
+    "friendly line and then ask what the user wants to work on. Never end on pleasantries alone, and do not list "
+    "everything you can do.\n"
+)
+FIRST_PROJECT_GUIDANCE = (
+    "- The user has no project set up in Eustace yet. After a greeting, or when they ask where to begin, offer to "
+    "set up their first project (a folder for it, with a record of its dates, actions, and people that you keep "
+    "current), and say they can also just ask for a single task such as summarizing a document or drafting an email. "
+    "Offer it once, in a sentence or two; do not press it when they have asked for something else.\n"
+)
+
+
+def start_section() -> str:
+    """What the system prompt says about answering a greeting, and about a user who has no project yet."""
+    try:
+        none = not find_projects()[0]
+    except Exception:   # the prompt is never worth a failed start
+        none = False
+    return GREETING_GUIDANCE + (FIRST_PROJECT_GUIDANCE if none else "")
+
+
 def prompt_section(cwd: str) -> str:
     """What the system prompt says about the project the working folder is in ("" when it is in none)."""
     folder = project_of(cwd)

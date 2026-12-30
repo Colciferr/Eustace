@@ -44,6 +44,19 @@ class WordingTests(unittest.TestCase):
             self.assertEqual(wv.kept_side(), {"on": True, "side": None, "pane": None, "tech": False})
         self.assertNotIn("localStorage", wv.PAGE)   # a browser keeps that by address, and the port is new at every start
 
+    def test_a_greeting_is_answered_by_asking_what_to_work_on(self):
+        with sandbox():
+            with mock.patch.object(agent.projects, "find_projects", lambda: ([], [])):
+                fresh = agent.trim.build_system_prompt()
+            with mock.patch.object(agent.projects, "find_projects", lambda: ([{"folder": "x"}], [])):
+                later = agent.trim.build_system_prompt()
+        for prompt in (fresh, later):   # said by Eustace itself, so it holds whatever persona file the user has
+            self.assertIn("ask what the user wants to work on", prompt)
+        self.assertIn("offer to set up their first project", fresh)
+        self.assertNotIn("first project", later)
+        with mock.patch.object(agent.projects, "find_projects", side_effect=OSError("unreadable")):
+            self.assertEqual(agent.projects.start_section(), agent.projects.GREETING_GUIDANCE)
+
     def test_the_window_is_sized_to_the_screen(self):
         self.assertEqual(wv.window_arguments(None), ["--window-size=" + wv.WINDOW_SIZE])          # not known: as before
         self.assertEqual(wv.window_arguments((1280, 720)), ["--start-maximized"])               # 1920 by 1080 at 150%
