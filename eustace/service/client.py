@@ -325,7 +325,7 @@ FIRST_MODELS_SHOWN = 40
 def _first_model() -> None:
     """Right after a service was chosen at the first start: which of its models to use. The model Eustace starts
     with by default is one of GenAI.mil's, and no other service has it. Asked once; /model and Settings change it."""
-    if core.backend._on_genai_mil() or core.config._read_config().get("model"):
+    if core.backend._models_built_in() or core.config._read_config().get("model"):
         return
     name = escape(core.backend.BACKEND_NAME)
     core.models.MODEL = ""   # GenAI.mil's default until now: never sent to a service that does not have it
