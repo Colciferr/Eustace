@@ -15,6 +15,8 @@ from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 import urllib.request
 
 import eustace.core.key  # noqa: F401  (the module before this one: see eustace/__init__.py)
+from rich.markup import escape
+
 from eustace import core, service, ui
 
 # ---------------------------------------------------------------------
@@ -287,9 +289,10 @@ class ServiceClient:
             raise APIConnectionError(f"could not reach the service ({type(e).__name__}: {e})") from e
 
 
-def with_key(client, api_key: str):
-    """A client like this one that signs its requests with another key (core.key.replace_api_key)."""
-    return ServiceClient(base_url=client.base_url, api_key=api_key, connect_timeout=client.connect_timeout,
+def with_key(client, api_key: str, base_url: str = ""):
+    """A client like this one that signs its requests with another key (core.key.replace_api_key), and sends them
+    to another address when one is given (core.key.replace_service)."""
+    return ServiceClient(base_url=base_url or client.base_url, api_key=api_key, connect_timeout=client.connect_timeout,
                          read_timeout=client.read_timeout, max_retries=client.max_retries, on_response=client._on_response)
 
 
@@ -311,6 +314,40 @@ def _init_client() -> None:
     # launches (os.startfile handlers, PowerShell) can inherit it.
     for name in ("STARK_API_KEY", "GEMINI_API_KEY"):
         os.environ.pop(name, None)
+    if core.key._CHOSEN["now"]:
+        _first_model()
+
+
+FIRST_MODELS_SHOWN = 40
+
+
+def _first_model() -> None:
+    """Right after a service was chosen at the first start: which of its models to use. The model Eustace starts
+    with by default is one of GenAI.mil's, and no other service has it. Asked once; /model and Settings change it."""
+    if core.backend._on_genai_mil() or core.config._read_config().get("model"):
+        return
+    name = escape(core.backend.BACKEND_NAME)
+    listed = [m for m, _ in service.keystatus._live_models()]
+    if not listed:
+        core.term.console.print(f"[yellow]{name} did not give its list of models (it may not have accepted the key). "
+                                "Once Eustace is open, choose a model in Settings.[/yellow]")
+        return
+    shown = listed[:FIRST_MODELS_SHOWN]
+    core.term.console.print(f"[bold yellow]Which {name} model?[/bold yellow] Type its number and press Enter.")
+    for n, m in enumerate(shown, start=1):
+        core.term.console.print(f"  [bold]{n:>2}[/bold]  {escape(m)}")
+    if len(listed) > len(shown):
+        core.term.console.print(f"  [dim]and {len(listed) - len(shown)} more: type a model's name to use one of those[/dim]")
+    core.term.forget_typed_ahead()
+    for _ in range(6):
+        typed = core.term.console.input("> ").strip()
+        chosen = shown[int(typed) - 1] if typed.isdigit() and 1 <= int(typed) <= len(shown) else typed if typed in listed else ""
+        if chosen:
+            core.config._update_config(model=chosen)
+            core.models.MODEL = chosen
+            return
+        core.term.console.print(f"[yellow]Type a number from 1 to {len(shown)}.[/yellow]")
+    core.term.console.print("[yellow]No model was chosen. Once Eustace is open, choose one in Settings.[/yellow]")
 
 
 class _StreamWorker:

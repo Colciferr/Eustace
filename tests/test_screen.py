@@ -360,33 +360,84 @@ class EndpointSettingTests(unittest.TestCase):
         self.assertEqual(core.backend.API_URL_ENV, "EUSTACE_API_URL")
         self.assertFalse(any(hasattr(module, "DEFAULT_API_URL") for module in MODULES))
         here = os.path.dirname(os.path.abspath(__file__))
+        # the one place an address is written down is the list of services a person chooses from (core.backend.PROVIDERS)
         for path in program_files() + [os.path.join(here, "..", name) for name in ("install-block.ps1", "system_prompt.md", "pyproject.toml")]:
             with open(path, encoding="utf-8") as f:
-                self.assertIsNone(re.search(r"https?://[\w.-]*genai\.mil", f.read(), re.I), path)
+                found = re.findall(r"https?://[\w.-]*genai\.mil", f.read(), re.I)
+            self.assertEqual(found, ["https://api.genai.mil"] if path.replace("\\", "/").endswith("core/backend.py") else [], path)
+
+    def test_the_services_offered_by_name_are_usable_addresses_and_the_il5_one_is_among_them(self):
+        names = [name for name, _ in core.backend.PROVIDERS]
+        self.assertEqual(len(set(names)), len(names))
+        for name, url in core.backend.PROVIDERS:
+            self.assertEqual(core.backend._endpoint_setting(url), (url, ""), name)
+            self.assertEqual(core.backend._backend_name(url), name)
+            self.assertEqual(core.backend._backend_name(url.rstrip("/") + "/"), name)
+        host, path = core.backend.IL5_ENDPOINT
+        self.assertIn(("GenAI.mil", f"https://{host}{path}"), core.backend.PROVIDERS)
+        self.assertEqual([core.backend.needs_no_key(url) for _, url in core.backend.PROVIDERS].count(True), 2)
+        self.assertFalse(core.backend.needs_no_key("https://localhost.example.com/v1"))
+
+    def test_a_policy_list_of_hosts_narrows_the_services_offered(self):
+        allowed = core.policy._host_allowed
+        try:
+            core.policy._host_allowed = lambda host: host.endswith("genai.mil")
+            self.assertEqual(core.backend.providers(), [("GenAI.mil", "https://api.genai.mil/v1")])
+        finally:
+            core.policy._host_allowed = allowed
 
     def test_the_service_is_named_from_its_address(self):
         self.assertEqual(core.backend._backend_name("https://api.anything.genai.mil/v1"), "GenAI.mil")
         self.assertEqual(core.backend._backend_name("https://genai.mil/v1"), "GenAI.mil")
         self.assertEqual(core.backend._backend_name("https://notgenai.mil/v1"), "notgenai.mil")
-        self.assertEqual(core.backend._backend_name("http://localhost:11434/v1"), "localhost")
+        self.assertEqual(core.backend._backend_name("http://localhost:8080/v1"), "localhost")
+        self.assertEqual(core.backend._backend_name("http://localhost:11434/v1"), "Ollama on this PC")
         self.assertEqual(core.backend._backend_name(""), "the AI service")
 
     def test_the_first_run_asks_for_the_address_and_saves_it_beside_the_key(self):
         with sandbox() as (_, home):
             core.env.global_env_path = os.path.join(home, ".env")
             core.backend.BACKEND_BASE_URL, core.backend.API_URL_WARNING = "", ""
-            answers = ["", "http://example.mil/v1", " https://svc.genai.mil/v1 "]
+            other = str(len(core.backend.PROVIDERS) + 1)
+            answers = ["", "0", other, "", "http://example.mil/v1", " https://svc.genai.mil/v1 "]
             core.term.console.input = lambda prompt="", **kw: answers.pop(0)
             self.assertEqual(core.key.ensure_api_url(), "https://svc.genai.mil/v1")
+            self.assertTrue(core.key._CHOSEN["now"])
             self.assertEqual((core.backend.BACKEND_BASE_URL, core.backend.BACKEND_NAME), ("https://svc.genai.mil/v1", "GenAI.mil"))
             with open(core.env.global_env_path, encoding="utf-8") as f:
                 self.assertIn("EUSTACE_API_URL=https://svc.genai.mil/v1", f.read())
             said = " ".join(output().split())
-            self.assertIn("needs the address of your AI service", said)
+            self.assertIn("Which AI service do you use?", said)
+            self.assertIn(f"{other} Another service (you type its address)", said)
+            self.assertIn(f"Type a number from 1 to {other}.", said)
+            self.assertNotIn("EUSTACE_API_URL)", said)   # the variable's name is not something to ask a person for
             self.assertIn("That was empty", said)
             self.assertIn("is not a usable address", said)
             core.term.console.input = lambda prompt="", **kw: self.fail("asked again with an address already set")
             self.assertEqual(core.key.ensure_api_url(), "https://svc.genai.mil/v1")
+
+    def test_the_first_run_takes_a_service_by_its_number(self):
+        with sandbox() as (_, home):
+            for answer, name in (("1", "GenAI.mil"), ("2", "OpenAI"), ("8", "Ollama on this PC")):
+                core.env.global_env_path = os.path.join(home, name + ".env")
+                core.backend.BACKEND_BASE_URL, core.backend.API_URL_WARNING = "", ""
+                core.term.console.input = lambda prompt="", answer=answer, **kw: answer
+                url = core.key.ensure_api_url()
+                self.assertEqual(url, dict(core.backend.PROVIDERS)[name])
+                self.assertEqual(core.backend.BACKEND_NAME, name)
+                with open(core.env.global_env_path, encoding="utf-8") as f:
+                    self.assertEqual(f.read(), f"EUSTACE_API_URL={url}\n")
+                self.assertEqual(core.config._read_config().get("service_host"), core.key._service_host(url))
+            self.assertEqual(core.backend._on_il5_endpoint(), False)
+
+    def test_a_model_server_on_this_pc_is_not_asked_for_a_key(self):
+        with sandbox() as (_, home):
+            core.env.global_env_path = os.path.join(home, ".env")
+            core.backend.BACKEND_BASE_URL = "http://localhost:11434/v1"
+            core.backend.BACKEND_NAME = core.backend._backend_name(core.backend.BACKEND_BASE_URL)
+            os.environ.pop("STARK_API_KEY", None)
+            core.term.console.input = lambda *a, **kw: self.fail("asked for a key")
+            self.assertEqual(core.key.ensure_api_key(), core.key.LOCAL_KEY)
 
     def test_a_saved_address_that_cannot_be_used_is_said_and_asked_for_again(self):
         with sandbox() as (_, home):
