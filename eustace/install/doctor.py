@@ -209,7 +209,7 @@ def _cannot_start(error: BaseException, wait: bool) -> int:
     which runs without the missing part. wait (the shortcut's --window) keeps the window open to be read.
     Returns the exit code."""
     python = sys.executable
-    print(f"Eustace cannot start: a part of it is missing or this PC would not load it.\n"
+    print(f"Eustace cannot start: a required component is missing or was blocked on this PC.\n"
           f"  ({type(error).__name__}: {error})\n\n"
           "To have it checked and repaired:\n"
           '  - open "Fix Eustace" in the Start menu, or\n'
@@ -333,7 +333,7 @@ def _examine(ask=None, say=print) -> tuple[list[tuple[str, str, str]], str]:
             mended = not whole["error"] and not any(_is_missing(whole["parts"].get(module, "")) for module in absent)
             if mended:
                 gone = before["error"].splitlines()[-1][:200] if before["error"] else ", ".join(absent) + " was missing"
-                note("The program", "ok", f"A part of Eustace was missing and has been put back ({gone}).")
+                note("The program", "ok", f"A missing component was reinstalled ({gone}).")
     if whole["error"]:
         last = whole["error"].splitlines()[-1]
         note("The program", "!!", f"Eustace does not start: {last[:400]}" + (f"\n{advice}" if (advice := _why_in_plain_words(whole["error"])) else ""))
@@ -429,11 +429,11 @@ def _fix_command(args: list[str]) -> int:
     report = _report_text(found, support)
     path = _write_report(report)
     if not wrong:
-        print("Nothing is wrong that this check knows of." + (f" What it found is in {path}, should someone ask for it." if path else ""))
+        print("No problems found." + (f" What it found is in {path}, should someone ask for it." if path else ""))
     else:
         # the clipboard is the person's own: it is taken only when there is something for them to send
         copied = install.handover._to_clipboard(report.replace("\n", "\r\n"))
-        print(f"{wrong} thing(s) are still wrong (the lines marked [!!]).")
+        print(f"{wrong} problem(s) found (marked [!!]).")
         where = " and ".join(([f"in {path}"] if path else []) + (["on your clipboard"] if copied else []))
         if where:
             print(f"The report is {where}.\n"

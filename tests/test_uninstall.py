@@ -58,7 +58,7 @@ class UninstallTests(unittest.TestCase):
                 self.assertEqual(install.uninstall._uninstall(["--uninstall"]), 0)
                 self.assertEqual(len(p.asked), 1)
                 self.assertEqual((p.removed, p.popen.call_count), ([], 0), answer)
-                self.assertIn("Nothing was changed", p.out.getvalue())
+                self.assertIn("Uninstall canceled", p.out.getvalue())
 
     def test_the_question_says_what_is_kept(self):
         with _patched("n") as p:
@@ -167,7 +167,7 @@ class HelperWindowTests(unittest.TestCase):
         r = self.run_helper(0)
         self.assertEqual(r.code, 0)
         self.assertIn("removing", r.out)
-        self.assertIn("Eustace is uninstalled", r.out)
+        self.assertIn("Eustace has been uninstalled", r.out)
         self.assertIn(os.path.basename(r.tmp), r.out)  # where the settings folder is
         self.assertIn("exit=0", r.log)
         self.assertFalse(r.font_left)
@@ -176,7 +176,7 @@ class HelperWindowTests(unittest.TestCase):
         r = self.run_helper(3)
         self.assertEqual(r.code, 3)
         self.assertIn("RUN THIS", r.out)
-        self.assertNotIn("Eustace is uninstalled", r.out)
+        self.assertNotIn("Eustace has been uninstalled", r.out)
         self.assertIn("exit=3", r.log)
 
     def test_when_pipx_fails_the_environment_is_deleted_directly(self):
@@ -185,7 +185,7 @@ class HelperWindowTests(unittest.TestCase):
         self.assertEqual(r.code, 0)
         self.assertFalse(r.venv_left)
         self.assertIn("pipx could not remove Eustace", r.out)
-        self.assertIn("Eustace is uninstalled", r.out)
+        self.assertIn("Eustace has been uninstalled", r.out)
         self.assertIn("exit=0", r.log)
 
     def test_only_a_folder_pipx_made_is_deleted_that_way_and_only_after_a_failure(self):
@@ -200,7 +200,7 @@ class HelperWindowTests(unittest.TestCase):
         # the tests' own Python is named nowhere in what the helper is given, so nothing may be said or started
         r = self.run_helper(0, python=os.path.join(tempfile.gettempdir(), "Python314-eustace"))
         self.assertEqual(r.code, 0)
-        self.assertNotIn("came with Eustace", r.out)
+        self.assertNotIn("installed with Eustace", r.out)
         helper = install.uninstall._UNINSTALL_HELPER
         self.assertIn("os.path.normcase(os.path.dirname(sys.executable)) == os.path.normcase(fetched)", helper)
         # and never after a failed uninstall; cmd.exe and ping.exe by their full paths. It is started before the
@@ -211,7 +211,7 @@ class HelperWindowTests(unittest.TestCase):
 
     def test_the_last_words_say_what_the_settings_folder_holds_and_how_to_remove_it(self):
         r = self.run_helper(0)
-        self.assertIn("[ok] Eustace is uninstalled.", r.out)
+        self.assertIn("[ok] Eustace has been uninstalled.", r.out)
         self.assertIn("It holds your API key and your saved conversations. To remove those too, delete that folder.", r.out)
 
 
@@ -264,7 +264,7 @@ class FetchedPythonTests(unittest.TestCase):
                 self.assertEqual(len(p.asked), len(answers))
                 if answers:
                     self.assertIn("FOLDER", p.asked[1])
-                    self.assertIn("put its own copy of Python on this PC. Nothing else uses it", p.asked[1])
+                    self.assertIn("installed its own copy of Python, which no other program uses", p.asked[1])
                     self.assertIn("[Y/n]", p.asked[1])
                 env = p.popen.call_args.kwargs["env"]
                 self.assertEqual((env["EUSTACE_UNINSTALL_PYTHON"], env["EUSTACE_UNINSTALL_VENV"]), (want, "VENV"), answers)
@@ -274,7 +274,7 @@ class FetchedPythonTests(unittest.TestCase):
             with _patched("n") as p:
                 self.assertEqual(install.uninstall._uninstall(args), 0)
                 self.assertEqual([q for q in p.asked if "Press Enter to close" in q], ["\nPress Enter to close this window."] * waits)
-                self.assertIn("Nothing was changed. Eustace is still installed.", p.out.getvalue())
+                self.assertIn("Uninstall canceled. Eustace is still installed.", p.out.getvalue())
 
     def test_no_to_the_first_question_asks_no_second(self):
         with _patched("n") as p, mock.patch.object(install.uninstall, "_fetched_python", lambda: "FOLDER"):

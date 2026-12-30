@@ -85,7 +85,7 @@ _UPDATE_HELPER = r"""
 import ctypes, datetime, os, subprocess, sys, time
 pid, spec, old_version, old_hash = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
 print("== Eustace update ==")
-print("This window installs the update. It can take a few minutes. Leave it open; it says when it is done.")
+print("Installing the update. This may take a few minutes. Do not close this window.")
 sys.stdout.flush()
 try:
     k32 = ctypes.windll.kernel32
@@ -128,7 +128,7 @@ else:
         print("[!!] The update stopped partway, and Eustace does not answer now.")
         print('     Close every other Eustace window, then open "Fix Eustace" in the Start menu (or run  eustace --fix ).')
     elif now == ["Eustace v" + old_version]:
-        print("[!!] The update did not install. Eustace v%s is still in place." % old_version)
+        print("[!!] The update could not be installed. Eustace %s is still installed." % old_version)
     else:
         print("[!!] The update stopped before it had finished. What is installed now: %s" % " ".join(now))
     print("     To try again: close every other Eustace window, start Eustace and choose Update again")
@@ -141,7 +141,7 @@ if not os.environ.get("EUSTACE_UPDATE_NO_PAUSE"):
         if code == 0:
             # The person was in Eustace a minute ago: one key brings it back, in this window, in the folder
             # they were working in. Closing the window leaves it for later.
-            input("\nPress Enter to start Eustace again. (To leave it for later, close this window.)")
+            input("\nPress Enter to restart Eustace, or close this window.")
             folder = os.environ.get("EUSTACE_UPDATE_START_IN", "")
             sys.exit(subprocess.call([sys.executable, "-P", "-m", "eustace", "--window"],
                                      cwd=folder if folder and os.path.isdir(folder) else None))
@@ -705,8 +705,8 @@ def _start_update_window(spec: str, say=print) -> int:
     except OSError as e:
         say(f"Update failed: the installer could not be started ({e}).")
         return 1
-    say("Updating in a new window. Close any other Eustace windows. When it has finished, Enter in that window "
-        "starts Eustace again.")
+    say("Updating in a new window. Close any other Eustace windows. When the update finishes, press "
+        "Enter in that window to restart Eustace.")
     return 0
 
 
@@ -995,7 +995,7 @@ def _post_update(args: list[str]) -> int:
         print(f"\n[ok] Eustace v{core.base.VERSION} is now at commit {commit[:7]}")
     else:
         print(f"\n[ok] Eustace v{core.base.VERSION} is installed.")
-    print("     Next time, start Eustace from its icon on your Desktop or in the Start menu, or by typing  eustace .")
+    print("     To open Eustace later, use the Eustace shortcut on your desktop or in the Start menu, or by typing  eustace .")
     try:
         install.font._install_star_font(brief=True)  # the font travels with every version; an update keeps it current
     except Exception as e:

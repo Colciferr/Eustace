@@ -246,7 +246,7 @@ class HelperTests(unittest.TestCase):
             self.assertEqual(self.was_in[-1], work)
             self.assertEqual(self.was_in[:-1], [None] * (len(calls) - 1))
         self.assertEqual(calls[-2][4], "--post-update")
-        self.assertEqual(self.asked, ["\nPress Enter to start Eustace again. (To leave it for later, close this window.)"])
+        self.assertEqual(self.asked, ["\nPress Enter to restart Eustace, or close this window."])
 
     def test_a_folder_that_is_gone_does_not_stop_eustace_from_coming_back(self):
         calls, _, _, _ = self._run([0, 0, 0], spec="eustace==1.7.0", enter=True, start_in=os.path.join(os.sep, "no", "such", "folder"))
@@ -308,14 +308,14 @@ class HelperTests(unittest.TestCase):
 
     def test_the_window_says_what_it_is_before_it_waits(self):
         _, _, out, _ = self._run([0, 0, 0])
-        self.assertTrue(out.startswith("== Eustace update ==\nThis window installs the update."))
+        self.assertTrue(out.startswith("== Eustace update ==\nInstalling the update."))
 
     def test_a_failed_dependency_step_leaves_the_install_alone(self):
         calls, code, out, log = self._run([1, 1, 1], answers="Eustace v1.6.0")
         self.assertEqual(code, 1)
         self.assertEqual(len(calls), 3)  # three tries of step 1, nothing else
         self.assertTrue(all("--force-reinstall" not in c for c in calls))
-        self.assertIn("Eustace v1.6.0 is still in place", out)
+        self.assertIn("Eustace 1.6.0 is still installed", out)
         self.assertIn("exit=1", log)
 
     def test_a_step_that_fails_once_is_retried(self):
@@ -352,7 +352,7 @@ class PostUpdateTests(unittest.TestCase):
     def test_reports_the_version_change(self):
         r = self._run(self.NEW, self.NEW, "-")
         self.assertIn(f"Eustace updated: v1.6.0 -> v{core.base.VERSION}", r.out)
-        self.assertIn("Next time, start Eustace from its icon on your Desktop or in the Start menu", r.out)
+        self.assertIn("To open Eustace later, use the Eustace shortcut on your desktop or in the Start menu", r.out)
         self.assertEqual(r.asked, [])
 
     def test_an_unedited_copy_of_the_previous_persona_is_brought_up_to_date_without_asking(self):

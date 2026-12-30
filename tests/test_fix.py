@@ -417,7 +417,7 @@ class ExamineTests(unittest.TestCase):
         looks, fetched = [{"error": self.RICH_GONE}, _whole()], []
         found, text, support = self._found(_whole_program=lambda: looks.pop(0), _put_back=lambda: fetched.append(1) or "")
         self.assertEqual((fetched, looks), ([1], []))
-        self.assertIn("[ok] A part of Eustace was missing and has been put back (ModuleNotFoundError: No module named 'rich').", text)
+        self.assertIn("[ok] A missing component was reinstalled (ModuleNotFoundError: No module named 'rich').", text)
         self.assertIn(f"All of Eustace v{core.base.VERSION} loads", text)
         self.assertEqual([f for f in found if f[0] == "The program" and f[1] == "!!"], [])
         self.assertEqual(support, "== Eustace ==\nthe support file")
@@ -426,7 +426,7 @@ class ExamineTests(unittest.TestCase):
         gone = _whole(parts={"openpyxl": "ModuleNotFoundError: No module named 'openpyxl'"})
         looks = [gone, _whole()]
         found, text, _ = self._found(_whole_program=lambda: looks.pop(0), _put_back=lambda: "")
-        self.assertIn("[ok] A part of Eustace was missing and has been put back (openpyxl was missing).", text)
+        self.assertIn("[ok] A missing component was reinstalled (openpyxl was missing).", text)
         self.assertNotIn("will not work", text)
 
     def test_fetching_that_changes_nothing_is_not_called_a_repair(self):
@@ -584,7 +584,7 @@ class FixCommandTests(unittest.TestCase):
         with self._run(self.FINE) as r:
             self.assertEqual(install.doctor._fix_command(["--fix"]), 0)
             said = r.out.getvalue()
-            self.assertIn("Nothing is wrong that this check knows of", said)
+            self.assertIn("No problems found", said)
             self.assertIn("[..] GitHub does not answer this PC.", said)
             self.assertEqual((r.asked, r.copied), ([], []))   # the clipboard is left as the person had it
             self.assertEqual([n[-4:] for n in os.listdir(r.home)], [".txt"])
@@ -594,7 +594,7 @@ class FixCommandTests(unittest.TestCase):
             with self._run(self.WRONG, tty=tty) as r:
                 self.assertEqual(install.doctor._fix_command(["--fix"]), 1)
                 said = r.out.getvalue()
-                self.assertIn("1 thing(s) are still wrong", said)
+                self.assertIn("1 problem(s) found", said)
                 self.assertIn("and on your clipboard", said)
                 self.assertIn("Nothing was sent. To send it, paste it into a message", said)
                 self.assertEqual(r.asked, [])                    # no question: nothing is offered beyond the two
@@ -719,7 +719,7 @@ class StartsWithoutALibraryTests(unittest.TestCase):
             with self.subTest(gone):
                 code, out, err = self._start(gone, [])
                 self.assertEqual((code, out), (1, ""))
-                self.assertIn("Eustace cannot start: a part of it is missing", err)
+                self.assertIn("Eustace cannot start: a required component is missing", err)
                 self.assertIn(f"No module named '{gone}'", err)
                 self.assertIn('"Fix Eustace" in the Start menu', err)
                 self.assertIn("-P -m eustace --fix", err)

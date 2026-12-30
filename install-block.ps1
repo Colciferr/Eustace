@@ -16,7 +16,7 @@
   function Give-Up($text) {
     Say "[!!] $text" "Red"
     try { Get-Content $log -Raw | Set-Clipboard; $copied = " It is on your clipboard now: paste it into a message." } catch { }
-    Say "     What happened is written in $log.$copied" "Gray"
+    Say "     Details were saved to $log.$copied" "Gray"
     Say "     Send it to the person who gave you $given." "Gray"
     # the clipboard held the pasted lines until now; pasting again would paste the report into PowerShell
     if ($copied -and $given -eq "these lines") { Say "     To try again, copy the lines again first: your clipboard now holds the report." "Gray" }
@@ -77,7 +77,7 @@
           Sort-Object { [version]$_ } | Select-Object -Last 1
         if ($newest) { $release = $newest }
       }
-      if (-not (Fetch "$feed/$package/$release/$package.$release.nupkg" "$work\python.zip")) { Say "[..] The download did not get through." "Gray"; return }
+      if (-not (Fetch "$feed/$package/$release/$package.$release.nupkg" "$work\python.zip")) { Say "[..] Download failed." "Gray"; return }
       Expand-Archive -Path "$work\python.zip" -DestinationPath "$work\x" -Force -ErrorAction Stop
       # only what the Python Software Foundation signed is kept; whether this PC lets it run is tested next
       $signed = Get-AuthenticodeSignature "$work\x\tools\python.exe" -ErrorAction Stop
@@ -190,7 +190,7 @@
   $python = Find-Python
   $stuck = $false
   if (-not $python) {
-    Say "[..] No Python that Eustace can use on this PC. Getting one for your account (a 17 MB download)..." "Yellow"
+    Say "[..] Python was not found. Downloading Python (17 MB)..." "Yellow"
     if (Unpack-Python) { $python = Find-Python }
   }
   if (-not $python -and $state.newer) {
@@ -267,13 +267,13 @@
       "u = json.loads(d.read_text('direct_url.json') or '{}'); print('' if u.get('dir_info', {}).get('editable') else d.version)"
     $old = "$(& $p.P -P -c $ask 2>$null | Select-Object -Last 1)".Trim()
     if ($old -notmatch "^\d+\.\d+") { continue }
-    Say "[..] Another copy of Eustace (v$old) is on this PC too, installed another way. Removing it, so that there is one..." "Yellow"
+    Say "[..] Removing an older installation of Eustace (v$old)..." "Yellow"
     $gone = Run $p.P "-P -m pip uninstall -y --disable-pip-version-check eustace" (Limit 300)
-    if ($gone -eq 0) { Say "[ok] That copy is removed. Your settings are kept." "Green" }
-    else { Say "[..] That copy could not be removed. The new one works; $log says why the other stayed." "Gray" }
+    if ($gone -eq 0) { Say "[ok] The older installation was removed. Your settings were kept." "Green" }
+    else { Say "[..] The older installation could not be removed. Eustace still works. See $log for details." "Gray" }
   }
-  Say "[ok] $version is installed. Starting it..." "Green"
-  Say "     Next time, start it from the Eustace icon on your Desktop or in the Start menu." "Gray"
+  Say "[ok] $version was installed successfully. Starting Eustace..." "Green"
+  Say "     To open Eustace later, use the Eustace shortcut on your desktop or in the Start menu." "Gray"
   & $run -P -m eustace
 }
 
