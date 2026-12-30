@@ -1763,3 +1763,26 @@ class FindingEdgeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EmptyConnectionsTests(unittest.TestCase):
+    """With nothing to draw, the Connections screen says how it gets filled, in a box that has room."""
+
+    def test_the_empty_message_has_a_row_of_its_own(self):
+        from eustace.ui import window_view
+        self.assertIn("#map.none{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr)}", window_view.PAGE)
+
+    def test_it_says_how_the_screen_fills(self):
+        from eustace.ui import window_view
+        for words in ("This screen fills on its own.", "No facts on record yet", "each project's tracker puts its dates, amounts, and people here"):
+            self.assertIn(words, window_view.PAGE)
+
+    def test_before_any_document_is_read_it_leads_with_the_read_button(self):
+        from eustace.ui import window_view
+        for words in ("No documents have been read yet", "Show the tracker facts anyway", "data.items.every(it => it.record)",
+                      "Reading can take a few minutes, and uses one AI request for each document."):
+            self.assertIn(words, window_view.PAGE)
+
+    def test_the_tab_says_beta(self):
+        from eustace.ui import window_view
+        self.assertIn('<button id="tab-map">Connections<span class="beta"', window_view.PAGE)
