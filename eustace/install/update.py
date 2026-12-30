@@ -160,7 +160,7 @@ _UPDATE_PAGE_HELPER = r"""
 import ctypes, datetime, http.server, json, os, secrets, subprocess, sys, threading, time
 pid, spec, old_version, old_hash = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
 home, token = os.getcwd(), secrets.token_urlsafe(16)
-S = {"stage": "Preparing...", "percent": 3, "failed": "", "detail": "", "go": "", "can_start": False, "over": False,
+S = {"percent": 3, "failed": "", "detail": "", "go": "", "can_start": False, "over": False,
      "old": old_version, "new": spec.partition("==")[2]}
 seen, start_wanted, output, last = [0.0], threading.Event(), [], [0]   # last: where the newest try of pip begins in output
 HIDDEN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -200,9 +200,9 @@ def run(step):
     for line in done.stdout:
         output.append(line.rstrip())
         if line.startswith(("Collecting", "Downloading", "  Downloading")) and S["percent"] < 60:
-            S.update(stage="Downloading update...", percent=round(S["percent"] + (60 - S["percent"]) * 0.2))
+            S.update(percent=round(S["percent"] + (60 - S["percent"]) * 0.2))
         elif line.startswith("Installing collected packages"):
-            S.update(stage="Installing update...", percent=max(S["percent"], 70))
+            S.update(percent=max(S["percent"], 70))
         elif line.startswith("Successfully installed"):
             S.update(percent=max(S["percent"], 85))
     return done.wait()
@@ -210,7 +210,7 @@ def run(step):
 def start_eustace():
     # Eustace starts with a console of its own, which it hides once its page is up. While this page is open it
     # is told to leave its address here and not to open a window: the page goes there, so the window stays one.
-    S.update(stage="Restarting Eustace...", percent=97, failed="", detail="")
+    S.update(percent=97, failed="", detail="")
     note = os.path.join(home, "update-window.txt")
     env = dict(os.environ)
     try:
@@ -265,7 +265,7 @@ time.sleep(1)
 os.environ.setdefault("PIP_DEFAULT_TIMEOUT", "180")
 os.environ.setdefault("PIP_RETRIES", "10")
 #STEPS#
-S.update(stage="Downloading update...", percent=8)
+S.update(percent=8)
 code = 1
 for step in steps:
     for attempt in range(3):
@@ -276,7 +276,7 @@ for step in steps:
     if code != 0:
         break
 if code == 0:
-    S.update(stage="Finishing up...", percent=92)
+    S.update(percent=92)
     try:
         output.append(subprocess.run([sys.executable, "-P", "-m", "cli", "--post-update", old_version, old_hash], stdin=subprocess.DEVNULL,
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
@@ -304,7 +304,7 @@ else:
         failed = "The update could not be installed. Eustace %s is still installed." % old_version
     else:
         failed = "The update did not complete. Installed version: %s" % " ".join(now).replace("Eustace v", "")
-    S.update(failed=failed, can_start=now is not None, stage="", detail="\n".join([line for line in output[last[0]:] if line.strip()][-12:]))
+    S.update(failed=failed, can_start=now is not None, detail="\n".join([line for line in output[last[0]:] if line.strip()][-12:]))
     edge = os.environ.get("EUSTACE_UPDATE_EDGE", "")
     if not page_is_open() and edge:   # the window was closed meanwhile: what went wrong is still said
         try:
@@ -330,8 +330,7 @@ _UPDATE_PAGE = r"""<!doctype html>
 html,body{height:100%;margin:0}
 body{background:var(--ground);color:var(--text);font-family:"Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,sans-serif;font-size:15px;display:grid;place-items:center}
 main{width:min(520px,calc(100vw - 48px));background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:28px 30px 26px}
-h1{margin:0 0 4px;font-size:22px;font-weight:600;color:var(--strong)}
-#versions{margin:0 0 22px;color:var(--dim)}
+h1{margin:0 0 20px;font-size:22px;font-weight:600;color:var(--strong)}
 #bar{height:10px;border-radius:5px;background:var(--line);overflow:hidden}
 #fill{height:100%;width:0;border-radius:5px;background:var(--blue);transition:width .5s ease}
 #row{display:flex;justify-content:space-between;margin:10px 0 0;color:var(--strong)}
@@ -345,8 +344,7 @@ button:focus-visible{outline:2px solid var(--strong);outline-offset:2px}
 [hidden]{display:none!important}
 @media (prefers-reduced-motion:reduce){#fill{transition:none}}
 </style></head><body><main>
-<h1 id="title">Updating Eustace</h1>
-<p id="versions"></p>
+<h1 id="title">Eustace update</h1>
 <div id="working">
 <div id="bar" role="progressbar" aria-labelledby="title" aria-valuemin="0" aria-valuemax="100"><div id="fill"></div></div>
 <div id="row"><span id="stage"></span><span id="percent"></span></div>
@@ -363,14 +361,13 @@ button:focus-visible{outline:2px solid var(--strong);outline-offset:2px}
 const $ = id => document.getElementById(id);
 let misses = 0;
 function draw(s) {
-  $("versions").textContent = s.new ? "Version " + s.old + " \u2192 " + s.new : "";
   const failed = !!s.failed;
-  $("title").textContent = failed ? "Update failed" : s.over && !s.go ? "Update complete" : "Updating Eustace";
+  $("title").textContent = failed ? "Update failed" : s.over && !s.go ? "Update complete" : "Eustace update";
   $("working").hidden = failed;
   $("problem").hidden = !failed;
   $("fill").style.width = s.percent + "%";
   $("bar").setAttribute("aria-valuenow", s.percent);
-  $("stage").textContent = s.over && !s.go ? "Eustace has restarted in a new window. You can close this window." : s.stage;
+  $("stage").textContent = s.over && !s.go ? "Eustace has restarted in a new window. You can close this window." : s.new ? "Updating to version " + s.new : "Updating...";
   $("percent").textContent = s.over ? "" : s.percent + "%";
   $("note").hidden = !!s.over;
   $("failed").textContent = s.failed;

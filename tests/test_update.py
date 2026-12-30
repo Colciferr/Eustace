@@ -828,17 +828,19 @@ class UpdateScreenTests(unittest.TestCase):
 
     def test_the_page_shows_how_far_the_update_is_then_goes_to_the_eustace_that_was_started_again(self):
         self._start(FAKE_PIP_PACE="0.3")
-        self.assertIn("Updating Eustace", self._get(""))
+        page = self._get("")
+        for words in ("Eustace update", '"Updating to version " + s.new', "Eustace will restart after updating."):
+            self.assertIn(words, page)
         seen = self._until(lambda s: s["go"])
         self.assertEqual(seen[-1]["go"], "http://127.0.0.1:1/eustace-is-back/")
         percents = [s["percent"] for s in seen]
         self.assertEqual(percents, sorted(percents))                       # the bar never goes back
         self.assertGreater(len(set(percents)), 3)
-        stages = {s["stage"] for s in seen}
-        self.assertLessEqual({"Downloading update...", "Restarting Eustace..."}, stages)
         self.assertEqual((seen[-1]["old"], seen[-1]["new"], seen[-1]["failed"]), ("1.0.0", "9.9.9", ""))
-        with open(os.path.join(self.home, "started.txt")) as f:            # in the folder the person was working in,
-            self.assertEqual(f.read(), os.path.realpath(self.work) + "|handed")   # and told to take this window
+        with open(os.path.join(self.home, "started.txt")) as f:
+            folder, _, window = f.read().partition("|")
+        self.assertTrue(os.path.samefile(folder, self.work))               # in the folder the person was working in,
+        self.assertEqual(window, "handed")                                 # and told to take this window
         self.assertEqual(self.helper.wait(30), 0)
         with open(os.path.join(self.home, "update.log")) as f:
             self.assertIn("eustace==9.9.9 exit=0", f.read())
