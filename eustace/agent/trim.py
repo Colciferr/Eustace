@@ -158,6 +158,7 @@ def build_system_prompt() -> str:
         f"{toolset.todo.TODO_GUIDANCE}"
         f"{toolset.plan.ECONOMY_GUIDANCE}"
     )
+    env_context += agent.projects.start_section()       # a greeting is answered by asking what to work on; a first project is offered when there is none
     env_context += agent.projects.prompt_section(cwd)   # the project this folder is in, where it stands, and what is remembered of it
     env_context += agent.memory.personal_section()      # the user's own notes
 
