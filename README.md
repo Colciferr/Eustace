@@ -1,9 +1,9 @@
 # Eustace: an AI project assistant for Windows
-Eustace helps project managers and office staff keep projects moving. It tracks what's due and who owes what, updates Excel trackers, reads the emails you save, and drafts Word documents, PowerPoint slides, and Outlook replies. Everything it works on stays in ordinary files on your PC, and it asks before it changes anything.
+Eustace helps project managers and office staff keep projects moving. It tracks what's due and who owes what, updates Excel trackers, reads the emails you save, and drafts Word documents, PowerPoint slides, and Outlook replies. Everything it works on stays in ordinary files on your PC, a shared drive, or SharePoint. 
 
 It installs without administrator rights and works with any OpenAI-compatible AI service.
 
-*EUSTACE stands for Electronic Utility for Scripting, Tasks, and Automated Command Execution.*
+*EUSTACE used to stand for Electronic Utility for Scripting, Tasks, and Automated Command Execution.*
 
 ![Eustace's Home screen, showing what is due today and the project board](https://raw.githubusercontent.com/Colciferr/eustace/main/docs/images/home.png)
 
