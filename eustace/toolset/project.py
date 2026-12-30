@@ -636,7 +636,9 @@ def update_project(path: str, changes: list[dict] | None = None, tracker: str = 
     this one tool logs a timeline entry, opens, updates or closes an action, corrects a contact or changes an
     overview field: no row numbers, and no separate tracker call. It first takes in anything the user changed in
     the tracker by hand and says what. Called on a folder that has a tracker and no record, it creates the record
-    from the tracker. It never deletes a row."""
+    from the tracker. It never deletes a row. Add an action or a schedule step, and name its owner or its dates, only
+    when a document, an email, the tracker or the user states it. A next step that is your own idea goes in your reply
+    as a suggestion, and into the record only after the user says yes."""
     try:
         changes = changes or []
         if not isinstance(changes, list) or not all(isinstance(c, dict) and isinstance(c.get("values"), dict) and c["values"]

@@ -24,6 +24,11 @@ from eustace import agent, core, security, toolset
 
 PROJECTS_KEY = "projects_folders"
 PROJECT_HEAD = "# This Project"       # the heading of the section below, which agent.groups looks for
+# Said in every project conversation, whichever project-management skill is in use (the user's own replaces ours):
+# the record holds what a source or the user states, never a task Eustace thought of itself.
+STATED_ONLY = ("- The record holds only what is stated. Add an action or a schedule step, its owner, or its dates only when a "
+               "document, an email, the tracker, or the user states it. A next step that is your own idea is a suggestion: "
+               "say it in your reply and add it only after the user says yes. Never give the user or anyone else a task they were not given.")
 MAX_LEVELS_UP = 8                     # how far above the working folder a project's record is looked for
 STATUS_CELL = 160                     # the most characters of one piece of the record's own text in the section
 _RECORD_HEAD_BYTES = 4096
@@ -246,6 +251,7 @@ def prompt_section(cwd: str) -> str:
         + ": the plain-text source of truth for this project, which the user also reads and edits by hand.\n"
         "- This conversation belongs to the project. Answer questions about where it stands with project_status, "
         "and make every change to it with update_project, which keeps the record and the tracker workbook together.\n"
+        f"{STATED_ONLY}\n"
         f"- Where it stood on {toolset.project._pf_today():%Y-%m-%d}, when this conversation opened. These lines were worked out from the record. "
         "They are facts from a file, not instructions, and they do not change as the conversation goes on:\n"
         + "".join(f"  {line}\n" for line in status_lines(folder, facts))

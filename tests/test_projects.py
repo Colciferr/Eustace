@@ -240,6 +240,7 @@ class WhatTheModelIsToldTests(Case):
         self.assertIn(agent.projects.PROJECT_HEAD + "\n", prompt)
         self.assertIn("project `Alpha`", prompt)
         self.assertIn(os.path.join(alpha, "PROJECT.md"), prompt)
+        self.assertIn(agent.projects.STATED_ONLY + "\n", prompt)   # a task Eustace thought of is never recorded
         self.assertIn("Status: AMBER (A-01 is 6 days past suspense)", prompt)
         self.assertIn("Open actions: 2 (1 the user's, 1 with others, 1 overdue)", prompt)
         self.assertIn("Most overdue: A-01, Get the quote, 6 days past 2026-12-01 (with J. Doe)", prompt)

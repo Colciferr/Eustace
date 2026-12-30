@@ -114,6 +114,17 @@ class StarterSkillTests(unittest.TestCase):
         self.assertNotIn("portion-mark", prompt)
         self.assertIn("Do not add `(CUI)` or any other handling mark to what you write unless the user asks for one.", prompt)
 
+    def test_eustace_records_only_tasks_that_are_stated(self):
+        """A task Eustace thought of itself is a suggestion for its reply, never a row in the record. The rule is in
+        the tool, the project's section of the instructions (a user's own skill replaces ours), the skill, and /file."""
+        with open(os.path.join(SKILLS_DIR, "project-management", "SKILL.md"), encoding="utf-8") as f:
+            skill = f.read()
+        tool = next(t["function"]["description"] for t in toolset.registry.TOOLS if t["function"]["name"] == "update_project")
+        for text in (skill, tool, agent.projects.STATED_ONLY, ui.commands._FILE_HOW):
+            self.assertRegex(" ".join(text.split()), r"(?i)only (when|what)|itself states")
+            self.assertRegex(" ".join(text.split()), r"(?i)your own idea|add yourself")
+        self.assertIn("only after the user says yes", tool)
+
     def test_skills_use_only_real_tools(self):
         for name in self.names():
             with open(os.path.join(SKILLS_DIR, name, "SKILL.md"), encoding="utf-8") as f:
