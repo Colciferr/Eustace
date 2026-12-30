@@ -320,6 +320,51 @@ class ConversationTests(WindowCase):
         self.ended()
 
 
+class ConsoleWindowTests(WindowCase):
+    """Started from its icon, Eustace is one window: the console behind it is hidden once the page is up."""
+
+    def _sitting(self, work):
+        shown = []
+        with mock.patch.object(wv, "_console_window", shown.append):
+            view, page = self.start(work)
+            page.until(lambda s: True)
+            page.close()
+            self.thread.join(timeout=8)
+        return view, shown
+
+    def test_the_console_is_hidden_when_the_page_is_up_and_stays_hidden_after_an_ordinary_end(self):
+        _, shown = self._sitting(lambda view: None)
+        self.assertEqual(shown, [wv._SW_HIDE])
+
+    def test_the_console_comes_back_when_eustace_ended_on_an_error_there_to_read(self):
+        def work(view):
+            raise RuntimeError("broken")
+        view, shown = self._sitting(work)
+        self.assertIsInstance(view.error, RuntimeError)
+        self.assertEqual(shown, [wv._SW_HIDE, wv._SW_SHOW])
+
+    def test_a_window_that_never_came_leaves_the_console_in_sight(self):
+        shown = []
+        view = wv._WindowView()
+        with mock.patch.object(wv, "_console_window", shown.append), mock.patch.object(wv, "CONNECT_SECONDS", 0.05):
+            with self.assertRaises(wv.NoWindow):
+                view.run(lambda: None)
+        self.assertNotIn(wv._SW_HIDE, shown)
+
+    def test_only_a_console_of_eustaces_own_is_touched(self):
+        import ctypes
+        import sys
+        windll = mock.MagicMock()
+        windll.kernel32.GetConsoleWindow.return_value = 77
+        with mock.patch.object(sys, "platform", "win32"), mock.patch.object(ctypes, "windll", windll, create=True):
+            with mock.patch.object(core.flags, "_ARGS", []):
+                wv._console_window(wv._SW_HIDE)
+            windll.user32.ShowWindow.assert_not_called()   # the person typed "eustace" in a console of theirs
+            with mock.patch.object(core.flags, "_ARGS", ["--window"]):
+                wv._console_window(wv._SW_HIDE)
+            windll.user32.ShowWindow.assert_called_once_with(77, 0)
+
+
 class WholeSittingTests(WindowCase):
     """Eustace's own session under the view, with a scripted model."""
 

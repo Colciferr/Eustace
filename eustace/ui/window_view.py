@@ -786,13 +786,15 @@ def preview_data() -> dict:
     return out
 
 
-_SW_MINIMIZE, _SW_RESTORE = 6, 9
+_SW_HIDE, _SW_SHOW = 0, 5
 
 
 def _console_window(show: int) -> None:
-    """Minimizes or restores the console window Eustace was started in, when that window is Eustace's own (the
-    desktop shortcut's, started with --window): the window in Edge is then the only one to look at. A console
-    the user typed "eustace" in is theirs and is left alone."""
+    """Hides or shows the console window Eustace was started in, when that window is Eustace's own (the desktop
+    shortcut's, started with --window): the window in Edge is then the only one on the screen and in the
+    taskbar. It is hidden only once the Edge window is up, so a start that fails still says why, and it comes
+    back when something is left to read. A console the user typed "eustace" in is theirs and is left alone.
+    (A console drawn by Windows Terminal cannot be hidden this way; Terminal minimizes it.)"""
     if sys.platform != "win32" or "--window" not in core.flags._ARGS:
         return
     try:
@@ -1733,6 +1735,7 @@ class _WindowView(ui.view.View):
             raise NoWindow(f"This PC did not give Eustace a local port: {e}") from e
         serving = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True)
         serving.start()
+        ended = False
         try:
             self.hub.set(commands=[list(row) for row in TYPED_MENU if row[0] in ui.tips.COMMANDS], bar=self._bar(),
                          start="home" if _starts_on_home() else "talk")
@@ -1740,7 +1743,7 @@ class _WindowView(ui.view.View):
             if not self.hub.connected.wait(CONNECT_SECONDS):
                 raise NoWindow(f"The window did not show within {CONNECT_SECONDS:.0f} seconds.")
             _console_note("Eustace is open in its own window. Close that window to end it.")
-            _console_window(_SW_MINIMIZE)
+            _console_window(_SW_HIDE)
             ui.preview.FEED.wake = self._look
             threading.Thread(target=self._watch_preview, name="eustace-window-preview", daemon=True).start()
             self._thread = threading.Thread(target=self._worker, args=(work,), daemon=True)
@@ -1760,10 +1763,13 @@ class _WindowView(ui.view.View):
                 self._thread.join(timeout=5)
             else:
                 time.sleep(0.3)   # the page's last lines are on their way
+            ended = True
         finally:
             self.closed = True
             ui.preview.FEED.wake = lambda: None
-            _console_window(_SW_RESTORE)
+            # the console comes back only for something to read there: after an ordinary end it would flash and go
+            if not ended or not isinstance(self.error, (type(None), SystemExit, ui.commands._Quit, EOFError)):
+                _console_window(_SW_SHOW)
             self.server.shutdown()
             self.server.server_close()
 
