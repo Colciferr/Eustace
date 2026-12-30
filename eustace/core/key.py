@@ -12,14 +12,19 @@ from eustace import core, install, security, toolset
 
 
 def _merge_env_line(path: str, key: str, value: str) -> None:
-    """Sets KEY=value in a dotenv file, keeping every other line in place. The file holds the service's address
-    and the key together, so it is replaced whole (core.config._write_atomic): a write that is interrupted
-    leaves both as they were."""
+    """Sets KEY=value in a dotenv file, keeping every other line in place."""
+    _merge_env_lines(path, {key: value})
+
+
+def _merge_env_lines(path: str, values: dict[str, str]) -> None:
+    """Sets each KEY=value in a dotenv file, keeping every other line in place. The file holds the service's
+    address and the key together, so it is replaced whole (core.config._write_atomic): a write that is
+    interrupted leaves both as they were, and a new address never lands without its key."""
     lines: list[str] = []
     if os.path.exists(path):
         with open(path, "r", encoding="utf-8") as f:
-            lines = [ln for ln in f.read().splitlines() if not ln.startswith(f"{key}=")]
-    lines.append(f"{key}={value}")
+            lines = [ln for ln in f.read().splitlines() if not any(ln.startswith(f"{key}=") for key in values)]
+    lines += [f"{key}={value}" for key, value in values.items()]
     core.config._write_atomic(path, lambda f: f.write("\n".join(lines) + "\n"))
 
 
@@ -39,10 +44,47 @@ def ensure_api_url() -> str:
     if core.backend.API_URL_WARNING:
         core.term.console.print(f"[yellow]{escape(core.backend.API_URL_WARNING)}[/yellow]")
         core.backend.API_URL_WARNING = ""
-    core.term.console.print("[bold yellow]Eustace needs the address of your AI service.[/bold yellow] Paste its API address "
-                  f"({core.backend.API_URL_ENV}). It starts with https:// and usually ends in /v1.\n"
-                  "[dim]For GenAI.mil, it is the API address shown on the GenAI.mil site where you got your key.[/dim]")
-    url = ""
+    url = _choose_service()
+    if not url:
+        raise SystemExit("Eustace needs an AI service to work with. Start it again to choose one.")
+    _merge_env_line(core.env.global_env_path, core.backend.API_URL_ENV, url)
+    core.term.console.print(f"[dim]Saved to {escape(core.env.global_env_path)}[/dim]")
+    security.paths.log_event("service_address_set", host=urlsplit(url).hostname or "")
+    core.backend.BACKEND_BASE_URL, core.backend.BACKEND_NAME = url, core.backend._backend_name(url)
+    _remember_service_host(url)   # typed here just now: nothing to ask about
+    return url
+
+
+def _choose_service() -> str:
+    """The first start's question: which AI service, by number, from the ones Eustace knows the address of. The
+    last number is any other service, whose address is then typed. "" when no usable answer came."""
+    listed = core.backend.providers()
+    core.term.console.print("[bold yellow]Which AI service do you use?[/bold yellow] Type its number and press Enter.")
+    for n, (name, _) in enumerate(listed, start=1):
+        core.term.console.print(f"  [bold]{n:>2}[/bold]  {escape(name)}")
+    other = len(listed) + 1
+    core.term.console.print(f"  [bold]{other:>2}[/bold]  Another service (you type its address)")
+    core.term.forget_typed_ahead()   # an Enter pressed before the list was on the screen answers nothing
+    for _ in range(6):
+        typed = core.term.console.input("> ").strip()
+        if "\x16" in typed:   # Ctrl+V in the legacy console host (see ensure_api_key): what was copied is the answer
+            typed = (toolset.desktop._clipboard_text_raw() or "").strip()
+        if typed.isdigit() and 1 <= int(typed) <= len(listed):
+            return listed[int(typed) - 1][1]
+        if typed.isdigit() and int(typed) == other:
+            return _type_service_address()
+        if "://" in typed:   # an address pasted where the number goes is an answer too
+            url, warning = core.backend._endpoint_setting(typed)
+            if url:
+                return url
+            core.term.console.print("[yellow]" + escape(warning) + "[/yellow]")
+            continue
+        core.term.console.print(f"[yellow]Type a number from 1 to {other}.[/yellow]")
+    return ""
+
+
+def _type_service_address() -> str:
+    core.term.console.print("Paste the service's API address. It starts with https:// and usually ends in /v1.")
     for _ in range(3):
         typed = core.term.console.input("> ")
         if "\x16" in typed:   # the legacy console host delivers Ctrl+V as a literal 0x16 (see ensure_api_key)
@@ -52,16 +94,9 @@ def ensure_api_url() -> str:
                 continue
         url, warning = core.backend._endpoint_setting(typed)
         if url:
-            break
+            return url
         core.term.console.print("[yellow]" + escape(warning or "That was empty. Try again.") + "[/yellow]")
-    if not url:
-        raise SystemExit("The address of an AI service is required.")
-    _merge_env_line(core.env.global_env_path, core.backend.API_URL_ENV, url)
-    core.term.console.print(f"[dim]Saved to {escape(core.env.global_env_path)}[/dim]")
-    security.paths.log_event("service_address_set", host=urlsplit(url).hostname or "")
-    core.backend.BACKEND_BASE_URL, core.backend.BACKEND_NAME = url, core.backend._backend_name(url)
-    _remember_service_host(url)   # typed here just now: nothing to ask about
-    return url
+    return ""
 
 
 # --- The key goes with every request to whatever address is set, and the address can come from a place Eustace
@@ -234,10 +269,16 @@ def ensure_api_key() -> str:
                 except OSError as e:
                     install.font._LOG.warning("the API key could not be rewritten: %s", e)
         return stored
+    if not raw and core.backend.needs_no_key(core.backend.BACKEND_BASE_URL):
+        return LOCAL_KEY   # a model server on this PC asks for none; something has to be sent in its place
     if core.env.HEADLESS:
         raise SystemExit("Eustace has no valid API key saved. Start it once with: eustace")
 
-    core.term.console.print(f"[bold yellow]No valid API key found.[/bold yellow] Paste your {core.backend.BACKEND_NAME} key ({core.backend.API_KEY_ENV}, input hidden):")
+    service_name = escape(core.backend.BACKEND_NAME)
+    core.term.console.print(("[yellow]The saved API key cannot be read.[/yellow] " if raw else "")
+                            + f"[bold yellow]Paste your {service_name} API key[/bold yellow] and press Enter. "
+                              "[dim]What you paste is not shown.[/dim]")
+    core.term.forget_typed_ahead()
     key = ""
     for _ in range(3):
         typed = core.term.console.input("> ", password=True)
@@ -260,6 +301,66 @@ def ensure_api_key() -> str:
     security.paths.log_event("api_key_set", kept=key_at_rest())
     return key
 
+
+
+def service_fixed() -> str:
+    """Why the service cannot be changed in Settings, as a sentence, or "" when it can."""
+    if core.env.DEV_MODE:
+        return "Dev mode has one fixed service."
+    held = (_env_file_value(core.env.global_env_path, core.backend.API_URL_ENV) or "").strip("\"'")
+    if held.rstrip("/") != core.backend.BACKEND_BASE_URL.rstrip("/"):   # a change saved in Eustace's file would not be the one read
+        return (f"The service's address is set outside Eustace, in the {core.backend.API_URL_ENV} environment variable, "
+                "so it cannot be changed here.")
+    return ""
+
+
+LOCAL_KEY = "local"   # what is sent as the key to a model server on this PC, which asks for none
+
+
+def replace_service(address: str, raw_key: str) -> tuple[bool, str]:
+    """Moves Eustace to another AI service, for the Settings screen: (whether it moved, one sentence for the user).
+    The address and the key are tried together first, and saved together only when the service accepts them."""
+    from eustace import service   # loaded after this module (eustace/__init__.py)
+    if service_fixed():
+        return False, service_fixed() + " Nothing was changed."
+    if client is None:
+        return False, "Eustace is not connected to an AI service yet. Nothing was changed."
+    url, warning = core.backend._endpoint_setting(address)
+    if not url:
+        return False, (warning or "That is not an address Eustace can use: it starts with https://.") + " Nothing was changed."
+    key = _clean_api_key(raw_key)
+    if not key and core.backend.needs_no_key(url):
+        key = LOCAL_KEY
+    if not key or (raw_key or "").strip() not in (key, "") or len(key) > 512:
+        return False, "That is not a key: a key is one run of letters, digits and signs with no spaces. Nothing was changed."
+    name = core.backend._backend_name(url)
+    try:
+        fresh = service.client.with_key(client, key, url)
+        state, _ = service.keystatus.check_api_key(fresh)
+    except Exception as e:
+        install.font._LOG.warning("another AI service could not be tried: %s", type(e).__name__)
+        state = "unknown"
+    if state == "locked":
+        return False, f"{name} did not accept that key. Eustace is still using {core.backend.BACKEND_NAME}."
+    if state != "ok":
+        return False, f"{name} could not be reached. Eustace is still using {core.backend.BACKEND_NAME}."
+    try:
+        _merge_env_lines(core.env.global_env_path, {core.backend.API_URL_ENV: url, core.backend.API_KEY_ENV: _wrap_key(key)})
+    except OSError as e:
+        install.font._LOG.warning("another AI service could not be saved: %s", e)
+        return False, f"{name} works, but it could not be saved on this PC. Eustace is still using {core.backend.BACKEND_NAME}."
+    before = _service_host(core.backend.BACKEND_BASE_URL)
+    os.environ[core.backend.API_URL_ENV] = url
+    core.backend.BACKEND_BASE_URL, core.backend.BACKEND_NAME = url, name
+    _remember_service_host(url)   # chosen here just now: nothing to ask about at the next start
+    globals()["client"] = fresh
+    service.limits.SERVICE.clear()   # the credits and the key's dates were the other service's
+    service.keystatus._set_api_status("ok")
+    security.paths.log_event("service_address_changed", host=_service_host(url), before=before, where="settings")
+    listed = [m for m, _ in service.keystatus._live_models()]
+    if listed and core.models.MODEL not in listed:
+        return True, f"Eustace now uses {name}. Choose a model in the Model box: {core.models.MODEL} is not one of {name}'s."
+    return True, f"Eustace now uses {name}."
 
 
 def replace_api_key(raw: str) -> tuple[bool, str]:

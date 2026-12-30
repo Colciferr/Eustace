@@ -391,7 +391,10 @@ def settings_data() -> dict:
                                                                     for shown, folder in zip(folders, kept)) if why]}
     except Exception:
         folders, projects = [], {"on": True, "off": "", "asks": []}
+    at = core.backend.BACKEND_BASE_URL.rstrip("/").lower()
     return {"version": core.base.VERSION, "model": core.models.MODEL, "service": core.backend.BACKEND_NAME,
+            "service_url": core.backend.BACKEND_BASE_URL, "service_fixed": core.key.service_fixed(),
+            "services": [[name, url, url.rstrip("/").lower() == at] for name, url in core.backend.providers()],
             "models": [[m_id, clean(core.models.short_model_label(m_id)) + (" (chat only)" if core.models.is_chat_only(m_id) else "")]
                        for m_id in models + ([core.models.MODEL] if core.models.MODEL not in models else [])],
             "folders": folders, "projects": projects,
@@ -581,7 +584,8 @@ def connections_data() -> dict:
     command /connections read, which says its count first."""
     clean = security.paths._visible_controls
     found = agent.connections.items()
-    links = agent.connections.links(found)
+    every = agent.connections.links(found, settled=True)
+    links = [link for link in every if "resolved" not in link]
     cards = agent.connections.facts(found)
     linked = {id(c) for link in links for c in link["claims"]}
     one = lambda card: card["claims"][0]
@@ -609,6 +613,8 @@ def connections_data() -> dict:
             "not_set_up": [clean(p["name"]) for p in agent.projects.find_projects()[0] if not p["record"]][:12],
             "most_read": agent.connections.MAX_READ, "near": agent.connections.nearness(shown), "items": items,
             "not_read": [{"doc": clean(os.path.basename(doc)), "why": clean(why)} for doc, why in agent.connections.FAILED[:6]], "not_read_count": len(agent.connections.FAILED),
+            "resolved": [{"key": link["key"], "kind": link["kind"], "title": clean(link["title"]), "said": clean(link["resolved"]["said"]), "on": link["resolved"]["on"],
+                          "projects": [clean(name) for name in link["projects"]]} for link in every if "resolved" in link],
             "links": [{"key": link["key"], "kind": link["kind"], "title": clean(link["title"]), "why": clean(link["why"]), "task": clean(link["task"]),
                        "projects": [clean(name) for name in link["projects"]], "items": [at[id(c)] for c in link["claims"] if id(c) in at]} for link in links]}
 
@@ -1613,6 +1619,27 @@ class _WindowView(ui.view.View):
                 self.invalidate()
                 self.hub.tell({"t": "did", "said": said})
             threading.Thread(target=work, name="eustace-new-key", daemon=True).start()
+        elif what == "service":
+            # another AI service from the box in Settings: its address and its key, as one message and never a command
+            url, key = data.get("url"), data.get("key")
+            if not isinstance(url, str) or not url.strip() or len(url) > 2048 or not isinstance(key, str) or len(key) > KEY_LIMIT:
+                return False
+            with self._lock:
+                if self._mode != "input" or self._key_busy:
+                    self.hub.tell({"t": "did", "said": "Eustace is working. Try again when it is done."})
+                    return True
+                self._key_busy = True
+
+            def work():
+                try:
+                    _, said = core.key.replace_service(url, key)
+                except Exception as e:
+                    said = f"The service could not be changed ({type(e).__name__}). Eustace is still using {core.backend.BACKEND_NAME}."
+                finally:
+                    self._key_busy = False
+                self.invalidate()
+                self.hub.tell({"t": "did", "said": said})
+            threading.Thread(target=work, name="eustace-new-service", daemon=True).start()
         elif what == "unqueue":   # Take back: what waits goes back into the box
             self.unsend()
         elif what == "size":
@@ -2222,12 +2249,13 @@ font-size:13px;color:var(--text);white-space:normal;box-shadow:0 6px 24px rgba(0
 .setrow button{flex:0 0 auto}
 .setrow .more{white-space:normal}
 .setrow .pair{display:flex;gap:8px;flex:0 0 auto}
-#keybox{background:var(--raised);color:var(--text);border:1px solid var(--line);border-radius:12px;padding:18px 20px;width:min(440px,calc(100vw - 40px));box-shadow:0 12px 40px rgba(0,0,0,.35)}
-#keybox::backdrop{background:rgba(0,0,0,.4)}
-#keybox h2{margin:0 0 6px;font-size:16px;color:var(--strong)}
-#keybox p{margin:0 0 12px;color:var(--dim);font-size:13px}
-#keybox input{width:100%;font:inherit;color:inherit;background:var(--ground);border:1px solid var(--line);border-radius:8px;padding:6px 10px}
-#keybox .keyrow{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}
+.askbox{background:var(--raised);color:var(--text);border:1px solid var(--line);border-radius:12px;padding:18px 20px;width:min(440px,calc(100vw - 40px));box-shadow:0 12px 40px rgba(0,0,0,.35)}
+.askbox::backdrop{background:rgba(0,0,0,.4)}
+.askbox h2{margin:0 0 6px;font-size:16px;color:var(--strong)}
+.askbox p{margin:0 0 12px;color:var(--dim);font-size:13px}
+.askbox input,.askbox select{width:100%;font:inherit;color:inherit;background:var(--ground);border:1px solid var(--line);border-radius:8px;padding:6px 10px}
+.askbox label{display:block;font-size:13px;color:var(--dim);margin:10px 0 4px}
+.askbox .keyrow{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}
 .skillrow{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr);gap:12px;align-items:center;cursor:text}
 .skillrow input{font:inherit;color:var(--strong);background:var(--ground);border:1px solid var(--line);border-radius:8px;padding:5px 10px;width:100%}
 .skillrow .more{white-space:normal}
@@ -2337,9 +2365,12 @@ body.map #home{display:none}
 #mapbar{grid-column:1 / 3;display:flex;gap:8px;align-items:center;padding:8px 14px;border-bottom:1px solid var(--line);font-size:13px;white-space:nowrap;min-width:0}
 #mapbar>*{flex:none}
 #mapprojects{display:flex;gap:6px;overflow-x:auto;flex:0 1 auto;min-width:60px;scrollbar-width:none}
-#map.none{grid-template-columns:minmax(0,1fr)}
+#map.none{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr)}
 #map.none #mapbar,#map.none #mappanel,#map.none #mapzoom{display:none}
 #mapempty .blank{max-width:520px;border:0}
+#mapempty .cost{font-size:12.5px;margin:12px 0 0}
+#mapempty .peek{display:block;margin:14px auto 0;background:none;border:0;color:var(--dim);text-decoration:underline;cursor:pointer;font:inherit;font-size:12.5px}
+.beta{margin-left:6px;padding:1px 5px;border:1px solid var(--line);border-radius:8px;font-size:10px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--dim);vertical-align:1px}
 .kinds{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0 12px}
 .kinds button{font-size:13px;padding:1px 10px;border-radius:999px;border-color:color-mix(in srgb,var(--c,var(--line)) 60%,var(--line))}
 .kinds button.on{background:var(--raised);border-color:var(--c,var(--blue));color:var(--strong);font-weight:600}
@@ -2392,6 +2423,12 @@ padding:5px 8px;text-align:left;overflow:hidden;font-size:12.5px;line-height:1.3
 .find .tag span{color:var(--dim);font-weight:400;text-transform:none;letter-spacing:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .find button.title{display:block;border:0;padding:0;background:none;color:var(--strong);font-weight:600;text-align:left;margin:2px 0;white-space:normal}
 .find>button.main{margin-top:8px}
+.find>button.resolve{margin:8px 0 0 6px}
+.find>.factlines+button.resolve,.find>.factrows+button.resolve{margin-left:0}
+.find .settle{margin-top:10px;padding-top:10px;border-top:1px solid var(--line);cursor:default}
+.find .settle textarea{display:block;width:100%;box-sizing:border-box;resize:vertical;margin-bottom:8px;padding:7px 9px;border:1px solid var(--line);border-radius:8px;background:var(--ground);color:var(--text);font:inherit}
+.find .settle button{margin-right:6px}
+.find .settle small{display:block;margin-top:8px;color:var(--dim)}
 .find p{margin:4px 0 6px;font-size:.92em;overflow-wrap:anywhere;max-height:12em;overflow:hidden}
 .factlines{display:flex;flex-direction:column;gap:5px;margin-top:8px}
 .factlines button{display:block;text-align:left;border-left:3px solid var(--c);padding:3px 8px;white-space:normal;font-size:.9em}
@@ -2473,7 +2510,7 @@ max-height:260px;overflow-y:auto;box-shadow:0 6px 24px rgba(0,0,0,.35);z-index:5
 <div id="update"><span id="updatesays"></span><button id="updatenow" class="main" title="Closes Eustace and installs the new release in a window of its own">Update</button><button id="updatelater" title="Hides this until the next release">Later</button></div>
 <div id="top">
   <span class="name" role="img" aria-label="Eustace"><canvas id="mark"></canvas><canvas id="word"></canvas></span>
-  <span id="tabs"><button id="tab-home">Home</button><button id="tab-talk" class="on">Conversation</button><button id="tab-map">Connections</button><button id="tab-people">People</button></span>
+  <span id="tabs"><button id="tab-home">Home</button><button id="tab-talk" class="on">Conversation</button><button id="tab-map">Connections<span class="beta" title="New, and still being tuned: check what it finds before you rely on it">Beta</span></button><button id="tab-people">People</button></span>
   <span id="morewrap"><button id="more" aria-haspopup="menu" aria-controls="moremenu" aria-expanded="false" title="Drafts, History, and Settings">More &#9662;</button>
     <div id="moremenu" role="menu" hidden><button id="tab-mail" role="menuitem">Drafts</button><button id="tab-log" role="menuitem">History</button><button id="tab-set" role="menuitem">Settings</button></div></span>
   <button id="tab-help">Help</button>
@@ -2531,11 +2568,19 @@ max-height:260px;overflow-y:auto;box-shadow:0 6px 24px rgba(0,0,0,.35);z-index:5
   <div id="panel"></div>
 </div></div>
 <div id="toast" role="status" aria-live="polite"></div>
-<dialog id="keybox" aria-labelledby="keyhead"><form method="dialog">
+<dialog id="keybox" class="askbox" aria-labelledby="keyhead"><form method="dialog">
   <h2 id="keyhead">Replace API key</h2>
   <p>Paste the new key. Eustace tries it on the AI service first and keeps the key you have if it does not work.</p>
   <input id="keyin" type="password" autocomplete="off" spellcheck="false" required aria-label="New API key">
   <div class="keyrow"><button type="button" id="keycancel">Cancel</button><button id="keysave" value="save" class="main">Replace key</button></div>
+</form></dialog>
+<dialog id="svcbox" class="askbox" aria-labelledby="svchead"><form method="dialog">
+  <h2 id="svchead">Change AI service</h2>
+  <p>Choose the service and paste your key for it. Eustace tries both first and stays with the service you have if they do not work.</p>
+  <label for="svcpick">Service</label><select id="svcpick"></select>
+  <label for="svcurl">Address</label><input id="svcurl" type="url" autocomplete="off" spellcheck="false" required>
+  <label for="svckey">API key</label><input id="svckey" type="password" autocomplete="off" spellcheck="false">
+  <div class="keyrow"><button type="button" id="svccancel">Cancel</button><button value="save" class="main">Use this service</button></div>
 </form></dialog>
 <div id="tip" role="tooltip"></div>
 <div id="over"><div><h2>Eustace has closed</h2><p>Your conversation is saved. You can close this window.</p></div></div>
@@ -3214,7 +3259,7 @@ function apply(event) {
   } else if (event.t === "clear") { S.items = []; S.preview = ""; drawAll(); }
   else if (event.t === "drop") { S.items = S.items.filter(i => i.kind !== event.kind); for (const n of document.querySelectorAll(".item." + event.kind)) n.remove(); }
   else if (event.t === "hello") hello();   // /animation: asked for, so it plays whatever Windows says of animations
-  else if (event.t === "did") { toast(event.said); if (screen !== "talk") loadHome(); }
+  else if (event.t === "did") { toast(event.said); if (screen !== "talk") loadHome(); if (screen === "map") loadMap(); }
   else if (event.t === "box") { const box = $("box"); box.value = event.text + (box.value ? "\n" + box.value : ""); grow(); box.focus(); }
   else if (event.t === "set") {
     Object.assign(S, event.set);
@@ -3872,10 +3917,13 @@ function drawSettings(d) {
   if (!d || d.error) { root.appendChild(el("div", "empty", "Settings could not be read" + (d ? ": " + d.error : "."))); return; }
   root.appendChild(el("h1", "", "Settings"));
   const col = el("div", "pane"); col.style.maxWidth = "720px"; col.style.marginTop = "14px";
+  services = d.services || []; services.current = d.service_url;
   const model = el("select"); model.id = "setmodel"; model.setAttribute("aria-label", "Model");
   for (const [id, label] of d.models) model.appendChild(new Option(label, id, false, id === d.model));
   col.appendChild(group("AI service", null, [
-    setRow("Model", d.service === "the AI service" ? "" : d.service, model),
+    (() => { const b = el("button", "", "Change"); b.id = "newsvc"; b.disabled = !!d.service_fixed; if (d.service_fixed) b.title = d.service_fixed;
+             return setRow("Service", d.service === "the AI service" ? d.service_url : d.service, b); })(),
+    setRow("Model", "", model),
     setRow("Credits", d.credits || "The service has not said yet"),
     (() => { const r = setRow("API key", d.api.replace(/^API key /, "").replace(/^./, c => c.toUpperCase()), stayButton("Check now", "/key"));
              const b = el("button", "", "Replace key"), two = el("span", "pair"); b.id = "newkey"; two.appendChild(b); two.appendChild(r.lastChild); r.appendChild(two); return r; })()]));
@@ -4114,6 +4162,24 @@ $("homein").addEventListener("change", e => {
   if (e.target.id === "setmodel") { if (S.mode === "input") run("/model " + e.target.value, true); else { toast("Eustace is working. Try again when it is done."); loadHome(); } return; }
 });
 // a new API key: typed into a box of its own and sent as its own message, never as a command and never shown
+// another AI service: the list Eustace knows the addresses of, or any address typed in; sent with its key as one message
+let services = [];
+function svcShow() {   // the address follows the service chosen; only "another service" leaves it to be typed, and a server on this PC needs no key
+  const url = $("svcpick").value, other = url === "";
+  if (!other) $("svcurl").value = url;
+  $("svcurl").readOnly = !other;
+  $("svckey").required = !/^http:\/\/(localhost|127\.0\.0\.1)[:/]/.test($("svcurl").value);
+  $("svckey").placeholder = $("svckey").required ? "" : "Not needed for a model on this PC";
+}
+$("svcpick").addEventListener("change", () => { if ($("svcpick").value === "") $("svcurl").value = ""; svcShow(); if ($("svcpick").value === "") $("svcurl").focus(); });
+$("svcurl").addEventListener("input", svcShow);
+$("svccancel").addEventListener("click", () => $("svcbox").close(""));
+$("svcbox").addEventListener("close", () => {
+  const url = $("svcurl").value.trim(), key = $("svckey").value.trim(), save = $("svcbox").returnValue === "save"; $("svckey").value = ""; $("svcbox").returnValue = "";
+  const back = $("newsvc"); if (back) back.focus();
+  if (!save || !url) return;
+  post("service", {url, key}); toast("Trying that service\u2026");
+});
 $("keycancel").addEventListener("click", () => $("keybox").close(""));   // not a submit button: Enter in the box must mean Replace
 $("keybox").addEventListener("close", () => {
   const key = $("keyin").value.trim(), save = $("keybox").returnValue === "save"; $("keyin").value = ""; $("keybox").returnValue = "";
@@ -4127,6 +4193,14 @@ $("homein").addEventListener("change", e => {   // a project chosen for a wrongl
   if (e.target.value) move.dataset.command = "/mail wrong " + move.dataset.wrongmove + " " + Number(e.target.value); else delete move.dataset.command;
 });
 $("homein").addEventListener("click", e => {
+  if (e.target.id === "newsvc") {
+    if (S.mode !== "input") return toast("Eustace is working. Try again when it is done.");
+    const pick = $("svcpick"); pick.textContent = "";
+    for (const [name, url] of services) pick.appendChild(new Option(name, url));
+    pick.appendChild(new Option("Another service (type its address)", ""));
+    const at = services.find(s => s[2]); pick.value = at ? at[1] : ""; $("svcurl").value = at ? at[1] : services.current || ""; $("svckey").value = "";
+    svcShow(); $("svcbox").showModal(); pick.focus(); return;
+  }
   if (e.target.id === "newkey") { if (S.mode !== "input") return toast("Eustace is working. Try again when it is done."); $("keyin").value = ""; $("keybox").showModal(); $("keyin").focus(); return; }
   const hint = e.target.closest(".hint > button"); if (hint) { e.stopPropagation(); hint.parentNode.classList.toggle("on"); return; }
   const wrong = e.target.closest("[data-wrong]"); if (wrong) { wrongOpen = wrongOpen === wrong.dataset.wrong ? "" : wrong.dataset.wrong; return loadHome(); }
@@ -4649,10 +4723,17 @@ function paint() {
 }
 function card(link) {
   // closed, a card is its kind and its title; the one that is chosen says what was found, what to do, and where it came from
-  const d = M.data, kind = KIND[link.kind] || [link.kind, "var(--dim)"], on = M.pick === link.key, c = el("div", "find" + (on ? " on" : "")); c.dataset.link = link.key; c.style.setProperty("--c", kind[1]);
+  const d = M.data, kind = KIND[link.kind] || [link.kind, "var(--dim)"], on = M.pick === link.key || link.said != null, c = el("div", "find" + (on ? " on" : "") + (link.said != null ? " still" : "")); c.dataset.link = link.key; c.style.setProperty("--c", kind[1]);
   const tag = el("div", "tag", kind[0]); tag.appendChild(el("span", "", link.projects.length > 1 ? link.projects.length + " projects" : link.projects[0] || "")); c.appendChild(tag);
   const title = el("button", "title", link.title); title.setAttribute("aria-expanded", String(on)); c.appendChild(title);
   if (!on) return c;
+  if (link.said != null) {   // one the user resolved: what they said, and the way back
+    const rows = el("div", "factrows"); rows.appendChild(el("span", "", "You said")); rows.appendChild(el("div", "", link.said || "Nothing"));
+    if (link.on) { rows.appendChild(el("span", "", "Resolved")); rows.appendChild(el("div", "", day(link.on))); }
+    c.appendChild(rows);
+    const b = el("button", "", "Reopen"); b.dataset.command = "/connections reopen " + link.key; b.dataset.stay = "1"; c.appendChild(b);
+    return c;
+  }
   const rows = el("div", "factrows"); rows.appendChild(el("span", "", "Found")); rows.appendChild(el("div", "", link.why));
   if (link.task) { rows.appendChild(el("span", "", "Next step")); rows.appendChild(el("div", "", link.task)); }
   c.appendChild(rows);
@@ -4669,25 +4750,39 @@ function card(link) {
     if (link.kind !== "unlogged") { const b = el("button", "main", "Add to tracker"); b.dataset.command = "/connections task " + link.key; b.title = "Eustace proposes the task and asks before it saves"; c.appendChild(b); }
     else if (here) { const b = el("button", "", "List them"); b.dataset.command = "/file"; c.appendChild(b); }
   }
+  if (M.settle === link.key) {   // resolving: the user says what settles it, in their own words
+    const f = el("div", "settle"), t = el("textarea"); t.id = "settletext"; t.rows = 3; t.maxLength = 400; t.value = M.said || "";
+    t.placeholder = "What is the right answer, or what did Eustace miss? For example: these are two separate charges on the same quote.";
+    t.setAttribute("aria-label", "What resolves this connection");
+    f.appendChild(t);
+    const save = el("button", "main", "Save and resolve"); save.id = "settlesave"; f.appendChild(save);
+    const no = el("button", "", "Cancel"); no.id = "settleno"; f.appendChild(no);
+    f.appendChild(el("small", "", "Saved with the project's facts on this PC. This connection leaves the list, and Eustace is told what you said when it reads more documents."));
+    c.appendChild(f);
+  } else { const b = el("button", "resolve", "Resolve"); b.dataset.settle = link.key; b.title = "Say what settles this, or what Eustace missed"; c.appendChild(b); }
   return c;
 }
 function panel(ok) {
   const d = M.data, root = $("mappanel"), was = root.dataset.at, at = M.item == null ? "all" : "item" + M.item, keep = was === at ? root.scrollTop : 0;
+  if (document.activeElement && document.activeElement.id === "settletext") M.focus = true;   // typing goes on across a redraw
   root.textContent = ""; root.dataset.at = at;
   if (M.item == null) {
     const all = d.links.filter(l => !l.items.length || l.items.some(i => ok[i]));
-    if (M.kind && !all.some(l => l.kind === M.kind)) M.kind = "";
-    const list = all.filter(l => !M.kind || l.kind === M.kind);
+    if (M.kind && M.kind !== "resolved" && !all.some(l => l.kind === M.kind)) M.kind = "";
+    const done = (d.resolved || []).map(l => Object.assign({items: []}, l));
+    if (M.kind === "resolved" && !done.length) M.kind = "";
+    const list = M.kind === "resolved" ? done : all.filter(l => !M.kind || l.kind === M.kind);
     root.appendChild(el("h4", "", "Connections"));
     const kinds = el("div", "kinds");   // what was found, by kind: each chip is a filter
     const chip = (kind, text, n, color) => { const b = el("button", M.kind === kind ? "on" : "", text + " "); b.appendChild(el("small", "", String(n))); b.dataset.kind = kind; if (color) b.style.setProperty("--c", color); kinds.appendChild(b); };
     chip("", "All", all.length);
     for (const kind in KIND) { const n = all.filter(l => l.kind === kind).length; if (n) chip(kind, KIND[kind][0], n, KIND[kind][1]); }
-    if (all.length) root.appendChild(kinds);
+    if (done.length) chip("resolved", "Resolved", done.length);
+    if (all.length || done.length) root.appendChild(kinds);
     const waits = d.projects.filter(p => p.unread), unread = waits.reduce((n, p) => n + p.unread, 0);
     if (unread) {   // what is not read yet, in one place, with one button that reads it wherever it is
       const u = el("div", "unread", unread + (unread === 1 ? " document is" : " documents are") + " not read yet, so " + (unread === 1 ? "its" : "their") + " facts are not here: "
-        + waits.map(p => p.name + " " + p.unread).join(", ") + ".");
+        + waits.map(p => p.name + " " + p.unread).join(", ") + ". Reading can take a few minutes.");
       const some = Math.min(unread, d.most_read), b = el("button", "", "Read " + (some === 1 ? "it" : (some < unread ? "the first " : "all ") + some) + " (one request each)");
       b.dataset.command = "/connections read all"; b.dataset.stay = "1"; u.appendChild(b); root.appendChild(u);
     }
@@ -4700,6 +4795,8 @@ function panel(ok) {
       + " no record yet, so nothing from " + (d.not_set_up.length === 1 ? "it" : "them") + " is here: " + d.not_set_up.join(", ") + ". Set " + (d.not_set_up.length === 1 ? "it" : "them") + " up from Home."));
     if (!list.length) root.appendChild(el("div", "empty", d.links.length ? "Nothing among the facts shown." : "No connections found in the facts on record."));
     for (const link of list) root.appendChild(card(link));
+    const t = $("settletext"); if (t && M.focus) { t.focus(); t.setSelectionRange(t.value.length, t.value.length); }
+    M.focus = false;
   } else {
     const it = d.items[M.item], back = el("button", "", "\u2190 All connections"); back.id = "mapback"; root.appendChild(back);
     const head = el("div", "find still"); head.style.setProperty("--c", hue(it.project)); head.style.marginTop = "10px";
@@ -4728,11 +4825,30 @@ function panel(ok) {
 }
 function drawMap(data) {
   const empty = $("mapempty");
-  if (!data || data.error || !data.items.length) {
+  const waits = data && !data.error ? data.projects.filter(p => p.unread) : [], unread = waits.reduce((n, p) => n + p.unread, 0);
+  // only the trackers' rows so far, and nothing joins them: the screen leads with what would fill it, not with a wall of boxes
+  const unreadOnly = unread > 0 && !M.peek && data.items.length > 0 && !data.links.length && data.items.every(it => it.record);
+  if (!data || data.error || !data.items.length || unreadOnly) {
     M.data = null; M.sig = ""; $("stage").textContent = ""; $("mappanel").textContent = ""; $("mapprojects").textContent = ""; $("mapcount").textContent = "";
     empty.textContent = "";
     if (data && data.error) empty.textContent = "Connections could not be read: " + data.error;
-    else empty.appendChild(blank("Nothing to connect yet", "Eustace keeps the facts it finds in your trackers and documents, one by one, and looks for dates, amounts, and people that conflict across your projects. Choose the folder your project folders are in to start.",
+    else if (unreadOnly) {
+      const some = Math.min(unread, data.most_read);
+      const b = blank("No documents have been read yet", "Connections are found by comparing what your trackers say with what your documents and saved emails say: an amount that does not match, a person who is away when a step needs them, a date a vendor cannot meet. "
+        + unread + (unread === 1 ? " document is" : " documents are") + " waiting to be read. So far there " + (data.items.length === 1 ? "is 1 fact" : "are " + data.items.length + " facts") + " from your trackers, and nothing to compare " + (data.items.length === 1 ? "it" : "them") + " with.",
+        "Read " + (some === 1 ? "it" : (some < unread ? "the first " : "all ") + some), "/connections read all", true);
+      b.appendChild(el("p", "cost", "Reading can take a few minutes, and uses one AI request for each document."));
+      b.appendChild(el("button", "peek", "Show the tracker facts anyway"));
+      empty.appendChild(b);
+    }
+    else if (data && ((data.projects || []).length || (data.not_set_up || []).length)) {   // projects, and no fact from them yet
+      const unread = (data.projects || []).some(p => p.unread);
+      empty.appendChild(blank("No facts on record yet", "Each project's tracker puts its dates, amounts, and people here once the project is set up. Eustace adds more from every document and saved email it opens in a project folder while it works for you"
+        + (unread ? ", or from all of them at once with the button below" : "") + ". Facts that conflict are then joined by a line.",
+        unread ? "Read the documents" : "", "/connections read all", true));
+      if (unread) empty.lastChild.appendChild(el("p", "cost", "Reading can take a few minutes, and uses one AI request for each document."));
+    }
+    else empty.appendChild(blank("Nothing to connect yet", "This screen fills on its own. Once you choose the folder your project folders are in, each project's tracker puts its dates, amounts, and people here, and Eustace adds more from every document and saved email it opens while it works for you. Facts that conflict across your projects are then joined by a line.",
       "Choose your projects folder", "/project folder choose", true));
     empty.classList.add("on"); $("map").classList.add("none"); return;
   }
@@ -4756,6 +4872,7 @@ function loadMap() {
   fetch(base + "connections").then(r => r.json()).then(data => { if (asked === M.asked && screen === "map") drawMap(data); }).catch(() => {});
 }
 $("mapempty").addEventListener("click", e => {
+  if (e.target.closest(".peek")) { M.peek = true; return loadMap(); }
   const command = e.target.closest("[data-command]");
   if (command) { if (S.mode === "input") run(command.dataset.command, command.dataset.stay === "1"); else toast("Eustace is working. Try again when it is done."); }
 });
@@ -4772,10 +4889,21 @@ $("mapbar").addEventListener("click", e => {
   paint();
 });
 $("mapsearch").addEventListener("input", e => { M.query = e.target.value; paint(); });
+$("mappanel").addEventListener("input", e => { if (e.target.id === "settletext") M.said = e.target.value; });
 $("mappanel").addEventListener("click", e => {
   if (!M.data) return;
   const command = e.target.closest("[data-command]");
   if (command) { if (S.mode === "input") run(command.dataset.command, command.dataset.stay === "1"); else toast("Eustace is working. Try again when it is done."); return; }
+  const settle = e.target.closest("[data-settle]");
+  if (settle) { M.settle = settle.dataset.settle; M.said = ""; M.focus = true; return paint(); }
+  if (e.target.closest("#settleno")) { M.settle = null; return paint(); }
+  if (e.target.closest("#settlesave")) {
+    const said = M.said.replace(/\s+/g, " ").trim();
+    if (!said) { toast("Say what settles it first."); $("settletext").focus(); return; }
+    if (S.mode !== "input") return toast("Eustace is working. Try again when it is done.");
+    run("/connections resolve " + M.settle + " " + said, true); M.settle = null; M.pick = null; return;
+  }
+  if (e.target.closest(".settle")) return;
   const kind = e.target.closest("[data-kind]");
   if (kind) { M.kind = kind.dataset.kind; M.pick = null; return paint(); }
   if (e.target.closest("#mapback")) { M.item = null; M.pick = null; return paint(); }
