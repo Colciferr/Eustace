@@ -1,6 +1,16 @@
 # Eustace Setup and IT Guide
 The details behind the [README](https://github.com/Colciferr/eustace/blob/main/README.md), for IT staff, administrators, and anyone who wants to script Eustace or see how it protects a PC.
 
+## Install Files on Each Release
+Every [GitHub Release](https://github.com/Colciferr/eustace/releases/latest) carries two files. Neither needs administrator rights.
+
+* **`Install-Eustace.cmd`:** Download it and double-click it. It runs the install block below, so it works on PCs that block `.msi` installers. The newest one is always at [`releases/latest/download/Install-Eustace.cmd`](https://github.com/Colciferr/eustace/releases/latest/download/Install-Eustace.cmd).
+* **`Eustace-<version>.msi`:** A standard Windows installer for the current user. It brings its own Python and adds Desktop and Start menu shortcuts. The `.sha256` file beside it holds its checksum.
+
+The files are not code-signed yet, so Windows may show a warning before it runs them.
+
+The first time Eustace starts, it asks which AI service to use from a list, then asks for that service's API key. Ollama and LM Studio on the same PC need no key.
+
 ## What the Install Block Does
 * Finds Python 3.11 or later. If there is none, it unpacks python.org's signed Python into the user folder (no installer, no administrator rights), and tries `winget` if that doesn't work.
 * Installs `pipx`, so Eustace and its libraries stay in their own folder.
