@@ -55,6 +55,7 @@ importlib.import_module("eustace.ui.logo")   # the cat's pictures, from here on 
 WINDOW_SIZE = "1280,860"      # wide enough for the preview pane beside a conversation that still reads well
 POST_LIMIT = 256 * 1024          # bytes of one message from the page
 SENT_LIMIT = 100_000             # characters of one typed message
+HANDOFF_SECONDS = 6.0            # how long the update screen may take to come to Eustace's page before a window is opened
 CONNECT_SECONDS = 20.0           # how long the window may take to show before Eustace gives up on it
 GONE_SECONDS = 6.0               # a page gone this long was closed, not reloaded
 BYE_SECONDS = 1.5                # the same, once the page has said it is going
@@ -1716,6 +1717,24 @@ class _WindowView(ui.view.View):
         self.closed = True
         self.hub.set(ended=True, mode="busy", ask=None, status=None)
 
+    def go_to(self, url: str) -> None:
+        """Sends the window to another page: the update screen, which stays up while this Eustace ends."""
+        self.hub.set(go=url)
+
+    def _handed_over(self) -> bool:
+        """After an update the update screen is still in the window. Eustace leaves its address where that screen
+        reads it (EUSTACE_WINDOW_HANDOFF names the file) and the page comes here, so the window stays one. True
+        when the page came; False when no screen is waiting or it did not come, and a window is opened as ever."""
+        note = os.environ.pop("EUSTACE_WINDOW_HANDOFF", "")
+        if not note:
+            return False
+        try:
+            with open(note, "w", encoding="utf-8") as f:
+                f.write(self.server.url)
+        except OSError:
+            return False
+        return self.hub.connected.wait(HANDOFF_SECONDS)
+
     def _worker(self, work) -> None:
         try:
             toolset.com.co_initialize()   # Outlook's COM objects live on this thread
@@ -1739,11 +1758,13 @@ class _WindowView(ui.view.View):
         try:
             self.hub.set(commands=[list(row) for row in TYPED_MENU if row[0] in ui.tips.COMMANDS], bar=self._bar(),
                          start="home" if _starts_on_home() else "talk")
-            self.launch(self.server.url)
+            if not self._handed_over():
+                self.launch(self.server.url)
             if not self.hub.connected.wait(CONNECT_SECONDS):
                 raise NoWindow(f"The window did not show within {CONNECT_SECONDS:.0f} seconds.")
             _console_note("Eustace is open in its own window. Close that window to end it.")
             _console_window(_SW_HIDE)
+            install.update.WINDOW = (self.go_to, find_edge() or "")   # an update from here on uses this window
             ui.preview.FEED.wake = self._look
             threading.Thread(target=self._watch_preview, name="eustace-window-preview", daemon=True).start()
             self._thread = threading.Thread(target=self._worker, args=(work,), daemon=True)
@@ -1767,6 +1788,7 @@ class _WindowView(ui.view.View):
         finally:
             self.closed = True
             ui.preview.FEED.wake = lambda: None
+            install.update.WINDOW = None
             # the console comes back only for something to read there: after an ordinary end it would flash and go
             if not ended or not isinstance(self.error, (type(None), SystemExit, ui.commands._Quit, EOFError)):
                 _console_window(_SW_SHOW)
@@ -3171,7 +3193,12 @@ function approvalCard(ask, shownAt) {
     more.appendChild(show); more.appendChild(pre);
   }
 }
+let gone = false;
 function drawState() {
+  if (S.go) {   // an update: this window becomes the update screen, and the Eustace that drew it ends
+    if (!gone) { gone = true; location.replace(S.go); }
+    return;
+  }
   const mode = S.ended ? "ended" : S.mode;
   if (mode === "input") asked = true;
   // the line that says what Eustace is doing gives way to its question: the card says what is asked

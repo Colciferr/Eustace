@@ -755,3 +755,163 @@ class UnknownArgumentTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---- the update screen: the real helper, with stand-ins for pip, for cli and for the Eustace it starts ----
+
+_STAND_INS = {
+    "pip/__init__.py": "", "eustace/__init__.py": "",
+    "pip/__main__.py": """
+import os, sys, time
+if os.environ.get("FAKE_PIP_FAILS"):
+    print("Collecting eustace==9.9.9", flush=True)
+    print("ERROR: Could not find a version that satisfies the requirement eustace==9.9.9", flush=True)
+    sys.exit(1)
+for line in ("Collecting eustace==9.9.9", "  Downloading eustace-9.9.9-py3-none-any.whl (1.2 MB)", "Collecting rich",
+             "Installing collected packages: rich, eustace", "Successfully installed eustace-9.9.9"):
+    print(line, flush=True)
+    time.sleep(float(os.environ.get("FAKE_PIP_PACE", "0")))
+""",
+    "cli.py": """
+import sys
+import os
+print("Eustace v" + os.environ.get("FAKE_VERSION", "1.0.0") if "--version" in sys.argv else "Updated.")
+""",
+    "eustace/__main__.py": """
+import os
+note = os.environ.get("EUSTACE_WINDOW_HANDOFF", "")
+with open(os.path.join(os.environ["FAKE_HOME"], "started.txt"), "w") as f:
+    f.write(os.getcwd() + "|" + ("handed" if note else "own window"))
+if note:
+    with open(note, "w") as f:
+        f.write("http://127.0.0.1:1/eustace-is-back/")
+""",
+}
+
+
+class UpdateScreenTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = _harness.TempFolder()
+        self.addCleanup(self.tmp.cleanup)
+        self.home, self.lib, self.work = (os.path.join(self.tmp.name, name) for name in ("home", "lib", "work"))
+        for path, text in _STAND_INS.items():
+            os.makedirs(os.path.dirname(os.path.join(self.lib, path)), exist_ok=True)
+            with open(os.path.join(self.lib, path), "w") as f:
+                f.write(text)
+        os.makedirs(self.home)
+        os.makedirs(self.work)
+
+    def _start(self, **env):
+        ended = subprocess.Popen([sys.executable, "-c", "pass"])
+        ended.wait()   # the helper waits for the Eustace that started it to end: this one already has
+        self.helper = subprocess.Popen(
+            [sys.executable, "-c", install.update._UPDATE_PAGE_HELPER, str(ended.pid), "eustace==9.9.9", "1.0.0", "hash"],
+            cwd=self.home, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding="utf-8",
+            env=dict(os.environ, PYTHONPATH=self.lib, FAKE_HOME=self.home, EUSTACE_UPDATE_START_IN=self.work, **env))
+        self.addCleanup(self.helper.kill)
+        self.url = self.helper.stdout.readline().strip()
+        self.assertRegex(self.url, r"^http://127\.0\.0\.1:\d+/[\w-]{16,}/$")
+
+    def _get(self, what="state", host=None):
+        request = urllib.request.Request(self.url + what, headers={"Host": host} if host else {})
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=10) as answer:
+            return answer.read().decode("utf-8")
+
+    def _until(self, done, seconds=60):
+        seen, end = [], time.monotonic() + seconds
+        while time.monotonic() < end:
+            seen.append(json.loads(self._get()))
+            if done(seen[-1]):
+                return seen
+            time.sleep(0.05)
+        self.fail(f"the update screen never got there: {seen[-1]}")
+
+    def test_the_page_shows_how_far_the_update_is_then_goes_to_the_eustace_that_was_started_again(self):
+        self._start(FAKE_PIP_PACE="0.3")
+        self.assertIn("Updating Eustace", self._get(""))
+        seen = self._until(lambda s: s["go"])
+        self.assertEqual(seen[-1]["go"], "http://127.0.0.1:1/eustace-is-back/")
+        percents = [s["percent"] for s in seen]
+        self.assertEqual(percents, sorted(percents))                       # the bar never goes back
+        self.assertGreater(len(set(percents)), 3)
+        stages = {s["stage"] for s in seen}
+        self.assertLessEqual({"Downloading the update", "Starting Eustace"}, stages)
+        self.assertEqual((seen[-1]["old"], seen[-1]["new"], seen[-1]["failed"]), ("1.0.0", "9.9.9", ""))
+        with open(os.path.join(self.home, "started.txt")) as f:            # in the folder the person was working in,
+            self.assertEqual(f.read(), os.path.realpath(self.work) + "|handed")   # and told to take this window
+        self.assertEqual(self.helper.wait(30), 0)
+        with open(os.path.join(self.home, "update.log")) as f:
+            self.assertIn("eustace==9.9.9 exit=0", f.read())
+        with open(os.path.join(self.home, "update-output.txt")) as f:
+            self.assertIn("Successfully installed eustace-9.9.9", f.read())
+
+    def test_a_failed_update_says_why_keeps_the_old_version_and_opens_it_again_when_asked(self):
+        self._start(FAKE_PIP_FAILS="1")
+        with mock.patch("time.sleep", time.sleep):
+            seen = self._until(lambda s: s["failed"], seconds=90)
+        last = seen[-1]
+        self.assertEqual(last["failed"], "The update did not install. Eustace v1.0.0 is still in place.")
+        self.assertIn("Could not find a version", last["detail"])
+        self.assertEqual(last["detail"].count("Could not find a version"), 1)   # the last try's words, not all three
+        self.assertTrue(last["can_start"])
+        self.assertFalse(os.path.exists(os.path.join(self.home, "started.txt")))   # nothing is started unasked
+        self._get("start")
+        self.assertEqual(self._until(lambda s: s["go"])[-1]["go"], "http://127.0.0.1:1/eustace-is-back/")
+        self.assertEqual(self.helper.wait(30), 1)
+
+    def test_only_its_own_page_at_its_own_address_is_answered(self):
+        self._start(FAKE_PIP_PACE="0.2")
+        for what, host in (("../state", None), ("other", None), ("state", "evil.example")):
+            with self.assertRaises(urllib.error.HTTPError) as refused:
+                self._get(what, host)
+            self.assertEqual(refused.exception.code, 404)
+        with self.assertRaises(urllib.error.HTTPError):
+            urllib.request.build_opener(urllib.request.ProxyHandler({})).open(self.url.rsplit("/", 2)[0] + "/wrong-token/state", timeout=10)
+
+    def test_a_closed_window_means_eustace_opens_one_of_its_own(self):
+        self._start()
+        self.helper.wait(60)   # nobody reads the page
+        with open(os.path.join(self.home, "started.txt")) as f:
+            self.assertTrue(f.read().endswith("|own window"))
+
+
+class UpdateScreenStartTests(unittest.TestCase):
+    def test_from_eustaces_window_the_window_goes_to_the_update_screen_and_no_console_is_opened(self):
+        went, said = [], []
+        helper = mock.Mock()
+        helper.stdout.readline.return_value = "http://127.0.0.1:5/token/\n"
+        with mock.patch.object(install.update, "_UPDATE_HOME", tempfile.gettempdir()), mock.patch.object(subprocess, "Popen", return_value=helper) as popen, \
+                mock.patch.object(install.update, "_installer_record", lambda: {}):
+            with mock.patch.object(install.update, "WINDOW", (went.append, "C:\\edge.exe")):
+                code = install.update._start_update_window("eustace==9.9.9", said.append)
+        self.assertEqual((code, went, said), (0, ["http://127.0.0.1:5/token/"], []))
+        popen.assert_called_once()
+        self.assertEqual(popen.call_args[0][0][2], install.update._UPDATE_PAGE_HELPER)
+        self.assertEqual(popen.call_args[1]["creationflags"], getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        self.assertEqual(popen.call_args[1]["env"]["EUSTACE_UPDATE_EDGE"], "C:\\edge.exe")
+
+    def test_a_screen_that_does_not_come_up_falls_back_to_the_console_window(self):
+        went, said = [], []
+        helper = mock.Mock()
+        helper.stdout.readline.return_value = ""
+        with mock.patch.object(install.update, "_UPDATE_HOME", tempfile.gettempdir()), mock.patch.object(subprocess, "Popen", return_value=helper) as popen, \
+                mock.patch.object(install.update, "_installer_record", lambda: {}):
+            with mock.patch.object(install.update, "WINDOW", (went.append, "")):
+                code = install.update._start_update_window("eustace==9.9.9", said.append)
+        self.assertEqual((code, went), (0, []))
+        helper.kill.assert_called_once()   # it must not install behind the console window's back
+        self.assertEqual(popen.call_args[0][0][2], install.update._UPDATE_HELPER)
+        self.assertIn("Updating in a new window", said[0])
+
+    def test_typed_at_a_console_the_update_is_the_console_window_as_before(self):
+        with mock.patch.object(install.update, "_UPDATE_HOME", tempfile.gettempdir()), mock.patch.object(subprocess, "Popen") as popen, \
+                mock.patch.object(install.update, "_installer_record", lambda: {}):
+            self.assertEqual(install.update._start_update_window("eustace==9.9.9", lambda line: None), 0)
+        self.assertEqual(popen.call_args[0][0][2], install.update._UPDATE_HELPER)
+
+    def test_both_helpers_are_short_enough_for_a_windows_command_line_and_ask_pip_the_same(self):
+        for helper in (install.update._UPDATE_HELPER, install.update._UPDATE_PAGE_HELPER):
+            compile(helper, "<helper>", "exec")
+            self.assertLess(len(helper), 20000)   # CreateProcess takes 32,767 characters in all
+            self.assertIn(install.update._UPDATE_STEPS, helper)
+            self.assertNotIn("#STEPS#", helper)
