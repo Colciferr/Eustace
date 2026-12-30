@@ -10,6 +10,7 @@ import json
 import os
 import re
 import socket
+import tempfile
 import threading
 import time
 import unittest
@@ -20,7 +21,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from _harness import ScriptedClient, RecordingApproval, sandbox, text, call
-from eustace import agent, core, program, security, service, ui
+from eustace import agent, core, install, program, security, service, ui
 
 wv = importlib.import_module("eustace.ui.window_view")
 
@@ -318,6 +319,97 @@ class ConversationTests(WindowCase):
         self.assertEqual(view.plain_text(), "new line")
         page.post("send", {"text": "/exit"})
         self.ended()
+
+
+class ConsoleWindowTests(WindowCase):
+    """Started from its icon, Eustace is one window: the console behind it is hidden once the page is up."""
+
+    def _sitting(self, work):
+        shown = []
+        with mock.patch.object(wv, "_console_window", shown.append):
+            view, page = self.start(work)
+            page.until(lambda s: True)
+            page.close()
+            self.thread.join(timeout=8)
+        return view, shown
+
+    def test_the_console_is_hidden_when_the_page_is_up_and_stays_hidden_after_an_ordinary_end(self):
+        _, shown = self._sitting(lambda view: None)
+        self.assertEqual(shown, [wv._SW_HIDE])
+
+    def test_the_console_comes_back_when_eustace_ended_on_an_error_there_to_read(self):
+        def work(view):
+            raise RuntimeError("broken")
+        view, shown = self._sitting(work)
+        self.assertIsInstance(view.error, RuntimeError)
+        self.assertEqual(shown, [wv._SW_HIDE, wv._SW_SHOW])
+
+    def test_a_window_that_never_came_leaves_the_console_in_sight(self):
+        shown = []
+        view = wv._WindowView()
+        with mock.patch.object(wv, "_console_window", shown.append), mock.patch.object(wv, "CONNECT_SECONDS", 0.05):
+            with self.assertRaises(wv.NoWindow):
+                view.run(lambda: None)
+        self.assertNotIn(wv._SW_HIDE, shown)
+
+    def test_only_a_console_of_eustaces_own_is_touched(self):
+        import ctypes
+        import sys
+        windll = mock.MagicMock()
+        windll.kernel32.GetConsoleWindow.return_value = 77
+        with mock.patch.object(sys, "platform", "win32"), mock.patch.object(ctypes, "windll", windll, create=True):
+            with mock.patch.object(core.flags, "_ARGS", []):
+                wv._console_window(wv._SW_HIDE)
+            windll.user32.ShowWindow.assert_not_called()   # the person typed "eustace" in a console of theirs
+            with mock.patch.object(core.flags, "_ARGS", ["--window"]):
+                wv._console_window(wv._SW_HIDE)
+            windll.user32.ShowWindow.assert_called_once_with(77, 0)
+
+
+class UpdateScreenTests(WindowCase):
+    """An update from inside Eustace: the window goes to the update screen, and the Eustace started after it
+    takes the same window back."""
+
+    def test_the_page_is_sent_to_the_update_screen(self):
+        view, page = self.start(lambda view: view.go_to("http://127.0.0.1:9/update/"))
+        self.assertEqual(page.until(lambda s: s.get("go"))["go"], "http://127.0.0.1:9/update/")
+        self.assertIn("location.replace(S.go)", wv.PAGE)
+        page.close()
+        self.thread.join(timeout=8)
+        self.assertIsNone(install.update.WINDOW)   # only while the window is up
+
+    def test_while_the_window_is_up_an_update_is_told_to_use_it(self):
+        held = []
+        with mock.patch.object(wv, "find_edge", lambda: "C:\\edge.exe"):
+            view, page = self.start(lambda view: held.append(install.update.WINDOW))
+            page.until(lambda s: s.get("ended"))
+        self.assertEqual(held, [(view.go_to, "C:\\edge.exe")])
+
+    def test_after_an_update_eustace_leaves_its_address_for_the_update_screen_and_opens_no_window(self):
+        with tempfile.TemporaryDirectory() as folder:
+            note = os.path.join(folder, "update-window.txt")
+            with mock.patch.dict(os.environ, {"EUSTACE_WINDOW_HANDOFF": note}):
+                view = wv._WindowView()
+                self.thread = threading.Thread(target=lambda: view.run(lambda: None), daemon=True)
+                self.thread.start()
+                for _ in range(200):
+                    if os.path.exists(note) and os.path.getsize(note):
+                        break
+                    time.sleep(0.01)
+                self.assertNotIn("EUSTACE_WINDOW_HANDOFF", os.environ)   # a later Eustace started from this one opens its own window
+                with open(note) as f:
+                    page = Page(f.read())
+                self.pages.append(page)
+                page.until(lambda s: True)
+                self.addCleanup(self.finish, view)
+            self.assertEqual(self.urls, [])
+
+    def test_an_update_screen_that_does_not_come_gets_a_window_as_ever(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(wv, "HANDOFF_SECONDS", 0.2), \
+                mock.patch.dict(os.environ, {"EUSTACE_WINDOW_HANDOFF": os.path.join(folder, "update-window.txt")}):
+            view, page = self.start(lambda view: None)
+            page.until(lambda s: True)
+        self.assertEqual(len(self.urls), 1)
 
 
 class WholeSittingTests(WindowCase):

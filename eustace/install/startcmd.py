@@ -800,8 +800,8 @@ def _check_start_command() -> None:
     else:
         # Eustace is installed and is about to start: this is not a failed install, and must not read as one.
         # What each PowerShell answered is in the log, for whoever helps; the person needs the way that works.
-        print('[..] The typed word "eustace" could not be set up on this PC. Eustace itself is installed and works.\n'
-              "     Start it from the Eustace icon on your Desktop or in the Start menu.\n"
+        print('[..] The "eustace" command could not be set up on this PC. Eustace is installed and works.\n'
+              "     Open it from the Eustace shortcut on your desktop or in the Start menu.\n"
               f"     What was tried is in {os.path.join(install.update._UPDATE_HOME, _START_LOG)}")
     try:
         input("\nPress Enter to start Eustace.")

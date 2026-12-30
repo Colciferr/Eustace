@@ -840,8 +840,8 @@ class FirstStartTests(unittest.TestCase):
         with self._start(result={"works": False, "changed": False, "kind": "none", "notes": notes}) as s:
             install.startcmd._check_start_command()
             shown = s.out.getvalue()
-            self.assertIn('The typed word "eustace" could not be set up on this PC. Eustace itself is installed and works.', shown)
-            self.assertIn("Start it from the Eustace icon on your Desktop or in the Start menu.", shown)
+            self.assertIn('The "eustace" command could not be set up on this PC. Eustace is installed and works.', shown)
+            self.assertIn("Open it from the Eustace shortcut on your desktop or in the Start menu.", shown)
             self.assertIn("start.log", shown)
             self.assertNotIn("does not run", shown)   # what each PowerShell said is in the log, not on the first screen
             self.assertNotIn("[!!]", shown)           # Eustace is about to start: this is not a failed install

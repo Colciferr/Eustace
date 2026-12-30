@@ -33,6 +33,8 @@ STARTED = {
     ("eustace/install/startcmd.py", "argv + "),               # eustace.cmd through cmd.exe (see RunsThisVersionTests)
     ("eustace/install/startcmd.py", "shell"),                 # PowerShell, by full path
     ("eustace/install/startcmd.py", "base"),                  # the Python pipx runs under
+    ("eustace/install/update.py", "edge"),                    # Edge, by full path, to say that an update failed when the
+                                                              # window that showed the update was closed meanwhile
     ("eustace/install/uninstall.py", "command"),              # in the uninstall window: python -m pipx, or python -m pip
     ("eustace/install/uninstall.py", "command[0]"),           # the uninstall window itself: that same Python
     ("eustace/install/uninstall.py", "clean"),                # after that window: System32 cmd.exe and ping.exe, by full path,

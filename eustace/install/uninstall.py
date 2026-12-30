@@ -67,7 +67,7 @@ except OSError:
     pass
 print()
 if code == 0:
-    print("[ok] Eustace is uninstalled.")
+    print("[ok] Eustace has been uninstalled.")
     print("     Your settings folder was kept:", os.getcwd())
     print("     It holds your API key and your saved conversations. To remove those too, delete that folder.")
 else:
@@ -79,7 +79,7 @@ if fetched:
              ' & rmdir /s /q "%s""') % (os.path.join(system, "cmd.exe"), running, running, os.path.join(system, "ping.exe"), fetched)
     try:
         subprocess.Popen(clean, cwd=os.getcwd(), creationflags=0x08000000, close_fds=True)  # no window
-        print("     The copy of Python that came with Eustace goes when this window closes:", fetched)
+        print("     The Python installed with Eustace will be removed when this window closes:", fetched)
     except OSError as e:
         print("[..] Could not remove", fetched, "(%s). Delete the folder yourself." % e)
 if not os.environ.get("EUSTACE_UPDATE_NO_PAUSE"):
@@ -204,7 +204,7 @@ def _remove_outside_the_program(leftovers: list[str]) -> None:
     try:
         install.font._remove_star_font()
     except Exception as e:
-        print(f"[!!] Could not remove the font ({e}); carrying on with the program.")
+        print(f"[!!] Could not remove the font ({e}); continuing.")
     install.font._font_removed_mark(write=False)  # the font goes with the program; installing Eustace again brings both back
     try:
         if install.startcmd._on_windows():
@@ -212,7 +212,7 @@ def _remove_outside_the_program(leftovers: list[str]) -> None:
                 print(line)
             install.doctor._remove_rescue()
     except Exception as e:
-        print(f"[!!] Could not remove the start command ({e}); carrying on with the program.")
+        print(f"[!!] Could not remove the start command ({e}); continuing.")
     try:
         if install.startcmd._on_windows():
             for line in install.shortcut._remove_shortcuts(ours_only=True):
@@ -220,12 +220,12 @@ def _remove_outside_the_program(leftovers: list[str]) -> None:
             # the record that a shortcut was made once goes too: Eustace installed again makes its shortcut again
             install.shortcut._mark(forget=True)
     except Exception as e:
-        print(f"[!!] Could not remove the shortcut ({e}); carrying on with the program.")
+        print(f"[!!] Could not remove the shortcut ({e}); continuing.")
     try:
         if install.startcmd._on_windows() and _unlist():
             print("[ok] Removed Eustace from Windows' list of installed apps")
     except Exception as e:
-        print(f"[!!] Could not remove Eustace from Windows' list of installed apps ({e}); carrying on with the program.")
+        print(f"[!!] Could not remove Eustace from Windows' list of installed apps ({e}); continuing.")
 
 
 def _uninstall_by_installer(record: dict) -> int:
@@ -282,7 +282,7 @@ def _uninstall(args: list[str]) -> int:
         except EOFError:
             answer = ""
         if answer.strip().lower() not in ("y", "yes"):
-            print("Nothing was changed. Eustace is still installed.")
+            print("Uninstall canceled. Eustace is still installed.")
             wait()
             return 0
     record = install.update._installer_record()
@@ -293,8 +293,8 @@ def _uninstall(args: list[str]) -> int:
     fetched = _fetched_python()
     if fetched and "--yes" not in args:
         try:
-            answer = input("\nInstalling Eustace also put its own copy of Python on this PC. Nothing else uses it:\n"
-                           f"{fetched}\nRemove it as well? (Enter for yes) [Y/n] ")
+            answer = input("\nEustace installed its own copy of Python, which no other program uses:\n"
+                           f"{fetched}\nRemove it too? [Y/n] ")
         except EOFError:
             answer = "n"   # nobody is there to answer: what was not asked about stays
         if answer.strip().lower() not in ("", "y", "yes"):

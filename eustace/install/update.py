@@ -60,29 +60,8 @@ SHIPPED_PROMPT_PATH = os.path.join(_share_root(), "system_prompt.md")
 _UPDATE_HOME = os.path.join(os.path.expanduser("~"), ".eustace")
 _UPDATE_REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,99}")
 
-# Runs in its own console window after this process has exited: Windows will not replace eustace.exe while it
-# is running. argv: pid to wait for, pip requirement, old version, hash of the old shipped persona, and "user"
-# when this install is a "pip install --user" one (the new version then has to go to the same place).
-_UPDATE_HELPER = r"""
-import ctypes, datetime, os, subprocess, sys, time
-pid, spec, old_version, old_hash = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
-print("== Eustace update ==")
-print("This window installs the update. It can take a few minutes. Leave it open; it says when it is done.")
-sys.stdout.flush()
-try:
-    k32 = ctypes.windll.kernel32
-    k32.SetConsoleTitleW("Eustace update")
-    handle = k32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
-    if handle:
-        k32.WaitForSingleObject(handle, 60000)
-        k32.CloseHandle(handle)
-except Exception:
-    pass
-time.sleep(1)
-os.environ.setdefault("PIP_DEFAULT_TIMEOUT", "180")  # the same patience the install block gives slow, scanned networks
-os.environ.setdefault("PIP_RETRIES", "10")
-print("Installing", spec)
-pip = [sys.executable, "-P", "-m", "pip", "install", "--disable-pip-version-check"]
+# What pip is asked to do, the same in the console window and behind the update screen.
+_UPDATE_STEPS = r"""pip = [sys.executable, "-P", "-m", "pip", "install", "--disable-pip-version-check"]
 if sys.argv[5:6] == ["user"]:
     pip.append("--user")  # without it pip would put a second copy in Python's own folder, behind the old one
 if "==" in spec or " @ " in spec:
@@ -97,6 +76,31 @@ if "==" in spec or " @ " in spec:
 steps = [pip + [spec]]
 if "==" not in spec or spec.endswith("==" + old_version):
     steps.append(pip + ["--upgrade", "--force-reinstall", "--no-deps", spec])
+"""
+
+# Runs in its own console window after this process has exited: Windows will not replace eustace.exe while it
+# is running. argv: pid to wait for, pip requirement, old version, hash of the old shipped persona, and "user"
+# when this install is a "pip install --user" one (the new version then has to go to the same place).
+_UPDATE_HELPER = r"""
+import ctypes, datetime, os, subprocess, sys, time
+pid, spec, old_version, old_hash = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+print("== Eustace update ==")
+print("Installing the update. This may take a few minutes. Do not close this window.")
+sys.stdout.flush()
+try:
+    k32 = ctypes.windll.kernel32
+    k32.SetConsoleTitleW("Eustace update")
+    handle = k32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+    if handle:
+        k32.WaitForSingleObject(handle, 60000)
+        k32.CloseHandle(handle)
+except Exception:
+    pass
+time.sleep(1)
+os.environ.setdefault("PIP_DEFAULT_TIMEOUT", "180")  # the same patience the install block gives slow, scanned networks
+os.environ.setdefault("PIP_RETRIES", "10")
+print("Installing", spec)
+#STEPS#
 code = 1
 for step in steps:
     for attempt in range(3):
@@ -124,7 +128,7 @@ else:
         print("[!!] The update stopped partway, and Eustace does not answer now.")
         print('     Close every other Eustace window, then open "Fix Eustace" in the Start menu (or run  eustace --fix ).')
     elif now == ["Eustace v" + old_version]:
-        print("[!!] The update did not install. Eustace v%s is still in place." % old_version)
+        print("[!!] The update could not be installed. Eustace %s is still installed." % old_version)
     else:
         print("[!!] The update stopped before it had finished. What is installed now: %s" % " ".join(now))
     print("     To try again: close every other Eustace window, start Eustace and choose Update again")
@@ -137,7 +141,7 @@ if not os.environ.get("EUSTACE_UPDATE_NO_PAUSE"):
         if code == 0:
             # The person was in Eustace a minute ago: one key brings it back, in this window, in the folder
             # they were working in. Closing the window leaves it for later.
-            input("\nPress Enter to start Eustace again. (To leave it for later, close this window.)")
+            input("\nPress Enter to restart Eustace, or close this window.")
             folder = os.environ.get("EUSTACE_UPDATE_START_IN", "")
             sys.exit(subprocess.call([sys.executable, "-P", "-m", "eustace", "--window"],
                                      cwd=folder if folder and os.path.isdir(folder) else None))
@@ -145,7 +149,251 @@ if not os.environ.get("EUSTACE_UPDATE_NO_PAUSE"):
     except (EOFError, KeyboardInterrupt):
         pass
 sys.exit(code)
+""".replace("#STEPS#\n", _UPDATE_STEPS)
+
+
+# The update screen. Runs with no console of its own after Eustace has handed its window over: it serves one page
+# on 127.0.0.1 (the page Eustace's window is sent to), installs the update with pip while the page shows how far
+# it is, and then starts Eustace again, which takes the same window back. argv as for _UPDATE_HELPER. Nothing on
+# the page can change anything: it reads the state, and after a failure it can ask for Eustace to be opened.
+_UPDATE_PAGE_HELPER = r"""
+import ctypes, datetime, http.server, json, os, secrets, subprocess, sys, threading, time
+pid, spec, old_version, old_hash = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+home, token = os.getcwd(), secrets.token_urlsafe(16)
+S = {"percent": 3, "failed": "", "detail": "", "go": "", "can_start": False, "over": False,
+     "old": old_version, "new": spec.partition("==")[2]}
+seen, start_wanted, output, last = [0.0], threading.Event(), [], [0]   # last: where the newest try of pip begins in output
+HIDDEN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+    def do_GET(self):
+        what = self.path[len(token) + 2:] if self.path.startswith("/" + token + "/") else None
+        if not self.headers.get("Host", "").startswith("127.0.0.1:") or what not in ("", "state", "start"):
+            self.send_error(404)
+            return
+        if what == "state":
+            seen[0] = time.monotonic()
+        elif what == "start":
+            start_wanted.set()
+        body = PAGE.encode("utf-8") if what == "" else json.dumps(S).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8" if what == "" else "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+def page_is_open():
+    return time.monotonic() - seen[0] < 3
+
+def run(step):
+    # pip's own lines say how far it is: what it fetches, then what it installs
+    last[0] = len(output)
+    try:
+        done = subprocess.Popen(step, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                encoding="utf-8", errors="replace", creationflags=HIDDEN)
+    except OSError as e:
+        output.append("pip could not be started: %s" % e)
+        return 1
+    for line in done.stdout:
+        output.append(line.rstrip())
+        if line.startswith(("Collecting", "Downloading", "  Downloading")) and S["percent"] < 60:
+            S.update(percent=round(S["percent"] + (60 - S["percent"]) * 0.2))
+        elif line.startswith("Installing collected packages"):
+            S.update(percent=max(S["percent"], 70))
+        elif line.startswith("Successfully installed"):
+            S.update(percent=max(S["percent"], 85))
+    return done.wait()
+
+def start_eustace():
+    # Eustace starts with a console of its own, which it hides once its page is up. While this page is open it
+    # is told to leave its address here and not to open a window: the page goes there, so the window stays one.
+    S.update(percent=97, failed="", detail="")
+    note = os.path.join(home, "update-window.txt")
+    env = dict(os.environ)
+    try:
+        os.remove(note)
+    except OSError:
+        pass
+    if page_is_open():
+        env["EUSTACE_WINDOW_HANDOFF"] = note
+    folder, info = os.environ.get("EUSTACE_UPDATE_START_IN", ""), None
+    if hasattr(subprocess, "STARTUPINFO"):
+        info = subprocess.STARTUPINFO()
+        info.dwFlags, info.wShowWindow = subprocess.STARTF_USESHOWWINDOW, 7   # minimized, and not brought to the front
+    try:
+        subprocess.Popen([sys.executable, "-P", "-m", "eustace", "--window"], env=env, startupinfo=info, close_fds=True,
+                         cwd=folder if folder and os.path.isdir(folder) else None,
+                         creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+    except OSError as e:
+        S.update(failed="Eustace could not be restarted (%s)." % e, detail="Open Eustace from the Start menu or its desktop shortcut.", can_start=False)
+        return
+    for _ in range(240 if "EUSTACE_WINDOW_HANDOFF" in env else 0):
+        try:
+            with open(note, encoding="utf-8") as f:
+                there = f.read().strip()
+        except OSError:
+            there = ""
+        if there.startswith("http://127.0.0.1:"):
+            S["go"] = there
+            break
+        time.sleep(0.25)
+    S["over"] = True   # the page has gone to Eustace, or Eustace opened a window of its own
+    try:
+        os.remove(note)
+    except OSError:
+        pass
+
+PAGE = '''__PAGE__'''
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+url = "http://127.0.0.1:%d/%s/" % (server.server_address[1], token)
+print(url)
+sys.stdout.flush()
+sys.stdout = sys.stderr = open(os.devnull, "w")   # the Eustace that read the address is about to end
+try:
+    k32 = ctypes.windll.kernel32
+    handle = k32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+    if handle:
+        k32.WaitForSingleObject(handle, 60000)
+        k32.CloseHandle(handle)
+except Exception:
+    pass
+time.sleep(1)
+os.environ.setdefault("PIP_DEFAULT_TIMEOUT", "180")
+os.environ.setdefault("PIP_RETRIES", "10")
+#STEPS#
+S.update(percent=8)
+code = 1
+for step in steps:
+    for attempt in range(3):
+        code = run(step)
+        if code == 0:
+            break
+        time.sleep(3)
+    if code != 0:
+        break
+if code == 0:
+    S.update(percent=92)
+    try:
+        output.append(subprocess.run([sys.executable, "-P", "-m", "cli", "--post-update", old_version, old_hash], stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
+                                     creationflags=HIDDEN, timeout=300).stdout)
+    except Exception as e:
+        output.append("--post-update: %s" % e)
+try:
+    with open(os.path.join(home, "update.log"), "a", encoding="utf-8") as log:
+        log.write("%s %s exit=%d\n" % (datetime.datetime.now().isoformat(timespec="seconds"), spec, code))
+    with open(os.path.join(home, "update-output.txt"), "w", encoding="utf-8") as log:   # what pip said, for --fix and for whoever helps
+        log.write("\n".join(output) + "\n")
+except OSError:
+    pass
+if code == 0:
+    start_eustace()
+else:
+    try:   # what is installed now, asked of it: a step can fail after an earlier one has changed the install
+        now = subprocess.check_output([sys.executable, "-P", "-m", "cli", "--version"], stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                                      creationflags=HIDDEN, timeout=120).decode("utf-8", "replace").strip().splitlines()[-1:]
+    except Exception:
+        now = None
+    if now is None:
+        failed = 'The update was interrupted and Eustace may not start. Run "Fix Eustace" from the Start menu to repair it.'
+    elif now == ["Eustace v" + old_version]:
+        failed = "The update could not be installed. Eustace %s is still installed." % old_version
+    else:
+        failed = "The update did not complete. Installed version: %s" % " ".join(now).replace("Eustace v", "")
+    S.update(failed=failed, can_start=now is not None, detail="\n".join([line for line in output[last[0]:] if line.strip()][-12:]))
+    edge = os.environ.get("EUSTACE_UPDATE_EDGE", "")
+    if not page_is_open() and edge:   # the window was closed meanwhile: what went wrong is still said
+        try:
+            subprocess.Popen([edge, "--app=" + url, "--window-size=640,520"], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            pass
+    grace, until = time.monotonic() + 20, time.monotonic() + 1800
+    while time.monotonic() < until and (page_is_open() or time.monotonic() < grace):
+        if start_wanted.wait(0.5):
+            start_eustace()
+            break
+time.sleep(4)   # the page reads where to go
+sys.exit(code)
 """
+
+_UPDATE_PAGE = r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Eustace</title>
+<style>
+:root{--ground:#1e2024;--panel:#272a2f;--line:#3b3f47;--text:#c8cad1;--strong:#e6e7eb;--dim:#989ba6;--blue:#7fb2dc;--red:#e08c8c;--on-blue:#12212d;color-scheme:dark}
+@media (prefers-color-scheme:light){:root{--ground:#f7f6f3;--panel:#eceae4;--line:#cdcac2;--text:#33333a;--strong:#111114;--dim:#63636c;--blue:#1d6fb3;--red:#c0392b;--on-blue:#ffffff;color-scheme:light}}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--ground);color:var(--text);font-family:"Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,sans-serif;font-size:15px;display:grid;place-items:center}
+main{width:min(520px,calc(100vw - 48px));background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:28px 30px 26px}
+h1{margin:0 0 20px;font-size:22px;font-weight:600;color:var(--strong)}
+#bar{height:10px;border-radius:5px;background:var(--line);overflow:hidden}
+#fill{height:100%;width:0;border-radius:5px;background:var(--blue);transition:width .5s ease}
+#row{display:flex;justify-content:space-between;margin:10px 0 0;color:var(--strong)}
+#percent{color:var(--dim);font-variant-numeric:tabular-nums}
+#note{margin:18px 0 0;color:var(--dim)}
+#failed{margin:0 0 12px;color:var(--strong)}
+#detail{margin:0 0 14px;padding:10px 12px;max-height:190px;overflow:auto;border:1px solid var(--line);border-radius:8px;background:var(--ground);
+font-family:"Cascadia Mono",Consolas,ui-monospace,monospace;font-size:12.5px;white-space:pre-wrap;overflow-wrap:anywhere}
+button{font:inherit;padding:6px 16px;border-radius:8px;border:1px solid var(--blue);background:var(--blue);color:var(--on-blue);cursor:pointer}
+button:focus-visible{outline:2px solid var(--strong);outline-offset:2px}
+[hidden]{display:none!important}
+@media (prefers-reduced-motion:reduce){#fill{transition:none}}
+</style></head><body><main>
+<h1 id="title">Eustace update</h1>
+<div id="working">
+<div id="bar" role="progressbar" aria-labelledby="title" aria-valuemin="0" aria-valuemax="100"><div id="fill"></div></div>
+<div id="row"><span id="stage"></span><span id="percent"></span></div>
+<p id="note">Eustace will restart after updating. This may take a few minutes.</p>
+</div>
+<div id="problem" hidden>
+<p id="failed"></p>
+<pre id="detail" hidden></pre>
+<button id="start" type="button" hidden>Open Eustace</button>
+<p id="note2" hidden>You can close this window.</p>
+</div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let misses = 0;
+function draw(s) {
+  const failed = !!s.failed;
+  $("title").textContent = failed ? "Update failed" : s.over && !s.go ? "Update complete" : "Eustace update";
+  $("working").hidden = failed;
+  $("problem").hidden = !failed;
+  $("fill").style.width = s.percent + "%";
+  $("bar").setAttribute("aria-valuenow", s.percent);
+  $("stage").textContent = s.over && !s.go ? "Eustace has restarted in a new window. You can close this window." : s.new ? "Updating to version " + s.new : "Updating...";
+  $("percent").textContent = s.over ? "" : s.percent + "%";
+  $("note").hidden = !!s.over;
+  $("failed").textContent = s.failed;
+  $("detail").textContent = s.detail;
+  $("detail").hidden = !s.detail;
+  $("start").hidden = !s.can_start;
+  $("note2").hidden = !!s.can_start;
+}
+async function look() {
+  try {
+    const s = await (await fetch("state", {cache: "no-store"})).json();
+    misses = 0;
+    if (s.go) { location.replace(s.go); return; }
+    draw(s);
+  } catch (e) {
+    misses += 1;
+    if (misses > 10) { $("note").textContent = "You can close this window."; $("start").hidden = true; return; }
+  }
+  setTimeout(look, 400);
+}
+$("start").addEventListener("click", () => { $("start").disabled = true; fetch("start", {cache: "no-store"}); });
+look();
+</script></body></html>
+"""
+
+_UPDATE_PAGE_HELPER = _UPDATE_PAGE_HELPER.replace("#STEPS#\n", _UPDATE_STEPS).replace("__PAGE__", _UPDATE_PAGE)
 
 
 # --- An install made by the installer (Eustace-X.Y.Z.msi) ---
@@ -402,15 +650,50 @@ def _start_installer_update(release: str, say=print) -> int:
     return 0
 
 
+def _start_update_page(spec: str, edge: str = "") -> str:
+    """Starts the update screen for a pip requirement, with no console window. Returns the address of its page,
+    which Eustace's window is then sent to; "" when it did not come up, and the console window is used."""
+    os.makedirs(_UPDATE_HOME, exist_ok=True)
+    try:
+        helper = subprocess.Popen(
+            [sys.executable, "-c", _UPDATE_PAGE_HELPER, str(os.getpid()), spec, core.base.VERSION,
+             _persona_hash(_persona_text(SHIPPED_PROMPT_PATH))] + (["user"] if _in_user_site() else []),
+            cwd=_UPDATE_HOME, env=dict(os.environ, EUSTACE_UPDATE_START_IN=os.getcwd(), EUSTACE_UPDATE_EDGE=edge),
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding="utf-8",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), close_fds=True)
+    except OSError:
+        return ""
+    said: list[str] = []
+    reader = threading.Thread(target=lambda: said.append(helper.stdout.readline().strip()), daemon=True)
+    reader.start()
+    reader.join(15)
+    if said and said[0].startswith("http://127.0.0.1:"):
+        return said[0]
+    try:
+        helper.kill()   # it said nothing: it must not go on to install behind the console window's back
+    except OSError:
+        pass
+    return ""
+
+
+WINDOW: tuple | None = None   # (what sends Eustace's own window to a page, where Edge is), while a view has such a window up
+
+
 def _start_update_window(spec: str, say=print) -> int:
-    """Opens the installer window for a pip requirement. Returns the exit code. say(line) tells the user. An
-    install the installer made takes the release's installer instead of the requirement."""
+    """Starts the update for a pip requirement. Returns the exit code. say(line) tells the user. With Eustace's
+    own window up (WINDOW) that window becomes the update screen and Eustace comes back in it by itself;
+    anywhere else a console window installs and asks for Enter. An install the installer made takes the
+    release's installer instead of the requirement."""
     if _installer_record():
         if not spec.startswith(f"{_DIST_NAME}=="):
             say("Update failed: this Eustace came from the installer, which holds releases only. A branch or commit "
                 "needs an install made with pip (see the README).")
             return 1
         return _start_installer_update(spec.partition("==")[2], say)
+    page = _start_update_page(spec, WINDOW[1]) if WINDOW else ""
+    if page:
+        WINDOW[0](page)
+        return 0
     os.makedirs(_UPDATE_HOME, exist_ok=True)
     try:
         subprocess.Popen(
@@ -422,8 +705,8 @@ def _start_update_window(spec: str, say=print) -> int:
     except OSError as e:
         say(f"Update failed: the installer could not be started ({e}).")
         return 1
-    say("Updating in a new window. Close any other Eustace windows. When it has finished, Enter in that window "
-        "starts Eustace again.")
+    say("Updating in a new window. Close any other Eustace windows. When the update finishes, press "
+        "Enter in that window to restart Eustace.")
     return 0
 
 
@@ -712,7 +995,7 @@ def _post_update(args: list[str]) -> int:
         print(f"\n[ok] Eustace v{core.base.VERSION} is now at commit {commit[:7]}")
     else:
         print(f"\n[ok] Eustace v{core.base.VERSION} is installed.")
-    print("     Next time, start Eustace from its icon on your Desktop or in the Start menu, or by typing  eustace .")
+    print("     To open Eustace later, use the Eustace shortcut on your desktop or in the Start menu, or by typing  eustace .")
     try:
         install.font._install_star_font(brief=True)  # the font travels with every version; an update keeps it current
     except Exception as e:
