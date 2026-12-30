@@ -835,7 +835,7 @@ class UpdateScreenTests(unittest.TestCase):
         self.assertEqual(percents, sorted(percents))                       # the bar never goes back
         self.assertGreater(len(set(percents)), 3)
         stages = {s["stage"] for s in seen}
-        self.assertLessEqual({"Downloading the update", "Starting Eustace"}, stages)
+        self.assertLessEqual({"Downloading update...", "Restarting Eustace..."}, stages)
         self.assertEqual((seen[-1]["old"], seen[-1]["new"], seen[-1]["failed"]), ("1.0.0", "9.9.9", ""))
         with open(os.path.join(self.home, "started.txt")) as f:            # in the folder the person was working in,
             self.assertEqual(f.read(), os.path.realpath(self.work) + "|handed")   # and told to take this window
@@ -850,7 +850,7 @@ class UpdateScreenTests(unittest.TestCase):
         with mock.patch("time.sleep", time.sleep):
             seen = self._until(lambda s: s["failed"], seconds=90)
         last = seen[-1]
-        self.assertEqual(last["failed"], "The update did not install. Eustace v1.0.0 is still in place.")
+        self.assertEqual(last["failed"], "The update could not be installed. Eustace 1.0.0 is still installed.")
         self.assertIn("Could not find a version", last["detail"])
         self.assertEqual(last["detail"].count("Could not find a version"), 1)   # the last try's words, not all three
         self.assertTrue(last["can_start"])

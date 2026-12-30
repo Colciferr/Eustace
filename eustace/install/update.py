@@ -160,7 +160,7 @@ _UPDATE_PAGE_HELPER = r"""
 import ctypes, datetime, http.server, json, os, secrets, subprocess, sys, threading, time
 pid, spec, old_version, old_hash = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
 home, token = os.getcwd(), secrets.token_urlsafe(16)
-S = {"stage": "Closing Eustace", "percent": 3, "failed": "", "detail": "", "go": "", "can_start": False, "over": False,
+S = {"stage": "Preparing...", "percent": 3, "failed": "", "detail": "", "go": "", "can_start": False, "over": False,
      "old": old_version, "new": spec.partition("==")[2]}
 seen, start_wanted, output, last = [0.0], threading.Event(), [], [0]   # last: where the newest try of pip begins in output
 HIDDEN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -200,9 +200,9 @@ def run(step):
     for line in done.stdout:
         output.append(line.rstrip())
         if line.startswith(("Collecting", "Downloading", "  Downloading")) and S["percent"] < 60:
-            S.update(stage="Downloading the update", percent=round(S["percent"] + (60 - S["percent"]) * 0.2))
+            S.update(stage="Downloading update...", percent=round(S["percent"] + (60 - S["percent"]) * 0.2))
         elif line.startswith("Installing collected packages"):
-            S.update(stage="Installing", percent=max(S["percent"], 70))
+            S.update(stage="Installing update...", percent=max(S["percent"], 70))
         elif line.startswith("Successfully installed"):
             S.update(percent=max(S["percent"], 85))
     return done.wait()
@@ -210,7 +210,7 @@ def run(step):
 def start_eustace():
     # Eustace starts with a console of its own, which it hides once its page is up. While this page is open it
     # is told to leave its address here and not to open a window: the page goes there, so the window stays one.
-    S.update(stage="Starting Eustace", percent=97, failed="", detail="")
+    S.update(stage="Restarting Eustace...", percent=97, failed="", detail="")
     note = os.path.join(home, "update-window.txt")
     env = dict(os.environ)
     try:
@@ -228,7 +228,7 @@ def start_eustace():
                          cwd=folder if folder and os.path.isdir(folder) else None,
                          creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
     except OSError as e:
-        S.update(failed="Eustace could not be started again (%s)." % e, detail="Open it from its icon.", can_start=False)
+        S.update(failed="Eustace could not be restarted (%s)." % e, detail="Open Eustace from the Start menu or its desktop shortcut.", can_start=False)
         return
     for _ in range(240 if "EUSTACE_WINDOW_HANDOFF" in env else 0):
         try:
@@ -265,7 +265,7 @@ time.sleep(1)
 os.environ.setdefault("PIP_DEFAULT_TIMEOUT", "180")
 os.environ.setdefault("PIP_RETRIES", "10")
 #STEPS#
-S.update(stage="Downloading the update", percent=8)
+S.update(stage="Downloading update...", percent=8)
 code = 1
 for step in steps:
     for attempt in range(3):
@@ -276,7 +276,7 @@ for step in steps:
     if code != 0:
         break
 if code == 0:
-    S.update(stage="Finishing", percent=92)
+    S.update(stage="Finishing up...", percent=92)
     try:
         output.append(subprocess.run([sys.executable, "-P", "-m", "cli", "--post-update", old_version, old_hash], stdin=subprocess.DEVNULL,
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
@@ -299,11 +299,11 @@ else:
     except Exception:
         now = None
     if now is None:
-        failed = 'The update stopped partway, and Eustace does not answer now. Open "Fix Eustace" in the Start menu.'
+        failed = 'The update was interrupted and Eustace may not start. Run "Fix Eustace" from the Start menu to repair it.'
     elif now == ["Eustace v" + old_version]:
-        failed = "The update did not install. Eustace v%s is still in place." % old_version
+        failed = "The update could not be installed. Eustace %s is still installed." % old_version
     else:
-        failed = "The update stopped before it had finished. What is installed now: %s" % " ".join(now)
+        failed = "The update did not complete. Installed version: %s" % " ".join(now).replace("Eustace v", "")
     S.update(failed=failed, can_start=now is not None, stage="", detail="\n".join([line for line in output[last[0]:] if line.strip()][-12:]))
     edge = os.environ.get("EUSTACE_UPDATE_EDGE", "")
     if not page_is_open() and edge:   # the window was closed meanwhile: what went wrong is still said
@@ -350,7 +350,7 @@ button:focus-visible{outline:2px solid var(--strong);outline-offset:2px}
 <div id="working">
 <div id="bar" role="progressbar" aria-labelledby="title" aria-valuemin="0" aria-valuemax="100"><div id="fill"></div></div>
 <div id="row"><span id="stage"></span><span id="percent"></span></div>
-<p id="note">Eustace opens again by itself when this is done. It can take a few minutes.</p>
+<p id="note">Eustace will restart after updating. This may take a few minutes.</p>
 </div>
 <div id="problem" hidden>
 <p id="failed"></p>
@@ -363,14 +363,14 @@ button:focus-visible{outline:2px solid var(--strong);outline-offset:2px}
 const $ = id => document.getElementById(id);
 let misses = 0;
 function draw(s) {
-  $("versions").textContent = s.new ? "Version " + s.old + " to " + s.new : "";
+  $("versions").textContent = s.new ? "Version " + s.old + " \u2192 " + s.new : "";
   const failed = !!s.failed;
-  $("title").textContent = failed ? "The update did not finish" : s.over && !s.go ? "Eustace is updated" : "Updating Eustace";
+  $("title").textContent = failed ? "Update failed" : s.over && !s.go ? "Update complete" : "Updating Eustace";
   $("working").hidden = failed;
   $("problem").hidden = !failed;
   $("fill").style.width = s.percent + "%";
   $("bar").setAttribute("aria-valuenow", s.percent);
-  $("stage").textContent = s.over && !s.go ? "Eustace has opened in a window of its own. You can close this one." : s.stage;
+  $("stage").textContent = s.over && !s.go ? "Eustace has restarted in a new window. You can close this window." : s.stage;
   $("percent").textContent = s.over ? "" : s.percent + "%";
   $("note").hidden = !!s.over;
   $("failed").textContent = s.failed;
