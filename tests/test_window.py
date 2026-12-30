@@ -706,6 +706,120 @@ class HomeTests(WindowCase):
                 finally:
                     core.key.client = before
 
+    def test_another_service_goes_in_a_message_of_its_own_with_its_key(self):
+        with sandbox(client=ScriptedClient(), approval=RecordingApproval()):
+            tried = []
+            def replace(url, key):
+                tried.append((url, key))
+                return True, "Eustace now uses OpenAI."
+            with mock.patch.object(core.key, "replace_service", replace):
+                view, page = self.start(lambda view: view.read_input())
+                page.until(lambda s: s["mode"] == "input")
+                for bad in ({}, {"url": "https://api.openai.com/v1"}, {"url": " ", "key": "k"}, {"url": 5, "key": "k"},
+                            {"url": "https://x/" + "a" * 2048, "key": "k"}, {"url": "https://api.openai.com/v1", "key": "k" * (wv.KEY_LIMIT + 1)}):
+                    self.assertEqual(page.post("service", bad), 400)
+                self.assertEqual(page.post("service", {"url": "https://api.openai.com/v1", "key": "sk-new"}), 200)
+                deadline = time.time() + 5
+                while not tried and time.time() < deadline:
+                    time.sleep(0.02)
+                self.assertEqual(tried, [("https://api.openai.com/v1", "sk-new")])
+                self.assertNotIn("sk-new", json.dumps(page.state))
+                self.assertNotIn("sk-new", view.plain_text())
+                page.post("send", {"text": "/exit"})
+                self.ended()
+        box = wv.PAGE.split('<dialog id="svcbox"')[1].split("</dialog>")[0]
+        self.assertIn('id="svckey" type="password" autocomplete="off"', box)
+        self.assertIn('post("service", {url, key})', wv.PAGE)
+
+    def test_settings_lists_the_services_and_marks_the_one_in_use(self):
+        with sandbox(client=ScriptedClient(), approval=RecordingApproval()):
+            with mock.patch.object(core.backend, "BACKEND_BASE_URL", "https://api.groq.com/openai/v1/"), \
+                 mock.patch.object(core.backend, "BACKEND_NAME", "Groq"):
+                data = wv.settings_data()
+            self.assertEqual([s[0] for s in data["services"]], [name for name, _ in core.backend.PROVIDERS])
+            self.assertEqual([s[0] for s in data["services"] if s[2]], ["Groq"])
+            self.assertEqual((data["service"], data["service_url"]), ("Groq", "https://api.groq.com/openai/v1/"))
+            self.assertIn("set outside Eustace", data["service_fixed"])              # nothing in Eustace's own file says Groq
+            self.assertIn("b.disabled = !!d.service_fixed", wv.PAGE)
+
+    def test_a_service_replaces_the_one_in_use_only_when_it_accepts_the_key(self):
+        with sandbox(client=ScriptedClient(), approval=RecordingApproval()) as (ws, home):
+            before, was = core.key.client, (core.backend.BACKEND_BASE_URL, core.backend.BACKEND_NAME, core.models.MODEL)
+            env_before = os.environ.get(core.backend.API_URL_ENV)
+            core.env.global_env_path = os.path.join(home, ".env")
+            core.backend.BACKEND_BASE_URL, core.backend.BACKEND_NAME = "https://api.genai.mil/v1", "GenAI.mil"
+            with open(core.env.global_env_path, "w", encoding="utf-8") as f:
+                f.write("OTHER=1\nEUSTACE_API_URL=https://api.genai.mil/v1\nSTARK_API_KEY=old\n")
+            made = []
+            def with_key(client, key, url=""):
+                made.append((key, url))
+                return ("client", key, url)
+            listed = [("gpt-x", "gpt-x")]
+            try:
+                with mock.patch.object(service.client, "with_key", with_key), \
+                     mock.patch.object(core.key, "_wrap_key", lambda key: "wrapped:" + key), \
+                     mock.patch.object(service.keystatus, "_live_models", lambda: listed):
+                    self.assertTrue(core.backend._on_il5_endpoint())
+                    openai = "https://api.openai.com/v1"
+                    for address, key in (("http://example.com/v1", "sk"), ("not an address", "sk"), (openai, ""), (openai, "two words"), ("https://localhost.example.com/v1", "")):
+                        done, said = core.key.replace_service(address, key)
+                        self.assertFalse(done, (address, key))
+                        self.assertIn("Nothing was changed", said)
+                    self.assertEqual(made, [])
+                    for state, why in (("locked", "did not accept that key"), ("unreachable", "could not be reached"), ("unknown", "could not be reached")):
+                        with mock.patch.object(service.keystatus, "check_api_key", lambda client=None, state=state: (state, "")):
+                            done, said = core.key.replace_service(openai, "sk-new")
+                        self.assertEqual((done, said), (False, f"OpenAI {why}. Eustace is still using GenAI.mil."))
+                        self.assertIs(core.key.client, before)
+                    with open(core.env.global_env_path, encoding="utf-8") as f:
+                        self.assertIn("STARK_API_KEY=old", f.read())
+                    with mock.patch.object(service.keystatus, "check_api_key", lambda client=None: ("ok", "")):
+                        done, said = core.key.replace_service(" " + openai + " ", " sk-new\n")
+                        self.assertTrue(done)
+                        self.assertEqual(said, f"Eustace now uses OpenAI. Choose a model in the Model box: {core.models.MODEL} is not one of OpenAI's.")
+                        self.assertNotIn("sk-new", said)
+                        self.assertEqual(core.key.client, ("client", "sk-new", openai))
+                        self.assertEqual((core.backend.BACKEND_BASE_URL, core.backend.BACKEND_NAME), (openai, "OpenAI"))
+                        self.assertFalse(core.backend._on_il5_endpoint())                 # the IL5 bar goes with the address
+                        with open(core.env.global_env_path, encoding="utf-8") as f:
+                            self.assertEqual(f.read(), f"OTHER=1\nEUSTACE_API_URL={openai}\nSTARK_API_KEY=wrapped:sk-new\n")
+                        self.assertEqual(core.config._read_config().get("service_host"), "api.openai.com")
+                        listed[:] = [(core.models.MODEL, core.models.MODEL)]
+                        self.assertEqual(core.key.replace_service("http://localhost:11434/v1", ""), (True, "Eustace now uses Ollama on this PC."))
+                        self.assertEqual(made[-1], (core.key.LOCAL_KEY, "http://localhost:11434/v1"))
+                        core.backend.BACKEND_BASE_URL = "https://set.elsewhere.example/v1"   # in use, but not from Eustace's own file
+                        done, said = core.key.replace_service(openai, "sk-new")
+                        self.assertFalse(done)
+                        self.assertIn("set outside Eustace", said)
+                        with mock.patch.object(core.env, "DEV_MODE", True):
+                            self.assertFalse(core.key.replace_service(openai, "sk-new")[0])
+            finally:
+                core.key.client = before
+                core.backend.BACKEND_BASE_URL, core.backend.BACKEND_NAME, core.models.MODEL = was
+                if env_before is None:
+                    os.environ.pop(core.backend.API_URL_ENV, None)
+                else:
+                    os.environ[core.backend.API_URL_ENV] = env_before
+
+    def test_the_first_start_asks_which_model_when_the_service_is_not_the_default_one(self):
+        with sandbox(client=ScriptedClient(), approval=RecordingApproval()):
+            was = (core.backend.BACKEND_BASE_URL, core.backend.BACKEND_NAME, core.models.MODEL)
+            asked = []
+            try:
+                with mock.patch.object(service.keystatus, "_live_models", lambda: [("gpt-a", "gpt-a"), ("gpt-b", "gpt-b")]):
+                    core.backend.BACKEND_BASE_URL, core.backend.BACKEND_NAME = "https://api.genai.mil/v1", "GenAI.mil"
+                    core.term.console.input = lambda *a, **kw: self.fail("GenAI.mil has the model Eustace starts with")
+                    service.client._first_model()
+                    core.backend.BACKEND_BASE_URL, core.backend.BACKEND_NAME = "https://api.openai.com/v1", "OpenAI"
+                    answers = ["", "9", "2"]
+                    core.term.console.input = lambda *a, **kw: asked.append(1) or answers.pop(0)
+                    service.client._first_model()
+                    self.assertEqual((core.models.MODEL, core.config._read_config().get("model"), len(asked)), ("gpt-b", "gpt-b", 3))
+                    core.term.console.input = lambda *a, **kw: self.fail("a model is already chosen")
+                    service.client._first_model()
+            finally:
+                core.backend.BACKEND_BASE_URL, core.backend.BACKEND_NAME, core.models.MODEL = was
+
     def test_eustace_opens_on_home_when_there_are_projects(self):
         from test_projects import keep_in, make_project
         with sandbox(client=ScriptedClient(), approval=RecordingApproval()) as (ws, _):

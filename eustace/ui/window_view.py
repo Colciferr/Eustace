@@ -391,7 +391,10 @@ def settings_data() -> dict:
                                                                     for shown, folder in zip(folders, kept)) if why]}
     except Exception:
         folders, projects = [], {"on": True, "off": "", "asks": []}
+    at = core.backend.BACKEND_BASE_URL.rstrip("/").lower()
     return {"version": core.base.VERSION, "model": core.models.MODEL, "service": core.backend.BACKEND_NAME,
+            "service_url": core.backend.BACKEND_BASE_URL, "service_fixed": core.key.service_fixed(),
+            "services": [[name, url, url.rstrip("/").lower() == at] for name, url in core.backend.providers()],
             "models": [[m_id, clean(core.models.short_model_label(m_id)) + (" (chat only)" if core.models.is_chat_only(m_id) else "")]
                        for m_id in models + ([core.models.MODEL] if core.models.MODEL not in models else [])],
             "folders": folders, "projects": projects,
@@ -1616,6 +1619,27 @@ class _WindowView(ui.view.View):
                 self.invalidate()
                 self.hub.tell({"t": "did", "said": said})
             threading.Thread(target=work, name="eustace-new-key", daemon=True).start()
+        elif what == "service":
+            # another AI service from the box in Settings: its address and its key, as one message and never a command
+            url, key = data.get("url"), data.get("key")
+            if not isinstance(url, str) or not url.strip() or len(url) > 2048 or not isinstance(key, str) or len(key) > KEY_LIMIT:
+                return False
+            with self._lock:
+                if self._mode != "input" or self._key_busy:
+                    self.hub.tell({"t": "did", "said": "Eustace is working. Try again when it is done."})
+                    return True
+                self._key_busy = True
+
+            def work():
+                try:
+                    _, said = core.key.replace_service(url, key)
+                except Exception as e:
+                    said = f"The service could not be changed ({type(e).__name__}). Eustace is still using {core.backend.BACKEND_NAME}."
+                finally:
+                    self._key_busy = False
+                self.invalidate()
+                self.hub.tell({"t": "did", "said": said})
+            threading.Thread(target=work, name="eustace-new-service", daemon=True).start()
         elif what == "unqueue":   # Take back: what waits goes back into the box
             self.unsend()
         elif what == "size":
@@ -2225,12 +2249,13 @@ font-size:13px;color:var(--text);white-space:normal;box-shadow:0 6px 24px rgba(0
 .setrow button{flex:0 0 auto}
 .setrow .more{white-space:normal}
 .setrow .pair{display:flex;gap:8px;flex:0 0 auto}
-#keybox{background:var(--raised);color:var(--text);border:1px solid var(--line);border-radius:12px;padding:18px 20px;width:min(440px,calc(100vw - 40px));box-shadow:0 12px 40px rgba(0,0,0,.35)}
-#keybox::backdrop{background:rgba(0,0,0,.4)}
-#keybox h2{margin:0 0 6px;font-size:16px;color:var(--strong)}
-#keybox p{margin:0 0 12px;color:var(--dim);font-size:13px}
-#keybox input{width:100%;font:inherit;color:inherit;background:var(--ground);border:1px solid var(--line);border-radius:8px;padding:6px 10px}
-#keybox .keyrow{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}
+.askbox{background:var(--raised);color:var(--text);border:1px solid var(--line);border-radius:12px;padding:18px 20px;width:min(440px,calc(100vw - 40px));box-shadow:0 12px 40px rgba(0,0,0,.35)}
+.askbox::backdrop{background:rgba(0,0,0,.4)}
+.askbox h2{margin:0 0 6px;font-size:16px;color:var(--strong)}
+.askbox p{margin:0 0 12px;color:var(--dim);font-size:13px}
+.askbox input,.askbox select{width:100%;font:inherit;color:inherit;background:var(--ground);border:1px solid var(--line);border-radius:8px;padding:6px 10px}
+.askbox label{display:block;font-size:13px;color:var(--dim);margin:10px 0 4px}
+.askbox .keyrow{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}
 .skillrow{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr);gap:12px;align-items:center;cursor:text}
 .skillrow input{font:inherit;color:var(--strong);background:var(--ground);border:1px solid var(--line);border-radius:8px;padding:5px 10px;width:100%}
 .skillrow .more{white-space:normal}
@@ -2543,11 +2568,19 @@ max-height:260px;overflow-y:auto;box-shadow:0 6px 24px rgba(0,0,0,.35);z-index:5
   <div id="panel"></div>
 </div></div>
 <div id="toast" role="status" aria-live="polite"></div>
-<dialog id="keybox" aria-labelledby="keyhead"><form method="dialog">
+<dialog id="keybox" class="askbox" aria-labelledby="keyhead"><form method="dialog">
   <h2 id="keyhead">Replace API key</h2>
   <p>Paste the new key. Eustace tries it on the AI service first and keeps the key you have if it does not work.</p>
   <input id="keyin" type="password" autocomplete="off" spellcheck="false" required aria-label="New API key">
   <div class="keyrow"><button type="button" id="keycancel">Cancel</button><button id="keysave" value="save" class="main">Replace key</button></div>
+</form></dialog>
+<dialog id="svcbox" class="askbox" aria-labelledby="svchead"><form method="dialog">
+  <h2 id="svchead">Change AI service</h2>
+  <p>Choose the service and paste your key for it. Eustace tries both first and stays with the service you have if they do not work.</p>
+  <label for="svcpick">Service</label><select id="svcpick"></select>
+  <label for="svcurl">Address</label><input id="svcurl" type="url" autocomplete="off" spellcheck="false" required>
+  <label for="svckey">API key</label><input id="svckey" type="password" autocomplete="off" spellcheck="false">
+  <div class="keyrow"><button type="button" id="svccancel">Cancel</button><button value="save" class="main">Use this service</button></div>
 </form></dialog>
 <div id="tip" role="tooltip"></div>
 <div id="over"><div><h2>Eustace has closed</h2><p>Your conversation is saved. You can close this window.</p></div></div>
@@ -3884,10 +3917,13 @@ function drawSettings(d) {
   if (!d || d.error) { root.appendChild(el("div", "empty", "Settings could not be read" + (d ? ": " + d.error : "."))); return; }
   root.appendChild(el("h1", "", "Settings"));
   const col = el("div", "pane"); col.style.maxWidth = "720px"; col.style.marginTop = "14px";
+  services = d.services || []; services.current = d.service_url;
   const model = el("select"); model.id = "setmodel"; model.setAttribute("aria-label", "Model");
   for (const [id, label] of d.models) model.appendChild(new Option(label, id, false, id === d.model));
   col.appendChild(group("AI service", null, [
-    setRow("Model", d.service === "the AI service" ? "" : d.service, model),
+    (() => { const b = el("button", "", "Change"); b.id = "newsvc"; b.disabled = !!d.service_fixed; if (d.service_fixed) b.title = d.service_fixed;
+             return setRow("Service", d.service === "the AI service" ? d.service_url : d.service, b); })(),
+    setRow("Model", "", model),
     setRow("Credits", d.credits || "The service has not said yet"),
     (() => { const r = setRow("API key", d.api.replace(/^API key /, "").replace(/^./, c => c.toUpperCase()), stayButton("Check now", "/key"));
              const b = el("button", "", "Replace key"), two = el("span", "pair"); b.id = "newkey"; two.appendChild(b); two.appendChild(r.lastChild); r.appendChild(two); return r; })()]));
@@ -4126,6 +4162,24 @@ $("homein").addEventListener("change", e => {
   if (e.target.id === "setmodel") { if (S.mode === "input") run("/model " + e.target.value, true); else { toast("Eustace is working. Try again when it is done."); loadHome(); } return; }
 });
 // a new API key: typed into a box of its own and sent as its own message, never as a command and never shown
+// another AI service: the list Eustace knows the addresses of, or any address typed in; sent with its key as one message
+let services = [];
+function svcShow() {   // the address follows the service chosen; only "another service" leaves it to be typed, and a server on this PC needs no key
+  const url = $("svcpick").value, other = url === "";
+  if (!other) $("svcurl").value = url;
+  $("svcurl").readOnly = !other;
+  $("svckey").required = !/^http:\/\/(localhost|127\.0\.0\.1)[:/]/.test($("svcurl").value);
+  $("svckey").placeholder = $("svckey").required ? "" : "Not needed for a model on this PC";
+}
+$("svcpick").addEventListener("change", () => { if ($("svcpick").value === "") $("svcurl").value = ""; svcShow(); if ($("svcpick").value === "") $("svcurl").focus(); });
+$("svcurl").addEventListener("input", svcShow);
+$("svccancel").addEventListener("click", () => $("svcbox").close(""));
+$("svcbox").addEventListener("close", () => {
+  const url = $("svcurl").value.trim(), key = $("svckey").value.trim(), save = $("svcbox").returnValue === "save"; $("svckey").value = ""; $("svcbox").returnValue = "";
+  const back = $("newsvc"); if (back) back.focus();
+  if (!save || !url) return;
+  post("service", {url, key}); toast("Trying that service\u2026");
+});
 $("keycancel").addEventListener("click", () => $("keybox").close(""));   // not a submit button: Enter in the box must mean Replace
 $("keybox").addEventListener("close", () => {
   const key = $("keyin").value.trim(), save = $("keybox").returnValue === "save"; $("keyin").value = ""; $("keybox").returnValue = "";
@@ -4139,6 +4193,14 @@ $("homein").addEventListener("change", e => {   // a project chosen for a wrongl
   if (e.target.value) move.dataset.command = "/mail wrong " + move.dataset.wrongmove + " " + Number(e.target.value); else delete move.dataset.command;
 });
 $("homein").addEventListener("click", e => {
+  if (e.target.id === "newsvc") {
+    if (S.mode !== "input") return toast("Eustace is working. Try again when it is done.");
+    const pick = $("svcpick"); pick.textContent = "";
+    for (const [name, url] of services) pick.appendChild(new Option(name, url));
+    pick.appendChild(new Option("Another service (type its address)", ""));
+    const at = services.find(s => s[2]); pick.value = at ? at[1] : ""; $("svcurl").value = at ? at[1] : services.current || ""; $("svckey").value = "";
+    svcShow(); $("svcbox").showModal(); pick.focus(); return;
+  }
   if (e.target.id === "newkey") { if (S.mode !== "input") return toast("Eustace is working. Try again when it is done."); $("keyin").value = ""; $("keybox").showModal(); $("keyin").focus(); return; }
   const hint = e.target.closest(".hint > button"); if (hint) { e.stopPropagation(); hint.parentNode.classList.toggle("on"); return; }
   const wrong = e.target.closest("[data-wrong]"); if (wrong) { wrongOpen = wrongOpen === wrong.dataset.wrong ? "" : wrong.dataset.wrong; return loadHome(); }

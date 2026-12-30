@@ -37,7 +37,44 @@ def _endpoint_setting(raw: str | None, default: str = "") -> tuple[str, str]:
     return value, ""
 
 
+# The services the first start and Settings offer by name, each with the address its own documentation gives for
+# OpenAI-compatible requests (read 2026-12-30). The person picks one and pastes a key; "another service" takes
+# any address. An address is never guessed from a name: a service that is not here is typed in.
+PROVIDERS: tuple[tuple[str, str], ...] = (
+    ("GenAI.mil", "https://api.genai.mil/v1"),
+    ("OpenAI", "https://api.openai.com/v1"),
+    ("Claude (Anthropic)", "https://api.anthropic.com/v1/"),
+    ("Google Gemini", "https://generativelanguage.googleapis.com/v1beta/openai/"),
+    ("OpenRouter", "https://openrouter.ai/api/v1"),
+    ("Groq", "https://api.groq.com/openai/v1"),
+    ("DeepSeek", "https://api.deepseek.com"),
+    ("Ollama on this PC", "http://localhost:11434/v1"),
+    ("LM Studio on this PC", "http://localhost:1234/v1"),
+)
+
+
+def providers() -> list[tuple[str, str]]:
+    """The named services this PC may use: all of them, or those its policy's list of hosts lets through."""
+    return [(name, url) for name, url in PROVIDERS if core.policy._host_allowed(urlsplit(url).hostname or "")]
+
+
+def _provider_name(url: str) -> str:
+    """The name of the listed service whose address this is, or ""."""
+    at = (url or "").strip().rstrip("/").lower()
+    return next((name for name, listed in PROVIDERS if at and listed.rstrip("/").lower() == at), "")
+
+
+def needs_no_key(url: str) -> bool:
+    """A model server on this PC itself asks for no key (Ollama and LM Studio ignore whatever is sent)."""
+    try:
+        return (urlsplit(url).hostname or "") in ("localhost", "127.0.0.1", "::1")
+    except ValueError:
+        return False
+
+
 def _backend_name(url: str) -> str:
+    if _provider_name(url):
+        return _provider_name(url)
     try:
         host = (urlsplit(url).hostname or "").lower() if url else ""
     except ValueError:   # an address that cannot be read is not GenAI.mil's
