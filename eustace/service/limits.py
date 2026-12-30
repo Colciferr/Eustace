@@ -174,6 +174,8 @@ def key_expiry() -> str:
 def api_label() -> str:
     """The state of the key in a few words, for the corner of the screen and /status."""
     state = service.keystatus.API_STATUS["state"]
+    if state == "locked":
+        return service.keystatus.locked_label()
     return f"API key {key_expiry()}" if state == "ok" and key_expiry() else service.keystatus.API_STATUS_LABELS[state]
 
 

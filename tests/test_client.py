@@ -545,8 +545,8 @@ class SecureTests(Base):
 
 class FallbackTests(Base):
     def init(self, env: dict):
-        saved = core.key.client
-        self.addCleanup(lambda: setattr(core.key, "client", saved))
+        saved, model = core.key.client, core.models.MODEL
+        self.addCleanup(lambda: (setattr(core.key, "client", saved), setattr(core.models, "MODEL", model)))
         with mock.patch.object(core.key, "ensure_api_url", lambda: f"http://127.0.0.1:{self.port}/v1"), \
                 mock.patch.object(core.key, "ensure_api_key", lambda: "KEY-123"), mock.patch.dict(os.environ, env):
             service.client._init_client()

@@ -1,0 +1,59 @@
+name: Bug report
+description: Something in Eustace does not work as it should
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for the report. For a security problem, do not open an issue: see the [security policy](https://github.com/Colciferr/Eustace/blob/main/SECURITY.md).
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what Eustace did instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open Eustace
+        2. Type ...
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: support-file
+    attributes:
+      label: Support file
+      description: |
+        Run `eustace --support` in PowerShell (or `py -m eustace --support` if the `eustace` command is blocked). It writes `eustace-support-<date>.txt` in `~/.eustace` and prints the path. Drag that file here.
+
+        The file holds the Eustace version, how it was installed, the Python and Windows versions, the AI service's host name and the model, your settings, and the ends of the logs. It leaves out the API key, account and PC names, email addresses, and everything you typed or Eustace read. Nothing is sent by the command. Read the file before you attach it.
+
+        If Eustace does not start at all, run `eustace --fix` (or open **Fix Eustace** from the Start menu) and attach the report it writes.
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How Eustace was installed
+      options:
+        - Install-Eustace.cmd
+        - Eustace .msi installer
+        - Pasted install block (PowerShell)
+        - pip or pipx
+        - Not sure
+    validations:
+      required: true
+  - type: input
+    id: service
+    attributes:
+      label: AI service and model
+      placeholder: OpenAI, gpt-...
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: Screenshots help. Remove private details first.

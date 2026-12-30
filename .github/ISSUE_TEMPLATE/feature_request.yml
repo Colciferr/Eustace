@@ -1,0 +1,25 @@
+name: Feature request
+description: Suggest something Eustace should do
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do
+      description: The work you want done, and where Eustace falls short today.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What you would like Eustace to do
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What you do instead today
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else

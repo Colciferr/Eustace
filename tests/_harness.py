@@ -39,6 +39,17 @@ def owner(name: str):
 
 
 @contextlib.contextmanager
+def on_service(url: str = "https://api.genai.mil/v1"):
+    """The AI service in use for the length of a test: GenAI.mil, or the one at `url`."""
+    was = (core.backend.BACKEND_BASE_URL, core.backend.BACKEND_NAME)
+    core.backend.BACKEND_BASE_URL, core.backend.BACKEND_NAME = url, core.backend._backend_name(url)
+    try:
+        yield
+    finally:
+        core.backend.BACKEND_BASE_URL, core.backend.BACKEND_NAME = was
+
+
+@contextlib.contextmanager
 def everywhere(name: str, value):
     """Replaces a library that several modules import (winreg) in every one of them."""
     with contextlib.ExitStack() as stack:
@@ -224,6 +235,7 @@ def sandbox(client=None, approval=None):
     install.update.NOTICE.update(version="", said=False)   # a release an earlier test found
     service.limits.SERVICE.clear()      # what a service said about credits and the key in an earlier test
     core.models.MODEL_INFO.clear()
+    model_before = core.models.MODEL   # put back at the end: a test may select another, or leave none selected
     agent.skills.BUILTIN_SKILLS_DIRS = []  # the starter skills beside cli.py would otherwise load in every test
     agent.skills.SKILLS.clear()
     agent.skills._SKILL_SESSION_DENIED.clear()
@@ -248,6 +260,7 @@ def sandbox(client=None, approval=None):
         _finish_update_looks()
         for n, v in saved.items():
             setattr(owner(n), n, v)
+        core.models.MODEL = model_before
         agent.skills.SKILLS.clear()
         agent.skills.SKILL_PROBLEMS.clear()
         security.checkpoints._TURN.pop("stop", None)

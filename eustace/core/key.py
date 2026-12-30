@@ -358,8 +358,15 @@ def replace_service(address: str, raw_key: str) -> tuple[bool, str]:
     service.keystatus._set_api_status("ok")
     security.paths.log_event("service_address_changed", host=_service_host(url), before=before, where="settings")
     listed = [m for m, _ in service.keystatus._live_models()]
-    if listed and core.models.MODEL not in listed:
-        return True, f"Eustace now uses {name}. Choose a model in the Model box: {core.models.MODEL} is not one of {name}'s."
+    known = listed or [m for m, _ in core.backend.builtin_models()]   # this service's models, as far as Eustace can tell
+    if core.models.MODEL not in known and (known or core.models.MODEL in [m for m, _ in core.backend.AVAILABLE_MODELS]):
+        # the model in use was the other service's: one of GenAI.mil's own is never kept for another service
+        core.models.MODEL = core.backend.default_model() if core.backend.default_model() in known else ""
+        service.keystatus.settle_model(listed)
+        core.config._update_config(model=core.models.MODEL)   # "" reads as none saved
+        if core.models.MODEL:
+            return True, f"Eustace now uses {name}, with the model {core.models.MODEL}."
+        return True, f"Eustace now uses {name}. Select a model in the Model box."
     return True, f"Eustace now uses {name}."
 
 
