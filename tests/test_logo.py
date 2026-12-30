@@ -206,9 +206,8 @@ class StartTests(unittest.TestCase):
         with sandbox():
             core.config._update_config(startup_animation=False)
             self.assertEqual(REAL_ANIMATION(), "")
-            self.assertFalse(wv.settings_data()["animation"])
             core.config._update_config(startup_animation=True)
-            self.assertTrue(wv.settings_data()["animation"])
+            self.assertEqual(REAL_ANIMATION(), "full")
 
     def test_the_command_switches_the_setting_and_says_where_the_animation_plays(self):
         command = ui.tips.COMMANDS["/animation"][1]
@@ -296,7 +295,7 @@ class PageTests(unittest.TestCase):
         self.assertIn('if (performance.now() - Math.max(shownAt, uncovered) >= GRACE) post("answer", {id: ask.id, key});', script)
         self.assertEqual(wv.PAGE.count("__HELLO__"), 1)
         self.assertIn('<html lang="en" data-hello="__HELLO__">', wv.PAGE)
-        self.assertIn('switchOf(d.animation, "/animation", "Startup animation")', script)   # a switch on Settings, changed in place
+        self.assertNotIn("Startup animation", wv.PAGE)   # no switch on Settings: /animation and the config key still turn it off
 
 
 class ServedPageTests(test_window.WindowCase):
