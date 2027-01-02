@@ -9,7 +9,9 @@ import inspect
 import json
 import os
 import re
+import shutil
 import socket
+import subprocess
 import tempfile
 import threading
 import time
@@ -819,6 +821,21 @@ class HomeTests(WindowCase):
         box = wv.PAGE.split('<dialog id="svcbox"')[1].split("</dialog>")[0]
         self.assertIn('id="svckey" type="password" autocomplete="off"', box)
         self.assertIn('tryBox("svcbox", "svckey", "service", {url, key}', wv.PAGE)
+
+    def test_the_page_script_is_one_that_a_javascript_engine_takes(self):
+        """A name declared twice stops the whole script, and the window then opens with nothing in it. The other
+        tests read the script as text and cannot see that; Node can, where it is installed."""
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("Node.js is not installed")
+        scripts = re.findall(r"<script[^>]*>(.*?)</script>", wv.PAGE, re.S)
+        self.assertEqual(len(scripts), 1)
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "page.js")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(scripts[0])
+            checked = subprocess.run([node, "--check", path], capture_output=True, text=True, timeout=60)
+        self.assertEqual(checked.returncode, 0, checked.stderr[:600])
 
     def test_settings_lists_the_services_and_marks_the_one_in_use(self):
         with sandbox(client=ScriptedClient(), approval=RecordingApproval()):
