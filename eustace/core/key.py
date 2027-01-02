@@ -33,10 +33,36 @@ def _clean_api_key(raw: str | None) -> str:
     return "".join(c for c in (raw or "") if 32 < ord(c) < 127)
 
 
+# The service chosen at this start and not saved yet. It is written to <EUSTACE_HOME>/.env together with its key,
+# once the service has accepted the key (ensure_api_key): a service picked by mistake is never the one a later
+# start is stuck with, asking for a key the person does not have.
+_CHOSEN = {"url": ""}
+
+
+def _use_chosen(url: str) -> None:
+    _CHOSEN["url"] = url
+    core.backend.BACKEND_BASE_URL, core.backend.BACKEND_NAME = url, core.backend._backend_name(url)
+
+
+def _save_chosen(key: str = "") -> None:
+    """Writes the service chosen at this start, and its key when it has one, in one write."""
+    values = {core.backend.API_URL_ENV: _CHOSEN["url"]} if _CHOSEN["url"] else {}
+    if key:
+        values[core.backend.API_KEY_ENV] = _wrap_key(key)
+    if not values:
+        return
+    _merge_env_lines(core.env.global_env_path, values)
+    if _CHOSEN["url"]:
+        security.paths.log_event("service_address_set", host=urlsplit(_CHOSEN["url"]).hostname or "")
+        _remember_service_host(_CHOSEN["url"])   # chosen here just now: nothing to ask about at the next start
+    if key:
+        security.paths.log_event("api_key_set", kept=key_at_rest())
+
+
 def ensure_api_url() -> str:
-    """Returns the service's address, asking for it and saving it to <EUSTACE_HOME>/.env when none usable is set.
-    Dev mode has a fixed address and never asks."""
-    pass  # (its names live in other modules now)
+    """Returns the service's address, asking for it when none usable is set. The answer is saved with its key, not
+    here (_save_chosen). Dev mode has a fixed address and never asks."""
+    _CHOSEN["url"] = ""
     if core.backend.BACKEND_BASE_URL:
         return core.backend.BACKEND_BASE_URL
     if core.env.HEADLESS:
@@ -47,11 +73,7 @@ def ensure_api_url() -> str:
     url = _choose_service()
     if not url:
         raise SystemExit("Eustace needs an AI service to work with. Start it again to choose one.")
-    _merge_env_line(core.env.global_env_path, core.backend.API_URL_ENV, url)
-    core.term.console.print(f"[dim]Saved to {escape(core.env.global_env_path)}[/dim]")
-    security.paths.log_event("service_address_set", host=urlsplit(url).hostname or "")
-    core.backend.BACKEND_BASE_URL, core.backend.BACKEND_NAME = url, core.backend._backend_name(url)
-    _remember_service_host(url)   # typed here just now: nothing to ask about
+    _use_chosen(url)
     return url
 
 
@@ -118,7 +140,7 @@ def confirm_service_host(url: str) -> None:
     """Returns when the key may go to `url`: the host is the one used last time, there was none before, or the
     user has just said yes to the new one. Otherwise the run ends, with nothing sent."""
     host, before = _service_host(url), str(core.config._read_config().get("service_host") or "").lower()
-    if core.env.DEV_MODE or host == before:
+    if core.env.DEV_MODE or host == before or url == _CHOSEN["url"]:
         return
     if not before:
         _remember_service_host(url)
@@ -268,18 +290,58 @@ def ensure_api_key() -> str:
                     security.paths.log_event("api_key_protected")
                 except OSError as e:
                     install.font._LOG.warning("the API key could not be rewritten: %s", e)
+        _save_chosen()   # a key that was already there (set for the account): the service chosen just now is saved beside it
         return stored
     if not raw and core.backend.needs_no_key(core.backend.BACKEND_BASE_URL):
+        _save_chosen()
         return LOCAL_KEY   # a model server on this PC asks for none; something has to be sent in its place
     if core.env.HEADLESS:
         raise SystemExit("Eustace has no valid API key saved. Start it once with: eustace")
 
+    if raw:
+        core.term.console.print("[yellow]The saved API key cannot be read.[/yellow]")
+    refused = 0
+    while True:
+        key = _ask_for_key()
+        if key is BACK:
+            url = _choose_service()
+            if not url:
+                raise SystemExit("Eustace needs an AI service to work with. Start it again to choose one.")
+            _use_chosen(url)
+            if core.backend.needs_no_key(url):
+                _save_chosen()
+                return LOCAL_KEY
+            continue
+        if not _key_refused(key):
+            break
+        refused += 1
+        if refused >= KEY_TRIES:
+            # Not asked for ever: a service can refuse a good key for a while (GenAI.mil locks keys until they are
+            # unlocked on its site). With the key saved the window opens, says the key was not accepted, and
+            # Settings can replace the key or the service.
+            core.term.console.print("[yellow]Eustace will start with this key. You can replace it in Settings.[/yellow]")
+            break
+    _save_chosen(key)
+    return key
+
+
+BACK = object()   # the answer to the key prompt that means "show the list of services again"
+KEY_TRIES = 3     # how many times a service may refuse the key before Eustace starts with it anyway
+
+
+def _can_go_back() -> bool:
+    """Whether the key prompt offers the list of services: not when the address is set outside Eustace or by dev mode."""
+    return bool(_CHOSEN["url"]) or not service_fixed()
+
+
+def _ask_for_key():
+    """One key typed at the first start's prompt, or BACK. The run ends after three empty answers."""
     service_name = escape(core.backend.BACKEND_NAME)
-    core.term.console.print(("[yellow]The saved API key cannot be read.[/yellow] " if raw else "")
-                            + f"[bold yellow]Paste your {service_name} API key[/bold yellow] and press Enter. "
-                              "[dim]What you paste is not shown.[/dim]")
+    back = _can_go_back()
+    core.term.console.print(f"[bold yellow]Paste your {service_name} API key[/bold yellow] and press Enter. "
+                            "[dim]What you paste is not shown.[/dim]"
+                            + ("\nTo choose a different service, type [bold]back[/bold] and press Enter." if back else ""))
     core.term.forget_typed_ahead()
-    key = ""
     for _ in range(3):
         typed = core.term.console.input("> ", password=True)
         if "\x16" in typed:
@@ -290,16 +352,31 @@ def ensure_api_key() -> str:
                 core.term.console.print("[yellow]Could not read the clipboard. Right-click to paste, or type the key.[/yellow]")
                 continue
         key = _clean_api_key(typed)
+        if back and key.lower() in ("back", "b"):
+            return BACK
         if key:
-            break
-        core.term.console.print("[yellow]That was empty. Try again.[/yellow]")
-    if not key:
-        raise SystemExit("An API key is required.")
+            return key
+        core.term.console.print("[yellow]The key is empty. Paste it and press Enter.[/yellow]")
+    raise SystemExit("An API key is required.")
 
-    _merge_env_line(core.env.global_env_path, core.backend.API_KEY_ENV, _wrap_key(key))
-    core.term.console.print(f"[dim]Saved to {escape(core.env.global_env_path)}[/dim]")
-    security.paths.log_event("api_key_set", kept=key_at_rest())
-    return key
+
+def _key_refused(key: str) -> bool:
+    """Whether the service answered that it does not take this key, said to the person when it did. A service that
+    cannot be reached, or whose answer says nothing about the key, is not a refusal: the key is kept, and the
+    window shows the state of the service."""
+    from eustace import service   # loaded after this module (eustace/__init__.py)
+    core.term.console.print(f"[dim]Checking the key with {escape(core.backend.BACKEND_NAME)}...[/dim]")
+    try:
+        state, _ = service.keystatus.check_api_key(service.client.new_client(core.backend.BACKEND_BASE_URL, key))
+    except Exception as e:
+        install.font._LOG.warning("the first key could not be tried: %s", type(e).__name__)
+        return False
+    if state != "locked":
+        return False
+    why = ("GenAI.mil keys lock themselves every few days: unlock yours on the GenAI.mil site first."
+           if core.backend._on_genai_mil() else "Check that the key is correct and has not expired.")
+    core.term.console.print(f"[yellow]{escape(core.backend.BACKEND_NAME)} did not accept that key. {why}[/yellow]")
+    return True
 
 
 
@@ -317,22 +394,27 @@ def service_fixed() -> str:
 LOCAL_KEY = "local"   # what is sent as the key to a model server on this PC, which asks for none
 
 
+class _AboutKey(str):
+    """A sentence for the user that is about the key typed, not the address: the Settings box shows it under that field."""
+    field = "key"
+
+
 def replace_service(address: str, raw_key: str) -> tuple[bool, str]:
     """Moves Eustace to another AI service, for the Settings screen: (whether it moved, one sentence for the user).
     The address and the key are tried together first, and saved together only when the service accepts them."""
     from eustace import service   # loaded after this module (eustace/__init__.py)
     if service_fixed():
-        return False, service_fixed() + " Nothing was changed."
+        return False, service_fixed() + ""
     if client is None:
-        return False, "Eustace is not connected to an AI service yet. Nothing was changed."
+        return False, "Eustace is not connected to an AI service yet."
     url, warning = core.backend._endpoint_setting(address)
     if not url:
-        return False, (warning or "That is not an address Eustace can use: it starts with https://.") + " Nothing was changed."
+        return False, (warning or "That is not an address Eustace can use: it starts with https://.") + ""
     key = _clean_api_key(raw_key)
     if not key and core.backend.needs_no_key(url):
         key = LOCAL_KEY
     if not key or (raw_key or "").strip() not in (key, "") or len(key) > 512:
-        return False, "That is not a key: a key is one run of letters, digits and signs with no spaces. Nothing was changed."
+        return False, _AboutKey("That is not a key: a key is one run of letters, digits and signs with no spaces.")
     name = core.backend._backend_name(url)
     try:
         fresh = service.client.with_key(client, key, url)
@@ -341,7 +423,7 @@ def replace_service(address: str, raw_key: str) -> tuple[bool, str]:
         install.font._LOG.warning("another AI service could not be tried: %s", type(e).__name__)
         state = "unknown"
     if state == "locked":
-        return False, f"{name} did not accept that key. Eustace is still using {core.backend.BACKEND_NAME}."
+        return False, _AboutKey(f"{name} did not accept that key. Eustace is still using {core.backend.BACKEND_NAME}.")
     if state != "ok":
         return False, f"{name} could not be reached. Eustace is still using {core.backend.BACKEND_NAME}."
     try:
@@ -378,9 +460,9 @@ def replace_api_key(raw: str) -> tuple[bool, str]:
     from eustace import service   # loaded after this module (eustace/__init__.py)
     key = _clean_api_key(raw)
     if not key or key != (raw or "").strip() or len(key) > 512:
-        return False, "That is not a key: a key is one run of letters, digits and signs with no spaces. Nothing was changed."
+        return False, "That is not a key: a key is one run of letters, digits and signs with no spaces."
     if client is None:
-        return False, "Eustace is not connected to the AI service yet. Nothing was changed."
+        return False, "Eustace is not connected to the AI service yet."
     try:
         fresh = service.client.with_key(client, key)
         state, _ = service.keystatus.check_api_key(fresh)

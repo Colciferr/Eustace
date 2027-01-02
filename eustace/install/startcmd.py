@@ -803,10 +803,6 @@ def _check_start_command() -> None:
         print('[..] The "eustace" command could not be set up on this PC. Eustace is installed and works.\n'
               "     Open it from the Eustace shortcut on your desktop or in the Start menu.\n"
               f"     What was tried is in {os.path.join(install.update._UPDATE_HOME, _START_LOG)}")
-    try:
-        input("\nPress Enter to start Eustace.")
-    except EOFError:
-        pass
 
 
 def _remove_start_command(later: list | None = None) -> list[str]:

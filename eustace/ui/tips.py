@@ -412,7 +412,7 @@ def _buttons() -> bool:
 
 def start_pointers() -> str:
     """Where to look next, under the greeting: the commands in a view that is typed into, the buttons in the window."""
-    return "[dim]Help, under More, shows what Eustace can do[/dim]" if _buttons() else START_POINTERS
+    return "[dim]The Help tab shows what Eustace can do[/dim]" if _buttons() else START_POINTERS
 
 
 def _print_opening() -> None:

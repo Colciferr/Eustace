@@ -362,6 +362,9 @@ class EndpointSettingTests(unittest.TestCase):
 
     def setUp(self):
         self.saved = (core.backend.BACKEND_BASE_URL, core.backend.BACKEND_NAME, core.backend.API_URL_WARNING, core.env.global_env_path, toolset.desktop._clipboard_text_raw)
+        self.addCleanup(setattr, core.key, "_key_refused", core.key._key_refused)
+        self.addCleanup(core.key._CHOSEN.update, url="")
+        self.addCleanup(os.environ.update, {k: v for k, v in os.environ.items() if k == core.backend.API_KEY_ENV})
 
     def tearDown(self):
         core.backend.BACKEND_BASE_URL, core.backend.BACKEND_NAME, core.backend.API_URL_WARNING, core.env.global_env_path, toolset.desktop._clipboard_text_raw = self.saved
@@ -425,17 +428,31 @@ class EndpointSettingTests(unittest.TestCase):
         self.assertEqual(core.backend._backend_name("http://localhost:11434/v1"), "Ollama on this PC")
         self.assertEqual(core.backend._backend_name(""), "the AI service")
 
-    def test_the_first_run_asks_for_the_address_and_saves_it_beside_the_key(self):
-        with sandbox() as (_, home):
-            core.env.global_env_path = os.path.join(home, ".env")
-            core.backend.BACKEND_BASE_URL, core.backend.API_URL_WARNING = "", ""
-            other = str(len(core.backend.PROVIDERS) + 1)
-            answers = ["", "0", other, "", "http://example.mil/v1", " https://svc.genai.mil/v1 "]
-            core.term.console.input = lambda prompt="", **kw: answers.pop(0)
-            self.assertEqual(core.key.ensure_api_url(), "https://svc.genai.mil/v1")
-            self.assertEqual((core.backend.BACKEND_BASE_URL, core.backend.BACKEND_NAME), ("https://svc.genai.mil/v1", "GenAI.mil"))
+    def first_run(self, home, answers, refused=()):
+        """A first start with these answers typed, on a PC with no service and no key yet: what was asked, in order."""
+        core.env.global_env_path = os.path.join(home, ".env")
+        core.backend.BACKEND_BASE_URL, core.backend.API_URL_WARNING = "", ""
+        os.environ.pop(core.backend.API_KEY_ENV, None)
+        answers, asked = list(answers), []
+        core.term.console.input = lambda prompt="", **kw: (asked.append("key" if kw.get("password") else "list"), answers.pop(0))[1]
+        core.key._key_refused = lambda key: key in refused
+        core.key.confirm_service_host(core.key.ensure_api_url())
+        return core.key.ensure_api_key(), asked
+
+    def env_file(self):
+        try:
             with open(core.env.global_env_path, encoding="utf-8") as f:
-                self.assertIn("EUSTACE_API_URL=https://svc.genai.mil/v1", f.read())
+                return f.read()
+        except OSError:
+            return ""
+
+    def test_the_first_run_asks_for_the_address_and_saves_it_with_the_key(self):
+        with sandbox() as (_, home):
+            other = str(len(core.backend.PROVIDERS) + 1)
+            key, _ = self.first_run(home, ["", "0", other, "", "http://example.mil/v1", " https://svc.genai.mil/v1 ", "sk-1"])
+            self.assertEqual(key, "sk-1")
+            self.assertEqual((core.backend.BACKEND_BASE_URL, core.backend.BACKEND_NAME), ("https://svc.genai.mil/v1", "GenAI.mil"))
+            self.assertIn("EUSTACE_API_URL=https://svc.genai.mil/v1", self.env_file())
             said = " ".join(output().split())
             self.assertIn("Which AI service do you use?", said)
             self.assertIn(f"{other} Another service (you type its address)", said)
@@ -455,10 +472,95 @@ class EndpointSettingTests(unittest.TestCase):
                 url = core.key.ensure_api_url()
                 self.assertEqual(url, dict(core.backend.PROVIDERS)[name])
                 self.assertEqual(core.backend.BACKEND_NAME, name)
-                with open(core.env.global_env_path, encoding="utf-8") as f:
-                    self.assertEqual(f.read(), f"EUSTACE_API_URL={url}\n")
-                self.assertEqual(core.config._read_config().get("service_host"), core.key._service_host(url))
+                self.assertEqual(core.key._CHOSEN["url"], url)
             self.assertEqual(core.backend._on_il5_endpoint(), False)
+
+    def test_a_service_is_not_saved_until_its_key_is_in(self):
+        # Cole's locked test PC, 2027-01-02: OpenAI picked by mistake, no key for it, Eustace closed. Every later
+        # start asked for the OpenAI key and never showed the list again.
+        with sandbox() as (_, home):
+            with self.assertRaises(SystemExit):
+                self.first_run(home, ["1", "", "", ""])
+            self.assertEqual(self.env_file(), "")
+            self.assertIsNone(core.config._read_config().get("service_host"))
+
+    def test_back_at_the_key_prompt_shows_the_list_again(self):
+        with sandbox() as (_, home):
+            key, asked = self.first_run(home, ["1", "back", "3", "sk-gem"])
+            self.assertEqual(asked, ["list", "key", "list", "key"])
+            self.assertEqual(key, "sk-gem")
+            self.assertEqual(core.backend.BACKEND_NAME, core.backend.PROVIDERS[2][0])
+            self.assertEqual(core.key._CHOSEN["url"], core.backend.PROVIDERS[2][1])
+            kept = self.env_file()
+            self.assertIn(f"EUSTACE_API_URL={core.backend.PROVIDERS[2][1]}\n", kept)
+            self.assertNotIn(core.backend.PROVIDERS[0][1], kept)
+            self.assertIn("To choose a different service, type back and press Enter.", " ".join(output().split()))
+            self.assertEqual(core.config._read_config().get("service_host"), core.key._service_host(core.backend.PROVIDERS[2][1]))
+
+    def test_back_to_a_model_server_on_this_pc_asks_for_no_key(self):
+        with sandbox() as (_, home):
+            key, asked = self.first_run(home, ["1", "B", "8"])
+            self.assertEqual((key, asked), (core.key.LOCAL_KEY, ["list", "key", "list"]))
+            self.assertEqual(self.env_file(), f"EUSTACE_API_URL={dict(core.backend.PROVIDERS)['Ollama on this PC']}\n")
+
+    def test_a_service_saved_by_an_earlier_version_without_a_key_can_be_left(self):
+        with sandbox() as (_, home):
+            core.env.global_env_path = os.path.join(home, ".env")
+            url = core.backend.PROVIDERS[0][1]
+            core.key._merge_env_line(core.env.global_env_path, core.backend.API_URL_ENV, url)
+            core.backend.BACKEND_BASE_URL, core.backend.BACKEND_NAME = url, core.backend._backend_name(url)
+            os.environ.pop(core.backend.API_KEY_ENV, None)
+            answers = ["back", "2", "sk-claude"]
+            core.term.console.input = lambda prompt="", **kw: answers.pop(0)
+            core.key._key_refused = lambda key: False
+            core.key.ensure_api_url()
+            self.assertEqual(core.key.ensure_api_key(), "sk-claude")
+            self.assertIn(f"EUSTACE_API_URL={core.backend.PROVIDERS[1][1]}\n", self.env_file())
+            self.assertNotIn(url, self.env_file())
+
+    def test_an_address_set_outside_eustace_has_no_way_back(self):
+        with sandbox() as (_, home):
+            core.env.global_env_path = os.path.join(home, ".env")
+            core.backend.BACKEND_BASE_URL = "https://set.elsewhere.example/v1"   # from the environment, not Eustace's file
+            os.environ.pop(core.backend.API_KEY_ENV, None)
+            answers = ["back", "sk-real"]
+            core.term.console.input = lambda prompt="", **kw: answers.pop(0)
+            core.key._key_refused = lambda key: False
+            core.key.ensure_api_url()
+            self.assertEqual(core.key.ensure_api_key(), "back")   # a key like any other there
+            self.assertNotIn("type back", " ".join(output().split()))
+
+    def test_a_key_the_service_refuses_is_not_saved_and_is_asked_for_again(self):
+        with sandbox() as (_, home):
+            key, asked = self.first_run(home, ["1", "sk-wrong", "sk-right"], refused=("sk-wrong",))
+            self.assertEqual((key, asked), ("sk-right", ["list", "key", "key"]))
+            self.assertNotIn("sk-wrong", self.env_file())
+        with sandbox() as (_, home):   # refused every time (a GenAI.mil key that is locked): Eustace starts with it, and Settings can replace it
+            key, asked = self.first_run(home, ["1", "a", "a", "a"], refused=("a",))
+            self.assertEqual((key, asked), ("a", ["list", "key", "key", "key"]))
+            self.assertIn(f"EUSTACE_API_URL={core.backend.PROVIDERS[0][1]}\n", self.env_file())
+            self.assertIn("You can replace it in Settings.", " ".join(output().split()))
+
+    def test_a_key_already_set_for_the_account_keeps_the_service_chosen(self):
+        with sandbox() as (_, home):
+            core.env.global_env_path = os.path.join(home, ".env")
+            core.backend.BACKEND_BASE_URL, core.backend.API_URL_WARNING = "", ""
+            core.term.console.input = lambda prompt="", **kw: "1"
+            with mock.patch.dict(os.environ, {core.backend.API_KEY_ENV: "sk-from-the-account"}):
+                core.key.ensure_api_url()
+                self.assertEqual(core.key.ensure_api_key(), "sk-from-the-account")
+            self.assertEqual(self.env_file(), f"EUSTACE_API_URL={core.backend.PROVIDERS[0][1]}\n")
+
+    def test_the_first_key_is_tried_on_the_service_chosen(self):
+        with sandbox() as (_, home):
+            core.backend.BACKEND_BASE_URL, core.backend.BACKEND_NAME = "https://api.example.com/v1", "example.com"
+            tried = []
+            for state, refused in (("locked", True), ("ok", False), ("unreachable", False), ("unknown", False)):
+                with mock.patch.object(service.keystatus, "check_api_key", lambda client, state=state: (tried.append((client.base_url, client._api_key)), (state, ""))[1]):
+                    self.assertEqual(core.key._key_refused("sk-1"), refused)
+            self.assertEqual(tried[0][1], "sk-1")
+            self.assertIn("api.example.com", str(tried[0][0]))
+            self.assertIn("example.com did not accept that key. Check that the key is correct", " ".join(output().split()))
 
     def test_a_model_server_on_this_pc_is_not_asked_for_a_key(self):
         with sandbox() as (_, home):

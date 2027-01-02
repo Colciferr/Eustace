@@ -4,6 +4,7 @@ links between them, and /connections."""
 import datetime as dt
 import json
 import os
+import time
 import types
 import unittest
 
@@ -119,12 +120,13 @@ class CheckedAnswerTests(unittest.TestCase):
         self.assertNotIn("`", found["claims"][2]["of"])
 
     def test_a_plain_fact_needs_what_it_is_about_and_what_it_says_and_may_have_a_day(self):
-        got = C.checked(json.dumps({"claims": [{"k": "fact", "about": "FM Board", "says": "Approved the full amount.", "on": "2026-12-09"},
+        day = f"{time.localtime().tm_year}-12-09"   # a day of this year is said without the year, whenever the test runs
+        got = C.checked(json.dumps({"claims": [{"k": "fact", "about": "FM Board", "says": "Approved the full amount.", "on": day},
                                                {"k": "fact", "about": "Dig permit DP-1187", "says": "Takes 15 working days."},
                                                {"k": "fact", "about": "Vendor", "says": "x", "on": "next week", "label": "Open action", "who": "me"},
                                                {"k": "fact", "about": "", "says": "about nothing"}, {"k": "fact", "about": "says nothing"},
                                                {"k": "fact", "about": "a\nb `c`", "says": "y" * 400}]}))["claims"]
-        self.assertEqual(got[:3], [{"k": "fact", "about": "FM Board", "says": "Approved the full amount.", "on": "2026-12-09"},
+        self.assertEqual(got[:3], [{"k": "fact", "about": "FM Board", "says": "Approved the full amount.", "on": day},
                                    {"k": "fact", "about": "Dig permit DP-1187", "says": "Takes 15 working days.", "on": ""},
                                    {"k": "fact", "about": "Vendor", "says": "x", "on": ""}])                # a day that is none is left out; nothing a record's own claim may carry gets in
         self.assertEqual(len(got), 4)
