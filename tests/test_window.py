@@ -762,7 +762,7 @@ class HomeTests(WindowCase):
         box = wv.PAGE.split('<dialog id="keybox"')[1].split("</dialog>")[0]
         self.assertIn('type="password"', box)
         self.assertIn('autocomplete="off"', box)
-        self.assertIn('post("key", {key})', wv.PAGE)
+        self.assertIn('tryBox("keybox", "keyin", "key", {key}', wv.PAGE)
         self.assertNotIn('run("/key ', wv.PAGE)                                   # a command is remembered as sent: a key is not one
 
     def test_a_key_replaces_the_one_in_use_only_when_the_service_accepts_it(self):
@@ -818,7 +818,7 @@ class HomeTests(WindowCase):
                 self.ended()
         box = wv.PAGE.split('<dialog id="svcbox"')[1].split("</dialog>")[0]
         self.assertIn('id="svckey" type="password" autocomplete="off"', box)
-        self.assertIn('post("service", {url, key})', wv.PAGE)
+        self.assertIn('tryBox("svcbox", "svckey", "service", {url, key}', wv.PAGE)
 
     def test_settings_lists_the_services_and_marks_the_one_in_use(self):
         with sandbox(client=ScriptedClient(), approval=RecordingApproval()):
@@ -853,7 +853,7 @@ class HomeTests(WindowCase):
                     for address, key in (("http://example.com/v1", "sk"), ("not an address", "sk"), (openai, ""), (openai, "two words"), ("https://localhost.example.com/v1", "")):
                         done, said = core.key.replace_service(address, key)
                         self.assertFalse(done, (address, key))
-                        self.assertIn("Nothing was changed", said)
+                        self.assertEqual(getattr(said, "field", "") == "key", key != "sk", (address, key))   # which field of the box it is shown under
                     self.assertEqual(made, [])
                     for state, why in (("locked", "did not accept that key"), ("unreachable", "could not be reached"), ("unknown", "could not be reached")):
                         with mock.patch.object(service.keystatus, "check_api_key", lambda client=None, state=state: (state, "")):
@@ -946,7 +946,49 @@ class HomeTests(WindowCase):
         self.assertNotIn("insertAdjacentHTML", wv.PAGE)
         self.assertEqual(wv.PAGE.count("innerHTML"), 4)                 # the conversation's own HTML, made and escaped in Python
         self.assertIn('run(command.dataset.command, command.dataset.stay === "1", command.dataset.then)', script)   # opening a project is its command, with its rules
-        self.assertIn('if (S.mode !== "input") return toast(', script)
+        self.assertIn('if (S.mode !== "input") return say(BUSY)', script)
+
+    def test_what_came_of_a_press_is_said_where_it_was_pressed_and_never_fades(self):
+        # Cole, 2027-01-02: errors show in the element they belong to, "not in a pill or chip that pops up and fades
+        # at the bottom of the screen"
+        self.assertNotIn("toast", wv.PAGE)
+        self.assertNotIn("setTimeout(() => t.classList.remove", wv.PAGE)
+        self.assertIn('if (host.id === "compose") host.before(NOTE.el); else host.after(NOTE.el);', wv.PAGE)
+        self.assertIn('say(event.said, field, true); field.focus(); field.select();', wv.PAGE)      # a refused key: under its field, the box still open
+        self.assertIn('if (event.ok) { $(box).close(""); return say(event.said, row); }', wv.PAGE)   # only what worked closes the box
+        for box in ("keybox", "svcbox"):
+            form = wv.PAGE.split(f'<dialog id="{box}"')[1].split("</dialog>")[0]
+            self.assertNotIn('value="save"', form)          # the box is not closed by its own button
+            self.assertNotIn("<p>", form)
+
+    def test_a_refused_key_comes_back_as_not_done_with_the_field_it_is_about(self):
+        with sandbox(client=ScriptedClient(), approval=RecordingApproval()):
+            answers = {"key": (False, "The AI service did not accept that key. The key you had is still in use."),
+                       "service": (False, core.key._AboutKey("OpenAI did not accept that key. Eustace is still using GenAI.mil."))}
+            with mock.patch.object(core.key, "replace_api_key", lambda key: answers["key"]), \
+                    mock.patch.object(core.key, "replace_service", lambda url, key: answers["service"]):
+                view, page = self.start(lambda view: view.read_input())
+                page.until(lambda s: s["mode"] == "input")
+                told = []
+                tell = view.hub.tell
+                view.hub.tell = lambda event: (told.append(event) if event.get("t") == "did" else None, tell(event))[1]
+                self.assertEqual(page.post("key", {"key": "sk-new"}), 200)
+                self.assertEqual(page.post("service", {"url": "https://api.openai.com/v1", "key": "sk-new"}), 200)
+                deadline = time.time() + 5
+                while len(told) < 2 and time.time() < deadline:
+                    time.sleep(0.02)
+                by_box = {e["box"]: e for e in told}
+                self.assertEqual((by_box["key"]["ok"], by_box["service"]["ok"], by_box["service"]["field"]), (False, False, "key"))
+                answers["service"] = (False, "OpenAI could not be reached. Eustace is still using GenAI.mil.")
+                del told[:]
+                while view._key_busy and time.time() < deadline:
+                    time.sleep(0.02)
+                self.assertEqual(page.post("service", {"url": "https://api.openai.com/v1", "key": "sk-new"}), 200)
+                while not told and time.time() < deadline:
+                    time.sleep(0.02)
+                self.assertEqual(told[0]["field"], "address")
+                page.post("send", {"text": "/exit"})
+                self.ended()
 
 
 class ConnectionsScreenTests(WholeSittingTests):
@@ -1994,7 +2036,7 @@ class EmptyConnectionsTests(unittest.TestCase):
 
     def test_it_says_how_the_screen_fills(self):
         from eustace.ui import window_view
-        for words in ("This screen fills on its own.", "No facts on record yet", "each project's tracker puts its dates, amounts, and people here"):
+        for words in ("Nothing to connect yet", "No facts on record yet", "Each project's dates, amounts, and people show here once you choose your projects folder."):
             self.assertIn(words, window_view.PAGE)
 
     def test_before_any_document_is_read_it_leads_with_the_read_button(self):

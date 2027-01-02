@@ -296,13 +296,9 @@ def with_key(client, api_key: str, base_url: str = ""):
                          read_timeout=client.read_timeout, max_retries=client.max_retries, on_response=client._on_response)
 
 
-def _init_client() -> None:
-    pass  # (its names live in other modules now)
-    chosen_now = not core.backend.BACKEND_BASE_URL   # no service yet: it is chosen here, and its model after it
-    base_url = core.key.ensure_api_url()   # before the key, so the key prompt can name the service
-    core.key.confirm_service_host(base_url)
-    api_key = core.key.ensure_api_key()
-    core.key.client = ServiceClient(
+def new_client(base_url: str, api_key: str):
+    """A client for this address and key, with Eustace's own patience."""
+    return ServiceClient(
         base_url=base_url,
         api_key=api_key,
         connect_timeout=core.key.API_CONNECT_TIMEOUT_SECONDS,
@@ -311,6 +307,15 @@ def _init_client() -> None:
         # every answer from the service, whichever request it is for, passes note_response on its way in
         on_response=service.limits.note_response,
     )
+
+
+def _init_client() -> None:
+    base_url = core.key.ensure_api_url()   # before the key, so the key prompt can name the service
+    core.key.confirm_service_host(base_url)
+    api_key = core.key.ensure_api_key()
+    chosen_now = bool(core.key._CHOSEN["url"])   # a service chosen at this start: its model is chosen after it
+    base_url = core.key._CHOSEN["url"] or base_url   # the key prompt can go back to the list: the last one chosen
+    core.key.client = new_client(base_url, api_key)
     # The client holds the key from here on. Drop it from the process environment so nothing this process
     # launches (os.startfile handlers, PowerShell) can inherit it.
     for name in ("STARK_API_KEY", "GEMINI_API_KEY"):

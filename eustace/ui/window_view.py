@@ -1593,19 +1593,20 @@ class _WindowView(ui.view.View):
                 return False
             with self._lock:
                 if self._mode != "input" or self._key_busy:
-                    self.hub.tell({"t": "did", "said": "Eustace is working. Try again when it is done."})
+                    self.hub.tell({"t": "did", "said": "Eustace is working. Try again when it is done.", "ok": False, "box": "key"})
                     return True
                 self._key_busy = True
 
             def work():
+                done = False
                 try:
-                    _, said = core.key.replace_api_key(key)
+                    done, said = core.key.replace_api_key(key)
                 except Exception as e:
                     said = f"The key could not be replaced ({type(e).__name__}). The key you had is still in use."
                 finally:
                     self._key_busy = False
                 self.invalidate()
-                self.hub.tell({"t": "did", "said": said})
+                self.hub.tell({"t": "did", "said": said, "ok": bool(done), "box": "key"})
             threading.Thread(target=work, name="eustace-new-key", daemon=True).start()
         elif what == "service":
             # another AI service from the box in Settings: its address and its key, as one message and never a command
@@ -1614,19 +1615,22 @@ class _WindowView(ui.view.View):
                 return False
             with self._lock:
                 if self._mode != "input" or self._key_busy:
-                    self.hub.tell({"t": "did", "said": "Eustace is working. Try again when it is done."})
+                    self.hub.tell({"t": "did", "said": "Eustace is working. Try again when it is done.", "ok": False, "box": "service", "field": "key"})
                     return True
                 self._key_busy = True
 
             def work():
+                done = False
                 try:
-                    _, said = core.key.replace_service(url, key)
+                    done, said = core.key.replace_service(url, key)
                 except Exception as e:
                     said = f"The service could not be changed ({type(e).__name__}). Eustace is still using {core.backend.BACKEND_NAME}."
                 finally:
                     self._key_busy = False
                 self.invalidate()
-                self.hub.tell({"t": "did", "said": said})
+                # a refusal is shown under the field it is about: the key, or else the address
+                self.hub.tell({"t": "did", "said": said, "ok": bool(done), "box": "service",
+                               "field": getattr(said, "field", "") or "address"})
             threading.Thread(target=work, name="eustace-new-service", daemon=True).start()
         elif what == "unqueue":   # Take back: what waits goes back into the box
             self.unsend()
@@ -1872,9 +1876,11 @@ body.home #strip{display:none}
 #strip button[aria-pressed=true]{background:color-mix(in srgb,var(--blue) 18%,transparent);border-color:var(--blue);color:var(--strong)}
 #strip button[aria-pressed]::before{content:"";display:inline-block;width:7px;height:7px;border-radius:50%;border:1px solid var(--dim);margin-right:6px}
 #strip button[aria-pressed=true]::before{background:var(--blue);border-color:var(--blue)}
-#toast{position:fixed;left:50%;bottom:54px;transform:translateX(-50%);max-width:min(640px,calc(100vw - 40px));background:var(--raised);border:1px solid var(--line);
-border-radius:10px;padding:8px 14px;box-shadow:0 6px 24px rgba(0,0,0,.35);z-index:15;font-size:13px;color:var(--strong);display:none}
-#toast.on{display:block}
+.said{flex:1 1 100%;margin:6px 0 2px;font-size:13px;line-height:1.4;color:var(--dim);overflow-wrap:anywhere;text-align:left}
+.said.bad{color:var(--red)}
+.row+.said{margin:-2px 0 0;padding:0 14px 10px}
+.askbox .said{margin:6px 0 0}
+#foot>.said{margin:0 2px 6px}
 #working{display:none;flex:none;align-items:center;gap:10px;width:100%;text-align:left;border:0;border-top:1px solid var(--line);border-radius:0;padding:6px 14px;color:var(--dim);background:var(--panel)}
 body.home.busy #working{display:flex}
 #working canvas{color:var(--blue);margin:-7px 0 3px}
@@ -2580,20 +2586,17 @@ max-height:260px;overflow-y:auto;box-shadow:0 6px 24px rgba(0,0,0,.35);z-index:5
   </div>
   <div id="panel"></div>
 </div></div>
-<div id="toast" role="status" aria-live="polite"></div>
 <dialog id="keybox" class="askbox" aria-labelledby="keyhead"><form method="dialog">
   <h2 id="keyhead">Replace API key</h2>
-  <p>Paste the new key. Eustace tries it on the AI service first and keeps the key you have if it does not work.</p>
-  <input id="keyin" type="password" autocomplete="off" spellcheck="false" required aria-label="New API key">
-  <div class="keyrow"><button type="button" id="keycancel">Cancel</button><button id="keysave" value="save" class="main">Replace key</button></div>
+  <label for="keyin">New API key</label><input id="keyin" type="password" autocomplete="off" spellcheck="false" required>
+  <div class="keyrow"><button type="button" id="keycancel">Cancel</button><button id="keysave" class="main">Replace key</button></div>
 </form></dialog>
 <dialog id="svcbox" class="askbox" aria-labelledby="svchead"><form method="dialog">
   <h2 id="svchead">Change AI service</h2>
-  <p>Choose the service and paste your key for it. Eustace tries both first and stays with the service you have if they do not work.</p>
   <label for="svcpick">Service</label><select id="svcpick"></select>
   <label for="svcurl">Address</label><input id="svcurl" type="url" autocomplete="off" spellcheck="false" required>
   <label for="svckey">API key</label><input id="svckey" type="password" autocomplete="off" spellcheck="false">
-  <div class="keyrow"><button type="button" id="svccancel">Cancel</button><button value="save" class="main">Use this service</button></div>
+  <div class="keyrow"><button type="button" id="svccancel">Cancel</button><button id="svcsave" class="main">Use this service</button></div>
 </form></dialog>
 <div id="tip" role="tooltip"></div>
 <div id="over"><div><h2>Eustace has closed</h2><p>Your conversation is saved. You can close this window.</p></div></div>
@@ -3277,7 +3280,7 @@ function apply(event) {
   } else if (event.t === "clear") { S.items = []; S.preview = ""; drawAll(); }
   else if (event.t === "drop") { S.items = S.items.filter(i => i.kind !== event.kind); for (const n of document.querySelectorAll(".item." + event.kind)) n.remove(); }
   else if (event.t === "hello") hello();   // /animation: asked for, so it plays whatever Windows says of animations
-  else if (event.t === "did") { toast(event.said); if (screen !== "talk") loadHome(); if (screen === "map") loadMap(); }
+  else if (event.t === "did") { did(event); if (screen !== "talk") loadHome(); if (screen === "map") loadMap(); }
   else if (event.t === "box") { const box = $("box"); box.value = event.text + (box.value ? "\n" + box.value : ""); grow(); box.focus(); }
   else if (event.t === "set") {
     Object.assign(S, event.set);
@@ -3301,7 +3304,7 @@ function send(text, stay) {
   post("send", {text}).then(r => {
     if (r && r.ok) return;
     const box = $("box"); if (!box.value) { box.value = text; grow(); }
-    toast(text.length > SENT_LIMIT ? "That message is too long to send. Shorten it, or save it as a file and ask Eustace to read the file." : "That message was not sent. Try again.");
+    say(text.length > SENT_LIMIT ? "That message is too long to send. Shorten it, or save it as a file and ask Eustace to read the file." : "That message was not sent. Try again.", box, true);
   });
   if (!stay && document.body.classList.contains("home")) show("talk"); toEnd();
 }
@@ -3312,11 +3315,48 @@ function run(command, stay, then, lists) {
   const data = {text: command, stay: !!stay}; if (then) data.then = then; if (lists) data.lists = true;
   post("do", data); if (!stay) { show("talk"); toEnd(); }
 }
-let toastTimer = 0;
-function toast(text) {
-  const t = $("toast"); if (!text) return;
-  t.textContent = text; t.classList.add("on"); clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove("on"), 6000);
+// What came of a press is said where it was pressed, under the row or the field it belongs to, and it stays there
+// until the next press or another screen. Nothing pops up elsewhere and fades. The screens are drawn again from
+// their data, so the place is kept as a description of the control (whereOf) and found again after each drawing.
+const HOSTS = ".setrow, .row, .place, .mode, .settle, .pform, .keyrow, li, #compose";
+const ROOTS = "#homein, #mappanel, #mapempty, #mapbar, dialog, #foot, #top";
+let NOTE = null, pressed = null;
+function whereOf(node) {
+  if (!node || !node.isConnected) return null;
+  const root = node.closest(ROOTS);
+  return {root: root ? root.id : "", tag: node.tagName, id: node.id, data: JSON.stringify(node.dataset), label: node.getAttribute("aria-label") || node.title || node.textContent,
+          shows: node.matches("select, [role=switch], [role=radio]")};   // the control shows its own state: a change that worked needs no sentence
 }
+function findAt(at) {
+  if (!at) return null;
+  if (at.id) return $(at.id);
+  const root = at.root ? $(at.root) : document.body; if (!root) return null;
+  const all = [...root.querySelectorAll(at.tag)];
+  return (at.data !== "{}" && all.find(n => JSON.stringify(n.dataset) === at.data)) || all.find(n => (n.getAttribute("aria-label") || n.title || n.textContent) === at.label) || null;
+}
+function placeNote() {
+  if (!NOTE) return;
+  const node = findAt(NOTE.at), fallback = screen === "talk" ? $("compose") : screen === "map" ? $("mappanel").firstElementChild : $("homein").querySelector("h1");
+  if (NOTE.el.isConnected && NOTE.by === (node || fallback)) return;
+  NOTE.by = node || fallback; if (!NOTE.by) return;
+  const host = !node ? fallback : node.closest("dialog") && node.matches("input, select, textarea") ? node : node.closest(HOSTS) || node;
+  if (host.id === "compose") host.before(NOTE.el); else host.after(NOTE.el);
+}
+function clearNote() { if (NOTE) NOTE.el.remove(); NOTE = null; }
+function say(text, node, bad) {
+  clearNote(); if (!text) return;
+  const e = document.createElement("div"); e.className = "said" + (bad ? " bad" : ""); e.setAttribute("role", bad ? "alert" : "status"); e.textContent = text;
+  NOTE = {el: e, at: node ? whereOf(node) : pressed, by: null};
+  placeNote();
+}
+const BUSY = "Eustace is working. Try again when it is done.";
+for (const kind of ["click", "change"]) document.addEventListener(kind, e => {   // before any handler: the control this press is about, and the last press's note goes
+  const control = e.target.closest && e.target.closest("button, select, [role=button], [data-command]");
+  if (!control || (kind === "click" && control.tagName === "SELECT")) return;
+  clearNote(); pressed = whereOf(control);
+}, true);
+document.addEventListener("input", e => { if (NOTE && NOTE.by === e.target) clearNote(); }, true);   // an answer being corrected: its error has been read
+new MutationObserver(() => { if (NOTE && !NOTE.el.isConnected) placeNote(); }).observe(document.body, {childList: true, subtree: true});
 // One way to say a day and a time everywhere: "Today 8:52 AM", "Tue, Dec 29", and the year only when it is not this one.
 let TODAY = "";   // the day Eustace counts as today, once a screen has said it
 function when(text, clock) {
@@ -3330,7 +3370,7 @@ function when(text, clock) {
   return d.toLocaleDateString(undefined, opts) + (hour ? ", " + hour : "");
 }
 function blank(title, text, button, command, stay) {   // a screen with nothing on it yet: what it is for, and the one thing to do
-  const b = el("div", "blank"); b.appendChild(el("h3", "", title)); b.appendChild(el("p", "", text));
+  const b = el("div", "blank"); b.appendChild(el("h3", "", title)); if (text) b.appendChild(el("p", "", text));
   if (button) { const go = el("button", "main", button); go.dataset.command = command; if (stay) go.dataset.stay = "1"; b.appendChild(go); }
   return b;
 }
@@ -3936,7 +3976,7 @@ function drawSettings(d) {
     (() => { const b = el("button", "", "Change"); b.id = "newsvc"; b.disabled = !!d.service_fixed; if (d.service_fixed) b.title = d.service_fixed;
              return setRow("Service", d.service === "the AI service" ? d.service_url : d.service, b); })(),
     setRow("Model", "", model),
-    setRow("Credits", d.credits || "The service has not said yet"),
+    ...(d.credits ? [setRow("Credits", d.credits)] : []),   // no row for what the service has not said
     (() => { const r = setRow("API key", d.api.replace(/^API key /, "").replace(/^./, c => c.toUpperCase()), stayButton("Check now", "/key"));
              const b = el("button", "", "Replace key"), two = el("span", "pair"); b.id = "newkey"; two.appendChild(b); two.appendChild(r.lastChild); r.appendChild(two); return r; })()]));
   // Permissions: how Eustace asks (one of two ways), what that means for each thing it does, and what was allowed for good
@@ -4012,7 +4052,7 @@ function drawHelp(d) {
   const root = $("homein"); root.textContent = "";
   if (!d || d.error) { root.appendChild(el("div", "empty", "Help could not be shown" + (d ? ": " + d.error : "."))); return; }
   root.appendChild(el("h1", "", "Help"));
-  root.appendChild(el("div", "sub", "Ask in your own words. Choose an example to start from it."));
+  root.appendChild(el("div", "sub", "Choose an example to start from it."));
   const cols = el("div", "cols"), left = el("div", "pane"), right = el("div", "pane");
   d.groups.forEach((g, n) => (n % 2 ? right : left).appendChild(group(g.job, null, g.items.map(i => tryRow(i.what, i.example)))));
   if (d.own.length) right.appendChild(group("Your saved procedures", null, d.own.map(i => tryRow(i.what, i.example))));
@@ -4038,8 +4078,7 @@ function drawEarlier(d) {
   const head = el("div", "head"); head.appendChild(el("h1", "", "Earlier conversations"));
   const cancel = el("button", "", "Cancel"); cancel.id = "earliercancel"; head.appendChild(cancel);
   root.appendChild(head);
-  if (!d.rows.length) { root.appendChild(blank("No earlier conversations yet", "Each conversation is saved as you go, and listed here to pick up again.")); return; }
-  root.appendChild(el("div", "sub", "Choose one to pick it up where it left off."));
+  if (!d.rows.length) { root.appendChild(blank("No earlier conversations yet")); return; }
   root.appendChild(group("Saved conversations", d.rows.length, d.rows.map(c => {
     const r = el("button", "row"); r.dataset.command = "/resume " + c.n;
     const what = el("div", "what", c.title || "Conversation " + c.n); r.appendChild(what);
@@ -4057,7 +4096,7 @@ function drawDrafts(d) {
   root.appendChild(head);
   root.appendChild(el("div", "sub", "Eustace never sends. Open a draft to finish it in Outlook."));
   if (!d.drafts_at) {
-    const none = blank("Outlook has not been checked yet", "Checking lists the drafts waiting to be sent.", "Check Outlook");
+    const none = blank("Outlook has not been checked yet", "", "Check Outlook");
     none.querySelector("button").id = "mailread"; delete none.querySelector("button").dataset.command; root.appendChild(none); return;
   }
   root.appendChild(group("Waiting in Outlook", d.drafts.length, d.drafts.map(m => {
@@ -4127,7 +4166,7 @@ addEventListener("focus", freshen); document.addEventListener("visibilitychange"
 function show(tab) {
   const side = tab !== "talk";
   if (side && screen !== tab && tab !== "map") $("homein").textContent = "";
-  if (screen !== tab) $("toast").classList.remove("on");   // a note about one screen does not follow to the next
+  if (screen !== tab) clearNote();   // a note about one screen does not follow to the next
   screen = tab; menus("");
   document.body.classList.toggle("home", side); document.body.classList.toggle("map", tab === "map");
   document.body.classList.toggle("people", tab === "people");
@@ -4168,7 +4207,7 @@ $("homein").addEventListener("keydown", e => {
   }
 });
 $("homein").addEventListener("change", e => {
-  if (e.target.id === "setmodel") { if (S.mode === "input") run("/model " + e.target.value, true); else { toast("Eustace is working. Try again when it is done."); loadHome(); } return; }
+  if (e.target.id === "setmodel") { if (S.mode === "input") run("/model " + e.target.value, true); else { say(BUSY); loadHome(); } return; }
 });
 // a new API key: typed into a box of its own and sent as its own message, never as a command and never shown
 // another AI service: the list Eustace knows the addresses of, or any address typed in; sent with its key as one message
@@ -4182,20 +4221,37 @@ function svcShow() {   // the address follows the service chosen; only "another 
 }
 $("svcpick").addEventListener("change", () => { if ($("svcpick").value === "") $("svcurl").value = ""; svcShow(); if ($("svcpick").value === "") $("svcurl").focus(); });
 $("svcurl").addEventListener("input", svcShow);
+// Both boxes stay open while the service is asked: a key it refuses is said under the key's field, with the box
+// still there to correct it, and only what worked closes the box. trying names the box that waits for its answer.
+let trying = "";
+function tryBox(box, field, what, data, wait) {
+  trying = box; for (const b of $(box).querySelectorAll("button.main")) b.disabled = true;
+  say(wait, $(field)); post(what, data);
+}
+function did(event) {
+  const box = event.box === "key" ? "keybox" : event.box === "service" ? "svcbox" : "", open = box && trying === box && $(box).open;
+  if (box) { if (trying === box) trying = ""; for (const b of $(box).querySelectorAll("button.main")) b.disabled = false; }
+  if (!box) return pressed && pressed.shows && /^\u2713/.test(event.said) ? clearNote() : say(event.said, null, /^Error\b/.test(event.said));
+  const row = $(box === "keybox" ? "newkey" : "newsvc");
+  if (!open) return say(event.said, row, !event.ok);
+  if (event.ok) { $(box).close(""); return say(event.said, row); }
+  const field = $(box === "keybox" ? "keyin" : event.field === "key" ? "svckey" : "svcurl");
+  say(event.said, field, true); field.focus(); field.select();
+}
 $("svccancel").addEventListener("click", () => $("svcbox").close(""));
-$("svcbox").addEventListener("close", () => {
-  const url = $("svcurl").value.trim(), key = $("svckey").value.trim(), save = $("svcbox").returnValue === "save"; $("svckey").value = ""; $("svcbox").returnValue = "";
-  const back = $("newsvc"); if (back) back.focus();
-  if (!save || !url) return;
-  post("service", {url, key}); toast("Trying that service\u2026");
+$("svcbox").querySelector("form").addEventListener("submit", e => {
+  e.preventDefault();
+  const url = $("svcurl").value.trim(), key = $("svckey").value.trim(); if (!url || trying) return;
+  tryBox("svcbox", "svckey", "service", {url, key}, "Checking the service\u2026");
 });
+$("svcbox").addEventListener("close", () => { $("svckey").value = ""; if (NOTE && NOTE.el.closest("dialog")) clearNote(); const back = $("newsvc"); if (back) back.focus(); });
 $("keycancel").addEventListener("click", () => $("keybox").close(""));   // not a submit button: Enter in the box must mean Replace
-$("keybox").addEventListener("close", () => {
-  const key = $("keyin").value.trim(), save = $("keybox").returnValue === "save"; $("keyin").value = ""; $("keybox").returnValue = "";
-  const back = $("newkey"); if (back) back.focus();
-  if (!save || !key) return;
-  post("key", {key}); toast("Trying the new key…");
+$("keybox").querySelector("form").addEventListener("submit", e => {
+  e.preventDefault();
+  const key = $("keyin").value.trim(); if (!key || trying) return;
+  tryBox("keybox", "keyin", "key", {key}, "Checking the key\u2026");
 });
+$("keybox").addEventListener("close", () => { $("keyin").value = ""; if (NOTE && NOTE.el.closest("dialog")) clearNote(); const back = $("newkey"); if (back) back.focus(); });
 $("homein").addEventListener("change", e => {   // a project chosen for a wrongly filed email: "Move" then has somewhere to move it
   const row = e.target.closest(".filedrow"); if (!row || !e.target.matches("select")) return;
   const move = row.querySelector("[data-wrongmove]"); move.disabled = !e.target.value;
@@ -4203,14 +4259,14 @@ $("homein").addEventListener("change", e => {   // a project chosen for a wrongl
 });
 $("homein").addEventListener("click", e => {
   if (e.target.id === "newsvc") {
-    if (S.mode !== "input") return toast("Eustace is working. Try again when it is done.");
+    if (S.mode !== "input") return say(BUSY);
     const pick = $("svcpick"); pick.textContent = "";
     for (const [name, url] of services) pick.appendChild(new Option(name, url));
     pick.appendChild(new Option("Another service (type its address)", ""));
     const at = services.find(s => s[2]); pick.value = at ? at[1] : ""; $("svcurl").value = at ? at[1] : services.current || ""; $("svckey").value = "";
     svcShow(); $("svcbox").showModal(); pick.focus(); return;
   }
-  if (e.target.id === "newkey") { if (S.mode !== "input") return toast("Eustace is working. Try again when it is done."); $("keyin").value = ""; $("keybox").showModal(); $("keyin").focus(); return; }
+  if (e.target.id === "newkey") { if (S.mode !== "input") return say(BUSY); $("keyin").value = ""; $("keybox").showModal(); $("keyin").focus(); return; }
   const hint = e.target.closest(".hint > button"); if (hint) { e.stopPropagation(); hint.parentNode.classList.toggle("on"); return; }
   const wrong = e.target.closest("[data-wrong]"); if (wrong) { wrongOpen = wrongOpen === wrong.dataset.wrong ? "" : wrong.dataset.wrong; return loadHome(); }
   const all = e.target.closest("[data-all]"); if (all) { if (!openGroups.delete(all.dataset.all)) openGroups.add(all.dataset.all); return loadHome(); }
@@ -4232,24 +4288,24 @@ $("homein").addEventListener("click", e => {
     if (edit) { PP.edit = edit.dataset.edit === "1"; PP.join = false; PP.field = edit.dataset.field || ""; return drawPeople(PP.data); }
     if (join) { PP.join = join.dataset.join === "1"; PP.joinFind = ""; PP.edit = false; return drawPeople(PP.data); }
     if (pick) return samePerson(pick.dataset.same);
-    if (apart) { if (S.mode === "input") run("/people " + apart.dataset.apart.replace(/\s+/g, " ").trim() + " separate", true); else toast("Eustace is working. Try again when it is done."); return; }
+    if (apart) { if (S.mode === "input") run("/people " + apart.dataset.apart.replace(/\s+/g, " ").trim() + " separate", true); else say(BUSY); return; }
     if (naming) { if (naming.dataset.orgname === "save") return nameOrg(); PP.naming = naming.dataset.orgname === "edit"; return drawPeople(PP.data); }
     if (save) return savePerson();
     if (act) { peopleCommand(act.dataset.people); return; }
-    if (back) { if (S.mode === "input") run("/people " + back.dataset.back.replace(/\s+/g, " ").trim() + " bring back", true); else toast("Eustace is working. Try again when it is done."); return; }
+    if (back) { if (S.mode === "input") run("/people " + back.dataset.back.replace(/\s+/g, " ").trim() + " bring back", true); else say(BUSY); return; }
   }
   if (e.target.closest("#back")) return leaveProject();
   const check = e.target.closest("#mailread");
   if (check) {   // the button says so itself until the screen is drawn again with what Outlook gave
     if (S.mode === "input") { check.disabled = true; check.textContent = "Checking Outlook\u2026"; run("/drafts", true, null, true); }
-    else toast("Eustace is working. Try again when it is done.");
+    else say(BUSY);
     return;
   }
   const draft = e.target.closest("[data-draft]");
   if (draft) { if (S.mode === "input" && Number(draft.dataset.draft)) run("/drafts " + Number(draft.dataset.draft), true); return; }     // stays here: the list is drawn again when the command is done
   const command = e.target.closest("[data-command]");
   if (command) {
-    if (S.mode !== "input") return toast("Eustace is working. Try again when it is done.");
+    if (S.mode !== "input") return say(BUSY);
     if (command.dataset.remove && performance.now() - settingsDrawn < 700) return;   // the list just moved up under the pointer: not a second Remove
     if (command.matches(".switch")) command.setAttribute("aria-checked", String(command.getAttribute("aria-checked") !== "true"));   // at once; the screen is drawn again from the setting itself when the command is done
     return run(command.dataset.command, command.dataset.stay === "1", command.dataset.then);
@@ -4534,7 +4590,7 @@ function fitBoxes() {   // even columns: every card is one column wide, and an o
 function peopleCommand(rest) {   // the command /people, with the person's address (or name) where a number would go; the screen is drawn again when it is done
   const p = PP.data && PP.data.people.find(x => x.key === PP.key);
   if (!p) return false;
-  if (S.mode !== "input") { toast("Eustace is working. Try again when it is done."); return false; }
+  if (S.mode !== "input") { say(BUSY); return false; }
   const key = p.key.replace(/\s+/g, " ").trim();
   if (rest === "me") run("/people me " + key, true);
   else run("/people " + key + " " + rest, rest !== "draft");
@@ -4543,14 +4599,14 @@ function peopleCommand(rest) {   // the command /people, with the person's addre
 function samePerson(other) {   // the open entry and the one picked are one person: the one with an address is the one kept
   const p = PP.data.people.find(x => x.key === PP.key), q = PP.data.people.find(x => x.key === other);
   if (!p || !q) return;
-  if (S.mode !== "input") return toast("Eustace is working. Try again when it is done.");
+  if (S.mode !== "input") return say(BUSY);
   const flat = key => key.replace(/\s+/g, " ").trim(), kept = p.mail && !q.mail ? p : q;
   run("/people " + flat(p.key) + " same as " + flat(q.key), true);
   PP.join = false; PP.key = kept.key; PP.name = kept.name; drawPeople(PP.data);
 }
 function nameOrg() {
   const box = $("porgname"); if (!box) return;
-  if (S.mode !== "input") return toast("Eustace is working. Try again when it is done.");
+  if (S.mode !== "input") return say(BUSY);
   run("/people my organization " + box.value.replace(/\s+/g, " ").trim(), true); PP.naming = false; drawPeople(PP.data);
 }
 function savePerson() {   // one Save for the whole form: each field that changed is its own /people command, run one after another
@@ -4563,7 +4619,7 @@ function savePerson() {   // one Save for the whole form: each field that change
     if (text !== input.dataset.was) changes.push(input.dataset.field + (text ? " " + text : ""));
   }
   if (!changes.length) { PP.edit = false; return drawPeople(PP.data); }
-  if (S.mode !== "input") return toast("Eustace is working. Try again when it is done.");
+  if (S.mode !== "input") return say(BUSY);
   const key = p.key.replace(/\s+/g, " ").trim(), commands = changes.map(c => "/people " + key + " " + c);
   run(commands[0], true, commands.slice(1)); PP.edit = false; drawPeople(PP.data);
 }
@@ -4766,7 +4822,6 @@ function card(link) {
     f.appendChild(t);
     const save = el("button", "main", "Save and resolve"); save.id = "settlesave"; f.appendChild(save);
     const no = el("button", "", "Cancel"); no.id = "settleno"; f.appendChild(no);
-    f.appendChild(el("small", "", "Saved with the project's facts on this PC. This connection leaves the list, and Eustace is told what you said when it reads more documents."));
     c.appendChild(f);
   } else { const b = el("button", "resolve", "Resolve"); b.dataset.settle = link.key; b.title = "Say what settles this, or what Eustace missed"; c.appendChild(b); }
   return c;
@@ -4843,8 +4898,7 @@ function drawMap(data) {
     if (data && data.error) empty.textContent = "Connections could not be read: " + data.error;
     else if (unreadOnly) {
       const some = Math.min(unread, data.most_read);
-      const b = blank("No documents have been read yet", "Connections are found by comparing what your trackers say with what your documents and saved emails say: an amount that does not match, a person who is away when a step needs them, a date a vendor cannot meet. "
-        + unread + (unread === 1 ? " document is" : " documents are") + " waiting to be read. So far there " + (data.items.length === 1 ? "is 1 fact" : "are " + data.items.length + " facts") + " from your trackers, and nothing to compare " + (data.items.length === 1 ? "it" : "them") + " with.",
+      const b = blank("No documents have been read yet", unread + (unread === 1 ? " document is" : " documents are") + " waiting to be read.",
         "Read " + (some === 1 ? "it" : (some < unread ? "the first " : "all ") + some), "/connections read all", true);
       b.appendChild(el("p", "cost", "Reading can take a few minutes, and uses one AI request for each document."));
       b.appendChild(el("button", "peek", "Show the tracker facts anyway"));
@@ -4852,12 +4906,11 @@ function drawMap(data) {
     }
     else if (data && ((data.projects || []).length || (data.not_set_up || []).length)) {   // projects, and no fact from them yet
       const unread = (data.projects || []).some(p => p.unread);
-      empty.appendChild(blank("No facts on record yet", "Each project's tracker puts its dates, amounts, and people here once the project is set up. Eustace adds more from every document and saved email it opens in a project folder while it works for you"
-        + (unread ? ", or from all of them at once with the button below" : "") + ". Facts that conflict are then joined by a line.",
+      empty.appendChild(blank("No facts on record yet", unread ? "" : "Facts show here once a project is set up.",
         unread ? "Read the documents" : "", "/connections read all", true));
       if (unread) empty.lastChild.appendChild(el("p", "cost", "Reading can take a few minutes, and uses one AI request for each document."));
     }
-    else empty.appendChild(blank("Nothing to connect yet", "This screen fills on its own. Once you choose the folder your project folders are in, each project's tracker puts its dates, amounts, and people here, and Eustace adds more from every document and saved email it opens while it works for you. Facts that conflict across your projects are then joined by a line.",
+    else empty.appendChild(blank("Nothing to connect yet", "Each project's dates, amounts, and people show here once you choose your projects folder.",
       "Choose your projects folder", "/project folder choose", true));
     empty.classList.add("on"); $("map").classList.add("none"); return;
   }
@@ -4883,7 +4936,7 @@ function loadMap() {
 $("mapempty").addEventListener("click", e => {
   if (e.target.closest(".peek")) { M.peek = true; return loadMap(); }
   const command = e.target.closest("[data-command]");
-  if (command) { if (S.mode === "input") run(command.dataset.command, command.dataset.stay === "1"); else toast("Eustace is working. Try again when it is done."); }
+  if (command) { if (S.mode === "input") run(command.dataset.command, command.dataset.stay === "1"); else say(BUSY); }
 });
 $("mapbar").addEventListener("click", e => {
   const hint = e.target.closest(".hint > button"); if (hint) { e.stopPropagation(); hint.parentNode.classList.toggle("on"); return; }
@@ -4902,14 +4955,14 @@ $("mappanel").addEventListener("input", e => { if (e.target.id === "settletext")
 $("mappanel").addEventListener("click", e => {
   if (!M.data) return;
   const command = e.target.closest("[data-command]");
-  if (command) { if (S.mode === "input") run(command.dataset.command, command.dataset.stay === "1"); else toast("Eustace is working. Try again when it is done."); return; }
+  if (command) { if (S.mode === "input") run(command.dataset.command, command.dataset.stay === "1"); else say(BUSY); return; }
   const settle = e.target.closest("[data-settle]");
   if (settle) { M.settle = settle.dataset.settle; M.said = ""; M.focus = true; return paint(); }
   if (e.target.closest("#settleno")) { M.settle = null; return paint(); }
   if (e.target.closest("#settlesave")) {
     const said = M.said.replace(/\s+/g, " ").trim();
-    if (!said) { toast("Say what settles it first."); $("settletext").focus(); return; }
-    if (S.mode !== "input") return toast("Eustace is working. Try again when it is done.");
+    if (!said) { say("Say what settles it first.", $("settletext"), true); $("settletext").focus(); return; }
+    if (S.mode !== "input") return say(BUSY);
     run("/connections resolve " + M.settle + " " + said, true); M.settle = null; M.pick = null; return;
   }
   if (e.target.closest(".settle")) return;

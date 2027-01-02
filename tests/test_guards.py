@@ -405,20 +405,22 @@ class ApiKeyEntryTests(unittest.TestCase):
     """The Ctrl+V fallback must never save a clipboard error message (or anything unkeylike) as the key."""
 
     def _run(self, typed, clipboard):
-        saved = (core.term.console.input, toolset.desktop._clipboard_text_raw, core.key._merge_env_line, os.environ.pop(core.backend.API_KEY_ENV, None))
+        saved = (core.term.console.input, toolset.desktop._clipboard_text_raw, core.key._merge_env_lines, core.key._key_refused,
+                 os.environ.pop(core.backend.API_KEY_ENV, None))
         written = []
         answers, clips = list(typed), list(clipboard)
         core.term.console.input = lambda *a, **k: answers.pop(0)
         toolset.desktop._clipboard_text_raw = lambda: clips.pop(0)
+        core.key._key_refused = lambda key: False   # no service is asked here
         # the key is written encrypted for this account (2.18.0); what was saved is read back the way Eustace does
-        core.key._merge_env_line = lambda path, key, value: written.append(core.key._unwrap_key(value))
+        core.key._merge_env_lines = lambda path, values: written.append(core.key._unwrap_key(values[core.backend.API_KEY_ENV]))
         try:
             return core.key.ensure_api_key(), written
         finally:
-            core.term.console.input, toolset.desktop._clipboard_text_raw, core.key._merge_env_line = saved[:3]
+            core.term.console.input, toolset.desktop._clipboard_text_raw, core.key._merge_env_lines, core.key._key_refused = saved[:4]
             os.environ.pop(core.backend.API_KEY_ENV, None)
-            if saved[3] is not None:
-                os.environ[core.backend.API_KEY_ENV] = saved[3]
+            if saved[4] is not None:
+                os.environ[core.backend.API_KEY_ENV] = saved[4]
 
     def test_ctrl_v_reads_clipboard(self):
         key, written = self._run(["\x16"], [" sk-abc123\r\n"])
@@ -438,14 +440,11 @@ class ApiKeyEntryTests(unittest.TestCase):
 
     def test_malformed_stored_key_is_not_used(self):
         os.environ[core.backend.API_KEY_ENV] = "bad key\x16"
-        saved_input, saved_merge = core.term.console.input, core.key._merge_env_line
-        core.term.console.input = lambda *a, **k: "good"
-        core.key._merge_env_line = lambda *a: None
         try:
-            self.assertEqual(core.key.ensure_api_key(), "good")
+            key, written = self._run(["good"], [])
         finally:
-            core.term.console.input, core.key._merge_env_line = saved_input, saved_merge
             os.environ.pop(core.backend.API_KEY_ENV, None)
+        self.assertEqual((key, written), ("good", ["good"]))
 
 
 if __name__ == "__main__":

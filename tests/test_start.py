@@ -807,7 +807,8 @@ class FirstStartTests(unittest.TestCase):
             self.assertEqual(s.waits, [])
             self.assertNotIn("fine", s.out.getvalue())
 
-    def test_what_was_set_up_is_shown_and_waits_for_enter_before_the_screen_is_taken_over(self):
+    def test_what_was_set_up_is_shown_and_eustace_starts_without_waiting_for_enter(self):
+        # Cole's locked test PC, 2027-01-02: the installer said "Starting Eustace..." and then sat at a prompt
         notes = ["[..] eustace.exe does not run on this PC.", "[ok] Made eustace.cmd", "[ok] From now on: type eustace"]
         for enter in ("", EOFError()):
             with self._start(result={"works": True, "changed": True, "kind": "cmd", "notes": notes}, enter=enter) as s:
@@ -815,7 +816,7 @@ class FirstStartTests(unittest.TestCase):
                 shown = s.out.getvalue()
                 self.assertIn("From now on", shown)
                 self.assertNotIn("does not run", shown)  # when it ends well, the detours are not the user's concern
-                self.assertEqual(len(s.waits), 1)
+                self.assertEqual(s.waits, [])
 
     def test_a_start_from_the_icon_or_the_installer_checks_in_the_background_and_says_and_waits_for_nothing(self):
         for result in ({"works": True, "changed": True, "kind": "cmd", "notes": ["[ok] Made eustace.cmd", "[ok] From now on: type eustace"]},
@@ -845,7 +846,7 @@ class FirstStartTests(unittest.TestCase):
             self.assertIn("start.log", shown)
             self.assertNotIn("does not run", shown)   # what each PowerShell said is in the log, not on the first screen
             self.assertNotIn("[!!]", shown)           # Eustace is about to start: this is not a failed install
-            self.assertEqual(len(s.waits), 1)
+            self.assertEqual(s.waits, [])
 
     def test_a_word_that_could_not_be_set_up_is_tried_again_after_an_update_and_not_before(self):
         with self._start(record={"python": PYTHON, "kind": "none", "version": core.base.VERSION}) as s:

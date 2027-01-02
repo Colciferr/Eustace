@@ -539,8 +539,13 @@ class ServiceAddressChangeTests(unittest.TestCase):
                 mock.patch.object(core.term.console, "input", mock.Mock(return_value="https://new.example/v1")):
             write_config(home, service_host="api.example.com")
             url = core.key.ensure_api_url()
+            core.key.confirm_service_host(url)   # chosen at this start: not a change to ask about
+            self.assertEqual(read_config(home)["service_host"], "api.example.com")   # nothing is saved before the key
+            with mock.patch.object(core.key, "_key_refused", lambda key: False), mock.patch.dict(os.environ, {core.backend.API_KEY_ENV: ""}):
+                core.term.console.input.return_value = "sk-key"
+                core.key.ensure_api_key()
             self.assertEqual(read_config(home)["service_host"], "new.example")
-            core.key.confirm_service_host(url)
+            core.key._CHOSEN["url"] = ""
 
     def test_dev_mode_has_one_address_and_is_never_asked(self):
         with sandbox() as (_, home), mock.patch.object(core.env, "DEV_MODE", True):
